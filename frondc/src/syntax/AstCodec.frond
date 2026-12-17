@@ -1,11 +1,11 @@
-// AstCodec.frond — ModuleAst 二进制编解码(方案② std 解析持久化)。
+// ModuleAst 的二进制编解码。
 //
 // 格式(i64 流,LE 打包落盘):
-//   module_stream = [n_strs, (nbytes, bytes…)*, MAIN…]
-//   MAIN = [name_id, src_path(opt str id), n_exprs, Se*, n_stmts, Ss*,
-//           n_types, St*, n_pats, Spn*, n_decls, Sd*]
-// 字符串驻留(模块内);所有 id/枚举/bool 均 i64;Option 用 -1 哨兵。
-// 校验:astcheck(parse→encode→decode→双 Dump 比对,448 语料全绿)。
+// module_stream = [n_strs, (nbytes, bytes…)*, MAIN…]
+// MAIN = [name_id, src_path(opt str id), n_exprs, Se*, n_stmts, Ss*,
+// n_types, St*, n_pats, Spn*, n_decls, Sd*]
+// 字符串在模块内驻留。索引、枚举标签和布尔值均占一个 i64 词。
+// 下方读写分支定义稳定的枚举标签。修改流布局时必须同步递增快照版本。
 
 import std.collections.List
 import std.collections.Map
@@ -52,8 +52,7 @@ fun wbool(o: OW, b: bool): void {
 }
 
 fun wspan(o: OW, s: Span): void {
-    // 合词:正 span 常态 (line<<20)|column 一词;列超 2^20 或负值走
-    // -1 标记 + 两词逃逸(全量词数省 ~40%)。
+    // 列值位于 [0, 2^20) 且行值非负时合并为一个词，否则写入 -1 标记及两个原值。
     if s.column >= 0 && s.column < 1048576 && s.line >= 0 {
         wi(o, (s.line << 20) | s.column)
     } else {
@@ -124,21 +123,17 @@ fun rspan(r: OR): Span {
 
 fun rarr_i(r: OR): i64[] {
     val n = ri(r) as usize
-    var out: i64[] = []
-    var i: usize = 0
-    while i < n {
-        out = out ++ [ri(r)]
-        i = i + 1
-    }
-    out
+    val start = r.pos
+    r.pos = start + n
+    r.data[start..r.pos]
 }
 
 fun rarr_str(r: OR): str[] {
     val n = ri(r) as usize
-    var out: str[] = []
+    val out = ["", ..n]
     var i: usize = 0
     while i < n {
-        out = out ++ [rstr(r)]
+        out[i] = rstr(r)
         i = i + 1
     }
     out
@@ -183,7 +178,9 @@ fun wopt_kind(o: OW, k: Kind?): void {
 
 fun ropt_kind(r: OR): Kind? {
     val t = ri(r)
-    if t < 0 { null } else { rkind(r) }
+    if t < 0 { return null }
+    if t == 0 { return KStar }
+    KArrow(rkind(r), rkind(r))
 }
 
 fun wip(o: OW, v: Ip): void {
@@ -214,7 +211,7 @@ fun rlbody(r: OR): LBody {
     }
 }
 
-// BOp(声明序 0..22)/UOp/COp 按序号往返。
+// 运算符标签在对应的编码和解码分支中保持固定映射。
 fun wbop(o: OW, v: BOp): void {
     match v {
         Add => { wi(o, 0) } Sub => { wi(o, 1) } Mul => { wi(o, 2) }
@@ -344,15 +341,16 @@ fun wtp(o: OW, v: Tp): void {
 }
 
 fun rtp(r: OR): Tp {
-    val n = Tp(rstr(r), ropt_kind(r), [])
+    val name = rstr(r)
+    val kind = ropt_kind(r)
     val cnt = ri(r)
-    var out: Tb[] = []
+    val out = List.empty<Tb>()
     var i: i64 = 0
     while i < cnt {
-        out = out ++ [rtb(r)]
+        out.push(rtb(r))
         i = i + 1
     }
-    Tp(n.name, n.kind, out)
+    Tp(name, kind, out.as_array())
 }
 
 fun wtb(o: OW, v: Tb): void { wstr(o, v.trait_name); warr_i(o, v.type_args) }
@@ -375,13 +373,13 @@ fun wcd(o: OW, v: Cd): void {
 fun rcd(r: OR): Cd {
     val name = rstr(r)
     val cnt = ri(r)
-    var out: Cfl[] = []
+    val out = List.empty<Cfl>()
     var i: i64 = 0
     while i < cnt {
-        out = out ++ [rcfl(r)]
+        out.push(rcfl(r))
         i = i + 1
     }
-    Cd(name, out, ropt_i(r))
+    Cd(name, out.as_array(), ropt_i(r))
 }
 
 fun wdel(o: OW, v: Del): void { wstr(o, v.trait_name); wstr(o, v.method_name) }
@@ -421,17 +419,17 @@ fun wmd(o: OW, v: Md): void {
 fun rmd(r: OR): Md {
     val name = rstr(r)
     val ntps = ri(r)
-    var tps: Tp[] = []
+    val tps = List.empty<Tp>()
     var i: i64 = 0
     while i < ntps {
-        tps = tps ++ [rtp(r)]
+        tps.push(rtp(r))
         i = i + 1
     }
     val nps = ri(r)
-    var ps: Prm[] = []
+    val ps = List.empty<Prm>()
     i = 0
     while i < nps {
-        ps = ps ++ [rprm(r)]
+        ps.push(rprm(r))
         i = i + 1
     }
     val rt = ropt_i(r)
@@ -441,7 +439,7 @@ fun rmd(r: OR): Md {
         0 => { null }
         _ => { rdel(r) }
     }
-    Md(name, tps, ps, rt, body, ov, del, rvis(r), rbool(r))
+    Md(name, tps.as_array(), ps.as_array(), rt, body, ov, del, rvis(r), rbool(r))
 }
 
 // ── TypeN / PatN / ExprN / StmtN / Decl ──────────────────────────
@@ -472,13 +470,13 @@ fun rtypen(r: OR): TypeN {
         6 => { val ps = rarr_i(r); TFunction(ps, ri(r)) }
         7 => {
             val cnt = ri(r)
-            var fs: Rft[] = []
+            val fs = List.empty<Rft>()
             var i: i64 = 0
             while i < cnt {
-                fs = fs ++ [rrft(r)]
+                fs.push(rrft(r))
                 i = i + 1
             }
-            TRecord(fs)
+            TRecord(fs.as_array())
         },
         8 => { val t = ri(r); TArray(t, ropt_i(r)) }
         _ => { val t = ri(r); TKindAnn(t, rkind(r)) }
@@ -505,13 +503,13 @@ fun rpatn(r: OR): PatN {
         3 => { PCtor(rstr(r), rarr_i(r)) }
         4 => {
             val cnt = ri(r)
-            var fs: Prf[] = []
+            val fs = List.empty<Prf>()
             var i: i64 = 0
             while i < cnt {
-                fs = fs ++ [rprf(r)]
+                fs.push(rprf(r))
                 i = i + 1
             }
-            PRecord(fs)
+            PRecord(fs.as_array())
         },
         5 => { POr(ri(r), ri(r)) }
         _ => { PGuard(ri(r), ri(r)) }
@@ -569,13 +567,13 @@ fun rexprn(r: OR): ExprN {
         4 => { StrLit(rstr(r)) }
         5 => {
             val cnt = ri(r)
-            var out: Ip[] = []
+            val out = List.empty<Ip>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rip(r)]
+                out.push(rip(r))
                 i = i + 1
             }
-            StrInterp(out)
+            StrInterp(out.as_array())
         },
         6 => { NullLit }
         7 => { VoidLit }
@@ -600,71 +598,71 @@ fun rexprn(r: OR): ExprN {
         26 => { val els = rarr_i(r); val fv = ri(r); ArrayLitE(els, fv, ri(r), rbool(r)) }
         27 => {
             val cnt = ri(r)
-            var out: Rfe[] = []
+            val out = List.empty<Rfe>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rrfe(r)]
+                out.push(rrfe(r))
                 i = i + 1
             }
-            RecordLitE(out)
+            RecordLitE(out.as_array())
         },
         28 => {
             val b = ri(r)
             val cnt = ri(r)
-            var out: Rfe[] = []
+            val out = List.empty<Rfe>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rrfe(r)]
+                out.push(rrfe(r))
                 i = i + 1
             }
-            RecordExtendE(b, out)
+            RecordExtendE(b, out.as_array())
         },
         29 => {
             val cnt = ri(r)
-            var ps: Prm[] = []
+            val ps = List.empty<Prm>()
             var i: i64 = 0
             while i < cnt {
-                ps = ps ++ [rprm(r)]
+                ps.push(rprm(r))
                 i = i + 1
             }
             val b = rlbody(r)
             val cap = rbool(r)
-            LambdaE(ps, b, cap, ropt_i(r))
+            LambdaE(ps.as_array(), b, cap, ropt_i(r))
         },
         30 => { val c = ri(r); val t = ri(r); IfE(c, t, ropt_i(r)) }
         31 => { val ss = rarr_i(r); BlockE(ss, ropt_i(r)) }
         32 => {
             val s = ri(r)
             val cnt = ri(r)
-            var out: Marm[] = []
+            val out = List.empty<Marm>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rmarm(r)]
+                out.push(rmarm(r))
                 i = i + 1
             }
-            MatchE(s, out)
+            MatchE(s, out.as_array())
         },
         33 => { AtomicE(ri(r)) }
         34 => { LazyE(ri(r)) }
         35 => {
             val cnt = ri(r)
-            var out: SelArm[] = []
+            val out = List.empty<SelArm>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rselarm(r)]
+                out.push(rselarm(r))
                 i = i + 1
             }
-            SelectE(out)
+            SelectE(out.as_array())
         },
         _ => {
             val cnt = ri(r)
-            var out: Md[] = []
+            val out = List.empty<Md>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rmd(r)]
+                out.push(rmd(r))
                 i = i + 1
             }
-            InlineTraitE(out)
+            InlineTraitE(out.as_array())
         },
     }
 }
@@ -682,23 +680,23 @@ fun rtyped(r: OR): TypeD {
     match ri(r) {
         0 => {
             val cnt = ri(r)
-            var out: Cd[] = []
+            val out = List.empty<Cd>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rcd(r)]
+                out.push(rcd(r))
                 i = i + 1
             }
-            AdtD(out)
+            AdtD(out.as_array())
         },
         1 => {
             val cnt = ri(r)
-            var out: Rft[] = []
+            val out = List.empty<Rft>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rrft(r)]
+                out.push(rrft(r))
                 i = i + 1
             }
-            RecordD(out)
+            RecordD(out.as_array())
         },
         2 => { AliasD(ri(r)) }
         _ => { NewtypeD(rstr(r), ri(r)) }
@@ -717,13 +715,13 @@ fun ritemsk(r: OR): ItemsK {
         0 => { NoItems }
         _ => {
             val cnt = ri(r)
-            var out: Ii[] = []
+            val out = List.empty<Ii>()
             var i: i64 = 0
             while i < cnt {
-                out = out ++ [rii(r)]
+                out.push(rii(r))
                 i = i + 1
             }
-            Items(out)
+            Items(out.as_array())
         },
     }
 }
@@ -765,17 +763,17 @@ fun rdecl(r: OR): Decl {
             val vis = rvis(r)
             val name = rstr(r)
             val ntps = ri(r)
-            var tps: Tp[] = []
+            val tps = List.empty<Tp>()
             var i: i64 = 0
             while i < ntps {
-                tps = tps ++ [rtp(r)]
+                tps.push(rtp(r))
                 i = i + 1
             }
             val nps = ri(r)
-            var ps: Prm[] = []
+            val ps = List.empty<Prm>()
             i = 0
             while i < nps {
-                ps = ps ++ [rprm(r)]
+                ps.push(rprm(r))
                 i = i + 1
             }
             val rt = ropt_i(r)
@@ -783,80 +781,83 @@ fun rdecl(r: OR): Decl {
             val is_async = rbool(r)
             val throws = rbool(r)
             val na = ri(r)
-            var ats: Attr[] = []
+            val ats = List.empty<Attr>()
             i = 0
             while i < na {
-                ats = ats ++ [rattr(r)]
+                ats.push(rattr(r))
                 i = i + 1
             }
-            FunDeclD(vis, name, tps, ps, rt, body, is_async, throws, ats, ropt_str(r))
+            FunDeclD(vis, name, tps.as_array(), ps.as_array(), rt, body, is_async,
+                throws, ats.as_array(), ropt_str(r))
         },
         1 => {
             val vis = rvis(r)
             val name = rstr(r)
             val ntps = ri(r)
-            var tps: Tp[] = []
+            val tps = List.empty<Tp>()
             var i: i64 = 0
             while i < ntps {
-                tps = tps ++ [rtp(r)]
+                tps.push(rtp(r))
                 i = i + 1
             }
             val nb = ri(r)
-            var bases: Tb[] = []
+            val bases = List.empty<Tb>()
             i = 0
             while i < nb {
-                bases = bases ++ [rtb(r)]
+                bases.push(rtb(r))
                 i = i + 1
             }
             val nob = ri(r)
-            var obases: Tb[] = []
+            val obases = List.empty<Tb>()
             i = 0
             while i < nob {
-                obases = obases ++ [rtb(r)]
+                obases.push(rtb(r))
                 i = i + 1
             }
             val td = rtyped(r)
             val nm = ri(r)
-            var mds: Md[] = []
+            val mds = List.empty<Md>()
             i = 0
             while i < nm {
-                mds = mds ++ [rmd(r)]
+                mds.push(rmd(r))
                 i = i + 1
             }
-            TypeDeclD(vis, name, tps, bases, obases, td, mds)
+            TypeDeclD(vis, name, tps.as_array(), bases.as_array(), obases.as_array(),
+                td, mds.as_array())
         },
         2 => {
             val vis = rvis(r)
             val name = rstr(r)
             val ntps = ri(r)
-            var tps: Tp[] = []
+            val tps = List.empty<Tp>()
             var i: i64 = 0
             while i < ntps {
-                tps = tps ++ [rtp(r)]
+                tps.push(rtp(r))
                 i = i + 1
             }
             val nb = ri(r)
-            var bases: Tb[] = []
+            val bases = List.empty<Tb>()
             i = 0
             while i < nb {
-                bases = bases ++ [rtb(r)]
+                bases.push(rtb(r))
                 i = i + 1
             }
             val na = ri(r)
-            var ats: Atd[] = []
+            val ats = List.empty<Atd>()
             i = 0
             while i < na {
-                ats = ats ++ [ratd(r)]
+                ats.push(ratd(r))
                 i = i + 1
             }
             val nm = ri(r)
-            var mds: Md[] = []
+            val mds = List.empty<Md>()
             i = 0
             while i < nm {
-                mds = mds ++ [rmd(r)]
+                mds.push(rmd(r))
                 i = i + 1
             }
-            TraitDeclD(vis, name, tps, bases, ats, mds)
+            TraitDeclD(vis, name, tps.as_array(), bases.as_array(), ats.as_array(),
+                mds.as_array())
         },
         3 => { val p = rarr_str(r); val items = ritemsk(r); ImportDeclD(p, items, rvis(r)) }
         4 => { PackDeclD(rvis(r), rstr(r)) }
@@ -906,7 +907,7 @@ fun rstmtn(r: OR): StmtN {
 
 // ── 模块级 ───────────────────────────────────────────────────────
 
-// 编码:返回完整流(含字符串表前缀)。n2 = strs 起点位移。
+// 字符串表位于流首，节点中的字符串编号对应表内的写入顺序。
 pub fun encode_module(m: ModuleAst): i64[] {
     val o = new_ow()
     wstr(o, m.name)
@@ -950,7 +951,6 @@ pub fun encode_module(m: ModuleAst): i64[] {
         wdecl(o, m.decls[i].decl)
         i = i + 1
     }
-    // 流合成(List 累积 O(n);++ 拼接是 O(n²),流达百万级)。
     val sink = List.empty<i64>()
     sink.push(o.strs.len() as i64)
     var si: usize = 0
@@ -974,13 +974,12 @@ pub fun encode_module(m: ModuleAst): i64[] {
 }
 
 pub fun decode_module(stream: i64[]): ModuleAst {
-    // 1. 字符串表(List 累积 — `++` 拼接对千级字符串是 O(n²))。
     var pos: usize = 0
     val n_strs = stream[pos] as usize
     pos = pos + 1
-    val strsink = List.empty<str>()
-    var si: i64 = 0
-    while si < n_strs as i64 {
+    val strs = ["", ..n_strs]
+    var si: usize = 0
+    while si < n_strs {
         val n = stream[pos] as usize
         pos = pos + 1
         var bytes: u8[] = [0, ..n]
@@ -990,11 +989,9 @@ pub fun decode_module(stream: i64[]): ModuleAst {
             pos = pos + 1
             bi = bi + 1
         }
-        strsink.push((bytes[0..n]) as str)
+        strs[si] = bytes as str
         si = si + 1
     }
-    val strs = strsink.as_array()
-    // 2. 主体(从 stream 的 pos 处续读)。
     val r = new_or(stream, strs, pos)
     val name = rstr(r)
     val source_path = ropt_str(r)
@@ -1028,12 +1025,12 @@ pub fun decode_module(stream: i64[]): ModuleAst {
         i = i + 1
     }
     val n_decls = ri(r)
-    var decls: Sd[] = []
+    val decls = List.empty<Sd>()
     i = 0
     while i < n_decls {
         val sp = rspan(r)
-        decls = decls ++ [Sd(sp, rdecl(r))]
+        decls.push(Sd(sp, rdecl(r)))
         i = i + 1
     }
-    ModuleAst(name, source_path, arena, decls)
+    ModuleAst(name, source_path, arena, decls.as_array())
 }

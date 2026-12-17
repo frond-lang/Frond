@@ -1,0 +1,262 @@
+import syntax.Ast
+import types.Arena.{TypeArena, array_parts, display, generic_parts, make, make_generic, nullable_inner, ref_parts, resolve, thr_parts}
+import sema.Semares.{SemaRes, get_type_def}
+import sema.Ictx.{ICtx, numeric_builtin_names}
+import sema.Populate.{from_type_name_full}
+import sema.Relate.{ty_is_float, ty_is_int, types_equal}
+import sema.inference.Diagnostics.{add_error_at}
+import sema.inference.FlowNarrow.{arr_has_str}
+
+// 字面量范围、数值运算和迭代器元素类型。
+pub fun expr_is_literal(ast: AstArena, expr: i64): bool {
+    match ast.expr(expr).node {
+        IntLit(_, _) => { true }
+        FloatLit(_, _) => { true }
+        BoolLit(_) => { true }
+        CharLit(_) => { true }
+        StrLit(_) => { true }
+        NullLit => { true }
+        VoidLit => { true }
+        _ => { false }
+    }
+}
+
+fun expr_is_explicitly_typed_numeric(ast: AstArena, expr: i64): bool {
+    match ast.expr(expr).node {
+        IntLit(_, suffix) => { suffix != null }
+        FloatLit(_, suffix) => { suffix != null }
+        Ident(_) => { true }
+        _ => { false }
+    }
+}
+
+// ref/nullable 解包(SafeAccess 与数值检查用)。
+pub fun unwrap_ref(a: TypeArena, ty: u32): u32 {
+    val resolved = resolve(a, ty)
+    match Arena.get(a, resolved) {
+        TRef(_) => { ref_parts(a, resolved).a }
+        TNullable(_) => { nullable_inner(a, resolved) }
+        _ => { resolved }
+    }
+}
+
+// 整数与浮点数混用时必须显式转换。同类数值的类型不同，只有双方都显式指定了类型才报错。
+pub fun check_numeric_binop_compat(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena,
+    lhs: i64, rhs: i64, left_ty0: u32, right_ty0: u32, line: i64, column: i64): void {
+    val left_ty = unwrap_ref(a, left_ty0)
+    val right_ty = unwrap_ref(a, right_ty0)
+    if types_equal(a, left_ty, right_ty) {
+        return
+    }
+    val lc = Arena.get(a, left_ty)
+    val rc = Arena.get(a, right_ty)
+    val left_str = display(a, left_ty)
+    val right_str = display(a, right_ty)
+    if (ty_is_int(lc) && ty_is_float(rc)) || (ty_is_float(lc) && ty_is_int(rc)) {
+        add_error_at(s,
+            "type mismatch: cannot operate on '{left_str}' and '{right_str}' without explicit cast (int/float category mismatch)",
+            line, column)
+        return
+    }
+    if expr_is_explicitly_typed_numeric(ast, lhs) && expr_is_explicitly_typed_numeric(ast, rhs) {
+        add_error_at(s,
+            "type mismatch: cannot operate on '{left_str}' and '{right_str}' without explicit cast (different bit widths)",
+            line, column)
+    }
+}
+
+// 迭代器元素类型结构提取。
+pub fun extract_iterator_element(a: TypeArena, ty: u32): u32? {
+    match Arena.get(a, ty) {
+        TArray(_) => {
+            array_parts(a, ty).a
+        },
+        TStr => {
+            make(a, TChar)
+        },
+        TGeneric(_) => {
+            val p = generic_parts(a, ty)
+            if (p.a == "ArrayIter" || p.a == "Iter") && p.b.len() == 1 {
+                p.b[0]
+            } else {
+                if p.a == "RangeIterator" {
+                    make(a, TI64)
+                } else {
+                    if (p.a == "MapIter" || p.a == "MapKeys" || p.a == "MapValues") && p.b.len() == 1 {
+                        p.b[0]
+                    } else {
+                        if p.a == "Map" && p.b.len() == 2 {
+                            make_generic(a, "Entry", [p.b[0], p.b[1]])
+                        } else {
+                            null
+                        }
+                    }
+                }
+            }
+        },
+        TThrow(_) => {
+            thr_parts(a, ty).a
+        },
+        _ => { null },
+    }
+}
+
+// 整数后缀 → 类型(数值名单内且 int 族)。
+pub fun int_suffix_to_type(a: TypeArena, suffix: str): u32? {
+    match from_type_name_full(suffix) {
+        null => { null }
+        t => {
+            if ty_is_int(t) {
+                make(a, t)
+            } else {
+                null
+            }
+        },
+    }
+}
+
+pub fun float_suffix_to_type(a: TypeArena, suffix: str): u32? {
+    match from_type_name_full(suffix) {
+        null => { null }
+        t => {
+            if ty_is_float(t) {
+                make(a, t)
+            } else {
+                null
+            }
+        },
+    }
+}
+
+// 注解显示(:命名 alias 注解保留别名拼写)。
+pub fun display_type_annotation(ctx: ICtx, a: TypeArena, s: SemaRes, ta: i64, ast: AstArena,
+    annot_ty: u32): str {
+    match ast.ty(ta).node {
+        TNamed(name) => {
+            match get_type_def(s, name) {
+                null => {}
+                td => {
+                    if td.kind == TAlias {
+                        return name
+                    }
+                },
+            }
+        },
+        _ => {},
+    }
+    display(a, annot_ty)
+}
+
+// Check the magnitude before each multiply and add, including the entire u128 range.
+pub fun check_int_literal_range(raw: str, suffix: str): str? {
+    val b = raw.bytes()
+    // 去 '_'。
+    var digits_b: u8[] = []
+    var i: usize = 0
+    while i < b.len() {
+        if b[i] != 95 {
+            digits_b = digits_b ++ [b[i]]
+        }
+        i = i + 1
+    }
+    var radix: i64 = 10
+    if digits_b.len() > 2 && digits_b[0] == 48 {
+        if digits_b[1] == 120 || digits_b[1] == 88 {
+            radix = 16
+            digits_b = arr_drop(digits_b, 2)
+        } else {
+            if digits_b[1] == 111 || digits_b[1] == 79 {
+                radix = 8
+                digits_b = arr_drop(digits_b, 2)
+            } else {
+                if digits_b[1] == 98 || digits_b[1] == 66 {
+                    radix = 2
+                    digits_b = arr_drop(digits_b, 2)
+                }
+            }
+        }
+    }
+    var neg = false
+    if digits_b.len() > 0 && digits_b[0] == 45 {
+        neg = true
+        digits_b = arr_drop(digits_b, 1)
+    }
+    val bits = match suffix {
+        "u8" | "i8" => 8u64
+        "u16" | "i16" => 16u64
+        "u32" | "i32" => 32u64
+        "u64" | "i64" | "usize" | "isize" => 64u64
+        _ => 128u64
+    }
+    val signed = suffix.bytes()[0] == 105
+    val high = 1u128 << (bits - 1)
+    val limit = if signed { if neg { high } else { high - 1 } } else { high | (high - 1) }
+    val base = radix as u128
+    val quotient = limit / base
+    val remainder = limit % base
+    var value: u128 = 0
+    i = 0
+    while i < digits_b.len() {
+        val c = digits_b[i]
+        var d: i64 = -1
+        if c >= 48 && c <= 57 {
+            d = c as i64 - 48
+        } else {
+            if c >= 97 && c <= 102 {
+                d = c as i64 - 87
+            } else {
+                if c >= 65 && c <= 70 {
+                    d = c as i64 - 55
+                }
+            }
+        }
+        if d < 0 || d >= radix {
+            return "invalid integer literal '{raw}'"
+        }
+        val digit = d as u128
+        if value > quotient || (value == quotient && digit > remainder) {
+            return "integer literal '{raw}' is out of range for {suffix}"
+        }
+        value = value * base + digit
+        i = i + 1
+    }
+    if neg && !signed && value != 0 {
+        return "integer literal '{raw}' is out of range for {suffix}"
+    }
+    null
+}
+
+// 前 n 字节截除。
+fun arr_drop(b: u8[], n: usize): u8[] {
+    var out: u8[] = []
+    var i: usize = n
+    while i < b.len() {
+        out = out ++ [b[i]]
+        i = i + 1
+    }
+    out
+}
+
+// 数值后缀名单匹配(i8..f128/bool/char)。
+pub fun is_numeric_ctor_name(name: str): bool {
+    arr_has_str(numeric_builtin_names(), name)
+}
+
+// range 操作数整型判定。
+pub fun range_side_is_int(a: TypeArena, ty: u32): bool {
+    match Arena.get(a, resolve(a, ty)) {
+        TI8 => { true }
+        TI16 => { true }
+        TI32 => { true }
+        TI64 => { true }
+        TI128 => { true }
+        TU8 => { true }
+        TU16 => { true }
+        TU32 => { true }
+        TU64 => { true }
+        TU128 => { true }
+        TIsize => { true }
+        TUsize => { true }
+        _ => { false }
+    }
+}

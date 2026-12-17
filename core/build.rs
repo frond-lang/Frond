@@ -1,38 +1,6 @@
-//! build.rs — Frond `@extern("C")` stdlib C compilation.
-//!
-//! ## Design
-//!
-//! This script extracts `@extern("C")` functions from `builtin/*/Raw.frond` files
-//! via **direct text parsing** — no frond binary dependency. This solves the
-//! bootstrap problem ("chicken-and-egg"): previously build.rs needed the frond
-//! binary to emit C code, but the binary didn't exist on first build.
-//!
-//! The text extraction logic parses the fixed `.frond` syntax (`@extern("C")` +
-//! `fun sig #{ body }#`), and shares the type-mapping + code-generation code
-//! with the AST path via `include!("src/ffi/Gen.rs")`.
-//!
-//! ## Workflow
-//!
-//! 1. Scan `.frond` files listed in `EXTERN_FROND_FILES` (containing `@extern("C")` declarations).
-//! 2. Text-extract each into `ExternCFunc` records (shared struct from `Gen.rs`).
-//! 3. Generate `.c` source for each file via `gen::generate_c_source`.
-//! 4. Generate a symbol registry `.c` (function-pointer table) + matching Rust
-//!    bindings in OUT_DIR.
-//! 5. Compile all `.c` files into the `frond_extern` static library using the `cc` crate.
-//! 6. Delete intermediate `.c` artifacts from `OUT_DIR`.
-//!
-//! ## Symbol resolution
-//!
-//! The Rust side references `frond_extern_registry` / `frond_extern_registry_names`
-//! (generated in OUT_DIR, included by `src/ffi/Symbols.rs`). The table references
-//! every primitive, which keeps them alive through linker dead-stripping —
-//! macOS rustc links executables with `-Wl,-dead_strip`, Linux with `--gc-sections`,
-//! MSVC release with `/OPT:REF`; a whole-archive link alone does NOT protect
-//! unreferenced symbols from any of these. At runtime `ffi::Symbols` resolves
-//! names by scanning the table; `dlsym`/`GetProcAddress` self-lookup remains as
-//! a fallback (see `platform::ResolveSelfSymbol`). C functions are exported on
-//! Windows via the `FROND_EXPORT` macro (`__declspec(dllexport)`); on Linux/macOS
-//! they are exported by default.
+//! Build the Rust host adapters and the shared prelude module manifest.
+//! Standard-library Raw files contain declarations. Host C implementations
+//! live under core/src/ffi/host and are never part of the native target build.
 
 use std::env;
 use std::fs;
@@ -48,22 +16,16 @@ mod gen {
 
 use gen::{is_i128_return, is_str_return, type_to_c_params, type_to_c_return, ExternCFunc};
 
-/// List of `.frond` files containing `@extern("C")` declarations.
-///
-/// `reflect/Raw.frond` is not in this list: its primitives are implemented on the Rust side as
-/// `#[no_mangle] extern "C" fn`, so emit-c is not needed. The Raw.frond file itself
-/// is loaded directly by Sema (builtin) for type checking.
+/// Raw declarations served by the Rust host adapters.
 const EXTERN_FROND_FILES: &[&str] = &[
     "../std/builtin/io/Raw.frond",
     "../std/builtin/net/Raw.frond",
     "../std/builtin/time/Raw.frond",
-    "../std/builtin/cast/Raw.frond",
     "../std/builtin/str/Raw.frond",
     "../std/builtin/os/Raw.frond",
     "../std/builtin/rand/Raw.frond",
     "../std/builtin/crypto/Raw.frond",
     "../std/builtin/mem/Raw.frond",
-    "../std/builtin/sort/Raw.frond",
     "../std/builtin/encoding/Raw.frond",
 ];
 
@@ -194,22 +156,14 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_extern_c)");
 
     let out_dir = env::var("OUT_DIR").unwrap();
+    write_prelude(&out_dir);
 
     // The trampoline table is needed unconditionally (the lib includes it
     // whenever FFI dispatch exists), even when no @extern stdlib was found.
     write_ffi_invoke_table(&out_dir);
 
-    // Collect existing .frond files
-    let frond_files: Vec<PathBuf> = EXTERN_FROND_FILES
-        .iter()
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .collect();
-
-    if frond_files.is_empty() {
-        write_registry_stub(&out_dir);
-        return;
-    }
+    // A missing declaration or adapter must fail the host build.
+    let frond_files: Vec<PathBuf> = EXTERN_FROND_FILES.iter().map(PathBuf::from).collect();
 
     // 1. Text-extract each .frond → ExternCFunc list, then generate .c into OUT_DIR
     let mut c_files: Vec<PathBuf> = Vec::new();
@@ -217,52 +171,23 @@ fn main() {
     let mut all_funcs: Vec<gen::ExternCFunc> = Vec::new();
 
     for frond_file in &frond_files {
-        let content = match fs::read_to_string(frond_file) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("cargo:warning=Read failed {}: {}", frond_file.display(), e);
-                continue;
-            }
-        };
+        let content = fs::read_to_string(frond_file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", frond_file.display()));
+        let funcs = load_host_bindings(frond_file, &content)
+            .unwrap_or_else(|e| panic!("host binding mismatch {}: {e}", frond_file.display()));
+        assert!(!funcs.is_empty(), "missing declarations in {}", frond_file.display());
 
-        let funcs = match parse_kz_extern_c(&content) {
-            Ok(f) => f,
-            Err(e) => {
-                println!("cargo:warning=Parse failed {}: {}", frond_file.display(), e);
-                continue;
-            }
-        };
-
-        if funcs.is_empty() {
-            continue;
-        }
-
-        // Generate .c file
-        let c_source = match gen::generate_c_source(&funcs) {
-            Ok(s) => s,
-            Err(e) => {
-                println!("cargo:warning=C gen failed {}: {}", frond_file.display(), e);
-                continue;
-            }
-        };
-
-        let c_name = frond_file_to_c_name(frond_file);
-        let c_path = Path::new(&out_dir).join(&c_name);
-        if fs::write(&c_path, &c_source).is_err() {
-            println!("cargo:warning=Write .c failed: {}", c_path.display());
-            continue;
-        }
+        let c_source = gen::generate_c_source(&funcs)
+            .unwrap_or_else(|e| panic!("failed to generate host adapter {}: {e}", frond_file.display()));
+        let c_path = Path::new(&out_dir).join(frond_file_to_c_name(frond_file));
+        fs::write(&c_path, &c_source)
+            .unwrap_or_else(|e| panic!("failed to write {}: {e}", c_path.display()));
         c_files.push(c_path);
 
-        // Only functions whose .c was generated successfully enter the registry;
-        // a registry entry for a skipped function would be an undefined symbol.
         for f in funcs {
-            if !all_funcs.iter().any(|e| e.c_name == f.c_name) {
-                all_funcs.push(f);
-            }
+            assert!(!all_funcs.iter().any(|e| e.c_name == f.c_name), "duplicate host symbol {}", f.c_name);
+            all_funcs.push(f);
         }
-
-        println!("cargo::rerun-if-changed={}", frond_file.display());
     }
 
     if c_files.is_empty() {
@@ -291,6 +216,7 @@ fn main() {
     // static library).
     let mut build = cc::Build::new();
     build.cargo_metadata(false);
+    build.include("src/ffi/host");
     // Suppress the "unused parameter" warning. The flag spelling differs by compiler:
     //   - GCC/Clang: -Wno-unused-parameter
     //   - MSVC (cl.exe): /wd4100  (C4100 = unreferenced formal parameter)
@@ -481,189 +407,62 @@ fn frond_file_to_c_name(frond_file: &Path) -> String {
 // use. Unknown types produce a warning and the function is skipped (same
 // behavior as the AST path in ExternC.rs).
 
-/// Parse a .frond source string and extract all @extern("C") functions.
-fn parse_kz_extern_c(source: &str) -> Result<Vec<ExternCFunc>, String> {
-    let mut funcs = Vec::new();
-
-    // Tokenize into lines while tracking byte positions for body extraction.
-    let lines: Vec<&str> = source.lines().collect();
-    let mut i = 0;
-
-    // Accumulated attributes (reset after each function).
-    let mut pending_includes: Vec<String> = Vec::new();
-    let mut pending_extern_c = false;
-
-    while i < lines.len() {
-        let line = lines[i].trim();
-
-        // Collect @c_include attributes
-        if let Some(inc) = parse_c_include_attr(line) {
-            if !pending_includes.contains(&inc) {
-                pending_includes.push(inc);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Detect @extern("C")
-        if line.starts_with("@extern") {
-            if line.contains("\"C\"") {
-                pending_extern_c = true;
-            } else if line.contains("\"c\"") {
-                eprintln!("warning: @extern(\"c\") must use uppercase 'C'; this attribute will be ignored");
-            }
-            i += 1;
-            continue;
-        }
-
-        // Detect `fun` keyword — process if we have a pending @extern("C")
-        if pending_extern_c && line.starts_with("fun ") {
-            // Find the full function signature. It may span multiple lines but
-            // in practice all Raw.frond files keep it on one line. We search for
-            // `#{` to find the body start.
-            //
-            // Strategy: accumulate text from the `fun` line until we find `#{`,
-            // then accumulate body until we find the matching `}#`.
-
-            // Find `#{` starting from the current line
-            let mut sig_and_body_start = i;
-            let mut found_brace_hash = false;
-
-            // Search forward for `#{`
-            while sig_and_body_start < lines.len() {
-                if lines[sig_and_body_start].contains("#{") {
-                    found_brace_hash = true;
-                    break;
-                }
-                sig_and_body_start += 1;
-            }
-
-            if !found_brace_hash {
-                eprintln!(
-                    "warning: @extern(\"C\") function near line {}: missing #{{ body, skipping",
-                    i + 1
-                );
-                pending_includes.clear();
-                pending_extern_c = false;
-                i += 1;
-                continue;
-            }
-
-            // Extract the signature: from the `fun` line to the `#{` line
-            let sig_text: String = lines[i..=sig_and_body_start]
-                .iter()
-                .map(|l| {
-                    // Stop at `#{` — take everything before it
-                    if let Some(pos) = l.find("#{") {
-                        &l[..pos]
-                    } else {
-                        l
-                    }
-                })
-                .collect::<Vec<&str>>()
-                .join(" ");
-
-            // Extract the body: from after `#{` on sig_and_body_start line
-            // until we find `}#`
-            let mut body = String::new();
-            let mut body_end_line = sig_and_body_start;
-            let mut found_close = false;
-
-            // Part of the start line after `#{`
-            let first_body_line = &lines[sig_and_body_start];
-            let after_brace = &first_body_line[first_body_line.find("#{").unwrap() + 2..];
-            if after_brace.trim().contains("}#") {
-                // Body is on the same line as #{ ... }#
-                let close_pos = after_brace.find("}#").unwrap();
-                body.push_str(&after_brace[..close_pos]);
-                found_close = true;
-            } else {
-                body.push_str(after_brace);
-                body.push('\n');
-
-                // Search subsequent lines for `}#`
-                let mut j = sig_and_body_start + 1;
-                while j < lines.len() {
-                    if let Some(close_pos) = lines[j].find("}#") {
-                        body.push_str(&lines[j][..close_pos]);
-                        body_end_line = j;
-                        found_close = true;
-                        break;
-                    } else {
-                        body.push_str(lines[j]);
-                        body.push('\n');
-                    }
-                    j += 1;
-                }
-            }
-
-            if !found_close {
-                eprintln!(
-                    "warning: @extern(\"C\") function near line {}: missing }}# body terminator, skipping",
-                    i + 1
-                );
-                pending_includes.clear();
-                pending_extern_c = false;
-                i = body_end_line + 1;
-                continue;
-            }
-
-            // Parse the signature text: `fun name(params): ret_type`
-            match parse_fun_signature(&sig_text) {
-                Ok((name, params, ret_type)) => {
-                    let func = build_extern_c_func(&name, &params, &ret_type, &body, &pending_includes);
-                    if let Some(f) = func {
-                        funcs.push(f);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("warning: @extern(\"C\") near line {}: {}", i + 1, e);
-                }
-            }
-
-            // Reset attributes
-            pending_includes.clear();
-            pending_extern_c = false;
-            i = body_end_line + 1;
-            continue;
-        }
-
-        // Non-attribute, non-fun line: reset pending attributes only if it's
-        // not blank or a comment (those don't break attribute grouping).
-        if !line.is_empty() && !line.starts_with("//") {
-            // A code line that's not an attribute or fun — clear pending state
-            // unless it's another @ attribute.
-            if !line.starts_with('@') {
-                pending_includes.clear();
-                pending_extern_c = false;
-            }
-        }
-        i += 1;
+fn write_prelude(out_dir: &str) {
+    let manifest = "../std/prelude/modules.frond";
+    println!("cargo:rerun-if-changed={manifest}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
+    let mut generated = String::from("pub const PRELUDE_FILES: &[StdlibFile] = &[\n");
+    let mut seen = std::collections::HashSet::new();
+    for (line_no, line) in fs::read_to_string(manifest).expect("prelude manifest").lines().enumerate() {
+        let declaration = line.trim();
+        if declaration.is_empty() || declaration.starts_with("//") { continue; }
+        let module = declaration.strip_prefix("import ")
+            .unwrap_or_else(|| panic!("{manifest}:{}: expected `import std.module.path`", line_no + 1));
+        assert!(module.starts_with("std.")
+            && module.split('.').all(|part| !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
+            "{manifest}:{}: invalid prelude module `{module}`", line_no + 1);
+        let key = format!("{}.frond", module.replace('.', "/"));
+        assert!(seen.insert(key.clone()), "duplicate prelude module {module}");
+        let file = root.join(&key[4..]).canonicalize().expect("prelude source");
+        generated.push_str(&format!("    ({key:?}, include_str!({:?})),\n", file.to_str().unwrap()));
     }
-
-    Ok(funcs)
+    generated.push_str("];\n");
+    fs::write(Path::new(out_dir).join("prelude.rs"), generated).unwrap();
 }
 
-/// Parse a `@c_include("header.h")` attribute line, returning the header name.
-fn parse_c_include_attr(line: &str) -> Option<String> {
-    let line = line.trim();
-    if !line.starts_with("@c_include") {
-        return None;
+fn load_host_bindings(path: &Path, source: &str) -> Result<Vec<ExternCFunc>, String> {
+    let domain = path.parent().and_then(|p| p.file_name()).unwrap().to_str().unwrap();
+    let host_path = Path::new("src/ffi/host").join(format!("{domain}.inc"));
+    println!("cargo:rerun-if-changed={}", host_path.display());
+    println!("cargo:rerun-if-changed=src/ffi/host/frond_socket.h");
+    let host = fs::read_to_string(&host_path).map_err(|e| format!("{}: {e}", host_path.display()))?;
+    let includes: Vec<String> = host.lines().filter_map(|l| l.strip_prefix("// @include ").map(str::to_owned)).collect();
+    let mut bodies = std::collections::HashMap::new();
+    for section in host.split("// @binding ").skip(1) {
+        let (name, body) = section.split_once('\n').ok_or("invalid host adapter")?;
+        if bodies.insert(name.trim(), body).is_some() { return Err(format!("duplicate host binding {name}")); }
     }
-    // Extract the string inside the parentheses
-    let start = line.find('(')?;
-    let end = line.rfind(')')?;
-    if start >= end {
-        return None;
+    let mut funcs = Vec::new();
+    let mut external = false;
+    for line in source.lines().map(str::trim) {
+        if line == "@extern(\"C\")" {
+            if external { return Err("missing external function declaration".into()); }
+            external = true;
+        }
+        if external && line.starts_with("fun ") {
+            let (name, params, ret) = parse_fun_signature(line)?;
+            let body = bodies.remove(name.as_str()).ok_or_else(|| format!("missing host binding {name}"))?;
+            if body.trim().is_empty() { return Err(format!("empty host binding {name}")); }
+            let func = build_extern_c_func(&name, &params, &ret, body, &includes)
+                .ok_or_else(|| format!("unsupported host ABI {name}"))?;
+            funcs.push(func);
+            external = false;
+        }
     }
-    let inner = &line[start + 1..end];
-    // Strip surrounding quotes
-    let inner = inner.trim();
-    if inner.len() >= 2 && inner.starts_with('"') && inner.ends_with('"') {
-        Some(inner[1..inner.len() - 1].to_string())
-    } else {
-        None
-    }
+    if external { return Err("missing external function declaration".into()); }
+    if !bodies.is_empty() { return Err(format!("host bindings have no declaration: {:?}", bodies.keys())); }
+    Ok(funcs)
 }
 
 /// Parse `fun name(param: type, ...): ret_type` signature text.

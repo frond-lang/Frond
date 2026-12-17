@@ -1,28 +1,11 @@
-// Loader.frond — 模块加载器(Stage 1 / 1C):Rust core/src/module/Loader.rs
-// 的行为镜像 + 两项超越(可观察行为不变,差分 12/12 为门禁):
+// 按后序遍历记录模块，让依赖排在引用它的模块之前。
+// 导入路径可以指向单个文件、含 pack.frond 的目录或同目录模块导出的符号。
 //
-// 超越① std-first 加载序:Rust 在依赖解析期跑兄弟回退 5b(逐个试探解析
-// 未载兄弟找导出,未命中者的解析被丢弃),force_load_std 又把这些文件
-// 再解析一遍 — 双重浪费。本侧先全量加载 std(终局反正要载),5b 退化
-// 为纯缓存查询,每个 std 文件恰解析一次。
-// 超越② 共享解析缓存(std_cache):parse 是纯函数、ModuleAst 载后只读,
-// loadmany 多入口共享一份 — N 入口的 std 解析量从 127×N 降为 127。
-//
-// 镜像口径(差分 oracle = `frond debug --stage load`,见 BOOTSTRAP_PLAN 1C):
-// - resolve_and_load 六步:cache → 已失败 → std 表(本侧 = std 根目录磁盘
-//   文件;Rust 侧是编译期 include_str! 内嵌,同一 checkout 内容一致)
-//   → 文件系统搜索路径 → 目录模块(4a std 盘 / 4b 搜索路径,pack.frond
-//   声明子模块递归解析)→ 兄弟符号回退(5a 已载 / 5b 按 BUILTIN→STD
-//   清单序)→ not_found;
-// - load_transitive_imports 显式栈后序:镜像 Rust 含"后声明先展开"的
-//   入栈序(栈顶弹出的正是最后一个 import);
-// - 之后强制加载全部 STD 清单(镜像 load_all_modules_or_exit,不含其
-//   process::exit)。
-//
-// 状态模型:Loader 各字段均为引用语义容器(Map/List),跨函数共享可变;
-// std_root 构造后不变。Map<str> 查找 ~200µs/op(风险表):1C 语料量级
-// (百级模块)无感,1E 若热再换整数键。
+// 批量编译的多个入口共享标准库的解析缓存。缓存中的 ModuleAst 只读，
+// 用户模块和加载诊断由各入口单独维护。
 
+import memory.Region.{persistent_begin, persistent_end}
+import module.Strings.{sort_strings}
 import std.collections.List
 import std.collections.Map
 import std.io.Fs
@@ -30,7 +13,7 @@ import std.io.Path
 import std.core.types.Str
 import syntax.Ast
 import syntax.Parse.{parse_module_text}
-import module.StdPaths.{builtin_paths, std_paths}
+import module.StdPaths.{default_paths, std_paths}
 
 pub type LErr =
     | NotFound(str)
@@ -44,9 +27,10 @@ pub type Loader = Loader(
     pub search: List<str>,
     pub errors: List<LErr>,
     pub failed: List<str>,
+    pub denied: str,
     pub std_root: str?,
-    // 跨入口共享的 std 解析缓存(键 = std 盘路径键,值 = 只读 ModuleAst)。
-    // 仅 std 路径使用;用户模块不走此缓存,保持逐入口独立语义。
+    pub std_files: Map<str, bool>,
+    // 按标准库清单中的路径缓存只读语法树，供多个入口复用。
     pub std_cache: Map<str, ModuleAst>,
 )
 
@@ -63,21 +47,7 @@ fun list_has(items: List<str>, key: str): bool {
     false
 }
 
-fun str_join(parts: str[], sep: str): str {
-    var out = ""
-    var i: usize = 0
-    while i < parts.len() {
-        if i > 0 {
-            out = out + sep
-        }
-        out = out + parts[i]
-        i = i + 1
-    }
-    out
-}
-
-// 空基目录防护:"" + "/" + rel 会得到 "/rel"(盘根),Rust PathBuf 的
-// 行为是 "".join(rel) = rel。
+// 空基目录时直接返回相对路径，避免将其误解析为文件系统根目录下的路径。
 pub fun join_path(base: str, rel: str): str {
     if base == "" {
         rel
@@ -87,7 +57,7 @@ pub fun join_path(base: str, rel: str): str {
 }
 
 pub fun module_path_to_file(segs: str[]): str {
-    val joined = str_join(segs, "/")
+    val joined = Str.join(segs, "/")
     if Str.ends_with(joined, ".frond") {
         joined
     } else {
@@ -145,8 +115,7 @@ pub async fun read_text(path_str: str): Async<str?> {
     }
 }
 
-// ─── 声明遍历(镜像 collect_exports / collect_pack_submodules /
-///     collect_imports)─────────────────────────────────────────────
+// ─── 模块声明遍历 ──────────────────────────────────────────────
 
 pub fun collect_exports(m: ModuleAst): List<str> {
     val out = List.empty<str>()
@@ -212,20 +181,29 @@ fun parse_and_collect(path_key: str, source: str): Throw<Loaded, PErr> {
     }
 }
 
-// ─── std 共享解析缓存路径 ─────────────────────────────────────────
+// ─── 标准库模块缓存 ───────────────────────────────────────────────
 
-// 把(已解析的)std 模块装入本载器:modules 键由调用方给(步骤 3/预加载
-// 用文件键,4a 目录模块用原始 path_str,5b 用兄弟键)。
+// 将解析后的标准库模块按调用方提供的键写入当前载入器。
 fun install_std_module(loader: Loader, modules_key: str, m: ModuleAst): Loaded {
     val loaded = Loaded(m, collect_exports(m))
     loader.modules.set(modules_key, loaded)
     loaded
 }
 
-// std 源解析(带共享缓存):缓存命中零解析;未缓存则解析并双写(共享
-// 缓存 + 返回)。解析失败按 err_path 记账(4a 的错误路径是原始
-// path_str 而非 pack 键 — 对齐 Rust)。use_cache=false 走 4b(用户盘
-// pack,不污染 std 缓存)。null = 失败(已记账)。
+// Cache keys and source text may point into the current task. The AST,
+// all text it borrows and the map storage must survive the next reset.
+fun parse_cached(loader: Loader, key: str, source: str): Throw<ModuleAst, PErr> {
+    persistent_begin()
+    defer persistent_end()
+    val name = "" + key
+    val text = "" + source
+    val m = parse_module_text(text, name)?
+    loader.std_cache.set(name, m)
+    Ok(m)
+}
+
+// 按需解析标准库模块并更新共享缓存。用户模块不写入标准库缓存。
+// 解析失败会记录源路径和诊断，并返回 null。
 fun std_or_parse(loader: Loader, use_cache: bool, cache_key: str, err_path: str,
     src: str): ModuleAst? {
     if use_cache {
@@ -234,13 +212,9 @@ fun std_or_parse(loader: Loader, use_cache: bool, cache_key: str, err_path: str,
             hit => { return hit }
         }
     }
-    match parse_module_text(src, cache_key) {
-        Ok(m) => {
-            if use_cache {
-                loader.std_cache.set(cache_key, m)
-            }
-            m
-        },
+    val parsed = if use_cache { parse_cached(loader, cache_key, src) } else { parse_module_text(src, cache_key) }
+    match parsed {
+        Ok(m) => m,
         Error(e) => {
             loader.failed.push(err_path)
             loader.errors.push(ParseFail(err_path, e.line, e.column, e.message))
@@ -252,16 +226,22 @@ fun std_or_parse(loader: Loader, use_cache: bool, cache_key: str, err_path: str,
 // ─── 加载器 ───────────────────────────────────────────────────────
 
 pub fun new_loader(std_root: str?, std_cache: Map<str, ModuleAst>): Loader {
-    Loader(Map.empty(), List.empty(), List.empty(), List.empty(), std_root, std_cache)
+    val allowed = Map.empty<str, bool>()
+    val files = default_paths() ++ std_paths()
+    var i: usize = 0
+    while i < files.len() {
+        allowed.set(files[i], true)
+        i = i + 1
+    }
+    Loader(Map.empty(), List.empty(), List.empty(), List.empty(), "", std_root, allowed, std_cache)
 }
 
-// builtin 预加载(镜像 Rust ModuleLoader::new 的 preload_builtins,同序;
-// 走共享缓存,多入口零重复解析)。
-pub async fun preload_builtins(loader: Loader): void {
+// 预载内建模块，并复用进程级标准库解析缓存。
+pub async fun preload_defaults(loader: Loader): void {
     match loader.std_root {
         null => {}
         root => {
-            val paths = builtin_paths()
+            val paths = default_paths()
             var i: usize = 0
             while i < paths.len() {
                 val path = paths[i]
@@ -272,8 +252,7 @@ pub async fun preload_builtins(loader: Loader): void {
                 if !loader.modules.has(path) {
                     match read_text(std_disk_path(root, path)).await() {
                         null => {
-                            // Rust 侧内嵌表必有此文件;读不到 = std 根接错,
-                            // 记 not_found 让差分立刻暴露。
+                            // 标准库清单中的文件缺失表示标准库根目录无效。
                             loader.failed.push(path)
                             loader.errors.push(NotFound(path))
                         },
@@ -291,7 +270,7 @@ pub async fun preload_builtins(loader: Loader): void {
     }
 }
 
-// 解析 → 缓存;失败记账(镜像 parse_source 的两个出口)。
+// 解析模块并缓存结果；失败时记录路径和诊断。
 fun cache_parsed(loader: Loader, path_str: str, source: str): Loaded? {
     match parse_and_collect(path_str, source) {
         Ok(loaded) => {
@@ -306,44 +285,66 @@ fun cache_parsed(loader: Loader, path_str: str, source: str): Loaded? {
     }
 }
 
+// The target compiler reads these modules from a separate trusted manifest.
+// Check before every cache / filesystem / pack / sibling fallback.
+fun restricted_path(path: str): bool {
+    val key = Str.to_lower_ascii(path)
+    Str.starts_with(key, "memory/target/") || key == "memory/target.frond" ||
+        Str.starts_with(key, "builtin/") || key == "builtin.frond" ||
+        Str.starts_with(key, "std/prelude/") || key == "std/prelude.frond" ||
+        Str.starts_with(key, "std/builtin/") || key == "std/builtin.frond" ||
+        (Str.starts_with(key, "std/") && (!Str.starts_with(path, "std/") ||
+            Str.contains(key, "/internal/") || Str.ends_with(key, "/internal.frond")))
+}
+
 pub async fun resolve_and_load(loader: Loader, segs: str[]): Async<Loaded?> {
     val path_str = module_path_to_file(segs)
 
-    // 1. cache(已成功加载)
+    if Str.starts_with(path_str, "builtin/") || (!loader.std_files.has(path_str) && restricted_path(path_str)) {
+        loader.denied = path_str
+        if !list_has(loader.failed, path_str) {
+            loader.failed.push(path_str)
+            loader.errors.push(NotFound(path_str))
+        }
+        return null
+    }
+    // 返回当前载入器中已加载的模块。
     match loader.modules.get(path_str) {
         null => {}
         hit => { return hit }
     }
 
-    // 2. 已失败路径:不重复记账,直接 miss
+    // 已失败的路径只记录一次，不重复加载。
     if list_has(loader.failed, path_str) {
         return null
     }
 
-    // 3. std 表(std 盘 + 共享解析缓存;双未命中才落到步骤 4)
-    match loader.std_root {
-        null => {}
-        root => {
-            match loader.std_cache.get(path_str) {
-                null => {
-                    match read_text(std_disk_path(root, path_str)).await() {
-                        null => {}
-                        src => {
-                            match std_or_parse(loader, true, path_str, path_str, src) {
-                                null => { return null }
-                                m => { return install_std_module(loader, path_str, m) }
-                            }
-                        },
-                    }
-                },
-                hit => { return install_std_module(loader, path_str, hit) },
-            }
-        },
+    if Str.starts_with(path_str, "std/") && loader.std_files.has(path_str) {
+        // 从共享缓存或标准库目录解析标准库模块。
+        match loader.std_root {
+            null => {}
+            root => {
+                match loader.std_cache.get(path_str) {
+                    null => {
+                        match read_text(std_disk_path(root, path_str)).await() {
+                            null => {}
+                            src => {
+                                match std_or_parse(loader, true, path_str, path_str, src) {
+                                    null => { return null }
+                                    m => { return install_std_module(loader, path_str, m) }
+                                }
+                            },
+                        }
+                    },
+                    hit => { return install_std_module(loader, path_str, hit) },
+                }
+            },
+        }
     }
 
-    // 4. 文件系统搜索路径(用户模块)
+    // 在配置的搜索路径中查找用户模块。
     var b: usize = 0
-    while b < loader.search.len() {
+    while b < loader.search.len() && !Str.starts_with(path_str, "std/") {
         val base = loader.search.get(b) ?? ""
         match read_text(join_path(base, path_str)).await() {
             null => {}
@@ -352,26 +353,28 @@ pub async fun resolve_and_load(loader: Loader, segs: str[]): Async<Loaded?> {
         b = b + 1
     }
 
-    // 4a/4b. 目录模块:path 指目录(含 pack.frond),非文件
+    // 目录模块由 pack.frond 描述，不对应同名的单文件模块。
     val dir_name = strip_frond(path_str)
 
-    // 4a. std 盘目录模块(import std.math / std.core 形态;pack 走共享缓存)
-    match loader.std_root {
-        null => {}
-        root => {
-            val pack_key = dir_name + "/pack.frond"
-            match read_text(std_disk_path(root, pack_key)).await() {
-                null => {}
-                pack_src => {
-                    return load_dir_module(loader, path_str, dir_name, pack_key, pack_src, true).await()
+    if Str.starts_with(path_str, "std/") && loader.std_files.has(dir_name + "/pack.frond") {
+        // 标准库目录模块使用共享解析缓存。
+        match loader.std_root {
+            null => {}
+            root => {
+                val pack_key = dir_name + "/pack.frond"
+                match read_text(std_disk_path(root, pack_key)).await() {
+                    null => {}
+                    pack_src => {
+                        return load_dir_module(loader, path_str, dir_name, pack_key, pack_src, true).await()
+                    }
                 }
-            }
-        },
+            },
+        }
     }
 
-    // 4b. 搜索路径目录模块(import Store → Store/pack.frond;用户盘不进 std 缓存)
+    // 用户搜索路径中的目录模块不进入标准库缓存。
     var b2: usize = 0
-    while b2 < loader.search.len() {
+    while b2 < loader.search.len() && !Str.starts_with(path_str, "std/") {
         val base = loader.search.get(b2) ?? ""
         match read_text(join_path(join_path(base, dir_name), "pack.frond")).await() {
             null => {}
@@ -383,40 +386,35 @@ pub async fun resolve_and_load(loader: Loader, segs: str[]): Async<Loaded?> {
         b2 = b2 + 1
     }
 
-    // 5. 兄弟符号回退:末段可能是某兄弟模块导出的类型/符号
-    //    (import std.time.TimeComponents → TimeComponents 是
-    //     SystemTime.frond 的导出)。此形态不报错,符号经已载兄弟可见。
+    // 找不到对应模块时，尝试把路径末段当作导出的符号。
+    // 例如 import std.time.TimeComponents 引用的是 SystemTime.frond 中的类型。
     match extract_last_segment(path_str) {
         null => {}
         sym => {
             val parent_prefix = parent_directory(path_str)
 
-            // 5a. 已载兄弟
-            var already = false
+            // 若已加载的模块导出了该符号，记录原路径以免重复查找，无需报告错误。
             val keys = loader.modules.keys()
             var k: usize = 0
             while k < keys.len() {
                 val mk = keys[k]
-                match loader.modules.get(mk) {
-                    null => {}
-                    lm => {
-                        if Str.starts_with(mk, parent_prefix) && list_has(lm.exports, sym) {
-                            already = true
-                        }
-                    },
+                if Str.starts_with(mk, parent_prefix) {
+                    match loader.modules.get(mk) {
+                        null => {}
+                        lm => {
+                            if list_has(lm.exports, sym) {
+                                loader.failed.push(path_str)
+                                return null
+                            }
+                        },
+                    }
                 }
                 k = k + 1
             }
-            if already {
-                loader.failed.push(path_str)
-                return null
-            }
 
-            // 5b. 未载兄弟:按 BUILTIN→STD 清单序找首个导出者并加载。
-            // std-first 编排下兄弟几乎总在缓存/已载 — 命中即零解析;
-            // miss 分支为防御路径(对齐 Rust:未导出者不入 modules、
-            // 解析失败静默跳过)。
-            val manifest_paths = builtin_paths() ++ std_paths()
+            // 按清单顺序检查路径前缀匹配的模块，找到第一个导出该符号的模块就停止。
+            // 解析失败时继续查找。其他成功解析的语法树仍可留在缓存中。
+            val manifest_paths = default_paths() ++ std_paths()
             var s: usize = 0
             while s < manifest_paths.len() {
                 val sib = manifest_paths[s]
@@ -445,9 +443,8 @@ pub async fun resolve_and_load(loader: Loader, segs: str[]): Async<Loaded?> {
                                 match read_text(std_disk_path(root, sib)).await() {
                                     null => {}
                                     src => {
-                                        match parse_module_text(src, sib) {
+                                        match parse_cached(loader, sib, src) {
                                             Ok(m) => {
-                                                loader.std_cache.set(sib, m)
                                                 val exports = collect_exports(m)
                                                 if list_has(exports, sym) {
                                                     loader.modules.set(sib, Loaded(m, exports))
@@ -476,15 +473,15 @@ pub async fun resolve_and_load(loader: Loader, segs: str[]): Async<Loaded?> {
         },
     }
 
-    // 6. 真未找到
+    // 既找不到模块，也找不到对应的导出符号，才报告导入失败。
+    if Str.starts_with(path_str, "std/") { loader.denied = path_str }
     loader.failed.push(path_str)
     loader.errors.push(NotFound(path_str))
     null
 }
 
-// 目录模块:加载 pack.frond,声明子模块递归解析(可为文件或嵌套目录),
-// pack 模块本身以原 path_str 入缓存(镜像 Loader.rs 4a/4b 主体)。
-// cache_pack:4a(std 盘)pack 解析走共享缓存;4b(用户盘)不走。
+// 读取目录模块的 pack.frond，递归加载其子模块，并按 path_str 缓存目录模块。
+// 标准库目录可以复用解析缓存，用户目录不写入标准库缓存。
 async fun load_dir_module(loader: Loader, path_str: str, dir_name: str,
     pack_key: str, pack_src: str, cache_pack: bool): Async<Loaded?> {
     match std_or_parse(loader, cache_pack, pack_key, path_str, pack_src) {
@@ -508,19 +505,18 @@ async fun load_dir_module(loader: Loader, path_str: str, dir_name: str,
     }
 }
 
-// ─── 传递依赖(镜像 load_transitive_imports 的显式栈后序)─────────
+// ─── 传递依赖的后序遍历 ────────────────────────────────────────
 
 type Frame = Frame(segs: str[], expanded: bool)
 
-// visited 判定在前:stale visiting 条目永远先被 visited 命中遮蔽,
-// 故无需镜像 Rust 的 visiting.remove(Rust 在 finalize 时同步移除)。
+// 已完成模块优先于 visiting 检查，因此完成后无需从 visiting 中删除。
 pub async fun load_transitive_imports(loader: Loader, entry: ModuleAst): Async<List<str>> {
     val order = List.empty<str>()
-    val visited = List.empty<str>()
-    val visiting = List.empty<str>()
+    val visited = Map.empty<str, bool>()
+    val visiting = Map.empty<str, bool>()
     val stack = List.empty<Frame>()
 
-    // 镜像 Rust:collect_imports 声明序入栈;LIFO 弹出 = 后声明先展开。
+    // 按声明顺序入栈，使后声明的依赖先展开。
     val imports = collect_imports(entry)
     var i: usize = 0
     while i < imports.len() {
@@ -531,15 +527,15 @@ pub async fun load_transitive_imports(loader: Loader, entry: ModuleAst): Async<L
     while !stack.is_empty() {
         val f = stack.pop() ?? Frame([], false)
         val key = module_path_to_file(f.segs)
-        if list_has(visited, key) {
+        if visited.has(key) {
             continue
         }
         if !f.expanded {
-            if list_has(visiting, key) {
+            if visiting.has(key) {
                 loader.errors.push(Circular(key))
                 continue
             }
-            visiting.push(key)
+            visiting.set(key, true)
             val children = List.empty<str[]>()
             match resolve_and_load(loader, f.segs).await() {
                 null => {}
@@ -558,7 +554,7 @@ pub async fun load_transitive_imports(loader: Loader, entry: ModuleAst): Async<L
                     }
                 },
             }
-            // 自身标记已展开压回;子项后压(LIFO 保证子先于父 finalize)
+            // 将当前模块压回栈中，等子模块全部处理完再记录它。
             stack.push(Frame(f.segs, true))
             var w: usize = 0
             while w < children.len() {
@@ -566,14 +562,14 @@ pub async fun load_transitive_imports(loader: Loader, entry: ModuleAst): Async<L
                 w = w + 1
             }
         } else {
-            visited.push(key)
+            visited.set(key, true)
             order.push(key)
         }
     }
     order
 }
 
-// 镜像 load_all_modules_or_exit 的 std 全量强制加载(不含其退出)。
+// 按标准库清单强制加载全部标准库模块。
 pub async fun force_load_std(loader: Loader): void {
     val keys = std_paths()
     var i: usize = 0
@@ -585,67 +581,43 @@ pub async fun force_load_std(loader: Loader): void {
     }
 }
 
-// ─── load-dump v1 渲染(与 Rust cli/Dump.rs dump_load 逐字节对齐)──
-
-// 字节序 str 比较(镜像 Rust String 的 sort_unstable 语义)。
-fun str_lt(a: str, b: str): bool {
-    val ab = a.bytes()
-    val bb = b.bytes()
-    val n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
-    var i: usize = 0
-    while i < n {
-        val x = ab[i]
-        val y = bb[i]
-        if x != y {
-            return x < y
-        }
-        i = i + 1
-    }
-    ab.len() < bb.len()
-}
-
-fun insert_sorted(acc: str[], s: str): str[] {
-    var i: usize = 0
-    while i < acc.len() && str_lt(acc[i], s) {
-        i = i + 1
-    }
-    acc[0..i] ++ [s] ++ acc[i..acc.len()]
-}
+// ─── load-dump v1 规范输出 ───────────────────────────────────────
 
 // deps(后序)/ modules(逻辑路径集合,字节序排序)/ errors(发生序)。
 pub fun render_graph(loader: Loader, dep_keys: List<str>): str {
-    var out = "! deps {dep_keys.len()}\n"
+    val lines = List.empty<str>()
+    lines.push("! deps {dep_keys.len()}")
     var i: usize = 0
     while i < dep_keys.len() {
-        out = out + (dep_keys.get(i) ?? "") + "\n"
+        lines.push(dep_keys.get(i) ?? "")
         i = i + 1
     }
 
-    var logical: str[] = []
     val keys = loader.modules.keys()
     var k: usize = 0
     while k < keys.len() {
-        val key = keys[k]
-        logical = insert_sorted(logical, Str.replace(strip_frond(key), "/", "."))
+        keys[k] = Str.replace(strip_frond(keys[k]), "/", ".")
         k = k + 1
     }
-    out = out + "! modules {logical.len()}\n"
-    var m: usize = 0
-    while m < logical.len() {
-        out = out + logical[m] + "\n"
-        m = m + 1
+    sort_strings(keys)
+    lines.push("! modules {keys.len()}")
+    k = 0
+    while k < keys.len() {
+        lines.push(keys[k])
+        k = k + 1
     }
 
-    out = out + "! errors {loader.errors.len()}\n"
+    lines.push("! errors {loader.errors.len()}")
     var e: usize = 0
     while e < loader.errors.len() {
         match loader.errors.get(e) {
             null => {}
-            NotFound(p) => { out = out + "not_found " + p + "\n" },
-            ParseFail(p, l, c, msg) => { out = out + "parsefail {p} {l}:{c}: {msg}\n" },
-            Circular(p) => { out = out + "circular " + p + "\n" },
+            NotFound(p) => { lines.push("not_found " + p) },
+            ParseFail(p, l, c, msg) => { lines.push("parsefail {p} {l}:{c}: {msg}") },
+            Circular(p) => { lines.push("circular " + p) },
         }
         e = e + 1
     }
-    out
+    lines.push("")
+    Str.join(lines.as_array(), "\n")
 }

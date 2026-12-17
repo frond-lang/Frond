@@ -1,0 +1,42 @@
+// ---- Hash-table iterator ----
+//
+// Lazily walks a Set's buckets or a Map's tagged slots.
+// Edits in unvisited cells are visible. Rehash and clear replace the
+// layout, so an active iterator finishes walking the old storage.
+pub type HashIterator<E>: (Iterator<E>) = HashIterator(buckets: E[][], bucket: usize, index: usize, tags: u32[]) {
+    pub fun &next(): E? {
+        if tags.len() != 0 {
+            while index < tags.len() {
+                val at = index
+                index = index + 1
+                if tags[at] > 1u32 { return buckets[0][at] }
+            }
+            return null
+        }
+        while bucket < buckets.len() {
+            val row = buckets[bucket]
+            if index < row.len() {
+                val e = row[index]
+                index = index + 1
+                return e
+            }
+            bucket = bucket + 1
+            index = 0
+        }
+        null
+    }
+}
+
+// @export:std/collections(Map/Set)的哈希桶迭代内部互调
+// (方案 B 环境面声明;2026-09-05 用户裁决)。
+@export
+pub fun hash_iter<E>(buckets: E[][]): HashIterator<E> {
+    HashIterator(buckets, 0, 0, [])
+}
+
+// A single row keeps the data binding visible to iterators made before
+// the first insertion. The row is shared only for this tag array.
+@export
+pub fun hash_iter_slots<E>(rows: E[][], tags: u32[]): HashIterator<E> {
+    HashIterator(rows, 0, 0, tags)
+}

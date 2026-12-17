@@ -92,6 +92,13 @@ impl<'a> IrBuilder<'a> {
             return CF_ELVIS;
         }
 
+        // Dispatch identity before the string value-comparison fallback.
+        match op {
+            crate::ast::Ast::BinaryOp::RefEq => return CF_REF_EQ,
+            crate::ast::Ast::BinaryOp::RefNeq => return CF_REF_NEQ,
+            _ => {}
+        }
+
         // ==/!= for nullable types: ?. short-circuit or null literals produce Value::Null,
         // and dedicated comparison functions for str/i32 etc. do not handle Null (heap_obj() returns None, always false).
         // Dispatch to CF_EQ_OBJ/CF_NE_OBJ (value_equals_with_arena correctly handles Null discrimination).
@@ -213,22 +220,17 @@ impl<'a> IrBuilder<'a> {
                 if is_f128 { $f128 }
                 else if is_float { $f64 }
                 else if fam == TypeFamily::Bool { $bool }
-                // Unsigned 64-bit (u64/usize): compare in the I128 domain —
-                // zero-extension preserves values, while the signed I64
-                // compares misread the sign bit (values above i63::MAX came
-                // out negative, e.g. `u >= 0` was false for a large usize).
-                // Eq/NotEq are bit-pattern exact in I128 too.
-                else if matches!(fam, TypeFamily::UnsignedInt64) { $i128 }
-                else if matches!(fam, TypeFamily::SignedInt128) { $i128 }
-                else if matches!(fam, TypeFamily::SignedInt64) { $i64 }
+                // Use the next wider signed domain for unsigned operands.
+                // This preserves the high bit of both u32 and u64/usize.
+                else if matches!(fam, TypeFamily::UnsignedInt64 | TypeFamily::SignedInt128) { $i128 }
+                else if matches!(fam, TypeFamily::UnsignedInt32 | TypeFamily::SignedInt64) { $i64 }
                 else { $i32 }
             };
             ($f128:ident, $f64:ident, $i128:ident, $i64:ident, $i32:ident) => {
                 if is_f128 { $f128 }
                 else if is_float { $f64 }
-                else if matches!(fam, TypeFamily::UnsignedInt64) { $i128 }
-                else if matches!(fam, TypeFamily::SignedInt128) { $i128 }
-                else if matches!(fam, TypeFamily::SignedInt64) { $i64 }
+                else if matches!(fam, TypeFamily::UnsignedInt64 | TypeFamily::SignedInt128) { $i128 }
+                else if matches!(fam, TypeFamily::UnsignedInt32 | TypeFamily::SignedInt64) { $i64 }
                 else { $i32 }
             };
         }
@@ -241,8 +243,6 @@ impl<'a> IrBuilder<'a> {
             crate::ast::Ast::BinaryOp::GtEq => cmp_arm!(CF_GE_F128, CF_GE_F64, CF_GE_I128, CF_GE_I64, CF_GE_I32),
             crate::ast::Ast::BinaryOp::And => CF_AND_BOOL, // and_bool
             crate::ast::Ast::BinaryOp::Or => CF_OR_BOOL,  // or_bool
-            crate::ast::Ast::BinaryOp::RefEq => CF_REF_EQ,          // ref_eq
-            crate::ast::Ast::BinaryOp::RefNeq => CF_REF_NEQ,         // ref_neq
             crate::ast::Ast::BinaryOp::ConcatList => CF_CONCAT_LIST,     // concat_list
             crate::ast::Ast::BinaryOp::Range => CF_RANGE,          // range
             crate::ast::Ast::BinaryOp::RangeInclusive => CF_RANGE_INCLUSIVE, // range_inclusive

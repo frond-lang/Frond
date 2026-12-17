@@ -1,9 +1,9 @@
-// syntax 包声明 — 前端(1A/1B)。
-//
-// `import syntax` 一次引全:Lex(词法)/ Ast(语法树+printer)/
-// Parse(递归下降)/ Dump(tokens/ast 两级差分呈现)。
-// 包内互引用走限定文件路径(import syntax.Lex),不走包自身。
+// 词法分析、语法树构造、解析和语法诊断输出。
 pub pack Lex
 pub pack Ast
+pub pack AstCodec
+pub pack AstEscape
+pub pack AstPrinter
+pub pack parser
 pub pack Parse
 pub pack Dump

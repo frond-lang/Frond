@@ -7,7 +7,7 @@ impl<'a> IrBuilder<'a> {
     /// decisions).
     /// Returns `(type name, is_trait_object)`:
     /// - `(Some("RangeIterator"), false)` -> static dispatch to `"RangeIterator.next"`.
-    /// - `(Some("Iterator"), true)` -> vtable dynamic dispatch (an inline_trait value).
+    /// - `(Some("Iterator"), true)` -> vtable dynamic dispatch (a trait-object value).
     /// - `(None, false)` -> type inference failed; fall back to vtable dispatch.
     pub(super) fn lookup_expr_iter_info(&self, expr: crate::ast::Ast::ExprId) -> (Option<String>, bool) {
         let key = crate::sema::Sema::module_expr_key(self.expr_key_module(), expr.0 as u64);
@@ -265,7 +265,7 @@ impl<'a> IrBuilder<'a> {
         // cell load.
         let mut assigned_names = rustc_hash::FxHashSet::default();
         collect_assigned_names(&self.current_module().arena, body, &mut assigned_names);
-        let mut carried_cells: Vec<NodeId> = Vec::new();
+        let carried_cells: Vec<NodeId> = Vec::new();
         let entry_args: Vec<NodeId> = carried_cells
             .iter()
             .map(|&cell| match self.cell_forwarded_value(cell) {
@@ -430,66 +430,4 @@ impl<'a> IrBuilder<'a> {
         sg_id
     }
 
-}
-
-/// True when `body` contains a `continue` belonging to THIS loop (not one
-/// inside a nested while/loop/for — those bind their own continues). Such
-/// bodies jump via a no-arg Call(while_sg), which cannot carry phi params.
-pub(super) fn body_has_direct_continue(
-    arena: &crate::ast::Ast::AstArena<'_>,
-    expr: crate::ast::Ast::ExprId,
-) -> bool {
-    expr_has_direct_continue(arena, expr)
-}
-
-fn expr_has_direct_continue(arena: &crate::ast::Ast::AstArena<'_>, expr: crate::ast::Ast::ExprId) -> bool {
-    use crate::ast::Ast;
-    match &arena.expr(expr).node {
-        Ast::Expr::Block { stmts, trailing } => {
-            stmts.iter().any(|&s| stmt_has_direct_continue(arena, s))
-                || trailing.map(|t| expr_has_direct_continue(arena, t)).unwrap_or(false)
-        }
-        Ast::Expr::If { cond, then_branch, else_branch } => {
-            expr_has_direct_continue(arena, *cond)
-                || expr_has_direct_continue(arena, *then_branch)
-                || else_branch.map(|e| expr_has_direct_continue(arena, e)).unwrap_or(false)
-        }
-        Ast::Expr::Match { scrutinee, arms } => {
-            expr_has_direct_continue(arena, *scrutinee)
-                || arms.iter().any(|a| {
-                    a.guard.map(|g| expr_has_direct_continue(arena, g)).unwrap_or(false)
-                        || expr_has_direct_continue(arena, a.body)
-                })
-        }
-        // Nested loops bind their own continues — do not descend.
-        _ => false,
-    }
-}
-
-fn stmt_has_direct_continue(arena: &crate::ast::Ast::AstArena<'_>, stmt: crate::ast::Ast::StmtId) -> bool {
-    use crate::ast::Ast;
-    match &arena.stmt(stmt).node {
-        Ast::Stmt::Continue => true,
-        Ast::Stmt::ValDecl { value, .. }
-        | Ast::Stmt::VarDecl { value, .. }
-        | Ast::Stmt::Expression { expr: value, .. }
-        | Ast::Stmt::Throw { expr: value } => expr_has_direct_continue(arena, *value),
-        Ast::Stmt::Assignment { target, value } | Ast::Stmt::CompoundAssignment { target, value, .. } => {
-            expr_has_direct_continue(arena, *target) || expr_has_direct_continue(arena, *value)
-        }
-        Ast::Stmt::FieldAssignment { object, value, .. } => {
-            expr_has_direct_continue(arena, *object) || expr_has_direct_continue(arena, *value)
-        }
-        Ast::Stmt::Return { value } => value.map(|v| expr_has_direct_continue(arena, v)).unwrap_or(false),
-        Ast::Stmt::Defer { expr } => expr_has_direct_continue(arena, *expr),
-        Ast::Stmt::While { condition, body } => {
-            expr_has_direct_continue(arena, *condition) || expr_has_direct_continue(arena, *body)
-        }
-        Ast::Stmt::For { iterable, body, .. } => {
-            expr_has_direct_continue(arena, *iterable) || expr_has_direct_continue(arena, *body)
-        }
-        Ast::Stmt::Loop { body } => expr_has_direct_continue(arena, *body),
-        Ast::Stmt::Break => false,
-        Ast::Stmt::LocalDecl { .. } => false,
-    }
 }

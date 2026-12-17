@@ -1,3 +1,5 @@
+import std.core.types.Str
+
 // Path.frond — Cross-platform path abstraction (pure Frond implementation, no syscall dependency)
 //
 // Design doc §4.4: Path newtype + path operations
@@ -126,39 +128,29 @@ pub type Path = Path(segments: str[], prefix: str) {
 // Path separator normalization: '\' → '/'
 // Does not call syscall, pure string scan and replace
 pub fun normalize_seps(s: str): str {
-    var out: str = ""
+    val input = s.bytes()
+    var output: u8[] = [0, ..input.len()]
     var i: usize = 0
-    var seg_start: usize = 0
-    // Accumulate by segment: on backslash record the previous segment and append '/', otherwise append as-is
-    while i < s.len() {
-        val c = s[i]
-        if c == '\\' {
-            if i > seg_start {
-                out = out + s[seg_start..i]
-            }
-            out = out + "/"
-            seg_start = i + 1
-        }
+    while i < input.len() {
+        val b = input[i]
+        output[i] = if b == (92 as u8) { 47 as u8 } else { b }
         i = i + 1
     }
-    // Append trailing segment
-    if seg_start < s.len() {
-        out = out + s[seg_start..s.len()]
-    }
-    out
+    (output[0..output.len()]) as str
 }
 
 // Split string by separator, filter empty segments and "." (current directory)
 // Return list of segments that are non-empty and not "."
 pub fun split_segments(s: str): str[] {
+    val bytes = s.bytes()
     var result: str[] = []
     var start: usize = 0
     var i: usize = 0
-    while i < s.len() {
-        val c = s[i]
-        if c == '/' || c == '\\' {
+    while i < bytes.len() {
+        val b = bytes[i]
+        if b == (47 as u8) || b == (92 as u8) {
             if i > start {
-                val seg = s[start..i]
+                val seg = (bytes[start..i]) as str
                 if seg != "." && seg != "" {
                     result = result ++ [seg]
                 }
@@ -168,8 +160,8 @@ pub fun split_segments(s: str): str[] {
         i = i + 1
     }
     // Handle trailing segment
-    if start < s.len() {
-        val seg = s[start..s.len()]
+    if start < bytes.len() {
+        val seg = (bytes[start..bytes.len()]) as str
         if seg != "." && seg != "" {
             result = result ++ [seg]
         }
@@ -177,9 +169,9 @@ pub fun split_segments(s: str): str[] {
     result
 }
 
-// Reconstruct: root prefix + segments joined by "/" (single-pass via __str_array_join)
+// Reconstruct: root prefix + segments joined by "/" (single-pass via Str.join)
 pub fun join_segments_to_str(segs: str[], prefix: str): str {
-    prefix + __str_array_join(segs, "/")
+    prefix + Str.join(segs, "/")
 }
 
 // Find the last position of a character in a string (character index, Unicode scalar value)
@@ -201,18 +193,19 @@ pub fun last_index_of(s: str, ch: char): i64 {
 // (Windows drive / UNC) → split the remainder into segments.
 pub fun from(s: str): Path {
     val normalized = normalize_seps(s)
+    val normalized_bytes = normalized.bytes()
     var prefix: str = ""
     var rest: str = normalized
     // Windows drive: "X:/..." or "X:..." with an ASCII drive letter
-    if __path_host_is_windows() && normalized.len() >= 2 && normalized[1] == ':' {
+    if __path_host_is_windows() && normalized_bytes.len() >= 2 && normalized_bytes[1] == (58 as u8) {
         val cp = __str_utf8_decode_at(normalized, 0)
         if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) {
-            if normalized.len() >= 3 && normalized[2] == '/' {
-                prefix = normalized[0..3]
-                rest = normalized[3..normalized.len()]
+            if normalized_bytes.len() >= 3 && normalized_bytes[2] == (47 as u8) {
+                prefix = (normalized_bytes[0..3]) as str
+                rest = (normalized_bytes[3..normalized_bytes.len()]) as str
             } else {
-                prefix = normalized[0..2]
-                rest = normalized[2..normalized.len()]
+                prefix = (normalized_bytes[0..2]) as str
+                rest = (normalized_bytes[2..normalized_bytes.len()]) as str
             }
         }
     }
@@ -222,13 +215,13 @@ pub fun from(s: str): Path {
     if prefix == "" && (normalized == "." || normalized == "./") {
         return Path(["."], "")
     }
-    if prefix == "" && normalized.len() >= 1 && normalized[0] == '/' {
-        if normalized.len() >= 2 && normalized[1] == '/' {
+    if prefix == "" && normalized_bytes.len() >= 1 && normalized_bytes[0] == (47 as u8) {
+        if normalized_bytes.len() >= 2 && normalized_bytes[1] == (47 as u8) {
             prefix = "//"
-            rest = normalized[2..normalized.len()]
+            rest = (normalized_bytes[2..normalized_bytes.len()]) as str
         } else {
             prefix = "/"
-            rest = normalized[1..normalized.len()]
+            rest = (normalized_bytes[1..normalized_bytes.len()]) as str
         }
     }
     Path(split_segments(rest), prefix)

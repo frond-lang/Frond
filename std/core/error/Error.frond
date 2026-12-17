@@ -1,0 +1,12 @@
+// Error: generic error type
+//
+// Used for the throw Error("msg") syntax, constructs an anonymous error instance
+pub type Error: Err = Error(pub message: str) {
+}
+
+// Checked integer operations use the same Throw path as other errors. Keeping
+// ArithmeticError under Error lets callers choose either precise or general
+// error handling without widening the prelude module set.
+pub type ArithmeticError(Error) = ArithmeticError() {
+    override fun type_name(): str { "ArithmeticError" }
+}

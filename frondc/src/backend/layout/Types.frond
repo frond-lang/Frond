@@ -1,0 +1,456 @@
+import syntax.Ast
+import sema.Semares
+import sema.Data
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.layout.Scalar.{is_agg_kind, llty_for, llty_key, opaque_ptr, ty_kind, ty_variant_name}
+import std.ffi.FfiError
+
+// 将名义类型分类为后端聚合表示。单构造器 record 和 ADT 使用记录布局，
+// 多构造器 ADT 使用带标签的构造器布局，nullable 使用标签与载荷布局。
+// newtype 使用单字段布局，仍以其名义类型区分。匿名记录由 ty_kind 直接处理。
+pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
+    val rh = Arena.resolve(a, h)
+    val raw = Arena.get(a, rh)
+    val k = ty_kind(raw)
+    if k >= 0 {
+        return k
+    }
+    match raw {
+        TRef(_) => 14
+        TLazy(_) => 15
+        TTrait(_) | TTraitObject(_) => 16
+        TNullable(_) => 9
+        TThrow(_) => 10
+        // 动态库及外部函数句柄按不透明指针传参和存储。
+        TLib => 11
+        TForeignFn(_) => 12
+        TAsync(_) | TFn(_) | TAtomic(_) | TChannel(_) | TSender(_) | TReceiver(_) | TTimer(_) => 13
+        // TGeneric(用户泛型聚合)≡ TAdt —— 声明位 List<Se> 可被
+        // 存成 TGeneric(Typeast 回落:canonical 解析在模块名==类型名时
+        // 拼错键,has_params 误判)。值形态同为 ptr;名字经 glob/双键表
+        // 可查,分类与 TAdt 同径。
+        TGeneric(_) => {
+            val gparts = Arena.generic_parts(a, rh)
+            match Semares.declared_type(s, gparts.a) {
+                null => -1
+                gd0 => {
+                    val gd = gd0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])
+                    if gd.constructors.len() != 1 {
+                        if gd.kind == Data.TAdt && gd.constructors.len() > 1 {
+                            8
+                        } else {
+                            -1
+                        }
+                    } else {
+                        if gd.kind == Data.TRecord || gd.kind == Data.TAdt || gd.kind == Data.TNewtype {
+                            7
+                        } else {
+                            -1
+                        }
+                    }
+                },
+            }
+        },
+        TAdt(_) => {
+            val parts = Arena.adt_parts(a, rh)
+            // 扁平解析器的数组形(Mono.resolve_tn_flat 的
+            // TArray → Adt("array"))—— 签名存储形,值 = ptr。
+            if parts.a == "array" && parts.b.len() == 0 {
+                return 6
+            }
+            match Semares.declared_type(s, parts.a) {
+                null => {
+                    if Semares.type_def_is_multi_ctor_adt(s, parts.a) {
+                        8
+                    } else {
+                        -1
+                    }
+                }
+                d0 => {
+                    val d = d0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])
+                    if d.constructors.len() != 1 {
+                        if d.kind == Data.TAdt && d.constructors.len() > 1 {
+                            8
+                        } else {
+                            -1
+                        }
+                    } else {
+                        if d.kind == Data.TRecord || d.kind == Data.TAdt || d.kind == Data.TNewtype {
+                            7
+                        } else {
+                            -1
+                        }
+                    }
+                },
+            }
+        },
+        _ => -1
+    }
+}
+
+// 将类型句柄映射为 LLVM 值类型。聚合值使用不透明指针，标量由 llty_for
+// 处理。数组值表示不依赖元素长度，元素访问单独校验布局信息。
+pub fun llty_for_h(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes, h: u32): Throw<u64, FfiError> {
+    if is_agg_kind(agg_kind(a, s, h)) {
+        return opaque_ptr(lib, ctx, cache)
+    }
+    // Neither void nor an uninhabited variant payload can be read.
+    if ty_kind(Arena.get(a, Arena.resolve(a, h))) == 4 || Arena.get(a, Arena.resolve(a, h)) == TNever {
+        return llty_for(lib, ctx, cache, TI8)
+    }
+    val t = Arena.get(a, Arena.resolve(a, h))
+    if ty_kind(t) < 0 {
+        throw FfiError(Other, "unsupported LLVM value type '{Arena.display(a, h)}' ({ty_variant_name(t)})")
+    }
+    llty_for(lib, ctx, cache, t)
+}
+
+// record 名义类型句柄的 ADT 名(record 布局/字段访问的公用入口):
+// 从名义 ADT 和泛型类型中提取类型名。匿名结构体没有名义类型，返回 null。
+pub fun record_name_of(a: TypeArena, h: u32): str? {
+    val rh = Arena.resolve(a, h)
+    match Arena.get(a, rh) {
+        TAdt(_) => {
+            Arena.adt_parts(a, rh).a
+        },
+        TGeneric(_) => {
+            Arena.generic_parts(a, rh).a
+        },
+        _ => null,
+    }
+}
+
+// ── 动态聚合部件───────────────────────────────
+
+// 数组元素型(resolve 到底:++ 表达式的 sema 型 elem 是经 unify 绑定
+// 的 TypeVar,裸 array_parts.a 拿到 var 句柄)。
+pub fun arr_elem_of(a: TypeArena, h: u32): u32 {
+    Arena.resolve(a, (Arena.array_parts(a, Arena.resolve(a, h))).a)
+}
+
+// 开放类型变量(悬空 TypeVar/Unknown):NullLit 的 nullable inner 形态。
+pub fun is_open_var(a: TypeArena, h: u32): bool {
+    match Arena.get(a, Arena.resolve(a, h)) {
+        TTypeVar(_) | TUnknown => true
+        _ => false
+    }
+}
+
+// 实例实参归一 —— sema 的 type_args/接收者 TAdt 实参里嵌套
+// 泛型聚合是 arena TGeneric 句柄(Typeast 回落路径;TAdt 实参面只在
+// 推断主径),签名代换/布局键/字段代换统一消费 TAdt——先归一:
+// 用户泛型 → TAdt(canonical, 归一实参);内建泛型 → 结构变体;
+// 其余原样。
+pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
+    val r = Arena.resolve(a, h)
+    match Arena.get(a, r) {
+        TGeneric(_) => {
+            val p = Arena.generic_parts(a, r)
+            var ghs: u32[] = []
+            var i: usize = 0
+            while i < p.b.len() {
+                ghs = ghs ++ [sanitize_arg(a, s, p.b[i])]
+                i = i + 1
+            }
+            if p.a == "Throw" && ghs.len() == 2 {
+                return Arena.make_throw(a, ghs[0], ghs[1])
+            }
+            if p.a == "Async" && ghs.len() == 1 {
+                return Arena.make_async(a, ghs[0])
+            }
+            if p.a == "Lazy" && ghs.len() == 1 {
+                return Arena.make_lazy(a, ghs[0])
+            }
+            val gcanon = Semares.resolve_type_key(s, p.a)
+            match Semares.declared_type(s, gcanon) {
+                null => {}
+                d0 => {
+                    if (d0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])).type_params.len() > 0 {
+                        return Arena.make_adt(a, gcanon, ghs)
+                    }
+                },
+            }
+            r
+        },
+        TAdt(_) => {
+            // 实参位嵌套归一(List<TGeneric> → List<TAdt>)。
+            val p2 = Arena.adt_parts(a, r)
+            if p2.b.len() == 0 {
+                return r
+            }
+            var na: u32[] = []
+            var j: usize = 0
+            while j < p2.b.len() {
+                na = na ++ [sanitize_arg(a, s, p2.b[j])]
+                j = j + 1
+            }
+            Arena.make_adt(a, p2.a, na)
+        },
+        TArray(_) => {
+            Arena.make_array(a, sanitize_arg(a, s, (Arena.array_parts(a, r)).a), null)
+        },
+        TNullable(_) => {
+            Arena.make_nullable(a, sanitize_arg(a, s, Arena.nullable_inner(a, r)))
+        },
+        _ => r,
+    }
+}
+
+// 检测泛型 ADT 是否包含 void、unknown 或未解析的类型实参，导致后端无法确定其静态布局。
+pub fun ty_generic_poisoned(a: TypeArena, s: SemaRes, h: u32): bool {
+    ty_gp_depth(a, s, h, (a.types.len() as i64) + 1)
+}
+
+// Arena handles are finite. The arena size bounds malformed recursive graphs
+// while allowing valid generic arguments to nest to their full depth.
+fun ty_gp_depth(a: TypeArena, s: SemaRes, h: u32, depth: i64): bool {
+    if depth <= 0 {
+        return false
+    }
+    val r = Arena.resolve(a, h)
+    match Arena.get(a, r) {
+        TVoid | TUnknown | TTypeVar(_) => true
+        TArray(_) => {
+            ty_gp_depth(a, s, (Arena.array_parts(a, r)).a, depth - 1)
+        },
+        TNullable(_) => {
+            ty_gp_depth(a, s, Arena.nullable_inner(a, r), depth - 1)
+        },
+        TThrow(_) => {
+            val tp2 = Arena.thr_parts(a, r)
+            ty_gp_depth(a, s, tp2.a, depth - 1) || ty_gp_depth(a, s, tp2.b, depth - 1)
+        },
+        TAdt(_) | TGeneric(_) => {
+            val p = match Arena.get(a, r) {
+                TGeneric(_) => Arena.generic_parts(a, r)
+                _ => Arena.adt_parts(a, r)
+            }
+            var i: usize = 0
+            while i < p.b.len() {
+                if ty_gp_depth(a, s, p.b[i], depth - 1) { return true }
+                i = i + 1
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// 类型结构键(nullable 布局/null 常量的缓存键:句柄 id 不稳定——
+// TAdt/TNullable 每次推断新分配,双份句柄同型不同 id)。
+pub fun ty_key(a: TypeArena, s: SemaRes, h: u32): str {
+    ty_key_d(a, s, h, (a.types.len() as i64) + 1)
+}
+
+fun ty_args_key(a: TypeArena, s: SemaRes, args: u32[], depth: i64): str {
+    var out = "{args.len()}["
+    var i: usize = 0
+    while i < args.len() {
+        val key = ty_key_d(a, s, args[i], depth - 1)
+        out = out + "{key.len()}:{key}"
+        i = i + 1
+    }
+    out + "]"
+}
+
+// Structural keys distinguish semantic types even when LLVM stores both as
+// opaque pointers. The depth guard only handles malformed cyclic arena graphs.
+fun ty_key_d(a: TypeArena, s: SemaRes, h: u32, depth: i64): str {
+    val rh = Arena.resolve(a, h)
+    if depth <= 0 {
+        return "cycle:{rh}"
+    }
+    match Arena.get(a, rh) {
+        TStr => "str"
+        TArray(_) => {
+            val p = Arena.array_parts(a, rh)
+            val size = match p.b { null => "dyn", n => "{n}" }
+            "array[{size}]" + ty_key_d(a, s, p.a, depth - 1)
+        },
+        TRecord(d) => "record:{d}"
+        TAdt(_) => {
+            val p = Arena.adt_parts(a, rh)
+            if p.a == "array" && p.b.len() == 0 { return "builtin-array" }
+            val kind = agg_kind(a, s, rh)
+            (if kind == 8 { "adt:" } else { "record:" }) + p.a + ty_args_key(a, s, p.b, depth)
+        },
+        TGeneric(_) => {
+            val p = Arena.generic_parts(a, rh)
+            "generic:" + p.a + ty_args_key(a, s, p.b, depth)
+        },
+        TNullable(_) => "nullable(" + ty_key_d(a, s, Arena.nullable_inner(a, rh), depth - 1) + ")"
+        TThrow(_) => {
+            val p = Arena.thr_parts(a, rh)
+            "throw(" + ty_key_d(a, s, p.a, depth - 1) + "," +
+                ty_key_d(a, s, p.b, depth - 1) + ")"
+        },
+        TRef(_) => {
+            val p = Arena.ref_parts(a, rh)
+            (if p.b { "rawref(" } else { "ref(" }) + ty_key_d(a, s, p.a, depth - 1) + ")"
+        },
+        TLazy(_) => "lazy(" + ty_key_d(a, s, Arena.lazy_value(a, rh), depth - 1) + ")"
+        TChannel(_) => "channel(" + ty_key_d(a, s, Arena.channel_elem(a, rh), depth - 1) + ")"
+        TAtomic(_) => "atomic(" + ty_key_d(a, s, Arena.atomic_elem(a, rh), depth - 1) + ")"
+        TSender(_) => "sender(" + ty_key_d(a, s, Arena.sender_elem(a, rh), depth - 1) + ")"
+        TReceiver(_) => "receiver(" + ty_key_d(a, s, Arena.receiver_elem(a, rh), depth - 1) + ")"
+        TAsync(_) => "async(" + ty_key_d(a, s, Arena.async_value(a, rh), depth - 1) + ")"
+        TForeignFn(_) => "foreignfn(" + ty_key_d(a, s, Arena.foreign_fn_ret(a, rh), depth - 1) + ")"
+        TFn(_) => {
+            val p = Arena.fn_parts(a, rh)
+            "fn" + ty_args_key(a, s, p.ps, depth) + "->" + ty_key_d(a, s, p.ret, depth - 1)
+        },
+        TTrait(_) => {
+            val p = Arena.trait_parts(a, rh)
+            "trait:" + p.a + ty_args_key(a, s, p.b, depth)
+        },
+        TTraitObject(_) => "traitobj:" + Arena.trait_object_parts(a, rh).a
+        TModuleRef(_) => {
+            val p = Arena.module_ref_parts(a, rh)
+            "module:{p.a}:{p.b}"
+        },
+        TTimer(id) => "timer:{id}"
+        TTypeVar(id) => "var:{id}"
+        _ => ty_name(Arena.get(a, rh))
+    }
+}
+
+// ── 结构同型判定─────────────────────────────────────────
+// conv_value 聚合恒等的公用:detail id 每次推断新分配,裸句柄比较不可
+// 靠(TAdt/TArray 双份句柄同型不同 id)。str 恒同;数组 = size 相等 +
+// elem 递归;record = TAdt 同名(零类型参)或 TRecord 同 detail;标量
+// = 同 LLVM 表示键;其余(-1 族)= false。
+// 深解析——数组/nullable 壳内的 var 经 unify 已绑定,浅
+// resolve 不入 detail;递归重建到底(elem resolve 后重组)。Throw/Adt
+pub fun deep_resolve(a: TypeArena, h: u32): u32 {
+    val rh = Arena.resolve(a, h)
+    match Arena.get(a, rh) {
+        TArray(_) => {
+            val eh = Arena.resolve(a, (Arena.array_parts(a, rh)).a)
+            match Arena.get(a, eh) {
+                TTypeVar(_) | TUnknown => rh
+                _ => Arena.make_array(a, deep_resolve(a, eh), null)
+            }
+        },
+        TNullable(_) => {
+            val ih = Arena.resolve(a, Arena.nullable_inner(a, rh))
+            match Arena.get(a, ih) {
+                TTypeVar(_) | TUnknown => rh
+                _ => Arena.make_nullable(a, deep_resolve(a, ih))
+            }
+        },
+        _ => rh,
+    }
+}
+
+// 数组壳内 elem 是否 open(悬空 var)。
+pub fun has_open_elem(a: TypeArena, h: u32): bool {
+    val rh = Arena.resolve(a, h)
+    match Arena.get(a, rh) {
+        TArray(_) => {
+            match Arena.get(a, Arena.resolve(a, (Arena.array_parts(a, rh)).a)) {
+                TTypeVar(_) | TUnknown => true
+                _ => false
+            }
+        },
+        _ => false,
+    }
+}
+
+pub fun trait_name(a: TypeArena, h: u32): str {
+    val r = Arena.resolve(a, h)
+    match Arena.get(a, r) {
+        TTrait(_) => Arena.trait_parts(a, r).a
+        TTraitObject(_) => Arena.trait_object_parts(a, r).a
+        _ => ""
+    }
+}
+
+pub fun ty_same(a: TypeArena, s: SemaRes, h1: u32, h2: u32): bool {
+    if h1 == h2 {
+        return true
+    }
+    val r1 = Arena.resolve(a, h1)
+    val r2 = Arena.resolve(a, h2)
+    if r1 == r2 {
+        return true
+    }
+    val k1 = agg_kind(a, s, r1)
+    val k2 = agg_kind(a, s, r2)
+    if k1 != k2 {
+        return false
+    }
+    if k1 == 5 {
+        return true
+    }
+    if k1 == 6 {
+        // 数组长度保存在运行时值中；兼容性由元素类型决定。
+        val q1 = Arena.array_parts(a, r1)
+        val q2 = Arena.array_parts(a, r2)
+        return ty_same(a, s, q1.a, q2.a)
+    }
+    if k1 == 7 {
+        val n1 = record_name_of(a, r1)
+        val n2 = record_name_of(a, r2)
+        if n1 != null || n2 != null {
+            return n1 != null && n2 != null && (n1 ?? "") == (n2 ?? "")
+        }
+        match Arena.get(a, r1) {
+            TRecord(d1) => {
+                match Arena.get(a, r2) {
+                    TRecord(d2) => {
+                        if d1 == d2 { return true }
+                        val left = Arena.record_fields(a, r1)
+                        val right = Arena.record_fields(a, r2)
+                        if left.len() != right.len() { return false }
+                        var i: usize = 0
+                        while i < left.len() {
+                            if left[i].name != right[i].name || !ty_same(a, s, left[i].ty, right[i].ty) {
+                                return false
+                            }
+                            i = i + 1
+                        }
+                        true
+                    }
+                    _ => false
+                }
+            },
+            _ => false
+        }
+    }
+    if k1 == 8 {
+        // 多 ctor ADT:非泛型面同名即同型(tag/字段布局由 TDef 决定)。
+        val n1 = record_name_of(a, r1)
+        val n2 = record_name_of(a, r2)
+        return n1 != null && n2 != null && (n1 ?? "") == (n2 ?? "")
+    }
+    if k1 == 9 {
+        // nullable:inner 递归(T?[] 的元素形态与 T 一致,折叠嵌套同键)。
+        return ty_same(a, s, Arena.nullable_inner(a, r1), Arena.nullable_inner(a, r2))
+    }
+    if k1 == 10 {
+        // Throw——V/E 递归同型即同型(Ok/Err 两臂布局各自
+        // 按 payload 型键,同型必同键)。
+        val q1 = Arena.thr_parts(a, r1)
+        val q2 = Arena.thr_parts(a, r2)
+        return ty_same(a, s, q1.a, q2.a) && ty_same(a, s, q1.b, q2.b)
+    }
+    if k1 == 11 {
+        return true
+    }
+    if k1 == 12 {
+        return ty_same(a, s, Arena.foreign_fn_ret(a, r1), Arena.foreign_fn_ret(a, r2))
+    }
+    if k1 == 14 {
+        val left = Arena.ref_parts(a, r1)
+        val right = Arena.ref_parts(a, r2)
+        return left.b == right.b && ty_same(a, s, left.a, right.a)
+    }
+    if k1 == 15 { return ty_same(a, s, Arena.lazy_value(a, r1), Arena.lazy_value(a, r2)) }
+    if k1 == 16 { return trait_name(a, r1) == trait_name(a, r2) }
+    if k1 < 0 {
+        return false
+    }
+    llty_key(Arena.get(a, r1)) == llty_key(Arena.get(a, r2))
+}

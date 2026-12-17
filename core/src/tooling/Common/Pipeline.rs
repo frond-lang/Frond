@@ -1,8 +1,7 @@
 //! Pipeline: shared parse/load/sema entry points for CLI and tooling.
 //!
-//! These functions wrap the parse → module-load → sema stages of the compiler
-//! pipeline. Each variant exits the process on failure (with diagnostics
-//! printed to stderr), matching the behavior previously inlined in `main.rs`.
+//! The CLI wrappers report diagnostics and exit on error. Tooling uses the
+//! same loading and semantic passes with structured diagnostics.
 
 use std::process;
 
@@ -15,6 +14,17 @@ use crate::module::{Error::LoadError, ModuleLoader};
 use crate::sema::Inference::InferContext;
 use crate::sema::Sema::{populate_module, SemaResult, TypeArena};
 
+// A relative user entry can spell a logical std key. Require the embedded
+// source as well, as the debug entry path does for absolute paths.
+fn entry_identity<'a>(arena: &'a Bump, filename: &'a str, source: &str) -> &'a str {
+    if (filename.starts_with("builtin/") || filename.starts_with("std/"))
+        && crate::module::StdlibEmbed::find(filename) != Some(source)
+    {
+        return arena.alloc_str(&format!("./{filename}"));
+    }
+    filename
+}
+
 /// Parses the entry module. The arena must remain valid for the lifetime of the returned `Module`.
 pub fn parse_entry_module_or_exit<'a>(
     arena: &'a Bump,
@@ -25,10 +35,9 @@ pub fn parse_entry_module_or_exit<'a>(
     let mut sink = TokenCollector::new();
     lexer.tokenize_into(&mut sink);
     let tokens: Vec<Token<'_>> = sink.into_tokens();
-    let tokens_ref = arena.alloc_slice_copy(&tokens);
-    let mut parser = Parser::new(tokens_ref, arena, ErrorCollector::new());
+    let mut parser = Parser::new(tokens, arena, ErrorCollector::new());
 
-    let module = match parser.parse_module(filename) {
+    let module = match parser.parse_module(entry_identity(arena, filename, source)) {
         Ok(m) => m,
         Err(err) => {
             eprintln!("{}:{}:{}: parse error: {}", filename, err.line, err.column, err.message);
@@ -47,11 +56,32 @@ pub fn load_all_modules_or_exit(
     entry_module: &Module,
     entry_path: &str,
 ) -> (ModuleLoader, Vec<String>, Vec<String>) {
+    let loaded = load_all_modules(entry_module, entry_path, None);
+    if loaded.0.has_load_errors() {
+        for err in loaded.0.load_errors() {
+            eprintln!("error: {err}");
+        }
+        process::exit(1);
+    }
+    loaded
+}
+
+pub(crate) fn load_all_modules(
+    entry_module: &Module,
+    entry_path: &str,
+    workspace: Option<&std::path::Path>,
+) -> (ModuleLoader, Vec<String>, Vec<String>) {
     let mut loader = ModuleLoader::new();
     if let Some(src_dir) = std::path::Path::new(entry_path).parent() {
         loader.add_search_path(src_dir);
     }
-    let dep_keys = loader.load_transitive_imports(entry_module);
+    if let Some(root) = workspace {
+        loader.add_search_path(root);
+    }
+    // The standard manifests are checked exactly once. Imports add names
+    // to the caller, including when a directory also lists a prelude module.
+    let mut dep_keys = loader.load_transitive_imports(entry_module);
+    dep_keys.retain(|key| !key.starts_with("std/") && !key.starts_with("builtin/"));
 
     let std_keys: Vec<String> = crate::module::STD_FILES
         .iter()
@@ -62,42 +92,16 @@ pub fn load_all_modules_or_exit(
         let _ = loader.resolve_and_load(&parts);
     }
 
-    if loader.has_load_errors() {
-        for err in loader.load_errors() {
-            match err {
-                LoadError::ModuleNotFound { path } => {
-                    eprintln!("error: module not found: {}", path);
-                }
-                LoadError::ParseFailed { path, line, column, message } => {
-                    eprintln!("error: parse failed in {} at {}:{}: {}", path, line, column, message);
-                }
-                LoadError::CircularImport { path } => {
-                    eprintln!("error: circular import detected: {}", path);
-                }
-            }
-        }
-        process::exit(1);
-    }
     (loader, std_keys, dep_keys)
 }
 
-/// Runs the full Sema pipeline: register builtin types → predeclare all modules → check each module.
-/// Any type error in any module is printed and exits with exit(1). Returns (type_arena, sema_result) on success.
-/// Shared sema pre-pipeline (NAME_RESOLUTION_PLAN S3b 并轨): the single
-/// source for env layering (Bug #103 std layer), module aliases,
-/// POPULATE-FIRST ordering, and the predeclare rounds. Both consumers
-/// (CLI exit-on-error / LSP collect-diagnostics) run their own check loop
-/// against the returned (root_env, all_modules). The LSP copy had drifted:
-/// no std layer, predeclare-before-populate (the empty-type-table ctor
-/// placeholder bug family), and the entry module missing from the
-/// all-modules list it was populated against.
-#[allow(clippy::too_many_arguments)]
+/// Build the same declarations and environment layers for batch and incremental checking.
 fn sema_prepipeline<'m>(
     ctx: &mut InferContext,
     loader: &'m ModuleLoader,
     std_keys: &[String],
     dep_keys: &[String],
-    entry_module: &'m Module<'m>,
+    entry_module: Option<&'m Module<'m>>,
 ) -> (crate::sema::Sema::EnvId, crate::sema::Sema::EnvId, Vec<&'m Module<'m>>) {
     ctx.reset_state();
     let root_env = ctx.sema_result.env.root();
@@ -106,7 +110,8 @@ fn sema_prepipeline<'m>(
     // Bug #103 layering: std declarations live on a dedicated layer whose
     // parent is root_env (see run_sema_pipeline_or_exit's check loop for the
     // full rationale; the LSP copy had regressed to flat root_env).
-    let std_env = ctx.sema_result.env.child(root_env);
+    let std_env = ctx.sema_result.module_envs.get("std.layer").copied()
+        .unwrap_or_else(|| ctx.sema_result.env.child(root_env));
     ctx.sema_result
         .module_envs
         .insert("std.layer".to_string(), std_env);
@@ -145,7 +150,7 @@ fn sema_prepipeline<'m>(
             all_modules.push(m);
         }
     }
-    all_modules.push(entry_module);
+    all_modules.extend(entry_module);
 
     // POPULATE FIRST (std/dep/entry): fill every module's definition tables
     // BEFORE the predeclare rounds — predeclared ctor VALUE bindings built
@@ -185,73 +190,14 @@ pub fn run_sema_pipeline_or_exit(
     entry_module: &Module,
     entry_filename: &str,
 ) -> (TypeArena, SemaResult) {
-    let mut type_arena = TypeArena::new();
-    let mut sema_result = SemaResult::new();
-    let mut ctx = InferContext::new(&mut type_arena, &mut sema_result);
-
-    // Shared pre-pipeline (S3b): layering + aliases + POPULATE-FIRST +
-    // predeclare rounds, in ONE place with the LSP variant.
-    let (root_env, std_env, all_modules) =
-        sema_prepipeline(&mut ctx, loader, std_keys, dep_keys, entry_module);
-
-    // check: builtin → std → dep → entry
-    let mut prev_err_len = 0usize;
-    let mut prev_warn_len = 0usize;
-    for (path, m) in loader.builtin_modules() {
-        ctx.check_module_with_env(m, root_env, &all_modules);
-        for err in &ctx.sema_result.errors[prev_err_len..] {
-            let ep = err.file_path.as_deref().map(|s| s as &str).unwrap_or(path);
-            eprintln!("{}:{}:{}: {}", ep, err.line, err.column, err.message);
-        }
-        for warn in &ctx.sema_result.warnings[prev_warn_len..] {
-            let wp = warn.file_path.as_deref().map(|s| s as &str).unwrap_or(path);
-            eprintln!("{}:{}:{}: warning: {}", wp, warn.line, warn.column, warn.message);
-        }
-        prev_err_len = ctx.sema_result.errors.len();
-        prev_warn_len = ctx.sema_result.warnings.len();
+    let (type_arena, sema_result, diagnostics) =
+        check_modules(loader, std_keys, dep_keys, entry_module, entry_filename);
+    for diag in diagnostics {
+        let prefix = if diag.severity == Severity::Warning { "warning: " } else { "" };
+        eprintln!("{}:{}:{}: {prefix}{}", diag.source_file, diag.range.start.line,
+            diag.range.start.col, diag.message);
     }
-    for key in std_keys {
-        if let Some(m) = loader.get_module_by_key(key) {
-            ctx.check_module_with_env(m, std_env, &all_modules);
-            for err in &ctx.sema_result.errors[prev_err_len..] {
-                eprintln!("{}:{}:{}: {}", key, err.line, err.column, err.message);
-            }
-            for warn in &ctx.sema_result.warnings[prev_warn_len..] {
-                let wp = warn.file_path.as_deref().map(|s| s as &str).unwrap_or(key);
-                eprintln!("{}:{}:{}: warning: {}", wp, warn.line, warn.column, warn.message);
-            }
-            prev_err_len = ctx.sema_result.errors.len();
-            prev_warn_len = ctx.sema_result.warnings.len();
-        }
-    }
-    for k in dep_keys {
-        if let Some(m) = loader.get_module_by_key(k) {
-            ctx.check_module_with_env(m, root_env, &all_modules);
-            for err in &ctx.sema_result.errors[prev_err_len..] {
-                eprintln!("{}:{}:{}: {}", k, err.line, err.column, err.message);
-            }
-            for warn in &ctx.sema_result.warnings[prev_warn_len..] {
-                let wp = warn.file_path.as_deref().map(|s| s as &str).unwrap_or(k);
-                eprintln!("{}:{}:{}: warning: {}", wp, warn.line, warn.column, warn.message);
-            }
-            prev_err_len = ctx.sema_result.errors.len();
-            prev_warn_len = ctx.sema_result.warnings.len();
-        }
-    }
-    ctx.check_module_with_env(entry_module, root_env, &all_modules);
-    for err in &ctx.sema_result.errors[prev_err_len..] {
-        eprintln!("{}:{}:{}: {}", entry_filename, err.line, err.column, err.message);
-    }
-    for warn in &ctx.sema_result.warnings[prev_warn_len..] {
-        let wp = warn.file_path.as_deref().map(|s| s as &str).unwrap_or(entry_filename);
-        eprintln!("{}:{}:{}: warning: {}", wp, warn.line, warn.column, warn.message);
-    }
-
-    if !ctx.sema_result.errors.is_empty() {
-        process::exit(1);
-    }
-    // ctx borrows type_arena and sema_result; dropping it here returns ownership of both to the caller.
-    drop(ctx);
+    if !sema_result.errors.is_empty() { process::exit(1); }
     (type_arena, sema_result)
 }
 
@@ -290,12 +236,11 @@ pub fn parse_entry_module_lsp<'a>(
     let mut sink = TokenCollector::new();
     lexer.tokenize_into(&mut sink);
     let tokens: Vec<Token<'_>> = sink.into_tokens();
-    let tokens_ref = arena.alloc_slice_copy(&tokens);
-    let mut parser = Parser::new(tokens_ref, arena, ErrorCollector::new());
+    let mut parser = Parser::new(tokens, arena, ErrorCollector::new());
 
     let mut diagnostics = Vec::new();
 
-    let module = match parser.parse_module(filename) {
+    let module = match parser.parse_module(entry_identity(arena, filename, source)) {
         Ok(m) => m,
         Err(err) => {
             diagnostics.push(parse_error_to_diagnostic(&err, filename, Severity::Error));
@@ -340,18 +285,13 @@ fn sema_errors_to_diagnostics(
             category: Category::Correctness,
             message: err.message.to_string(),
             range: Range::from_span(Span::new(err.line, err.column)),
-            source_file: filename.to_string(),
+            source_file: err.file_path.as_deref().unwrap_or(filename).to_string(),
             suggestion: None,
         })
         .collect()
 }
 
-/// LSP-safe sema: never exits, returns SemaOutcome with diagnostics.
-/// Collects all errors (does not stop on first error).
-/// The body is identical to run_sema_pipeline_or_exit, but:
-/// 1. Does NOT call process::exit on error
-/// 2. Collects errors as Diagnostic instead of printing to stderr
-/// 3. Always returns SemaOutcome::Ok with partial results (even on error)
+/// Check the modules in declaration order and retain a snapshot even with diagnostics.
 pub fn run_sema_pipeline_lsp(
     loader: &ModuleLoader,
     std_keys: &[String],
@@ -359,53 +299,51 @@ pub fn run_sema_pipeline_lsp(
     entry_module: &Module,
     entry_filename: &str,
 ) -> SemaOutcome {
+    let (type_arena, sema_result, diagnostics) =
+        check_modules(loader, std_keys, dep_keys, entry_module, entry_filename);
+    SemaOutcome::Ok { type_arena, sema_result, diagnostics }
+}
+
+pub(crate) fn check_modules(
+    loader: &ModuleLoader,
+    std_keys: &[String],
+    dep_keys: &[String],
+    entry_module: &Module,
+    entry_filename: &str,
+) -> (TypeArena, SemaResult, Vec<Diagnostic>) {
     let mut type_arena = TypeArena::new();
     let mut sema_result = SemaResult::new();
     let mut ctx = InferContext::new(&mut type_arena, &mut sema_result);
-
-    // Shared pre-pipeline (S3b 并轨): identical layering / ordering as the
-    // CLI — the old LSP copy had drifted (no std layer, predeclare before
-    // populate, entry missing from the populate list).
     let (root_env, std_env, all_modules) =
-        sema_prepipeline(&mut ctx, loader, std_keys, dep_keys, entry_module);
-
+        sema_prepipeline(&mut ctx, loader, std_keys, dep_keys, Some(entry_module));
+    let checks = loader.builtin_modules().map(|(p, m)| (p, m, root_env))
+        .chain(std_keys.iter().filter_map(|k| Some((k.as_str(), loader.get_module_by_key(k)?, std_env))))
+        .chain(dep_keys.iter().filter_map(|k| Some((k.as_str(), loader.get_module_by_key(k)?, root_env))))
+        .chain(std::iter::once((entry_filename, entry_module, root_env)));
     let mut diagnostics = Vec::new();
+    let (mut errors, mut warnings) = (0, 0);
+    for (path, module, env) in checks {
+        ctx.check_module_with_env(module, env, &all_modules);
+        diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.errors[errors..], path, Severity::Error));
+        diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.warnings[warnings..], path, Severity::Warning));
+        errors = ctx.sema_result.errors.len();
+        warnings = ctx.sema_result.warnings.len();
+    }
+    (type_arena, sema_result, diagnostics)
+}
 
-    for (path, m) in loader.builtin_modules() {
-        let prev_err = ctx.sema_result.errors.len();
-        let prev_warn = ctx.sema_result.warnings.len();
-        ctx.check_module_with_env(m, root_env, &all_modules);
-        diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.errors[prev_err..], path, Severity::Error));
-        diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.warnings[prev_warn..], path, Severity::Warning));
-    }
-    for key in std_keys {
-        if let Some(m) = loader.get_module_by_key(key) {
-            let prev_err = ctx.sema_result.errors.len();
-            let prev_warn = ctx.sema_result.warnings.len();
-            ctx.check_module_with_env(m, root_env, &all_modules);
-            diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.errors[prev_err..], key, Severity::Error));
-            diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.warnings[prev_warn..], key, Severity::Warning));
+pub(crate) fn load_diagnostics(loader: &ModuleLoader, filename: &str) -> Vec<Diagnostic> {
+    loader.load_errors().iter().map(|err| {
+        let (line, col) = match err {
+            LoadError::ParseFailed { line, column, .. } => (*line, *column),
+            _ => (1, 1),
+        };
+        Diagnostic {
+            severity: Severity::Error, code: "LOAD", category: Category::Correctness,
+            message: err.to_string(), source_file: filename.to_string(),
+            range: Range::from_span(Span::new(line, col)), suggestion: None,
         }
-    }
-    for k in dep_keys {
-        if let Some(m) = loader.get_module_by_key(k) {
-            let prev_err = ctx.sema_result.errors.len();
-            let prev_warn = ctx.sema_result.warnings.len();
-            ctx.check_module_with_env(m, root_env, &all_modules);
-            diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.errors[prev_err..], k, Severity::Error));
-            diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.warnings[prev_warn..], k, Severity::Warning));
-        }
-    }
-    {
-        let prev_err = ctx.sema_result.errors.len();
-        let prev_warn = ctx.sema_result.warnings.len();
-        ctx.check_module_with_env(entry_module, root_env, &all_modules);
-        diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.errors[prev_err..], entry_filename, Severity::Error));
-        diagnostics.extend(sema_errors_to_diagnostics(&ctx.sema_result.warnings[prev_warn..], entry_filename, Severity::Warning));
-    }
-
-    drop(ctx);
-    SemaOutcome::Ok { type_arena, sema_result, diagnostics }
+    }).collect()
 }
 
 // ==================== Incremental sema variant ====================
@@ -428,8 +366,7 @@ pub enum SemaIncrementalOutcome {
 
 /// Check if a module key refers to a builtin module.
 fn is_builtin_module(key: &str) -> bool {
-    use crate::module::StdlibEmbed::BUILTIN_FILES;
-    BUILTIN_FILES.iter().any(|(p, _)| *p == key)
+    crate::module::StdlibEmbed::is_default(key)
 }
 
 /// Check if incremental sema is possible for the given dirty closure.
@@ -516,72 +453,23 @@ pub fn run_sema_incremental(
     }
 
     // 3. Construct InferContext from existing state (preserves clean modules' sema products)
+    let mut prev_err = prev_sema_result.errors.len();
+    let mut prev_warn = prev_sema_result.warnings.len();
     let mut ctx = InferContext::from_existing(prev_type_arena, prev_sema_result);
-    ctx.reset_state();
-    let root_env = ctx.sema_result.env.root();
-    ctx.register_builtins(root_env);
-
-    // Register module aliases for all loaded modules
-    let module_logical_paths: Vec<String> = loader
-        .loaded_keys()
-        .iter()
-        .filter_map(|k| k.strip_suffix(".frond").map(|s| s.replace('/', ".")))
-        .collect();
-    ctx.register_module_aliases(root_env, root_env, &module_logical_paths);
-
-    // 4. Predeclare ALL modules into root_env (builtins first for name priority).
-    // The env arena is shared (SemaResult.env) and module envs are reused via
-    // the shared module_envs table, so re-predeclaring redefines bindings in
-    // place — no fresh-env restore needed.
-    for (_, m) in loader.builtin_modules() {
-        ctx.predeclare_declarations(m, root_env);
-    }
-    let all_keys = loader.loaded_keys();
-    for key in &all_keys {
-        if !is_builtin_module(key) {
-            if let Some(m) = loader.get_module_by_key(key) {
-                ctx.predeclare_declarations(m, root_env);
-            }
-        }
-    }
-
-    // 5. Populate ALL modules (idempotent for clean modules — type_defs already preserved).
-    let mut incr_all_modules: Vec<&Module> = Vec::new();
-    for (_, m) in loader.builtin_modules() {
-        incr_all_modules.push(m);
-    }
-    for key in &all_keys {
-        if !is_builtin_module(key) {
-            if let Some(m) = loader.get_module_by_key(key) {
-                incr_all_modules.push(m);
-            }
-        }
-    }
-    for m in &incr_all_modules {
-        populate_module(ctx.arena, ctx.sema_result, m, &incr_all_modules);
-    }
-
-    // 6. Build all_modules list (ALL loaded modules, for cross-module monomorphization).
-    let mut all_modules: Vec<&Module> = Vec::new();
-    for (_, m) in loader.builtin_modules() {
-        all_modules.push(m);
-    }
-    for key in &all_keys {
-        if !is_builtin_module(key) {
-            if let Some(m) = loader.get_module_by_key(key) {
-                all_modules.push(m);
-            }
-        }
-    }
+    let std_keys: Vec<_> = crate::module::STD_FILES.iter().map(|(p, _)| p.to_string()).collect();
+    let mut dep_keys: Vec<_> = loader.loaded_keys().into_iter()
+        .filter(|k| !is_builtin_module(k) && !std_keys.contains(k)).collect();
+    dep_keys.sort();
+    let (root_env, std_env, all_modules) =
+        sema_prepipeline(&mut ctx, loader, &std_keys, &dep_keys, None);
 
     // 7. Check dirty modules in topological order (deps first).
     let ordered = topological_sort(dirty_closure, loader);
     let mut diagnostics = Vec::new();
     for key in &ordered {
         if let Some(m) = loader.get_module_by_key(key) {
-            let prev_err = ctx.sema_result.errors.len();
-            let prev_warn = ctx.sema_result.warnings.len();
-            ctx.check_module_with_env(m, root_env, &all_modules);
+            let env = if std_keys.contains(key) { std_env } else { root_env };
+            ctx.check_module_with_env(m, env, &all_modules);
             diagnostics.extend(sema_errors_to_diagnostics(
                 &ctx.sema_result.errors[prev_err..],
                 key,
@@ -592,6 +480,8 @@ pub fn run_sema_incremental(
                 key,
                 Severity::Warning,
             ));
+            prev_err = ctx.sema_result.errors.len();
+            prev_warn = ctx.sema_result.warnings.len();
         }
     }
 

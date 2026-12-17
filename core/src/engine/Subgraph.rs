@@ -175,9 +175,13 @@ impl<S: LockStrategy> Engine<S> {
         // caller's slots — after the call returns, the caller's locals hold callee-leaved values
         // (corruption) or the loop bookkeeping desyncs into livelock. Filter: only non-body
         // subgraphs of the same function qualify as branches.
+        // A closure received from another heap must use its snapshot even
+        // when both lambdas were compiled inside the same source function.
         let same_function = parent_sg.function_id == child_sg.function_id
             && subgraph_id != parent_frame.subgraph_id
-            && subgraph_id.0 != child_sg.function_id;
+            && subgraph_id.0 != child_sg.function_id
+            && !closure_val.as_ref().and_then(Value::heap_obj)
+                .is_some_and(crate::value::HeapObj::is_detached_closure);
 
 
         if same_function {
@@ -190,7 +194,7 @@ impl<S: LockStrategy> Engine<S> {
             // mistakenly marked ready, skipping compute_fn.
             let parent_start = parent_frame.node_offset;
             let parent_node_count = parent_frame.value_table.len();
-            let (branch_start, _branch_end) = child_sg.node_range;
+            let (branch_start, branch_end) = child_sg.node_range;
             let branch_param_count = child_sg.param_count as usize;
 
             let mut child = self.acquire_frame(child_fid, subgraph_id, parent_node_count);
@@ -208,89 +212,12 @@ impl<S: LockStrategy> Engine<S> {
                 child.parent_frame_ptr
             };
 
-            // Copy the parent frame's ready values (refcount set to 0 = never reclaimed; released
-            // all at once when the frame ends).
-            // Skip nodes inside the child_sg range: on recursive calls child_sg is the function
-            // body subgraph, and stale results of in-branch nodes (e.g. n-1) must not be copied,
-            // otherwise the child frame would not recompute them and the recursive argument would
-            // not decrement (fact(n-1) repeatedly receives the same stale n-1 value).
-            for i in 0..parent_node_count {
-                let gid = (parent_start as usize + i) as u32;
-                let in_child = gid >= branch_start.0 && gid < child_sg.node_range.1 .0;
-                if in_child {
-                    continue;
-                }
-                if parent_frame.value_table.is_ready(i) {
-                    child.value_table.values[i] = parent_frame.value_table.values[i].clone();
-                    child.value_table.set_ready(i);
-                    child.value_table.refcounts[i] = 0;
-                }
-
-            }
-
-            // Use the precomputed nested_ranges (filled at build time) to avoid a runtime
-            // full-graph scan.
-            let nested_ranges: &[(u32, u32)] = self.graph.sg_nested_ranges(subgraph_id.0 as usize);
-            let is_nested = |gid: u32| nested_ranges.iter().any(|&(s, e)| gid >= s && gid < e);
-
-            // Set pending_inputs: in-branch nodes count actually-unready inputs; non-branch nodes
-            // are marked EXTERNAL.
-            for i in 0..parent_node_count {
-                let gid = (parent_start as usize + i) as u32;
-                let in_branch = gid >= branch_start.0 && gid < child_sg.node_range.1 .0;
-                if !in_branch || is_nested(gid) {
-                    child.pending_inputs[i] = PENDING_EXTERNAL;
-                    continue;
-                }
-                let node = self.graph.node(gid as usize);
-                if node.kind == NodeKind::EventSource {
-                    child.pending_inputs[i] = PENDING_EXTERNAL;
-                } else {
-                    // Gate (non-select) and ordinary nodes are unified: count actually-unready
-                    // in-frame inputs. Inputs outside the frame range (effect chains, outer
-                    // variables) are accessed via frame-chain penetration and are not counted as
-                    // pending.
-                    let inputs = self.graph.inputs(node.inputs_offset, node.input_count);
-                    let mut pending = 0u16;
-                    for &inp in inputs {
-                        let il = inp.0.wrapping_sub(parent_start) as usize;
-                        if il < parent_node_count {
-                            let inp_gid = (parent_start as usize + il) as u32;
-                            let inp_in_branch = inp_gid >= branch_start.0 && inp_gid < child_sg.node_range.1 .0;
-                            // In-branch node: count toward pending when not ready.
-                            // Outer variable/effect (!in_branch): accessed via frame-chain
-                            // penetration, not counted.
-                            if inp_in_branch && !child.value_table.is_ready(il) {
-                                pending += 1;
-                            }
-                        }
-                        // Outside the frame range (il >= parent_node_count or underflow) ->
-                        // frame-chain penetration, not counted.
-                    }
-                    child.pending_inputs[i] = pending;
-                }
-            }
-
-            // Enqueue in-branch 0-input non-Param nodes (must precede argument injection!).
-            // Ordering rationale: if argument injection ran first, notify_downstream would zero
-            // pending for downstream nodes and enqueue them; the subsequent 0-input enqueue would
-            // then see pending==0 && !ready and enqueue them again, causing nodes to execute twice
-            // (e.g. for-in's next_call runs twice, consuming two iterator elements and skipping the
-            // first element).
-            // Putting 0-input enqueue before argument injection means downstream nodes still have
-            // pending > 0 and are not enqueued; only 0-input constant nodes are enqueued. Argument
-            // injection's notify_downstream then enqueues downstream once.
-            // This matches the cross-function path (prepare_frame_nodes before argument injection).
-            for i in 0..parent_node_count {
-                let gid = (parent_start as usize + i) as u32;
-                let in_branch = gid >= branch_start.0 && gid < child_sg.node_range.1 .0;
-                if !in_branch || is_nested(gid) { continue; }
-                let local_in_branch = (gid - branch_start.0) as usize;
-                if local_in_branch < branch_param_count { continue; }
-                if child.pending_inputs[i] == 0 && !child.value_table.is_ready(i) {
-                    child.push_ready(NodeId(i as u32));
-                }
-            }
+            super::Frame::copy_outer_ready_values(
+                &mut child, parent_frame, parent_node_count, branch_start.0, branch_end.0,
+            );
+            // Seed before argument injection: notify_downstream queues the
+            // nodes that become ready as their parameters arrive.
+            super::Frame::prepare_fresh_branch(&mut child, &self.graph);
 
             // Argument injection (local index = branch_start - parent_start + i).
             // Actual arguments inject the arg values supplied by the caller.
@@ -404,21 +331,17 @@ impl<S: LockStrategy> Engine<S> {
                     if let Some(lf) = loop_frame.as_deref_mut() {
                         lf.cached_child_frame = None;
                         lf.control_signal = child_signal.clone();
-                        // Bug G: a `break` (or `return` penetrating the loop) exits the loop
-                        // WITHOUT entering the loop's void_sg, so the CF_DEFER_RUN node that
-                        // normally drains the loop frame's `defer_stack` (populated each
-                        // iteration by CF_DEFER_REGISTER) never executes. Drain the stack here
-                        // and run the registered defers in LIFO order, mirroring compute_defer_run.
-                        // Only do this for an actual Break/Return signal (not the propagated
-                        // re-entry of an outer loop frame, which has its own stack).
-                        if matches!(child_signal, ControlSignal::Break | ControlSignal::Return(_))
-                            && !lf.defer_stack.is_empty()
-                        {
-                            let defers: Vec<crate::ir::Ir::RuntimeDefer> =
-                                lf.defer_stack.drain(..).collect();
-                            // Defer bodies read outer variables from the loop frame (matching
-                            // compute_defer_run's choice of parent_frame_ptr / self).
-                            crate::ir::Compute::run_defer_entries_sync(lf, &defers, &self.graph);
+                        if !lf.defer_stack.is_empty() {
+                            // A loop that broke after a suspension still owns
+                            // its defers. Resume at the control signal so the
+                            // scheduler can run async cleanup before unwinding.
+                            lf.state = FrameState::Ready;
+                            lf.suspend_state = SuspendState::NotSuspended;
+                            lf.suspend_event = None;
+                            self.frames.lock().insert(loop_fid, loop_frame.take().unwrap());
+                            self.release_frame(Box::new(child_frame));
+                            queue.push(loop_fid);
+                            return;
                         }
                     }
                     // Iterate on loop_frame (loop_kind is usually While/Loop/For, not LoopBody,

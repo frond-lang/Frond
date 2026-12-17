@@ -1,0 +1,140 @@
+import builtin.address.Raw.{raw_fill, raw_load, raw_os_free, raw_store}
+import std.core.atomics.internal.Word.{load_acquire}
+import std.core.mem.internal.Storage.{zeroed}
+import std.core.mem.internal.WordBuffer.{buffer_append, buffer_clear, buffer_get, buffer_len, buffer_push, buffer_trim}
+
+// Record one original value per field per epoch. The first run of slots
+// shares the owner and address. A backward jump within that object can
+// start a second run below the first, as in a ring buffer. Freeze both
+// runs at the first sparse (owner, slot, original) triple and index only
+// those triples. No slot is included in more than one run.
+// Keep the mutator's frequently written words together. The backend
+// aligns the start of this group away from collector-owned counters.
+var updates: u64 = 0
+var updates_data: u64 = 0
+var sparse_count: u64 = 0
+var prefix_start: u64 = 0
+var prefix_end: u64 = 0
+var wrap_start: u64 = 0
+var wrap_end: u64 = 0
+var last_owner: u64 = 0
+var log_count: u64 = 0
+
+// These are stable while a batch grows within its reserved capacity.
+var prefix_owner: u64 = 0
+var logged: u64 = 0
+var log_capacity: u64 = 0
+var log_mode: u64 = 0
+
+fun prefix_length(): u64 { log_count - sparse_count }
+
+// Only called for a nonempty log. Slots are aligned machine words.
+fun first_length(): u64 { (prefix_end - prefix_start) >> 3 }
+
+// Parallel workers claim logical entries, independent of the encoding.
+fun log_slot(i: u64): u64 {
+    val n = prefix_length()
+    if i >= n { return buffer_get(updates, n + (i - n) * 3 + 1) }
+    val first = first_length()
+    if i < first { prefix_start + i * 8 } else { wrap_start + (i - first) * 8 }
+}
+
+fun log_index(slot: u64): u64 {
+    var i = ((slot >> 3) * 11400714819323198485u64) & (log_capacity - 1)
+    while raw_load(logged + i * 8) != 0 && raw_load(logged + i * 8) != slot {
+        i = (i + 1) & (log_capacity - 1)
+    }
+    logged + i * 8
+}
+
+fun index_log(): void {
+    var i = prefix_length() + 1
+    while i < buffer_len(updates) {
+        val slot = buffer_get(updates, i)
+        raw_store(log_index(slot), slot)
+        i = i + 3
+    }
+}
+
+fun grow_log(): void {
+    val old = logged
+    log_capacity = if log_capacity == 0 { 128u64 } else { log_capacity * 2 }
+    logged = zeroed(log_capacity * 8)
+    index_log()
+    raw_os_free(old)
+}
+
+// Dense entries follow log_count exactly. Keep the backing pointer available
+// so the write barrier avoids reloading it through the vector handle.
+fun append_original(value: u64): void {
+    val n = log_count
+    if n < raw_load(updates + 16) {
+        raw_store(updates_data + n * 8, value)
+        raw_store(updates + 8, n + 1)
+    } else {
+        val row = buffer_append(updates, 1)
+        raw_store(row, value)
+        updates_data = raw_load(updates)
+    }
+}
+
+fun log_write(base: u64, slot: u64): void {
+    if log_count != 0 && base == prefix_owner &&
+        ((slot >= prefix_start && slot < prefix_end) ||
+         (wrap_start != 0 && slot >= wrap_start && slot < wrap_end)) { return }
+    if log_count == 0 {
+        prefix_owner = base
+        prefix_start = slot
+        prefix_end = slot + 8
+        log_mode = 1
+    } else if log_mode == 1 && base == prefix_owner && slot == prefix_end {
+        prefix_end = slot + 8
+    } else if log_mode == 1 && base == prefix_owner && slot < prefix_start {
+        wrap_start = slot
+        wrap_end = slot + 8
+        log_mode = 2
+    } else if log_mode == 2 && base == prefix_owner && slot < prefix_start && slot == wrap_end {
+        wrap_end = slot + 8
+    } else {
+        if slot >= prefix_start && slot < prefix_end { return }
+        if wrap_start != 0 && slot >= wrap_start && slot < wrap_end { return }
+        if sparse_count * 2 >= log_capacity { grow_log() }
+        val index = log_index(slot)
+        if raw_load(index) != 0 { return }
+        raw_store(index, slot)
+        sparse_count = sparse_count + 1
+        log_mode = 3
+        val row = buffer_append(updates, 3)
+        raw_store(row, base)
+        raw_store(row + 8, slot)
+        raw_store(row + 16, load_acquire(slot))
+        last_owner = base
+        log_count = log_count + 1
+        return
+    }
+    last_owner = base
+    append_original(load_acquire(slot))
+    log_count = log_count + 1
+}
+
+fun clear_log(): void {
+    if log_count == 0 {
+        updates_data = raw_load(updates)
+        return
+    }
+    buffer_clear(updates)
+    buffer_trim(updates, 65536)
+    updates_data = raw_load(updates)
+    log_count = 0
+    log_mode = 0
+    last_owner = 0
+    wrap_start = 0
+    wrap_end = 0
+    if sparse_count == 0 { return }
+    sparse_count = 0
+    if log_capacity > 16384 {
+        raw_os_free(logged)
+        logged = 0
+        log_capacity = 0
+    } else { raw_fill(logged, 0u8, log_capacity * 8) }
+}

@@ -1,0 +1,84 @@
+import backend.Llvm
+import types.Arena
+import std.collections.Map
+import backend.Target.{target_windows}
+import backend.layout.Scalar.{llty_for, opaque_ptr}
+import backend.runtime.Externals.{register_external}
+import std.ffi.FfiError
+
+// rt 写原语单件:define <name>(ptr %d, i64 %len) -> i32 {
+// %f = load @<stream>; %w = call fwrite(d, 1, len, f);
+// %ok = icmp eq w, len; ret (ok ? 0 : -1) }
+pub fun emit_rt_write(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena, cname: str, stream: str): Throw<void, FfiError> {
+    // Windows:kernel32 GetStdHandle + WriteFile(已链接;免 CRT 流符号
+    // 不对称);Unix:write(fd)。rc:成功 0 / 失败 -1。
+    val is_win = target_windows()
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val ft = Llvm.function_type(lib, i32ty, [ptrty, i64ty], false)?
+    val fnh = Llvm.add_function(lib, module, cname, ft)?
+    register_external(cname, fnh, ft, [Arena.from_scalar_name(a, "str")], false)
+    val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+    val neg1 = Llvm.const_int(lib, i32ty, 18446744073709551615u64, false)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val blk = Llvm.append_block(lib, ctx, fnh, "entry")?
+    Llvm.position_builder_at_end(lib, builder, blk)?
+    val d = Llvm.get_param(lib, fnh, 0u32)?
+    val len = Llvm.get_param(lib, fnh, 1u32)?
+    var rc: u64 = 0
+    if is_win {
+        // n = stream == "stdout" ? -11 : -12(STD_OUTPUT/ERROR_HANDLE)
+        val n = if stream == "stdout" {
+            Llvm.const_int(lib, i32ty, 18446744073709551605u64, false)?
+        } else {
+            Llvm.const_int(lib, i32ty, 18446744073709551604u64, false)?
+        }
+        val gsh_ft = Llvm.function_type(lib, ptrty, [i32ty], false)?
+        val gsh = match cache.get("crtdecl:GetStdHandle") {
+            null => {
+                val f0 = Llvm.add_function(lib, module, "GetStdHandle", gsh_ft)?
+                cache.set("crtdecl:GetStdHandle", f0)
+                f0
+            }
+            h => h ?? 0
+        }
+        val wf_ft = Llvm.function_type(lib, i32ty, [ptrty, ptrty, i32ty, ptrty, ptrty], false)?
+        val wf = match cache.get("crtdecl:WriteFile") {
+            null => {
+                val f0 = Llvm.add_function(lib, module, "WriteFile", wf_ft)?
+                cache.set("crtdecl:WriteFile", f0)
+                f0
+            }
+            h => h ?? 0
+        }
+        val h = Llvm.build_call2(lib, builder, gsh_ft, gsh, [n], "h")?
+        val nullp = Llvm.const_null(lib, ptrty)?
+        val len32 = Llvm.build_trunc(lib, builder, len, i32ty, "len32")?
+        val ok = Llvm.build_call2(lib, builder, wf_ft, wf, [h, d, len32, nullp, nullp], "ok")?
+        val oknz = Llvm.build_icmp(lib, builder, ok, zero, 33u32, "oknz")?
+        rc = Llvm.build_select(lib, builder, oknz, zero, neg1, "rc")?
+    } else {
+        val fd = if stream == "stdout" {
+            Llvm.const_int(lib, i32ty, 1u64, false)?
+        } else {
+            Llvm.const_int(lib, i32ty, 2u64, false)?
+        }
+        val write_ft = Llvm.function_type(lib, i64ty, [i32ty, ptrty, i64ty], false)?
+        val wfn = match cache.get("crtdecl:write") {
+            null => {
+                val f0 = Llvm.add_function(lib, module, "write", write_ft)?
+                cache.set("crtdecl:write", f0)
+                f0
+            }
+            h => h ?? 0
+        }
+        val w = Llvm.build_call2(lib, builder, write_ft, wfn, [fd, d, len], "w")?
+        val wok = Llvm.build_icmp(lib, builder, w, len, 32u32, "wok")?
+        rc = Llvm.build_select(lib, builder, wok, zero, neg1, "rc")?
+    }
+    Llvm.build_ret(lib, builder, rc)?
+    Llvm.dispose_builder(lib, builder)
+    Ok(void)
+}

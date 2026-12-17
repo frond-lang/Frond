@@ -10,6 +10,21 @@
 // are declared in builtin/io/Raw.frond. This file defines Frond wrappers that convert C raw return values to Throw.
 // async function bodies currently call synchronous primitives directly; spawn semantics will be added once the IR/Engine async model is ready.
 
+import std.core.mem.Mem
+import std.io.IOError
+
+// Private read into a new array. The native backend can initialize the
+// length after the read, exposing exactly the prefix filled by the device.
+fun read_fresh(handle: i64, length: usize): u8[]? {
+    if length > (0x7fffffffffffffefu64 as usize) { return null }
+    val bytes: u8[] = [0, ..length]
+    val n = __file_read_into(handle, bytes, length)
+    if n < 0 { return null }
+    if n == 0 { return [] }
+    if n as usize == length { return bytes }
+    bytes[0..n as usize]
+}
+
 // ─── Top-level constants (POSIX flags) ─────────────────────────────
 
 pub val DEFAULT_BUF_SIZE: usize = 8192
@@ -76,12 +91,11 @@ pub type File = File(fd: i64, pub path: Path, mode: OpenMode, is_closed: bool) {
         if is_closed {
             throw IOError(InvalidInput, "file closed", 0, path.to_str())
         }
-        val buf: u8[] = [0, ..len]
-        val n = __file_read_into(fd, buf, len)
-        if n < 0 {
+        val chunk = read_fresh(fd, len)
+        if chunk == null {
             throw IOError(Other, "file read failed", 0, path.to_str())
         }
-        Ok(buf[0..n as usize])
+        Ok(chunk!)
     }
 
     pub async fun write(buf: u8[], len: usize): Async<Throw<usize, IOError>> {
@@ -129,23 +143,31 @@ pub type File = File(fd: i64, pub path: Path, mode: OpenMode, is_closed: bool) {
     // ─── Composite semantic methods (based on read/write primitive composition, pure Frond implementation) ──
 
     // Read exactly len bytes, return u8[]; throw UnexpectedEof when EOF is insufficient
-    // Accumulate slices with str (amortized O(n)), avoid O(n²) of u8[] ++
+    // Keep arbitrary binary data as bytes. A short first read needs one
+    // destination buffer, then each following chunk is copied only once.
     pub async fun read_exact(len: usize): Async<Throw<u8[], IOError>> {
         if is_closed {
             throw IOError(InvalidInput, "file closed", 0, path.to_str())
         }
-        var result: str = ""
-        var total: usize = 0
+        if len == 0 { return Ok([]) }
+        val first = read(len).await()?
+        if first.len() == len { return Ok(first) }
+        if first.len() == 0 {
+            throw IOError(UnexpectedEof, "read_exact: unexpected EOF", 0, path.to_str())
+        }
+        val result: u8[] = [0, ..len]
+        Mem.copy(result, 0, first, 0, first.len())
+        var total = first.len()
         while total < len {
-            val remaining = len - total
-            val chunk = read(remaining).await()?
+            val left = len - total
+            val chunk = read(if left < DEFAULT_BUF_SIZE { left } else { DEFAULT_BUF_SIZE }).await()?
             if chunk.len() == 0 {
                 throw IOError(UnexpectedEof, "read_exact: unexpected EOF", 0, path.to_str())
             }
-            result = result + chunk as str
+            Mem.copy(result, total, chunk, 0, chunk.len())
             total = total + chunk.len()
         }
-        Ok(result.bytes())
+        Ok(result)
     }
 
     // Write all bytes; throw BrokenPipe when write returns 0 (avoid infinite loop)
@@ -153,9 +175,18 @@ pub type File = File(fd: i64, pub path: Path, mode: OpenMode, is_closed: bool) {
         if is_closed {
             throw IOError(InvalidInput, "file closed", 0, path.to_str())
         }
-        var written: usize = 0
+        if len > buf.len() {
+            throw IOError(InvalidInput, "write_all: length exceeds buffer", 0, path.to_str())
+        }
+        if len == 0 { return Ok(void) }
+        var written = write(buf, len).await()?
+        if written == 0 {
+            throw IOError(BrokenPipe, "write_all: write returned 0", 32, path.to_str())
+        }
         while written < len {
-            val chunk = buf[written..len]
+            val left = len - written
+            val size = if left < DEFAULT_BUF_SIZE { left } else { DEFAULT_BUF_SIZE }
+            val chunk = buf[written..written + size]
             val n = write(chunk, chunk.len()).await()?
             if n == 0 {
                 throw IOError(BrokenPipe, "write_all: write returned 0", 32, path.to_str())
@@ -173,14 +204,22 @@ pub type File = File(fd: i64, pub path: Path, mode: OpenMode, is_closed: bool) {
         if dst.is_closed {
             throw IOError(InvalidInput, "destination file closed", 0, dst.path.to_str())
         }
+        // The scratch buffer stays private. Finish each write before the next read.
+        // Start at 16 KiB. Grow only after sustained full reads, so a
+        // short tail does not trigger allocation just before EOF.
+        var chunk = [0u8, ..16384]
         var copied: usize = 0
         loop {
-            val chunk = read(DEFAULT_BUF_SIZE).await()?
-            if chunk.len() == 0 {
-                return Ok(copied)
+            val n = __file_read_into(fd, chunk, chunk.len())
+            if n < 0 {
+                throw IOError(Other, "file read failed", 0, path.to_str())
             }
-            dst.write_all(chunk, chunk.len()).await()?
-            copied = copied + chunk.len()
+            if n == 0 { return Ok(copied) }
+            dst.write_all(chunk, n as usize).await()?
+            copied = copied + n as usize
+            if chunk.len() < 262144 && copied >= chunk.len() * 3 && n as usize == chunk.len() {
+                chunk = [0u8, ..chunk.len() * 4]
+            }
         }
     }
 }
@@ -201,6 +240,11 @@ pub fun read_write(): OpenMode {
 
 pub fun create_rw(): OpenMode {
     OpenMode(true, true, true, false, false)
+}
+
+// Replace the entire contents, even when the new byte sequence is empty.
+pub fun overwrite_mode(): OpenMode {
+    OpenMode(false, true, true, true, false)
 }
 
 pub fun append_mode(): OpenMode {

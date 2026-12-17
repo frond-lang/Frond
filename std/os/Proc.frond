@@ -5,6 +5,7 @@
 // slot — main's signature stays `(): void`.
 
 import std.io.Path
+import std.os.OsError
 
 // Process id of the current process.
 pub fun getpid(): i64 {
@@ -19,9 +20,13 @@ pub fun args(): str[] {
     var out: str[] = []
     var i = 0
     while i < n {
-        val buf: u8[] = [0, ..4096]
-        val len = __os_arg_get_into(i, buf)
-        if len > 0 {
+        var buf: u8[] = [0, ..4096]
+        var len = __os_arg_get_into(i, buf)
+        while len == -2 {
+            buf = [0, ..buf.len() * 2]
+            len = __os_arg_get_into(i, buf)
+        }
+        if len >= 0 {
             out = out ++ [(buf[0..len as usize]) as str]
         }
         i = i + 1

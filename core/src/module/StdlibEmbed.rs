@@ -1,99 +1,65 @@
-//! Stdlib source embed table and lookups.
-//!
-//! Uses `include_str!` to embed `.frond` source files into the binary at compile time,
-//! for `Loader` to parse.
-//!
-//! ## Directory layout
-//!
-//! ```text
-//! src/stdlib/
-//! ├── builtin/          # builtin modules (visible by default, no import needed)
-//! │   ├── {io,net,time}/Raw.frond  # @extern("C") primitives (split by domain)
-//! │   ├── error/        # Err/Error/IOError/TimeError
-//! │   ├── reflect/      # runtime reflection formatting (Reflect.format)
-//! │   ├── io/           # Reader/Writer trait + Console(print/println/scan...)
-//! │   └── iter/         # Iterator<T> iterator
-//! └── std/              # standard library (requires `import std.xxx`)
-//!     ├── io/           # File/Path/Buffered/Dir/Fs
-//!     ├── time/         # Duration/Instant/SystemTime/DateTime/Calendar/Timer
-//!     └── net/          # Addr/TcpListener/TcpStream/UdpSocket/Dns
-//! ```
+//! Source identities are shared by the loader, sema and IR builder.
+//! Default visibility never grants permission to declare primitives.
 
-/// A stdlib file entry: (relative path, source content).
 pub type StdlibFile = (&'static str, &'static str);
 
-/// Builtin module file manifest (visible by default, no import needed).
-///
-/// Ordered by dependency:
-///   Raw(@extern primitives) → error → reflect → io(Reader/Writer/Console) → net → time → iter
-/// @extern("C") primitives load first: globally visible, available to builtin/std wrappers
-/// {io,net,time}/Raw.frond are loaded together at the primitive layer
 pub const BUILTIN_FILES: &[StdlibFile] = &[
-    // @extern("C") primitive modules (globally visible, split by domain into Raw.frond)
     ("builtin/io/Raw.frond", include_str!("../../../std/builtin/io/Raw.frond")),
     ("builtin/net/Raw.frond", include_str!("../../../std/builtin/net/Raw.frond")),
     ("builtin/time/Raw.frond", include_str!("../../../std/builtin/time/Raw.frond")),
-    // error module
-    ("builtin/error/pack.frond", include_str!("../../../std/builtin/error/pack.frond")),
-    ("builtin/error/Err.frond", include_str!("../../../std/builtin/error/Err.frond")),
-    ("builtin/error/Error.frond", include_str!("../../../std/builtin/error/Error.frond")),
-    ("builtin/error/IOError.frond", include_str!("../../../std/builtin/error/IOError.frond")),
-    ("builtin/error/TimeError.frond", include_str!("../../../std/builtin/error/TimeError.frond")),
-    ("builtin/error/OsError.frond", include_str!("../../../std/builtin/error/OsError.frond")),
-    ("builtin/error/FfiError.frond", include_str!("../../../std/builtin/error/FfiError.frond")),
-    ("builtin/error/JsonError.frond", include_str!("../../../std/builtin/error/JsonError.frond")),
-    ("builtin/error/FmtError.frond", include_str!("../../../std/builtin/error/FmtError.frond")),
-    ("builtin/error/ParseError.frond", include_str!("../../../std/builtin/error/ParseError.frond")),
-    // reflect module (runtime reflection, Raw.frond primitives + Reflect.frond wrapper)
-    ("builtin/reflect/pack.frond", include_str!("../../../std/builtin/reflect/pack.frond")),
-    ("builtin/reflect/Raw.frond", include_str!("../../../std/builtin/reflect/Raw.frond")),
-    ("builtin/reflect/Reflect.frond", include_str!("../../../std/builtin/reflect/Reflect.frond")),
-    // io module (Reader/Writer trait + Console standard IO)
     ("builtin/io/pack.frond", include_str!("../../../std/builtin/io/pack.frond")),
-    ("builtin/io/Reader.frond", include_str!("../../../std/builtin/io/Reader.frond")),
-    ("builtin/io/Writer.frond", include_str!("../../../std/builtin/io/Writer.frond")),
-    ("builtin/io/Console.frond", include_str!("../../../std/builtin/io/Console.frond")),
-    // net module (pack declaration; Raw already loaded at the primitive layer)
     ("builtin/net/pack.frond", include_str!("../../../std/builtin/net/pack.frond")),
-    // time module (pack declaration; Raw already loaded at the primitive layer)
     ("builtin/time/pack.frond", include_str!("../../../std/builtin/time/pack.frond")),
-    // str module (UTF-8 decoding primitives; depended on by the iter module)
     ("builtin/str/pack.frond", include_str!("../../../std/builtin/str/pack.frond")),
     ("builtin/str/Raw.frond", include_str!("../../../std/builtin/str/Raw.frond")),
-    // iter module
-    ("builtin/iter/pack.frond", include_str!("../../../std/builtin/iter/pack.frond")),
-    ("builtin/iter/Iterator.frond", include_str!("../../../std/builtin/iter/Iterator.frond")),
-    // os module (process-environment domain primitives)
     ("builtin/os/pack.frond", include_str!("../../../std/builtin/os/pack.frond")),
     ("builtin/os/Raw.frond", include_str!("../../../std/builtin/os/Raw.frond")),
-    // rand module (PRNG step primitive)
     ("builtin/rand/pack.frond", include_str!("../../../std/builtin/rand/pack.frond")),
     ("builtin/rand/Raw.frond", include_str!("../../../std/builtin/rand/Raw.frond")),
     ("builtin/crypto/Raw.frond", include_str!("../../../std/builtin/crypto/Raw.frond")),
-    // mem module (u8[] buffer primitives over libc mem*)
     ("builtin/mem/pack.frond", include_str!("../../../std/builtin/mem/pack.frond")),
     ("builtin/mem/Raw.frond", include_str!("../../../std/builtin/mem/Raw.frond")),
-    // sort module (array sort/sort_by + sorted-array search, method form)
-    ("builtin/sort/pack.frond", include_str!("../../../std/builtin/sort/pack.frond")),
-    ("builtin/sort/Raw.frond", include_str!("../../../std/builtin/sort/Raw.frond")),
     ("builtin/encoding/pack.frond", include_str!("../../../std/builtin/encoding/pack.frond")),
     ("builtin/encoding/Raw.frond", include_str!("../../../std/builtin/encoding/Raw.frond")),
-    ("builtin/sort/Sort.frond", include_str!("../../../std/builtin/sort/Sort.frond")),
 ];
 
-/// Standard library module file manifest (requires `import std.xxx` to load).
-///
-/// Ordered by dependency: io → time → net
-/// reflect has moved to builtin/reflect (visible by default); Console has moved to builtin/io (visible by default)
+include!(concat!(env!("OUT_DIR"), "/prelude.rs"));
+
+pub fn defaults() -> impl Iterator<Item = &'static StdlibFile> {
+    BUILTIN_FILES.iter().chain(PRELUDE_FILES)
+}
+
+pub fn is_default(path: &str) -> bool {
+    defaults().any(|(key, _)| *key == path)
+}
+
+pub fn is_primitive(path: &str) -> bool {
+    path.ends_with("/Raw.frond") && BUILTIN_FILES.iter().any(|(key, _)| *key == path)
+}
+
 pub const STD_FILES: &[StdlibFile] = &[
-    // io module (Console has moved to builtin/io)
+    ("std/core/error/pack.frond", include_str!("../../../std/core/error/pack.frond")),
+    ("std/core/error/ParseError.frond", include_str!("../../../std/core/error/ParseError.frond")),
+    ("std/core/iter/pack.frond", include_str!("../../../std/core/iter/pack.frond")),
+    ("std/core/reflect/pack.frond", include_str!("../../../std/core/reflect/pack.frond")),
+    ("std/core/reflect/Reflect.frond", include_str!("../../../std/core/reflect/Reflect.frond")),
+    ("std/core/sort/pack.frond", include_str!("../../../std/core/sort/pack.frond")),
+    ("std/core/sort/Sort.frond", include_str!("../../../std/core/sort/Sort.frond")),
+    ("std/ffi/pack.frond", include_str!("../../../std/ffi/pack.frond")),
+    ("std/ffi/FfiError.frond", include_str!("../../../std/ffi/FfiError.frond")),
     ("std/os/pack.frond", include_str!("../../../std/os/pack.frond")),
+    ("std/os/OsError.frond", include_str!("../../../std/os/OsError.frond")),
     ("std/os/Env.frond", include_str!("../../../std/os/Env.frond")),
     ("std/os/Tty.frond", include_str!("../../../std/os/Tty.frond")),
     ("std/os/Proc.frond", include_str!("../../../std/os/Proc.frond")),
     ("std/os/Info.frond", include_str!("../../../std/os/Info.frond")),
     ("std/os/Os.frond", include_str!("../../../std/os/Os.frond")),
+    ("std/os/Thread.frond", include_str!("../../../std/os/Thread.frond")),
     ("std/io/pack.frond", include_str!("../../../std/io/pack.frond")),
+    ("std/io/IOError.frond", include_str!("../../../std/io/IOError.frond")),
+    ("std/io/Reader.frond", include_str!("../../../std/io/Reader.frond")),
+    ("std/io/Writer.frond", include_str!("../../../std/io/Writer.frond")),
+    ("std/io/Console.frond", include_str!("../../../std/io/Console.frond")),
     ("std/io/Path.frond", include_str!("../../../std/io/Path.frond")),
     ("std/io/File.frond", include_str!("../../../std/io/File.frond")),
     ("std/io/Buffered.frond", include_str!("../../../std/io/Buffered.frond")),
@@ -101,6 +67,7 @@ pub const STD_FILES: &[StdlibFile] = &[
     ("std/io/Fs.frond", include_str!("../../../std/io/Fs.frond")),
     // time module
     ("std/time/pack.frond", include_str!("../../../std/time/pack.frond")),
+    ("std/time/TimeError.frond", include_str!("../../../std/time/TimeError.frond")),
     ("std/time/Duration.frond", include_str!("../../../std/time/Duration.frond")),
     ("std/time/Instant.frond", include_str!("../../../std/time/Instant.frond")),
     ("std/time/SystemTime.frond", include_str!("../../../std/time/SystemTime.frond")),
@@ -120,7 +87,6 @@ pub const STD_FILES: &[StdlibFile] = &[
     ("std/math/Power.frond", include_str!("../../../std/math/Power.frond")),
     ("std/math/Trig.frond",  include_str!("../../../std/math/Trig.frond")),
     ("std/math/Round.frond", include_str!("../../../std/math/Round.frond")),
-    // str module → migrated into std/core (type modules share one library)
     // core module: std/core/pack.frond makes `import std.core` load every
     // sub-library; type namespaces live under types/.
     ("std/core/pack.frond", include_str!("../../../std/core/pack.frond")),
@@ -143,8 +109,11 @@ pub const STD_FILES: &[StdlibFile] = &[
     ("std/core/types/U128.frond", include_str!("../../../std/core/types/U128.frond")),
     ("std/core/types/Usize.frond", include_str!("../../../std/core/types/Usize.frond")),
     ("std/core/types/Isize.frond", include_str!("../../../std/core/types/Isize.frond")),
+    ("std/core/str/pack.frond", include_str!("../../../std/core/str/pack.frond")),
+    ("std/core/str/StringBuilder.frond", include_str!("../../../std/core/str/StringBuilder.frond")),
     // fmt sub-library of std/core: number formatting (radix 2..36, padding)
     ("std/core/fmt/pack.frond", include_str!("../../../std/core/fmt/pack.frond")),
+    ("std/core/fmt/FmtError.frond", include_str!("../../../std/core/fmt/FmtError.frond")),
     ("std/core/fmt/Fmt.frond", include_str!("../../../std/core/fmt/Fmt.frond")),
     // hash sub-library of std/core: algorithm collection (FNV/CRC32/Adler32/xxHash64)
     ("std/core/hash/pack.frond", include_str!("../../../std/core/hash/pack.frond")),
@@ -168,17 +137,20 @@ pub const STD_FILES: &[StdlibFile] = &[
     ("std/tls/Tls13.frond", include_str!("../../../std/tls/Tls13.frond")),
     // mem sub-library of std/core: generic T[] container primitives
     ("std/core/mem/pack.frond", include_str!("../../../std/core/mem/pack.frond")),
+    ("std/core/mem/Layout.frond", include_str!("../../../std/core/mem/Layout.frond")),
     ("std/core/mem/Mem.frond", include_str!("../../../std/core/mem/Mem.frond")),
     // rand module (PRNG wrappers over builtin/rand)
     ("std/rand/pack.frond", include_str!("../../../std/rand/pack.frond")),
     ("std/rand/Rand.frond", include_str!("../../../std/rand/Rand.frond")),
     // json module (pure Frond; layered: value ADT / parser / serializer)
     ("std/json/pack.frond", include_str!("../../../std/json/pack.frond")),
+    ("std/json/JsonError.frond", include_str!("../../../std/json/JsonError.frond")),
     ("std/json/Json.frond", include_str!("../../../std/json/Json.frond")),
     ("std/json/Parse.frond", include_str!("../../../std/json/Parse.frond")),
     ("std/json/Format.frond", include_str!("../../../std/json/Format.frond")),
     // collections module (pure Frond containers: List + str/i64 keyed maps & sets)
     ("std/collections/pack.frond", include_str!("../../../std/collections/pack.frond")),
+    ("std/collections/HashIterator.frond", include_str!("../../../std/collections/HashIterator.frond")),
     ("std/collections/List.frond", include_str!("../../../std/collections/List.frond")),
     ("std/collections/ArrayList.frond", include_str!("../../../std/collections/ArrayList.frond")),
     ("std/collections/LinkedList.frond", include_str!("../../../std/collections/LinkedList.frond")),
@@ -195,8 +167,7 @@ pub const STD_FILES: &[StdlibFile] = &[
 
 /// Looks up a stdlib file by path.
 pub fn find(path: &str) -> Option<&'static str> {
-    BUILTIN_FILES
-        .iter()
+    defaults()
         .chain(STD_FILES.iter())
         .find(|(p, _)| *p == path)
         .map(|(_, src)| *src)

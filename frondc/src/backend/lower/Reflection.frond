@@ -1,0 +1,252 @@
+import backend.Llvm
+import backend.Target.{array_length, current_module}
+import backend.instance.Dispatch.{record_address}
+import backend.layout.Aggregate.{adt_ctor_layout, ctor_fields, load_at, record_fields_h, record_layout_h}
+import backend.layout.Scalar.{llty_for, scalar_float_bits, ty_bits}
+import backend.layout.Types.{agg_kind, record_name_of, sanitize_arg, ty_key}
+import backend.lower.Closures.{force_lazy}
+import backend.lower.Strings.{str_lit_global}
+import backend.lower.Variants.{adt_positional_fields, adt_tag_index, nullable_tag, nullable_unbox_val}
+import sema.Data
+import sema.Semares
+import types.Arena
+import types.Ty
+import std.collections.Map
+import std.ffi.FfiError
+
+fun kind_name(a: TypeArena, s: SemaRes, h: u32, k: i64): str {
+    if k == 7 || k == 8 {
+        val def = Semares.declared_type(s, record_name_of(a, h) ?? "")
+        if def != null { return Data.tdk_debug(def!.kind) }
+        return "Record"
+    }
+    match Arena.get(a, h) {
+        TNull => "Null"
+        TVoid => "Void"
+        TStr => "Str"
+        TArray(_) => "Array"
+        TThrow(_) => "Throw"
+        TFn(_) => "Closure"
+        TRef(_) => "Cell"
+        TLib => "Lib"
+        TForeignFn(_) => "ForeignFn"
+        TChannel(_) => "Channel"
+        TSender(_) => "Sender"
+        TReceiver(_) => "Receiver"
+        TAtomic(_) => "Atomic"
+        TAsync(_) => "Async"
+        TTrait(_) | TTraitObject(_) => "Trait"
+        _ => "Primitive"
+    }
+}
+
+// Match the host's value layout estimate. Records sum the active fields
+// without padding. Neither the variant tag nor GC headers contribute.
+fun layout_value(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    h: u32, v: u64, align: bool): Throw<u64, FfiError> {
+    val k = agg_kind(a, s, h)
+    val out = llty_for(lib, ctx, cache, TU32)?
+    if k == 7 || k == 8 || k == 9 {
+        // Declare the helper first so a recursive type can refer to itself.
+        val key = "reflect.layout:{align}:" + ty_key(a, s, h)
+        val ft = Llvm.function_type(lib, out, [Llvm.ptr_type(lib, ctx)?], false)?
+        var f = cache.get(key) ?? 0u64
+        if f == 0 {
+            f = Llvm.add_function(lib, current_module(), "frond.layout", ft)?
+            Llvm.set_linkage_private(lib, f)?
+            cache.set(key, f)
+            emit_layout(lib, ctx, cache, a, s, h, f, align)?
+        }
+        return Llvm.build_call2(lib, b, ft, f, [v], "layout")
+    }
+    val raw = Arena.get(a, Arena.resolve(a, h))
+    var bytes = 8u64
+    if k == 0 || k == 3 { bytes = (ty_bits(raw) / 8) as u64 }
+    if k == 1 { bytes = (scalar_float_bits(raw) / 8) as u64 }
+    if k == 2 { bytes = 1u64 }
+    if k == 4 || raw == TNull { bytes = if align { 1u64 } else { 0u64 } }
+    if (k == 5 || k == 6) && !align { bytes = 16u64 }
+    Llvm.const_int(lib, out, bytes, false)
+}
+
+fun emit_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    h: u32, f: u64, align: bool): Throw<void, FfiError> {
+    val b = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, b)
+    Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, f, "entry")?)?
+    val v = Llvm.get_param(lib, f, 0u32)?
+    val initial = Llvm.const_int(lib, llty_for(lib, ctx, cache, TU32)?, if align { 1u64 } else { 0u64 }, false)?
+    val k = agg_kind(a, s, h)
+    val word = llty_for(lib, ctx, cache, TI64)?
+    if k == 9 {
+        val tag = nullable_tag(lib, ctx, b, cache, v)?
+        val empty = Llvm.build_icmp(lib, b, tag, Llvm.const_null(lib, word)?, 32u32, "")?
+        val none = Llvm.append_block(lib, ctx, f, "none")?
+        val some = Llvm.append_block(lib, ctx, f, "some")?
+        Llvm.build_cond_br(lib, b, empty, none, some)?
+        Llvm.position_builder_at_end(lib, b, none)?
+        Llvm.build_ret(lib, b, initial)?
+        Llvm.position_builder_at_end(lib, b, some)?
+        val inner = Arena.nullable_inner(a, h)
+        val payload = nullable_unbox_val(lib, ctx, b, cache, a, s, v, inner)?
+        return Llvm.build_ret(lib, b, layout_value(lib, ctx, b, cache, a, s, inner, payload, align)?)
+    }
+    var tag = 0u64
+    var count = 1i64
+    if k == 8 {
+        tag = adt_tag_index(lib, ctx, b, cache, v)?
+        count = Semares.adt_ctor_count(s, record_name_of(a, h) ?? "")
+    }
+    var ci = 0i64
+    while ci < count {
+        var next = 0u64
+        var layout = 0u64
+        var types: u32[] = []
+        if k == 8 {
+            val active = Llvm.build_icmp(lib, b, tag, Llvm.const_int(lib, word, ci as u64, false)?, 32u32, "")?
+            val arm = Llvm.append_block(lib, ctx, f, "arm")?
+            next = Llvm.append_block(lib, ctx, f, "next")?
+            Llvm.build_cond_br(lib, b, active, arm, next)?
+            Llvm.position_builder_at_end(lib, b, arm)?
+            layout = adt_ctor_layout(lib, ctx, cache, a, s, h, ci)?
+            types = ctor_fields(a, s, h, ci)
+        } else {
+            layout = record_layout_h(lib, ctx, cache, a, s, h)?
+            val fields = record_fields_h(a, s, h)
+            var j: usize = 0
+            while j < fields.len() {
+                types = types ++ [fields[j].ty]
+                j = j + 1
+            }
+        }
+        var result = initial
+        var i: usize = 0
+        while i < types.len() {
+            val ty = sanitize_arg(a, s, types[i])
+            val fk = agg_kind(a, s, ty)
+            var child = 0u64
+            if fk == 7 || fk == 8 || fk == 9 {
+                val addr = if k == 8 {
+                    Llvm.build_struct_gep(lib, b, layout, v, (i + 1) as u32, "")?
+                } else {
+                    record_address(lib, ctx, b, cache, a, s, h, layout, v, i as u32)?
+                }
+                child = load_at(lib, ctx, b, cache, a, s, addr, ty)?
+            }
+            val bytes = layout_value(lib, ctx, b, cache, a, s, ty, child, align)?
+            if align {
+                val larger = Llvm.build_icmp(lib, b, bytes, result, 34u32, "")?
+                result = Llvm.build_select(lib, b, larger, bytes, result, "align")?
+            } else {
+                result = Llvm.build_add(lib, b, result, bytes, "size")?
+            }
+            i = i + 1
+        }
+        Llvm.build_ret(lib, b, result)?
+        if k == 7 { return Ok(void) }
+        Llvm.position_builder_at_end(lib, b, next)?
+        ci = ci + 1
+    }
+    Llvm.build_ret(lib, b, initial)
+}
+
+fun field_label(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, names: str?[],
+    index: u64, positional: u64): Throw<u64, FfiError> {
+    val word = llty_for(lib, ctx, cache, TI64)?
+    val empty = str_lit_global(lib, ctx, cache, "")?
+    var result = empty
+    var i: usize = 0
+    while i < names.len() {
+        // Unqualified construction gives unnamed fields the host's "_" label.
+        var label = str_lit_global(lib, ctx, cache, names[i] ?? "_")?
+        if names[i] == null && positional != 0 {
+            label = Llvm.build_select(lib, b, positional, empty, label, "")?
+        }
+        val hit = Llvm.build_icmp(lib, b, index, Llvm.const_int(lib, word, i as u64, false)?, 32u32, "")?
+        result = Llvm.build_select(lib, b, hit, label, result, "field")?
+        i = i + 1
+    }
+    Ok(result)
+}
+
+pub fun reflect_value(lib: Lib, ctx: u64, b: u64, f: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, ty: u32, v: u64, method: str, index: u64): Throw<u64, FfiError> {
+    val h = Arena.resolve(a, ty)
+    val k = agg_kind(a, s, h)
+    if k == 15 {
+        val inner = Arena.lazy_value(a, h)
+        val forced = force_lazy(lib, ctx, b, f, cache, a, s, v, inner)?
+        return reflect_value(lib, ctx, b, f, cache, a, s, inner, forced, method, index)
+    }
+    if method == "size" || method == "alignment" {
+        return layout_value(lib, ctx, b, cache, a, s, h, v, method == "alignment")
+    }
+    val word = llty_for(lib, ctx, cache, TI64)?
+    val count_ty = llty_for(lib, ctx, cache, TU16)?
+    if k == 9 {
+        val tag = nullable_tag(lib, ctx, b, cache, v)?
+        val empty = Llvm.build_icmp(lib, b, tag, Llvm.const_null(lib, word)?, 32u32, "")?
+        val some = Llvm.append_block(lib, ctx, f, "reflect.some")?
+        val done = Llvm.append_block(lib, ctx, f, "reflect.end")?
+        val rt = if method == "field_count" { count_ty } else { Llvm.ptr_type(lib, ctx)? }
+        val slot = Llvm.build_alloca(lib, b, rt, "reflection")?
+        val none = if method == "field_count" { Llvm.const_null(lib, count_ty)? }
+            else { str_lit_global(lib, ctx, cache, if method == "kind" { "Null" } else { "" })? }
+        Llvm.build_store(lib, b, none, slot)?
+        Llvm.build_cond_br(lib, b, empty, done, some)?
+        Llvm.position_builder_at_end(lib, b, some)?
+        val inner = Arena.nullable_inner(a, h)
+        val payload = nullable_unbox_val(lib, ctx, b, cache, a, s, v, inner)?
+        val result = reflect_value(lib, ctx, b, f, cache, a, s, inner, payload, method, index)?
+        Llvm.build_store(lib, b, result, slot)?
+        Llvm.build_br(lib, b, done)?
+        Llvm.position_builder_at_end(lib, b, done)?
+        return Llvm.build_load(lib, b, rt, slot, "metadata")
+    }
+    if method == "kind" { return str_lit_global(lib, ctx, cache, kind_name(a, s, h, k)) }
+    if method == "field_count" && k == 6 {
+        val len = array_length(lib, b, word, v)?
+        val limit = Llvm.const_int(lib, word, 65535u64, false)?
+        val large = Llvm.build_icmp(lib, b, len, limit, 34u32, "")?
+        val count = Llvm.build_select(lib, b, large, limit, len, "count")?
+        return Llvm.build_trunc(lib, b, count, count_ty, "")
+    }
+    var result = if method == "field_count" { Llvm.const_null(lib, count_ty)? }
+        else { str_lit_global(lib, ctx, cache, "")? }
+    if k != 7 && k != 8 { return Ok(result) }
+    val def = Semares.declared_type(s, record_name_of(a, h) ?? "")
+    if def == null {
+        val fields = record_fields_h(a, s, h)
+        if method == "field_count" { return Llvm.const_int(lib, count_ty, fields.len() as u64, false) }
+        if method == "constructor" { return Ok(result) }
+        var names: str?[] = []
+        var j: usize = 0
+        while j < fields.len() {
+            names = names ++ [fields[j].name]
+            j = j + 1
+        }
+        return field_label(lib, ctx, b, cache, names, index, 0u64)
+    }
+    var tag = 0u64
+    var positional = 0u64
+    if k == 8 {
+        tag = adt_tag_index(lib, ctx, b, cache, v)?
+        if method == "field_name" { positional = adt_positional_fields(lib, ctx, b, cache, v)? }
+    }
+    var i: usize = 0
+    while i < def!.constructors.len() {
+        val ctor = def!.constructors[i]
+        val metadata = if method == "field_count" {
+            Llvm.const_int(lib, count_ty, ctor.field_names.len() as u64, false)?
+        } else if method == "constructor" {
+            str_lit_global(lib, ctx, cache, Semares.tail_seg(ctor.name))?
+        } else {
+            field_label(lib, ctx, b, cache, ctor.field_names, index, positional)?
+        }
+        if k == 7 { return Ok(metadata) }
+        val hit = Llvm.build_icmp(lib, b, tag, Llvm.const_int(lib, word, i as u64, false)?, 32u32, "")?
+        result = Llvm.build_select(lib, b, hit, metadata, result, "metadata")?
+        i = i + 1
+    }
+    Ok(result)
+}

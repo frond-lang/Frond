@@ -1,0 +1,251 @@
+import syntax.Ast
+import sema.Semares
+import types.Arena
+import types.Ty
+
+fun numeric_type(a: TypeArena, h: u32): bool {
+    match Arena.get(a, Arena.resolve(a, h)) {
+        TI8 | TI16 | TI32 | TI64 | TI128
+        | TU8 | TU16 | TU32 | TU64 | TU128
+        | TIsize | TUsize | TF16 | TF32 | TF64 | TF128 => true
+        _ => false
+    }
+}
+
+fun scalar_value_type(a: TypeArena, h: u32): bool {
+    match Arena.get(a, Arena.resolve(a, h)) {
+        TBool | TChar => true
+        _ => numeric_type(a, h)
+    }
+}
+
+fun numeric_expr(a: TypeArena, s: SemaRes, module: str, eid: i64): bool {
+    match Semares.get_expr(s, module, eid) {
+        null => false
+        h => numeric_type(a, h ?? 0u32)
+    }
+}
+
+fun scalar_expr_type(a: TypeArena, s: SemaRes, module: str, eid: i64): bool {
+    match Semares.get_expr(s, module, eid) {
+        null => false
+        h => scalar_value_type(a, h ?? 0u32)
+    }
+}
+
+fun numeric_array(a: TypeArena, s: SemaRes, module: str, ast: AstArena, eid: i64): bool {
+    match ast.expr(eid).node {
+        Ident(_) => {}
+        _ => { return false }
+    }
+    match Semares.get_expr(s, module, eid) {
+        null => false
+        h => {
+            val resolved = Arena.resolve(a, h ?? 0u32)
+            match Arena.get(a, resolved) {
+                TArray(_) => numeric_type(a, (Arena.array_parts(a, resolved)).a)
+                _ => false
+            }
+        }
+    }
+}
+
+fun scalar_loop_expr(a: TypeArena, s: SemaRes, module: str, ast: AstArena, eid: i64): bool {
+    match ast.expr(eid).node {
+        IntLit(_, _) | FloatLit(_, _) | BoolLit(_) | CharLit(_) => true
+        Ident(_) => scalar_expr_type(a, s, module, eid)
+        UnaryE(_, inner) => scalar_loop_expr(a, s, module, ast, inner)
+        AsCast(inner, _) => scalar_expr_type(a, s, module, eid)
+            && scalar_loop_expr(a, s, module, ast, inner)
+        BinaryE(op, left, right) => {
+            val scalar_op = match op {
+                Add | Sub | Mul | Div | Mod | Eq | Neq | RefEq | RefNeq
+                | Lt | Gt | LtEq | GtEq | And | Or | BitAnd | BitOr | BitXor
+                | Shl | Shr => true
+                _ => false
+            }
+            scalar_op && scalar_loop_expr(a, s, module, ast, left)
+                && scalar_loop_expr(a, s, module, ast, right)
+        }
+        IndexE(array, index) => numeric_array(a, s, module, ast, array)
+            && scalar_loop_expr(a, s, module, ast, index)
+        MethodCallE(array, method, args, _) => method == "len" && args.len() == 0
+            && numeric_array(a, s, module, ast, array)
+        _ => false
+    }
+}
+
+fun numeric_loop_place(a: TypeArena, s: SemaRes, module: str, ast: AstArena, eid: i64): bool {
+    match ast.expr(eid).node {
+        Ident(_) => numeric_expr(a, s, module, eid)
+        IndexE(array, index) => numeric_array(a, s, module, ast, array)
+            && scalar_loop_expr(a, s, module, ast, index)
+        _ => false
+    }
+}
+
+fun contains_array_length(ast: AstArena, eid: i64): bool {
+    match ast.expr(eid).node {
+        MethodCallE(_, method, args, _) => method == "len" && args.len() == 0
+        BinaryE(_, left, right) => contains_array_length(ast, left)
+            || contains_array_length(ast, right)
+        UnaryE(_, inner) | AsCast(inner, _) => contains_array_length(ast, inner)
+        _ => false
+    }
+}
+
+fun scalar_loop_statement(a: TypeArena, s: SemaRes, module: str,
+    ast: AstArena, sid: i64): bool {
+    match ast.stmt(sid).node {
+        ValDeclS(_, _, init, _) | VarDeclS(_, _, init, _) =>
+            scalar_expr_type(a, s, module, init) && scalar_loop_expr(a, s, module, ast, init)
+        AssignS(place, value) => numeric_loop_place(a, s, module, ast, place)
+            && scalar_loop_expr(a, s, module, ast, value)
+        CompAssignS(place, _, value) => numeric_loop_place(a, s, module, ast, place)
+            && scalar_loop_expr(a, s, module, ast, value)
+        ExprS(expr) => scalar_loop_expr(a, s, module, ast, expr)
+        BreakS | ContinueS => true
+        _ => false
+    }
+}
+
+fun can_defer_direct_array_loop_poll(a: TypeArena, s: SemaRes, module: str,
+    ast: AstArena, cond: i64, body: i64): bool {
+    if !contains_array_length(ast, cond) || !scalar_loop_expr(a, s, module, ast, cond) {
+        return false
+    }
+    match ast.expr(body).node {
+        BlockE(stmts, tail) => {
+            if tail != null || stmts.len() == 0 { return false }
+            var has_store = false
+            var i: usize = 0
+            while i < stmts.len() {
+                if !scalar_loop_statement(a, s, module, ast, stmts[i]) { return false }
+                match ast.stmt(stmts[i]).node {
+                    AssignS(place, _) | CompAssignS(place, _, _) => {
+                        match ast.expr(place).node {
+                            IndexE(_, _) => { has_store = true }
+                            _ => {}
+                        }
+                    },
+                    _ => {}
+                }
+                i = i + 1
+            }
+            has_store
+        },
+        _ => false
+    }
+}
+
+// A scalar wrapper may contain one direct numeric array loop. Both loops are
+// free of calls and allocations, so one poll before the wrapper covers them.
+// All other wrapper statements must stay pointer-free.
+fun can_defer_wrapper_loop_poll(a: TypeArena, s: SemaRes, module: str,
+    ast: AstArena, cond: i64, body: i64): bool {
+    if contains_array_length(ast, cond) || !scalar_loop_expr(a, s, module, ast, cond) {
+        return false
+    }
+    match ast.expr(body).node {
+        BlockE(stmts, tail) => {
+            if tail != null || stmts.len() == 0 { return false }
+            var has_array_loop = false
+            var i: usize = 0
+            while i < stmts.len() {
+                match ast.stmt(stmts[i]).node {
+                    WhileS(inner_cond, inner_body) => {
+                        val direct = can_defer_direct_array_loop_poll(
+                            a, s, module, ast, inner_cond, inner_body)
+                        if has_array_loop || !direct { return false }
+                        has_array_loop = true
+                    },
+                    _ => {
+                        val scalar = scalar_loop_statement(a, s, module, ast, stmts[i])
+                        if !scalar { return false }
+                    },
+                }
+                i = i + 1
+            }
+            has_array_loop
+        },
+        _ => false
+    }
+}
+
+fun collect_array_exprs(ast: AstArena, eid: i64, out: i64[]): i64[] {
+    match ast.expr(eid).node {
+        IndexE(array, index) => {
+            match ast.expr(array).node {
+                Ident(_) => { out = out ++ [array] }
+                _ => {}
+            }
+            collect_array_exprs(ast, index, out)
+        },
+        MethodCallE(array, method, args, _) => {
+            if method == "len" && args.len() == 0 {
+                match ast.expr(array).node {
+                    Ident(_) => { out = out ++ [array] }
+                    _ => {}
+                }
+            }
+            var result = collect_array_exprs(ast, array, out)
+            var i: usize = 0
+            while i < args.len() {
+                result = collect_array_exprs(ast, args[i], result)
+                i = i + 1
+            }
+            result
+        },
+        BinaryE(_, left, right) => collect_array_exprs(ast, right,
+            collect_array_exprs(ast, left, out)),
+        UnaryE(_, inner) | AsCast(inner, _) => collect_array_exprs(ast, inner, out),
+        _ => out
+    }
+}
+
+fun collect_array_stmt(ast: AstArena, sid: i64, out: i64[]): i64[] {
+    match ast.stmt(sid).node {
+        ValDeclS(_, _, init, _) | VarDeclS(_, _, init, _) => collect_array_exprs(ast, init, out)
+        AssignS(place, value) => collect_array_exprs(ast, value, collect_array_exprs(ast, place, out))
+        CompAssignS(place, _, value) => collect_array_exprs(ast, value, collect_array_exprs(ast, place, out))
+        ExprS(expr) => collect_array_exprs(ast, expr, out)
+        WhileS(cond, body) => collect_array_exprs(ast, cond,
+            collect_array_body(ast, body, out))
+        _ => out
+    }
+}
+
+fun collect_array_body(ast: AstArena, body: i64, out: i64[]): i64[] {
+    match ast.expr(body).node {
+        BlockE(stmts, tail) => {
+            var result = out
+            var i: usize = 0
+            while i < stmts.len() {
+                result = collect_array_stmt(ast, stmts[i], result)
+                i = i + 1
+            }
+            if tail != null { result = collect_array_exprs(ast, tail!, result) }
+            result
+        },
+        _ => collect_array_exprs(ast, body, out)
+    }
+}
+
+// Return array identifier expressions used by a poll-deferred loop subtree.
+// The lowerer loads each distinct binding once after the covering poll.
+pub fun loop_array_exprs(ast: AstArena, cond: i64, body: i64): i64[] {
+    collect_array_body(ast, body, collect_array_exprs(ast, cond, []))
+}
+
+// Only skip repeated polls when the loop has a numeric array bound and every
+// body operation is a scalar calculation or a pointer-free numeric store.
+// Scalar wrappers may contain one direct child array loop. The caller keeps
+// one poll before entry and excludes coroutine scheduling.
+pub fun can_defer_array_loop_poll(a: TypeArena, s: SemaRes, module: str,
+    ast: AstArena, cond: i64, body: i64): bool {
+    if contains_array_length(ast, cond) {
+        can_defer_direct_array_loop_poll(a, s, module, ast, cond, body)
+    } else {
+        can_defer_wrapper_loop_poll(a, s, module, ast, cond, body)
+    }
+}

@@ -1,13 +1,5 @@
-// Populate.frond — 声明层填充(1E):Rust Sema.rs populate_module 族 +
-// ast_*_to_* 转换 + concretize_type + 继承合并的镜像。
-//
-// 镜像纪律:
-// - put_type_def 的同模块幂等 / 跨模块硬错;
-// - ast_method_to_func_sig 的按名幂等追加(R4:populate 跑 2-3 遍不重复);
-// - 继承:base 校验(只许 record/单参 adt)+ 菱形禁令 + 字段前缀合并 +
-//   多 ctor ADT 集原样继承 + 方法表尾接(expand_inherited_methods 幂等);
-// - concretize_type:结构保持 + alias/newtype 链展开(visiting 环检测 +
-//   深度上限 256)。
+// 将语法声明转换为语义定义，并注册类型、函数、trait 和继承信息。
+// 重复填充保持幂等。类型继承合并字段和方法，别名与 newtype 展开时检查循环。
 
 import std.collections.List
 import std.collections.Map
@@ -18,12 +10,12 @@ import std.os.Proc
 import types.Ty.{ty_source_name}
 
 import sema.Data.{new_err, new_err_path}
-import sema.Semares.{canonical_type_key, dynamic_type_id, get_trait_def, get_type_def, list_has_str, list_remove_str, put_func_sig, put_trait_def, put_type_def, record_module_import, resolve_trait_key, resolve_trait_key_in, resolve_type_key, resolve_type_key_in, tail_seg, trait_parent_closure, type_def_has, type_def_idx}
+import sema.Semares.{cached_tail_seg, canonical_type_key, dynamic_type_id, get_trait_def, get_type_def, list_has_str, list_remove_str, put_func_sig, put_trait_def, put_type_def, record_module_import, resolve_trait_key, resolve_trait_key_in, resolve_type_key, resolve_type_key_in, set_pending_own_names, tail_seg, trait_parent_closure, type_def_has, type_def_idx}
 
 // ─── 名字工具 ─────────────────────────────────────────────────────
 
-// Rust Type::from_type_name 的完整口径:标量 + Lib + 裸 builtin generic 名
-// (placeholder detail = u32::MAX;Timer 含)。
+// 解析标量、Lib 和未指定实参的内建泛型名称。占位 detail 使用 u32::MAX，
+// 包括 Timer 在内的内建泛型均遵循此表示。
 pub fun from_type_name_full(name: str): Ty? {
     val base = first_seg_before_lt(name)
     val t = from_type_name(base)
@@ -137,7 +129,7 @@ pub fun type_node_to_repr(ast: AstArena, tn: TypeN): TR {
     }
 }
 
-// TR 树按名替换(继承 bound 的形参替换;sig 层镜像)。
+// 将继承方法签名中的基类类型参数按名称替换为实参。
 pub fun substitute_type_repr(ty: TR, pairs: List<PairStrTR>): TR {
     if pairs.len() == 0 {
         return ty
@@ -182,6 +174,20 @@ pub fun substitute_type_repr(ty: TR, pairs: List<PairStrTR>): TR {
 
 pub type PairStrTR = PairStrTR(pub a: str, pub b: TR)
 pub type PairStrH = PairStrH(pub a: str, pub b: u32)
+
+// Both inference and native signatures must see the target shape of an alias.
+pub fun expand_type_alias(a: TypeArena, td: TDef, args: u32[]): u32? {
+    if td.kind != TAlias || td.target_type == null || td.type_params.len() != args.len() {
+        return null
+    }
+    val pairs = List.empty<PairStrH>()
+    var i: usize = 0
+    while i < args.len() {
+        pairs.push(PairStrH(td.type_params[i], args[i]))
+        i = i + 1
+    }
+    substitute_named_adts_free(a, td.target_type!, pairs)
+}
 
 // ─── 名键结构替换(注册期 substitute_named_adts_free)──────────────
 
@@ -363,7 +369,14 @@ pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[
                 make_foreign_fn(a, resolved[0])
             } else {
                 match from_type_name_full(name) {
-                    null => { make_generic(a, name, []) }
+                    null => {
+                        val td = get_type_def(s, name)
+                        if td != null {
+                            val alias = expand_type_alias(a, td, resolved)
+                            if alias != null { return alias! }
+                        }
+                        make_generic(a, name, resolved)
+                    }
                     t => { make(a, t) }
                 }
             }
@@ -393,8 +406,7 @@ pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[
             make_array(a, concretize_type(a, s, elem, type_args, ast), size)
         },
         TThis => {
-            // This 以 detail 名为 "This" 的 Adt 存储,须 detail 感知匹配
-            // (对齐 resolve_type_node_resolved;裸 ty_name 比较永假)。
+            // This 存储在 ADT 的详情中。只比较类型标签会漏掉这个名称。
             var i: usize = 0
             while i < type_args.len() {
                 if type_handle_name_matches(a, type_args[i], "This") {
@@ -412,7 +424,7 @@ pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[
 
 fun resolve_named_type_resolved(a: TypeArena, name: str, type_args: u32[], s: SemaRes, visiting: List<str>): u32 {
 
-    // 1. type_args 绑定优先(generic 形参,裸名)。
+    // 当前作用域的类型参数优先于同名的内建类型和用户类型。
     var i: usize = 0
     while i < type_args.len() {
         if type_handle_name_matches(a, type_args[i], name) {
@@ -420,7 +432,7 @@ fun resolve_named_type_resolved(a: TypeArena, name: str, type_args: u32[], s: Se
         }
         i = i + 1
     }
-    // 2. builtin 标量/裸 generic 名。
+    // 先识别内建类型，再按模块作用域解析其余名称。
     match from_type_name_full(name) {
         null => {}
         t => {
@@ -440,10 +452,12 @@ fun resolve_named_type_resolved(a: TypeArena, name: str, type_args: u32[], s: Se
     match get_type_def(s, canonical) {
         null => {}
         td => {
-            inner_ty = td.target_type
-            target_key = match td.target_type_name {
-                null => null
-                n0 => resolve_type_key(s, n0)
+            if td.kind == TAlias {
+                inner_ty = td.target_type
+                target_key = match td.target_type_name {
+                    null => null
+                    n0 => resolve_type_key(s, n0)
+                }
             }
         },
     }
@@ -645,6 +659,19 @@ pub fun ast_trait_decl_to_trait_def(a: TypeArena, s: SemaRes, name: str, parents
     i = 0
     while i < methods.len() {
         val m = methods[i]
+        // The receiver is supplied by the implementation. Keep the remaining
+        // arguments with the declaration so callers and method bodies agree.
+        var args: u32[] = []
+        var pi: usize = 1
+        while pi < m.params.len() {
+            val ph = match m.params[pi].ta {
+                null => Arena.fresh_type_var(a)
+                ta => concretize_type(a, s, ta ?? 0, [], ast)
+            }
+            args = args ++ [ph]
+            pi = pi + 1
+        }
+        s.trait_methods.set(Semares.trait_method_key(canonical_name, m.name), Semares.TraitMethod(def_module, ast, m, args))
         var rt: u32 = make(a, TVoid)
         match m.rt {
             null => {}
@@ -1026,9 +1053,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
 // ─── 单声明填充 ───────────────────────────────────────────────────
 
 pub fun populate_decl(a: TypeArena, s: SemaRes, decl: Decl, ast: AstArena, module_name: str, span: Span): bool {
-    // 防 inline 膨胀块:populate_decl 被内联进 populate_module 时,内层
-    // match 的多参 ADT 模式绑定 slot 与外层错连(引擎 inline slot 分配
-    // bug,立案 #INLINE-SLOT);函数体足够大时 inline 跳过,错连消失。
+    // 避免当前内联路径误处理多参数 ADT 模式绑定；下方不可达代码用于维持此约束。
     if false {
         var z0: i64 = 0
         while z0 < 3 { z0 = z0 + 1 }
@@ -1081,7 +1106,7 @@ pub fun populate_decl(a: TypeArena, s: SemaRes, decl: Decl, ast: AstArena, modul
 
 // ─── 模块级收集 ───────────────────────────────────────────────────
 
-// 顶层 TypeDecl 名(pending_own_types;嵌套声明差分暴露再补)。
+// 模块顶层类型名。局部类型由 Infer 在进入声明所在的块时单独收集。
 pub fun collect_module_type_names(m: ModuleAst): List<str> {
     val out = List.empty<str>()
     var i: usize = 0
@@ -1136,8 +1161,8 @@ fun inheritance_bound_repr_pairs(b: Tb, base_params: str[], child_ast: AstArena)
 }
 
 // 在候选模块里按裸名找类型声明,取 methods[src_idx]。
-fun find_method_decl(mods: List<ModuleAst>, src_type: str, src_idx: i64): MethodDeclHit? {
-    val bare = tail_seg(src_type)
+fun find_method_decl(s: SemaRes, mods: List<ModuleAst>, src_type: str, src_idx: i64): MethodDeclHit? {
+    val bare = cached_tail_seg(s, src_type)
     var i: usize = 0
     while i < mods.len() {
         val m = mods.get(i) ?? mods.get(0)
@@ -1160,9 +1185,8 @@ fun find_method_decl(mods: List<ModuleAst>, src_type: str, src_idx: i64): Method
 
 pub type MethodDeclHit = MethodDeclHit(pub method: Md, pub module: ModuleAst)
 
-// 子方法表尾接 base 方法;body 来源三通道(own AST / base 的继承链 /
-// 无源跳过);二义报错;pinned-arg 替换。幂等:同 type_name 的 InhI 已
-// 存在则跳过(populate 跑多遍)。
+// 将基类方法追加到子类方法表。方法体从子类声明或继承链解析；无法解析或存在歧义时跳过或报告错误。
+// 对同一类型重复填充时复用已有 InhI，保持此操作幂等。
 pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: TypeArena, s: SemaRes): void {
     var di: usize = 0
     while di < m.decls.len() {
@@ -1330,8 +1354,7 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                                     table_idx = table_idx + 1
                                     continue
                                 }
-                                // present 命中:own 覆盖静默 / 同 base 去重 /
-                                // 异 base 二义报错。
+                                // 子类声明的方法优先。同一基类的方法只继承一次，不同基类提供同名方法时报告歧义。
                                 var hit: i64 = -1
                                 var pi: usize = 0
                                 while pi < present.len() {
@@ -1362,9 +1385,9 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                                 // 声明类型的 AST 方法(可能跨模块 = base 的 base)。
                                 val here = List.empty<ModuleAst>()
                 here.push(m)
-                                var hit_decl = find_method_decl(here, src_type, src_idx)
+                                var hit_decl = find_method_decl(s, here, src_type, src_idx)
                                 if hit_decl == null {
-                                    hit_decl = find_method_decl(all_modules, src_type, src_idx)
+                                    hit_decl = find_method_decl(s, all_modules, src_type, src_idx)
                                 }
                                 match hit_decl {
                                     null => {}
@@ -1417,8 +1440,7 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
 
 pub fun populate_module(a: TypeArena, s: SemaRes, m: ModuleAst, all_modules: List<ModuleAst>): bool {
     s.current_module_name = m.name
-    s.pending_own_types = collect_module_type_names(m)
-    s.pending_own_traits = collect_module_trait_names(m)
+    set_pending_own_names(s, collect_module_type_names(m), collect_module_trait_names(m))
     var i: usize = 0
     while i < m.decls.len() {
         match m.decls[i].decl {

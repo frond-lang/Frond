@@ -4,6 +4,7 @@
 // Bitwise implementation: no 256-entry table, 8 shift rounds per byte;
 // correct byte-for-byte against zlib.crc32. Not cryptographic.
 
+import std.core.reflect.Reflect
 val POLY: u32 = 0xEDB88320
 val MASK: u32 = 0xFFFFFFFF
 

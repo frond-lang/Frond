@@ -6,6 +6,7 @@
 #   differential   四平台跑镜像差分 diff_lex/diff_ast/diff_load(Rust 引擎
 #                  vs frondc 逐字节);differential-heavy 在 linux-x64 加
 #                  diff_tyops + diff_sema(重负载)
+#   native-selfhost 从 Rust 宿主构建 frondc 字节码，在五个平台验边界运算、原生功能集和固定点。
 #   suite-musl     linux musl 静态链接:套件(FROND_SKIP 掉无 LLVM 发行物
 #                  的三套)——libc/分配器面差异的额外覆盖
 #   build-windows-arm64  aarch64-pc-windows-msvc 交叉构建(实验性,只验编译)
@@ -44,7 +45,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &native-platforms
         include:
           - { name: linux-x64,   os: ubuntu-latest,    cc: clang, cxx: clang++, target: '',                   llvm: x86_64-unknown-linux-gnu }
           - { name: linux-arm64, os: ubuntu-24.04-arm, cc: clang, cxx: clang++, target: '',                   llvm: aarch64-unknown-linux-gnu }
@@ -139,6 +140,42 @@ jobs:
         shell: bash
         env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
         run: bash tests/scripts/await_loop_battery.sh 30
+
+  native-selfhost:
+    name: native self-host (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: *native-platforms
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+      - id: setup
+        uses: ./Frond/.github/actions/setup-frond
+        with:
+          rust-target: ${{ matrix.target }}
+          prefetch: true
+          prefetch-triple: ${{ matrix.llvm }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Bootstrap, run native boundary and functional checks, verify the fixed point
+        shell: bash
+        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
+        run: |
+          set -euxo pipefail
+          seed="$(mktemp -d)/frondc.fndo"
+          (cd Frond/frondc && "$FROND" build -O 2 -o "$seed")
+          test -s "$seed"
+          python tests/scripts/native_selfhost.py "$seed" --host-frond "$FROND" --functional
 
   # ─────────────────────────────────────────────────────────────────────
   # 镜像差分(Rust 引擎 vs frondc,逐字节)— 四平台(macos-x64 走

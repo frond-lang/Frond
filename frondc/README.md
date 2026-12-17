@@ -1,17 +1,30 @@
-# frondc — 自举 Stage 1(自托管编译器)
+# frondc — Frond 自托管编译器
 
-> **计划源:[BOOTSTRAP_PLAN.md](BOOTSTRAP_PLAN.md)**(梯子/里程碑/验收/
-> Stage 2 裁决/风险)。本文只保留状态快照与操作备忘。
+[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md) 说明通用能力、目标策略与后端绑定的归属。[原生内存架构](MEMORY_ARCHITECTURE.md) 说明自举任务区域、普通程序的 LXR、共享资源管理和实测结果。
 
+`fronc native --std <std 目录> <入口.frond>` 在一次编译中生成用户代码和选中的目标模块，每个入口输出一个目标文件。一次命令编译多个入口时，同名产物会按出现顺序加 `_2`、`_3` 等后缀，避免互相覆盖。Windows 上，多入口命令若包含非 ASCII 基名，会为这次命令使用 `frondc_entry_N` 形式的 ASCII 基名，避免 Unicode 大小写折叠造成重名。普通程序使用 LXR，自举编译器使用 Region。当前版本在 Windows x86_64 上验证了两条三代自举链。Linux 与 macOS 的 x86_64 和 AArch64 目标完成交叉链接验证。较早版本的分平台自举记录见[自举计划](BOOTSTRAP_PLAN.md)。
 
-用 Frond 写的 Frond 编译器。Stage 1 目标:`fronc check` —— 词法 + 语法 +
-全套 sema(含 monomorph),跑在 Rust 引擎上,与 Rust 编译器(`Frond/core`)
-差分对齐。不移植 ir/、engine/、pass/、solidify/(解释器路径专属,自举走
-AST→LLVM 直下,见 Stage 2)。
+Rust 宿主负责初始种子和 `.fndo` 运行路径。计算函数表已增至 356 项，旧 `.fndo` 需重新构建。Frond 编写的编译器从 AST 直接生成 LLVM IR。
+
+## 进程、线程和协程
+
+用 `fronc native --std std Main.frond` 编译[并发示例](../README.md#os-threads)。生成的程序直接调用目标系统，调度器和跨线程数据传递代码随程序一起链接。
+
+- `std.os.Proc` 支持启动子进程、捕获输出、读取 PID、等待、超时和终止。Windows 使用宽字符命令行，POSIX 使用 `posix_spawnp`。
+- `std.os.Thread` 提供 `spawn`、`current_id`、`yield_now` 和 `JoinHandle<T>.join()`。每个线程拥有独立的堆、全局变量快照和协程调度器。普通对象按图复制并保留别名与循环引用，深度由显式工作栈处理。Channel、Sender、Receiver 和 Atomic 共享状态，嵌套共享状态也用工作队列遍历，没有固定层数上限。含任务句柄、JoinHandle、其他线程的连接句柄或原生资源的快照会被拒绝。AcceptResult 携带刚接受的套接字句柄，也不能跨线程传递。
+- 调用 `async fun` 会把任务放入当前线程的队列。`task.await()` 可重复等待，`task.cancel()` 请求协作取消。挂起、循环检查点和函数返回路径会处理取消，已注册的 `defer` 逆序运行并可继续等待异步清理。阻塞式 `join()` 和进程等待会暂停当前线程上的调度。
+
+原生调度器在 Windows 上使用 Fiber，在 Linux 和 macOS 上使用 `ucontext`。编译器自身的 Region 自举路径保留同步调用约定。实现细节见[原生内存架构](MEMORY_ARCHITECTURE.md#并发程序的所有权与调度)。
+
+## 错误传播和清理
+
+对 `Throw<T, E>` 使用 `?` 时，成功路径取出 `T`。失败时，返回 `Throw` 的函数转发原错误，`void` 和 `Async<void>` 函数提前结束。这同样适用于 `task.await()?`。无返回值的 `main` 完成清理后以退出码 0 结束。需要报告失败时，可用 `match` 处理错误并在返回整数的 `main` 中指定退出码。
+
+只有执行到的 `defer` 才会登记。循环内逐轮登记的清理在退出该循环时逆序执行，函数级清理在函数退出时执行。`defer` 内的 `?` 失败只会跳过本条清理剩余的语句，已登记的其他清理仍会执行，原返回值或错误保持不变。
 
 ## 里程碑状态
 
-- **1A 词法器:完成(2026-08-27)。** `src/Lex.frond`;`frond run -- lex <file>`
+- **1A 词法器:完成(2026-08-27)。** `src/syntax/Lex.frond`;`frond run -- lex <file>`
   与 `frond debug --stage tokens` 逐字节一致;`tests/scripts/diff_lex.sh`
   语料 408 文件全对齐。
 - **1B 语法器:完成(2026-08-28)。** AST 差分全量绿:
@@ -21,14 +34,8 @@ AST→LLVM 直下,见 Stage 2)。
   批量编辑冲掉(-1 落到 arena 兜底打出 void_lit)/隐式 this 参数
   push 尾插应为 insert(0)(数组拼接修)。
 
-  `src/Ast.frond`(节点定义 + S 表达式 printer,~1500 行)+
-  `src/Parse.frond`(递归下降 + Pratt + 虚拟>拆分 + 三路回溯 + 插值
-  子解析,~2900 行)+ CLI `parse` 子命令。sema/IR 全部编译通过,
-  运行期输出为空模块——**阻塞点:大记录(Arena/Mod 组合)经方法
-  返回/Throw 传递后字段全空**(FieldError/arena=null;简单形态
-  Throw<Holder> 复现不出,需收窄:方法返回 + 嵌套 List 字段 +
-  多模块大文件的组合)。下一轮从 `run -- parse /tmp/mini.frond`
-  输出 `(module "" ...)` 处继续。
+  CLI 的 `parse` 子命令调用 `syntax.Parse.parse_module_text` 构造语法树，
+  再由 `syntax.AstPrinter.print_module` 输出规范 S 表达式。
 - **本轮引擎修复(全部 89+62+408 回归)**:
   1. pipeline 重排:std/dep 先 populate 再 predeclare(predeclare 时
      构造器值绑定的字段类型不再解析成裸占位符;builtin 保持原序,
@@ -43,18 +50,81 @@ AST→LLVM 直下,见 Stage 2)。
   5. Module.Ctor 限定零参构造器值(A.KOne 曾编译成 ModuleRef 上的
      field_get,下游非穷尽 match panic)。
 
-## 布局(为什么在 Frond/ 而不是 apps/)
+## 代码布局
 
-frondc 不是"用 Frond 写的应用",而是语言本体的一部分 —— 与 core(Rust
-实现)、std、libs 平级。Stage 3 自举闭环后,这里就是唯一的编译器,core
-降级为 bootstrap 工具。
+`frondc` 与 Rust 宿主 `core`、标准库 `std` 并列。可移植的存储、原子操作和平台适配分别由 `std/core/mem`、`std/core/atomics` 和 `std/os` 提供。
 
-```
+```text
 Frond/frondc/
-  Root.toml            工程清单(入口 src/Main.frond)
-  src/                 frondc 本体(逐里程碑生长)
-    Main.frond         CLI 入口(1A 起:lex 子命令)
+  Root.toml            工程清单，入口为 src/Main.frond
+  src/
+    Main.frond         CLI 入口
+    memory/            包装逃逸判断与编译器区域钩子
+      target/          生成程序执行的策略，含 Regions、Resources、heap/Immix 与 lxr/
+    module/            模块加载、清单和标准库 AST 缓存
+    syntax/            Lex 词法分析、Ast 节点、Parse 解析、AstPrinter 输出、AstCodec 编解码
+      parser/          字面量解析、运算符映射和优先级
+    types/             类型定义和类型竞技场
+    sema/              Check 检查入口、Infer 递归推断、Mono 单态化
+      inference/       约束求解、类型代换、名称查找、流敏感收窄和诊断
+    backend/           Back.lower_entry 组织声明收集、原型注册、函数体生成和目标文件输出
+      instance/        函数注册表、泛型实例推导和类型重放
+      layout/          LLVM 类型映射和聚合值布局
+      lower/           Lower 递归生成 IR，其他模块处理转换、数组、字符串、返回值等
+      runtime/         运行时原语、区域选择、精确根、写屏障和外部函数声明
 ```
+
+普通模块通过 `pack.frond` 声明子模块。新增文件时同步更新所在目录的声明，并在使用处
+显式导入依赖，例如 `import sema.inference.Solver.{solver_solve}`。
+解析器、类型推断和 IR 生成各自保留相互递归的函数，避免子模块反向依赖入口。
+修改解析规则时，若新增了影响 AST 的源文件，需将路径加入
+[`parser_fingerprint`](src/module/AstDiskCache.frond)，使旧的标准库快照及时失效。
+
+原生后端按声明顺序展开继承字段。继承层次的记录布局带有具体类型标签，基类方法调用
+通过标签选择覆写方法。多重继承的次级基类字段访问会按完整对象的实际布局计算偏移，
+基类视图仍保留完整对象地址，供引用写屏障和垃圾回收使用。继承的和类型要求构造器顺序
+及字段布局兼容，沿用共同的构造器标签和载荷布局。
+
+普通方法调用通过接收者选择覆写实现。`super.m(args)` 静态选择基类方法或当前声明绑定的
+trait 默认实现。在子 trait 的默认实现中，`super` 从父 trait 查找，方法体内的 `this`
+仍指向具体对象。异步方法在创建任务时保留这一选择。
+
+泛型签名会展开函数和数组类型别名。构造器通过嵌套字段推断类型参数时，同类型的数组
+保留共享关系。例如将 `T[][]` 交给泛型记录后，通过原数组替换一行，记录也能读到新行。
+块内的记录字段可以引用稍后声明的局部类型，基类和构造器仍按声明顺序处理。
+
+当两个形参共用待推断的类型参数 `T` 时，`pick(5, null)` 和 `pick(null, 5)` 都会推断出
+`T = i32?`。此规则只针对 `null` 字面量。已有类型的可空变量仍须遵守普通实参检查。
+
+在包含 `Frond` 和 `tests` 的目录中，可运行以下命令检查原生编译器。
+
+```powershell
+python tests/scripts/native_selfhost.py Frond/frondc/out/fronc.exe --functional
+python tests/scripts/native_memory.py Frond/frondc/out/fronc.exe --full --runtime --rounds 1
+python tests/scripts/native_functional.py Frond/frondc/out/fronc.exe --json results.json
+```
+
+`native_selfhost.py` 检查三代自编固定点、运行整数除法和移位边界探针，再自检完整编译器源码。
+加上 `--functional` 会用第三代编译器逐项编译、链接并运行原生功能项目。单独运行
+`native_functional.py` 时，可在编译器路径后加项目名，
+例如 `patterns records super_delegate type_alias`。脚本会继续检查其余项目，汇总编译失败、
+运行失败和平台跳过项。任一项目失败时退出码为 1。修改 Rust 宿主的模式匹配或优化规则后，
+请用新宿主重新执行 `frond build`，让 `.fndo` 包含更新后的计算图。
+
+整数溢出按位宽环绕。在返回 `Throw<T, E>` 且 `E` 能接收 `ArithmeticError` 的原生函数中，整数除零、取模零和
+移位量越界会构造 `ArithmeticError`，运行已登记的 `defer`，再按 `Throw` 返回。若声明的 `E` 不能接收该类型，
+或函数没有错误返回通道，这些输入会触发 `llvm.trap`，防止 LLVM 对除零和越界移位产生未定义结果。
+Rust 引擎目前会在任意返回类型的运算结果中携带 `ArithmeticError`，两种后端对无法表达该错误的函数仍有语义差异。
+
+[Sources](src/backend/runtime/Sources.frond) 按平台和功能选择目标模块。自举时从编译器入口定位 `src/memory/target`，从 `--std` 定位所需的标准库文件，逐模块打包。`memory/target` 和标准库的 `internal` 模块只走受限清单，不能加入公共 pack。普通程序使用编译器内嵌的目标源码，和用户代码共用一个 LLVM 模块。
+
+受限目标运行时直接提供 Hex 与 Base64 字节核、xorshift64* 伪随机状态步进和 Unix 纳秒时钟。操作系统入口按可达的 Raw 函数选择性绑定环境变量枚举、修改、用户目录、临时目录和进程接口。可用原生边界用例与 Rust 宿主分别验证目标运行时和宿主值语义。
+
+- `Lib.embed("assets/lib.bin")` 从声明该调用的源文件所在目录读取二进制内容。路径必须是字面量，读取失败会终止编译。Windows 在卸载库时清理临时文件，POSIX 在加载后解除临时文件链接。`Lib.open` 仍在程序运行时解析路径。
+- `std.net` 的 TCP、UDP 和 DNS 使用目标系统接口。TCP/UDP 以非阻塞套接字和就绪轮询执行，等待期间调度器会运行同线程的其他协程。DNS 在操作系统线程上调用解析器，并通过共享 Channel 返回地址，让调用线程继续调度任务。绑定端口为 0 时，`local_addr()` 返回系统分配的端口；TCP `accept()` 和 UDP `recv_from()` 返回真实对端地址。Windows 网络程序链接工具链中的 `linkview/libws2_32.a`。
+- 原生目标的 SHA-2、X25519、AES-GCM 与 ECDSA P-256/P-384 验签来自标准库的受限 Frond 模块。功能测试覆盖标准向量、篡改拒绝及本地 TLS 1.3 握手。这些实现尚未经过独立密码学审计。
+
+开发时可将 `FRONDC_RUNTIME` 设为 **Frond 源码根目录**的绝对路径，目录下应同时存在 `std/` 和 `frondc/src/`。重新自举后清除该变量，即可使用更新后的内置版本。
 
 表达力探针已转正为功能套件:`tests/functional/expressiveness/`
 (七探针含结果与耗时记录,验收口径 RESULT: ALL PASSED)。

@@ -1,4 +1,4 @@
-//! debug subcommand — diagnostic mode (tokens/ast/check/emit-c/full).
+//! debug subcommand — diagnostic mode (tokens/ast/check/sema/load/ty-ops/emit-c/full).
 
 use std::process;
 
@@ -51,8 +51,7 @@ fn debug_ast(source: &str) {
     let mut sink = TokenCollector::new();
     lexer.tokenize_into(&mut sink);
     let tokens: Vec<Token<'_>> = sink.into_tokens();
-    let tokens_ref = arena.alloc_slice_copy(&tokens);
-    let mut parser = Parser::new(tokens_ref, &arena, ErrorCollector::new());
+    let mut parser = Parser::new(tokens, &arena, ErrorCollector::new());
 
     match parser.parse_module("stdin") {
         Ok(module) => {
@@ -77,8 +76,7 @@ fn debug_emit_c(source: &str) {
     let mut sink = TokenCollector::new();
     lexer.tokenize_into(&mut sink);
     let tokens: Vec<Token<'_>> = sink.into_tokens();
-    let tokens_ref = arena.alloc_slice_copy(&tokens);
-    let mut parser = Parser::new(tokens_ref, &arena, ErrorCollector::new());
+    let mut parser = Parser::new(tokens, &arena, ErrorCollector::new());
 
     match parser.parse_module("stdin") {
         Ok(module) => {

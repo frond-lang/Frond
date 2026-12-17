@@ -69,35 +69,6 @@ impl<'a> InferContext<'a> {
         self.substitute_type(resolved, &subst)
     }
 
-    /// Collects the FIRST-occurrence handles of every unbound RIGID TypeVar
-    /// in traversal order (function params, then return type; then children
-    /// left-to-right). Drives HM turbofish consumption: hint[i] binds the
-    /// callee's i-th declared type parameter (predeclare registers rigids in
-    /// declaration order, and this traversal visits them positionally).
-    pub(super) fn collect_rigid_occurrences(&self, ty: TypeHandle, out: &mut Vec<TypeHandle>) {
-        let resolved = self.arena.resolve(ty);
-        match self.arena.get(resolved) {
-            Type::TypeVar(idx) => {
-                if self.arena.type_var(idx).is_rigid
-                    && !out.iter().any(|&h| {
-                        matches!(self.arena.get(h), Type::TypeVar(j) if j == idx)
-                    })
-                {
-                    out.push(resolved);
-                }
-            }
-            _ => {
-                // for_each_child yields Fn params in order followed by the
-                // return type — the positional order predeclare used.
-                let mut children: Vec<TypeHandle> = Vec::new();
-                self.arena.for_each_child(resolved, |c| children.push(c));
-                for c in children {
-                    self.collect_rigid_occurrences(c, out);
-                }
-            }
-        }
-    }
-
     /// Recursively collects every TypeVar idx in a type, inserting it into subst (with a placeholder value TypeHandle(0); only the key matters).
     pub(super) fn collect_type_vars(&self, ty: TypeHandle, subst: &mut FxHashMap<u32, TypeHandle>) {
         let resolved = self.arena.resolve(ty);
@@ -473,60 +444,3 @@ impl<'a> InferContext<'a> {
     // ── types_structurally_equal ──
 
 }
-
-/// Checks whether a type references any unresolved TypeVar (in unresolved_set).
-/// Used during diagnostics to trace unresolved TypeVars back to their expression locations.
-pub(super) fn type_contains_any_unresolved(
-    ty: TypeHandle,
-    arena: &TypeArena,
-    unresolved_set: &FxHashSet<u32>,
-) -> bool {
-    let resolved = arena.resolve(ty);
-    match arena.get(resolved) {
-        Type::TypeVar(idx) => unresolved_set.contains(&idx),
-        Type::Fn(_) => {
-            let (params, return_type) = arena.fn_parts(resolved);
-            params.iter().any(|&p| type_contains_any_unresolved(p, arena, unresolved_set))
-                || type_contains_any_unresolved(return_type, arena, unresolved_set)
-        }
-        Type::Record(_) => arena.record_fields(resolved)
-            .iter()
-            .any(|f| type_contains_any_unresolved(f.ty, arena, unresolved_set)),
-        Type::Adt(_) => {
-            let (_, type_args) = arena.adt_parts(resolved);
-            type_args
-                .iter()
-                .any(|&a| type_contains_any_unresolved(a, arena, unresolved_set))
-        }
-        Type::Nullable(_) => {
-            let inner = arena.nullable_inner(resolved);
-            type_contains_any_unresolved(inner, arena, unresolved_set)
-        }
-        Type::Ref(_) => {
-            let (inner, _) = arena.ref_parts(resolved);
-            type_contains_any_unresolved(inner, arena, unresolved_set)
-        }
-        Type::Generic(_) => {
-            let (_, args) = arena.generic_parts(resolved);
-            args.iter()
-                .any(|&a| type_contains_any_unresolved(a, arena, unresolved_set))
-        }
-        Type::Array(_) => {
-            let (element_type, _) = arena.array_parts(resolved);
-            type_contains_any_unresolved(element_type, arena, unresolved_set)
-        }
-        Type::Throw(_) => {
-            let (value_type, error_type) = arena.throw_parts(resolved);
-            type_contains_any_unresolved(value_type, arena, unresolved_set)
-                || type_contains_any_unresolved(error_type, arena, unresolved_set)
-        }
-        Type::Trait(_) => {
-            let (_, type_args) = arena.trait_parts(resolved);
-            type_args
-                .iter()
-                .any(|&a| type_contains_any_unresolved(a, arena, unresolved_set))
-        }
-        _ => false,
-    }
-}
-

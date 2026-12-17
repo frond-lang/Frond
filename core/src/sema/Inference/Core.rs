@@ -38,8 +38,6 @@ pub struct InferContext<'a> {
     pub solver: ConstraintSolver,
     /// sema v2: flow-sensitive narrowing context (path-sensitive type refinement).
     pub flow_ctx: FlowContext,
-    /// sema v2: witness table (static dispatch table for trait implementations).
-    pub witness_table: WitnessTable,
     /// Logical path of the module currently being checked (e.g. "Math.Geometry"), used to register mangled names.
     /// Set at the start of check_module_with_env for use by methods like infer_stmt that do not take a module parameter.
     pub current_module_logical_path: Option<String>,
@@ -104,7 +102,6 @@ impl<'a> InferContext<'a> {
             expected_return: None,
             solver: ConstraintSolver::new(),
             flow_ctx: FlowContext::new(),
-            witness_table: WitnessTable::new(),
             current_module_logical_path: None,
             current_module_env: None,
             current_module_name: String::new(),
@@ -119,37 +116,8 @@ impl<'a> InferContext<'a> {
     }
 
     /// Construct from existing TypeArena and SemaResult (for incremental recheck).
-    /// Preserves global state (witness_table) from previous run.
-    /// Unlike `new()`, this clones the witness_table from sema_result to preserve
-    /// clean modules' witness entries.
-    pub fn from_existing(
-        arena: &'a mut TypeArena,
-        sema_result: &'a mut SemaResult,
-    ) -> Self {
-        // Clone witness_table before moving sema_result into the struct to avoid
-        // a simultaneous mutable + immutable borrow conflict.
-        let witness_table = sema_result.witness_table.clone();
-        InferContext {
-            arena,
-            sema_result,
-            type_binding_stack: TypeBindingStack::new(),
-            this_binding_stack: ThisBindingStack::new(),
-            pending_implicit_this: None,
-            expected_return: None,
-            solver: ConstraintSolver::new(),
-            flow_ctx: FlowContext::new(),
-            witness_table,
-            current_module_logical_path: None,
-            current_module_env: None,
-            current_module_name: String::new(),
-            ctor_module_envs: FxHashMap::default(),
-            in_recv_position: false,
-            instantiation_ctx: None,
-            local_mutability: FxHashMap::default(),
-            current_trait_name: None,
-            current_type_decl_traits: None,
-            deferred_method_calls: Vec::new(),
-        }
+    pub fn from_existing(arena: &'a mut TypeArena, sema_result: &'a mut SemaResult) -> Self {
+        Self::new(arena, sema_result)
     }
 
     // ── Type binding stack operations ──
@@ -439,15 +407,12 @@ impl<'a> InferContext<'a> {
         populate_module(self.arena, self.sema_result, module, all_modules);
 
         // 1b. Check for cyclic type aliases (Bug #80).
-        self.check_alias_cycles();
+        self.check_alias_cycles(module.name);
 
         // 1c. Duplicate constructor names across types are now allowed at the
         // definition level (disambiguated by type context or `Type.Ctor`).
         // Ambiguity is reported only at use sites when disambiguation fails
         // (see infer_call). (Bug #81.)
-
-        // 1d. Check for duplicate named fields within a constructor (Bug #82).
-        self.check_duplicate_ctor_fields();
 
         // 2. Reset state (do not reset env; preserve the shared root_env).
         self.reset_state();
@@ -455,7 +420,6 @@ impl<'a> InferContext<'a> {
         // Snapshot current type_vars/types length: arena is shared across modules and not reset;
         // diagnostics only count the TypeVars newly added by this module.
         let type_vars_baseline = self.arena.type_vars_len();
-        let types_baseline = self.arena.len();
         self.current_module_logical_path = module_logical_path(module.name);
         self.current_module_name = module.name.to_string();
         // Sync the SemaResult-side module context used by the free-function
@@ -492,8 +456,8 @@ impl<'a> InferContext<'a> {
         // Scoped so the borrows end before the 9.2 retry pass, which needs the
         // whole InferContext (re-inference).
         {
-        let InferContext { arena, solver, witness_table, .. } = self;
-        solver.solve_with_witness(arena, Some(witness_table));
+        let InferContext { arena, solver, sema_result, .. } = self;
+        solver.solve_with_witness(arena, Some(&sema_result.witness_table));
 
         // 9.1 Report solver ambiguity errors (Bug #83: generic parameter type
         // unification failures were silently dropped — solver.errors() was never
@@ -556,7 +520,7 @@ impl<'a> InferContext<'a> {
             self.deferred_method_calls.clear();
         }
 
-        let InferContext { arena, witness_table, .. } = self;
+        let arena = &mut *self.arena;
 
         // 9.4 Default unbound non-rigid TypeVars to void (root cause F).
         //
@@ -597,33 +561,8 @@ impl<'a> InferContext<'a> {
         // but whose ty handle NOW resolves to a concrete named type get the
         // name backfilled (method-sugar dispatch reads the name — without
         // this, zero-arg ctor receivers degrade to `_` and lose dispatch).
-        {
-            let keys: Vec<u64> = self
-                .sema_result
-                .expr_types
-                .iter()
-                .filter(|(_, info)| info.type_name.is_none())
-                .map(|(k, _)| *k)
-                .collect();
-            for k in keys {
-                let ty = self.sema_result.expr_types[&k].ty;
-                if let Some(name) = self.arena.type_name_concrete(self.arena.resolve(ty)) {
-                    if let Some(info) = self.sema_result.expr_types.get_mut(&k) {
-                        info.type_name = Some(name.into_boxed_str());
-                    }
-                }
-            }
-        }
+        self.sema_result.backfill_expr_names(arena);
 
-        // 10. Mirror witness_table into sema_result (so the IR layer can access trait method
-        // dispatch info).
-        // witness_table accumulates across modules; sync the latest state after each check.
-        self.sema_result.witness_table = witness_table.clone();
-
-        // 10a. Validate the override/delegate bindings of this module's type
-        // declarations (override keyword semantics, ambiguous inherited
-        // defaults, delegate targets), then collect trait default-method
-        // monomorphization instances (depends on the mirrored witness_table).
         crate::sema::Monomorph::validate_trait_method_bindings(module, self.sema_result);
         crate::sema::Monomorph::validate_trait_inheritance(module, self.sema_result);
         crate::sema::Monomorph::collect_trait_default_instances(module, self.sema_result);

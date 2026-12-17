@@ -4,11 +4,9 @@
 // All IO operations are async, return Async<Throw<T, IOError>>.
 // Single-shot read/write semantics (no looping block, consistent with File.read).
 //
-// Underlying @extern("C") primitives (__net_tcp_connect_v4 / __net_tcp_close_raw etc.)
-// are declared in builtin/net/Raw.frond. This file defines Frond wrappers that convert C raw
-// return values to Throw.
-// async function bodies currently call synchronous primitives directly; spawn semantics
-// will be added once the IR/Engine async model is ready.
+// Underlying network primitives (__net_tcp_connect_v4 / __net_tcp_close_raw etc.)
+// are declared in builtin/net/Raw.frond. Native tasks wait through the target
+// scheduler. The host starts connects nonblocking and yields between readiness checks.
 //
 // read_until maintains an internal buffer across calls (rbuf/rpos/rcap), supporting correct
 // scanning of delimiters that span batch boundaries.
@@ -17,27 +15,11 @@
 
 // ─── Frond wrapper: @extern("C") raw return value → Throw ──────────────
 
-// __net_tcp_connect(ip: IpAddr, port: u16, timeout_ns: i64): Throw<i64, IOError>
-// Extracts v4 bits from IpAddr, calls __net_tcp_connect_v4
-// IPv6 is not yet supported, throws NotSupported
-fun __net_tcp_connect(ip: IpAddr, port: u16, timeout_ns: i64): Throw<i64, IOError> {
-    match ip {
-        V4(v4_addr) => {
-            val fd = __net_tcp_connect_v4(v4_addr.bits, port, timeout_ns)
-            if fd < 0 {
-                throw IOError(ConnectionRefused, "tcp connect failed", 0, null)
-            }
-            Ok(fd)
-        },
-        V6(v6_addr) => {
-            val fd = __net_tcp_connect_v6(v6_addr.hi, v6_addr.lo, port, timeout_ns)
-            if fd < 0 {
-                throw IOError(ConnectionRefused, "tcp connect failed", 0, null)
-            }
-            Ok(fd)
-        },
-    }
-}
+// Starts a connection and yields until it is ready or the timeout expires.
+import std.net.Addr.{__net_socket_addr}
+import std.time.Instant
+import std.time.Timer
+import std.io.IOError
 
 // __net_tcp_close(fd: i64): Throw<void, IOError>
 // Shared close for TCP/UDP (both are close(fd) underneath)
@@ -59,26 +41,42 @@ pub val DEFAULT_BUF_SIZE: usize = 8192
 // TcpStream: newtype, fd is cross-platform i64 storage handle
 // rbuf/rpos/rcap are the internal buffer for read_until (lazily allocated); rpos is the
 // current read position, rcap is the filled length
-pub type TcpStream = TcpStream(fd: i64, peer_addr: SocketAddr, is_closed: bool, rbuf: u8[], rpos: usize, rcap: usize) {
-    // Returns the peer address (peer address passed in at construction)
+pub type TcpStream = TcpStream(fd: i64, peer_addr: SocketAddr, is_closed: bool, rbuf: u8[], rpos: usize, rcap: usize, timeout_ns: i64) {
+    // Returns the connected peer address.
     pub fun peer_addr(): SocketAddr {
         peer_addr
     }
 
+    // Queries the endpoint assigned by the OS to this connection.
+    pub fun local_addr(): Throw<SocketAddr, IOError> {
+        if is_closed { throw IOError(InvalidInput, "stream closed", 0, null) }
+        __net_socket_addr(fd)
+    }
+
     // Reads data from the stream, returns the byte array read (empty array = EOF).
     // Single-shot read semantics (no looping block).
-    // Currently calls synchronous C primitive directly; will switch to spawn + channel
-    // mode once the IR/Engine async model is ready.
     pub async fun read(len: usize): Async<Throw<u8[], IOError>> {
         if is_closed {
             throw IOError(InvalidInput, "stream closed", 0, null)
         }
         val buf: u8[] = [0, ..len]
-        val n = __net_tcp_read(fd, buf, len)
-        if n < 0 {
-            throw IOError(ConnectionReset, "tcp read failed", 0, null)
+        val started = Instant.now()
+        loop {
+            if is_closed { throw IOError(InvalidInput, "stream closed", 0, null) }
+            val n = __net_tcp_read(fd, buf, len)
+            if n == -3 {
+                if timeout_ns > 0 && Instant.now().duration_since(started).as_nanos() >= timeout_ns as i128 {
+                    throw IOError(TimedOut, "tcp read timed out", 0, null)
+                }
+                Timer(1000000i64).await()
+            } else if n == -2 {
+                throw IOError(TimedOut, "tcp read timed out", 0, null)
+            } else if n < 0 {
+                throw IOError(ConnectionReset, "tcp read failed", 0, null)
+            } else {
+                return Ok(buf[0..n as usize])
+            }
         }
-        Ok(buf[0..n as usize])
     }
 
     // Writes data to the stream, returns the actual number of bytes written.
@@ -86,11 +84,26 @@ pub type TcpStream = TcpStream(fd: i64, peer_addr: SocketAddr, is_closed: bool, 
         if is_closed {
             throw IOError(InvalidInput, "stream closed", 0, null)
         }
-        val n = __net_tcp_write(fd, buf, len)
-        if n < 0 {
-            throw IOError(BrokenPipe, "tcp write failed", 0, null)
+        if len > buf.len() {
+            throw IOError(InvalidInput, "write length exceeds buffer", 0, null)
         }
-        Ok(n as usize)
+        val started = Instant.now()
+        loop {
+            if is_closed { throw IOError(InvalidInput, "stream closed", 0, null) }
+            val n = __net_tcp_write(fd, buf, len)
+            if n == -3 {
+                if timeout_ns > 0 && Instant.now().duration_since(started).as_nanos() >= timeout_ns as i128 {
+                    throw IOError(TimedOut, "tcp write timed out", 0, null)
+                }
+                Timer(1000000i64).await()
+            } else if n == -2 {
+                throw IOError(TimedOut, "tcp write timed out", 0, null)
+            } else if n < 0 {
+                throw IOError(BrokenPipe, "tcp write failed", 0, null)
+            } else {
+                return Ok(n as usize)
+            }
+        }
     }
 
     // Closes the stream. Idempotent: repeated close does not error.
@@ -110,6 +123,9 @@ pub type TcpStream = TcpStream(fd: i64, peer_addr: SocketAddr, is_closed: bool, 
     pub async fun write_all(buf: u8[], len: usize): Async<Throw<void, IOError>> {
         if is_closed {
             throw IOError(InvalidInput, "stream closed", 0, null)
+        }
+        if len > buf.len() {
+            throw IOError(InvalidInput, "write_all length exceeds buffer", 0, null)
         }
         var written: usize = 0
         while written < len {
@@ -176,12 +192,31 @@ pub type TcpStream = TcpStream(fd: i64, peer_addr: SocketAddr, is_closed: bool, 
 
 // Initiates a TCP connection. When timeout_ns <= 0, no timeout.
 pub async fun connect(addr: SocketAddr, timeout_ns: i64): Async<Throw<TcpStream, IOError>> {
-    val fd = __net_tcp_connect(addr.ip, addr.port, timeout_ns)?
-    Ok(TcpStream(fd, addr, false, [], 0, 0))
+    val started = Instant.now()
+    val fd = match addr.ip {
+        V4(v4_addr) => __net_tcp_connect_v4(v4_addr.bits, addr.port, timeout_ns),
+        V6(v6_addr) => __net_tcp_connect_v6(v6_addr.hi, v6_addr.lo, addr.port, timeout_ns),
+    }
+    if fd == -2 { throw IOError(TimedOut, "tcp connect timed out", 0, null) }
+    if fd < 0 { throw IOError(ConnectionRefused, "tcp connect failed", 0, null) }
+    var connected = false
+    defer { if !connected { __net_tcp_close_raw(fd) } }
+    loop {
+        if timeout_ns > 0 && Instant.now().duration_since(started).as_nanos() >= timeout_ns as i128 {
+            throw IOError(TimedOut, "tcp connect timed out", 0, null)
+        }
+        val state = __net_tcp_connect_status(fd)
+        if state > 0 {
+            connected = true
+            return Ok(TcpStream(fd, addr, false, [], 0, 0, timeout_ns))
+        }
+        if state < 0 { throw IOError(ConnectionRefused, "tcp connect failed", 0, null) }
+        Timer(1000000i64).await()
+    }
 }
 
 // Constructs a TcpStream from the fd returned by accept (used by the server side).
 // AcceptResult.stream_fd + AcceptResult.peer_addr → TcpStream
 pub fun from_accept_fd(fd: i64, peer: SocketAddr): TcpStream {
-    TcpStream(fd, peer, false, [], 0, 0)
+    TcpStream(fd, peer, false, [], 0, 0, 0)
 }

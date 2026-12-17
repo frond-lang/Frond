@@ -746,20 +746,18 @@ impl TypeArena {
             return Ok(());
         }
 
-        // -- never / unknown unify with any type as the other side (in-place overwrite of the original slot) --
-        match a_ty {
-            Type::Never | Type::Unknown => {
-                self.types[t1.0 as usize] = b_ty;
-                return Ok(());
-            }
-            _ => {}
+        // A diverging expression coerces without changing its type. Block
+        // reachability still relies on that same handle after unification.
+        if matches!(a_ty, Type::Never) || matches!(b_ty, Type::Never) {
+            return Ok(());
         }
-        match b_ty {
-            Type::Never | Type::Unknown => {
-                self.types[t2.0 as usize] = a_ty;
-                return Ok(());
-            }
-            _ => {}
+        if matches!(a_ty, Type::Unknown) {
+            self.types[t1.0 as usize] = b_ty;
+            return Ok(());
+        }
+        if matches!(b_ty, Type::Unknown) {
+            self.types[t2.0 as usize] = a_ty;
+            return Ok(());
         }
 
         // -- Structural unification --

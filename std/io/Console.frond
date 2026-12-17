@@ -1,0 +1,111 @@
+// Import std.io.Console.{print, println} to use console I/O. Formatting uses std.core.reflect.
+// The host and native backend both bind the declarations in builtin/io/Raw.frond.
+// Output returns Throw<void, IOError>. Input returns Throw<str?, IOError> with null at EOF.
+
+// __stdout_write_raw(s: str): i32 → Throw<void, IOError>
+// rc < 0 = write failed
+import std.core.reflect.Reflect
+import std.io.IOError
+fun __stdout_write(s: str): Throw<void, IOError> {
+    val rc = __stdout_write_raw(s)
+    if rc < 0 {
+        throw IOError(Other, "stdout write failed", 0, null)
+    }
+    Ok(void)
+}
+
+// __stderr_write_raw(s: str): i32 → Throw<void, IOError>
+fun __stderr_write(s: str): Throw<void, IOError> {
+    val rc = __stderr_write_raw(s)
+    if rc < 0 {
+        throw IOError(Other, "stderr write failed", 0, null)
+    }
+    Ok(void)
+}
+
+// __stdin_readln(): Throw<str?, IOError>
+// Reads into u8[] buffer via @extern("C") __stdin_readln_into, then casts to str.
+// Returns None = EOF, Some(s) = line with newline removed.
+fun __stdin_readln(): Throw<str?, IOError> {
+    val buf: u8[] = [0, ..4096]
+    val n = __stdin_readln_into(buf)
+    if n < 0 {
+        throw IOError(Other, "stdin read failed", 0, null)
+    }
+    if n == 1 {
+        Ok(null)
+    } else {
+        Ok((buf[0..n as usize]) as str)
+    }
+}
+
+// ─── Standard output ──────────────────────────────────────────────────────
+
+@export
+pub fun print<T>(x: T): Throw<void, IOError> {
+    val s = x.repr()
+    __stdout_write(s)?
+    Ok(void)
+}
+
+@export
+pub fun println<T>(x: T): Throw<void, IOError> {
+    val s = x.repr()
+    __stdout_write(s)?
+    __stdout_write("\n")?
+    Ok(void)
+}
+
+// ─── Standard error ──────────────────────────────────────────────────────
+
+@export
+pub fun eprint<T>(x: T): Throw<void, IOError> {
+    val s = x.repr()
+    __stderr_write(s)?
+    Ok(void)
+}
+
+@export
+pub fun eprintln<T>(x: T): Throw<void, IOError> {
+    val s = x.repr()
+    __stderr_write(s)?
+    __stderr_write("\n")?
+    Ok(void)
+}
+
+// ─── Standard input ─────────────────────────────────────────────────────
+
+// scanln: reads one line (without newline), returns null on EOF
+// Tail passthrough of the Throw value itself — a `?` tail here would unwrap
+// to a bare str? where Throw was declared (the from_datetime_utc bug class).
+@export
+pub fun scanln(): Throw<str?, IOError> {
+    __stdin_readln()
+}
+
+// scan: reads a whitespace-separated token, returns null if no token (EOF or blank line)
+// Implemented by composing existing str primitives (len/index/slice), no new built-in methods added.
+@export
+pub fun scan(): Throw<str?, IOError> {
+    val line = __stdin_readln()?
+    val token: str? = match line {
+        null => null,
+        s => {
+            val n = s.len()
+            var i: usize = 0
+            while i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+                i = i + 1
+            }
+            if i == n {
+                null
+            } else {
+                var j: usize = i
+                while j < n && !(s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+                    j = j + 1
+                }
+                s[i..j]
+            }
+        },
+    }
+    Ok(token)
+}

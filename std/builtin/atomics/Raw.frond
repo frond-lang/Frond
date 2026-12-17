@@ -1,0 +1,6 @@
+// Target-only declarations. The native backend verifies the ABI before lowering.
+fun raw_load_atomic(ptr: u64): u64 { 0u64 }
+fun raw_store_atomic(ptr: u64, value: u64): void {}
+fun raw_fetch_add(ptr: u64, amount: u64): u64 { 0u64 }
+fun raw_cas(ptr: u64, expected: u64, desired: u64): u64 { 0u64 }
+fun raw_cas_acquire(ptr: u64, expected: u64, desired: u64): u64 { 0u64 }

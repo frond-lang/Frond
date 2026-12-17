@@ -1,0 +1,57 @@
+import builtin.address.Raw.{raw_trap}
+import std.core.mem.internal.Arena.{arena_alloc, arena_reset, arena_size}
+import std.core.mem.internal.Storage.{zeroed}
+
+// Three thread-local regions. Each owns a page chain and two cursor/end pairs.
+// Long-lived compiler tables, a single request, and temporary lexer storage
+// never share pages. The persistent scope can temporarily override a request.
+var tls_regions: u64 = 0
+var tls_task: bool = false
+var tls_persistent: bool = false
+var tls_tokens: bool = false
+
+fun rt_frond_mem_task_begin(): void {
+    if tls_task || tls_persistent { raw_trap() }
+    tls_task = true
+}
+
+fun rt_frond_mem_persistent_begin(): void {
+    if tls_persistent { raw_trap() }
+    tls_persistent = true
+}
+
+fun rt_frond_mem_persistent_end(): void {
+    if !tls_persistent { raw_trap() }
+    tls_persistent = false
+}
+
+fun rt_frond_mem_tokens_begin(): void {
+    if tls_tokens { raw_trap() }
+    tls_tokens = true
+}
+
+fun rt_frond_mem_tokens_ready(): void {
+    if !tls_tokens { raw_trap() }
+    tls_tokens = false
+}
+
+fun drop_pages(offset: u64): void {
+    if tls_regions != 0 { arena_reset(tls_regions + offset) }
+}
+
+fun rt_frond_mem_tokens_end(): void {
+    if tls_tokens { raw_trap() }
+    drop_pages(2 * arena_size())
+}
+
+fun rt_frond_mem_task_end(): void {
+    if !tls_task || tls_persistent || tls_tokens { raw_trap() }
+    tls_task = false
+    drop_pages(arena_size())
+}
+
+fun rt_frond_mem_alloc(bytes: u64): u64 {
+    if tls_regions == 0 { tls_regions = zeroed(3 * arena_size()) }
+    val index = if tls_tokens { 2u64 } else if tls_task && !tls_persistent { 1u64 } else { 0u64 }
+    arena_alloc(tls_regions + index * arena_size(), bytes)
+}

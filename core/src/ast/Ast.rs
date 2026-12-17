@@ -73,11 +73,6 @@ pub struct AstArena<'a> {
     pub stmts: Vec<Spanned<Stmt<'a>>>,
     pub types: Vec<Spanned<TypeNode<'a>>>,
     pub patterns: Vec<Spanned<Pattern<'a>>>,
-    /// Parser-built names that are not a single token lexeme (qualified type
-    /// paths like `A.Point`): stored owned so the `&'a str` handed to nodes
-    /// stays alive for the arena's lifetime. Dropped with the arena, so LSP
-    /// re-parses do not accumulate.
-    pub strings: Vec<Box<str>>,
 }
 
 /// Generates paired alloc + accessor methods for `AstArena`.
@@ -104,22 +99,7 @@ impl<'a> AstArena<'a> {
             stmts: Vec::new(),
             types: Vec::new(),
             patterns: Vec::new(),
-            strings: Vec::new(),
         }
-    }
-
-    /// Intern a parser-built name and lend it out at the arena's lifetime.
-    ///
-    /// SAFETY: the returned `&'a str` points into a `Box<str>` owned by this
-    /// arena and never moved out. Every node that stores it lives in this same
-    /// arena, so the borrow cannot outlive the allocation: any access to the
-    /// name goes through the arena that owns it. (`'a` itself is the source
-    /// buffer's outlives-everything lifetime used by token lexemes; the arena
-    /// is consumed before that buffer is released.)
-    pub fn intern_string(&mut self, s: String) -> &'a str {
-        self.strings.push(s.into_boxed_str());
-        let lent: &str = &self.strings[self.strings.len() - 1];
-        unsafe { std::mem::transmute::<&str, &'a str>(lent) }
     }
 
     arena_accessors!(alloc_expr, expr, ExprId, exprs, Expr<'a>);
@@ -379,12 +359,12 @@ pub type PatternRef = PatternId;
 // TypeNode — type syntax node
 // =========================================================================
 
-/// Type syntax node: named types, generics, nullable, function, record, array, kind annotation, etc.
+/// Type syntax node: named types, generics, nullable, function, record, array, and internal annotations.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeNode<'a> {
-    /// Named type, e.g. `i32`, `String`.
+    /// Named type, e.g. `i32` or `str`.
     Named { name: &'a str },
-    /// The `Self` type.
+    /// The `This` type used in type and method signatures.
     ThisType,
     /// Generic application, e.g. `List<i32>`.
     Generic { name: &'a str, args: Vec<TypeRef> },
@@ -399,14 +379,14 @@ pub enum TypeNode<'a> {
         params: Vec<TypeRef>,
         return_type: TypeRef,
     },
-    /// Record type `{ x: i32, y: i32 }`.
+    /// Anonymous record type `(x: i32, y: i32)`.
     Record { fields: Vec<RecordFieldType<'a>> },
-    /// Array type `[T; N]`; a slice when `size` is `None`.
+    /// Array type suffix `T[]` or `T[N]`; an omitted size denotes a dynamic array.
     Array {
         element_type: TypeRef,
         size: Option<u64>,
     },
-    /// Kind-annotated type `T :: *`.
+    /// Internal kind annotation. Source-level kind constraints appear on type parameters, as in `T: *`.
     KindAnnotated { inner: TypeRef, kind: Box<Kind> },
 }
 
@@ -414,7 +394,7 @@ pub enum TypeNode<'a> {
 // Pattern — pattern matching
 // =========================================================================
 
-/// Pattern in pattern matching: wildcard, literal, variable, constructor, record, or-pattern, guard pattern.
+/// Pattern in pattern matching: wildcard, literal, variable, constructor, record, or-pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pattern<'a> {
     /// Wildcard `_`.
@@ -428,7 +408,7 @@ pub enum Pattern<'a> {
         name: &'a str,
         patterns: Vec<PatternRef>,
     },
-    /// Record pattern `{ x, y: p }`.
+    /// Record pattern `(x: p, y: q)` or positional pattern `(p, q)`.
     Record { fields: Vec<PatternRecordField<'a>> },
     /// Or-pattern `p1 | p2`.
     OrPattern {
@@ -459,7 +439,7 @@ pub enum Expr<'a> {
     CharLit(u32),
     /// String literal.
     StrLit(&'a str),
-    /// String interpolation `"foo ${expr} bar"`.
+    /// String interpolation `"foo {expr} bar"`.
     StrInterp(Vec<InterpolationPart<'a>>),
     /// The `null` literal.
     NullLit,
@@ -522,25 +502,25 @@ pub enum Expr<'a> {
         args: Vec<ExprRef>,
         type_args: Option<Vec<TypeRef>>,
     },
-    /// Error propagation `expr!`.
+    /// Error or nullable propagation `expr?`.
     Propagate(ExprRef),
-    /// Non-null assertion `expr!!`.
+    /// Non-null assertion `expr!`.
     NonNullAssert(ExprRef),
-    /// Elvis operation `lhs ?: rhs`.
+    /// Elvis operation `lhs ?? rhs`.
     Elvis { lhs: ExprRef, rhs: ExprRef },
     /// Array literal `[a, b, c]` or fill syntax `[value, ..count]`.
     ArrayLit {
         elements: Vec<ExprRef>,
         fill: Option<(ExprRef, ExprRef)>,
     },
-    /// Record literal `{ x: 1, y: 2 }`.
+    /// Anonymous record literal `(x: 1, y: 2)`.
     RecordLit(Vec<RecordFieldExpr<'a>>),
-    /// Record extension `{ base with x: 1 }`.
+    /// Anonymous record extension or update, such as `(...base, x: 1)`.
     RecordExtend {
         base: ExprRef,
         updates: Vec<RecordFieldExpr<'a>>,
     },
-    /// Lambda expression `|params| body`.
+    /// Lambda expression `fun(params): ReturnType body`.
     Lambda {
         params: Vec<Param<'a>>,
         body: LambdaBody,
@@ -553,7 +533,7 @@ pub enum Expr<'a> {
         then_branch: ExprRef,
         else_branch: Option<ExprRef>,
     },
-    /// Block expression `{ stmts; trailing }`.
+    /// Block expression with statements and an optional trailing value.
     Block {
         stmts: Vec<StmtRef>,
         trailing: Option<ExprRef>,
@@ -563,14 +543,185 @@ pub enum Expr<'a> {
         scrutinee: ExprRef,
         arms: Vec<MatchArm>,
     },
-    /// Atomic expression `atomic(expr)`.
+    /// Atomic expression `atomic(primary)`.
     Atomic(ExprRef),
-    /// Lazy evaluation `lazy(expr)`.
+    /// Lazy evaluation `lazy expression`.
     Lazy(ExprRef),
     /// Select expression `select { arms }`.
     Select(Vec<SelectArm<'a>>),
-    /// Inline trait value `inline_trait { methods }`.
+    /// Inline trait value `trait { methods }`.
     InlineTrait(Vec<MethodDecl<'a>>),
+}
+
+impl Expr<'_> {
+    /// Visit direct expression children in source order; blocks expose statements separately.
+    pub(crate) fn try_for_each_expr<B>(
+        &self,
+        mut f: impl FnMut(ExprId) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        match self {
+            Expr::IntLit { .. }
+            | Expr::FloatLit { .. }
+            | Expr::BoolLit(_)
+            | Expr::CharLit(_)
+            | Expr::StrLit(_)
+            | Expr::NullLit
+            | Expr::VoidLit
+            | Expr::Ident(_) => {}
+            Expr::Unary { operand, .. }
+            | Expr::As { expr: operand, .. }
+            | Expr::RefOf(operand)
+            | Expr::Deref(operand)
+            | Expr::NonNullAssert(operand)
+            | Expr::Propagate(operand)
+            | Expr::Atomic(operand)
+            | Expr::Lazy(operand) => f(*operand)?,
+            Expr::Binary { lhs, rhs, .. } => {
+                f(*lhs)?;
+                f(*rhs)?;
+            }
+            Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+                f(*target)?;
+                f(*value)?;
+            }
+            Expr::Call { callee, args, .. } => {
+                f(*callee)?;
+                for a in args {
+                    f(*a)?;
+                }
+            }
+            Expr::MethodCall { recv, args, .. } | Expr::SafeMethodCall { recv, args, .. } => {
+                f(*recv)?;
+                for a in args {
+                    f(*a)?;
+                }
+            }
+            Expr::FieldAccess { recv, .. } | Expr::SafeAccess { recv, .. } => f(*recv)?,
+            Expr::Index { recv, index } => {
+                f(*recv)?;
+                f(*index)?;
+            }
+            Expr::Slice {
+                recv, start, end, ..
+            } => {
+                f(*recv)?;
+                f(*start)?;
+                f(*end)?;
+            }
+            Expr::Elvis { lhs, rhs } => {
+                f(*lhs)?;
+                f(*rhs)?;
+            }
+            Expr::ArrayLit { elements, fill } => {
+                for e in elements {
+                    f(*e)?;
+                }
+                if let Some((v, c)) = fill {
+                    f(*v)?;
+                    f(*c)?;
+                }
+            }
+            Expr::RecordLit(fields) => {
+                for fd in fields {
+                    f(fd.value)?;
+                }
+            }
+            Expr::RecordExtend { base, updates } => {
+                f(*base)?;
+                for u in updates {
+                    f(u.value)?;
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                f(*cond)?;
+                f(*then_branch)?;
+                if let Some(e) = else_branch {
+                    f(*e)?;
+                }
+            }
+            Expr::Block { trailing, .. } => {
+                if let Some(t) = trailing {
+                    f(*t)?;
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                f(*scrutinee)?;
+                for arm in arms {
+                    if let Some(g) = arm.guard {
+                        f(g)?;
+                    }
+                    f(arm.body)?;
+                }
+            }
+            Expr::StrInterp(parts) => {
+                for p in parts {
+                    if let InterpolationPart::Expression(e) = p {
+                        f(*e)?;
+                    }
+                }
+            }
+            Expr::Select(arms) => {
+                for arm in arms {
+                    match arm {
+                        SelectArm::Receive {
+                            channel_expr, body, ..
+                        } => {
+                            f(*channel_expr)?;
+                            f(*body)?;
+                        }
+                        SelectArm::Timeout { duration, body } => {
+                            f(*duration)?;
+                            f(*body)?;
+                        }
+                    }
+                }
+            }
+            Expr::Lambda { .. } | Expr::InlineTrait(_) => {}
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+impl Stmt<'_> {
+    /// Visit direct expression children in source order; blocks expose statements separately.
+    pub(crate) fn try_for_each_expr<B>(
+        &self,
+        mut f: impl FnMut(ExprId) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        match self {
+            Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => f(*value)?,
+            Stmt::Assignment { target, value } | Stmt::CompoundAssignment { target, value, .. } => {
+                f(*target)?;
+                f(*value)?;
+            }
+            Stmt::FieldAssignment { object, value, .. } => {
+                f(*object)?;
+                f(*value)?;
+            }
+            Stmt::Expression { expr } => f(*expr)?,
+            Stmt::Return { value } => {
+                if let Some(v) = value {
+                    f(*v)?;
+                }
+            }
+            Stmt::Defer { expr } | Stmt::Throw { expr } => f(*expr)?,
+            Stmt::For { iterable, body, .. } => {
+                f(*iterable)?;
+                f(*body)?;
+            }
+            Stmt::While { condition, body } => {
+                f(*condition)?;
+                f(*body)?;
+            }
+            Stmt::Loop { body } => f(*body)?,
+            Stmt::LocalDecl { .. } | Stmt::Break | Stmt::Continue => {}
+        }
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 impl<'a> Expr<'a> {
@@ -645,7 +796,7 @@ pub enum Stmt<'a> {
     },
     /// Pure expression statement `expr`.
     Expression { expr: ExprRef },
-    /// Return statement `return value?`.
+    /// Return statement `return` or `return value`.
     Return { value: Option<ExprRef> },
     /// Defer statement `defer expr`.
     Defer { expr: ExprRef },
@@ -692,7 +843,7 @@ pub struct Attribute<'a> {
 /// Top-level declaration: function, type, trait, import, pack, expression declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decl<'a> {
-    /// Function declaration `fun name(params): ret { body }`.
+    /// Function declaration `fun name(params): ret body`.
     FunDecl {
         visibility: Visibility,
         name: &'a str,
@@ -705,7 +856,7 @@ pub enum Decl<'a> {
         attributes: Vec<Attribute<'a>>,
         extern_c_body: Option<&'a str>,
     },
-    /// Type declaration `type name { ... }`.
+    /// Type declaration `type Name = Definition { methods }`.
     TypeDecl {
         visibility: Visibility,
         name: &'a str,
@@ -719,7 +870,7 @@ pub enum Decl<'a> {
         def: TypeDef<'a>,
         methods: Vec<MethodDecl<'a>>,
     },
-    /// Trait declaration `trait name { ... }`.
+    /// Trait declaration `trait Name { ... }`.
     TraitDecl {
         visibility: Visibility,
         name: &'a str,
@@ -728,7 +879,7 @@ pub enum Decl<'a> {
         associated_types: Vec<AssociatedType<'a>>,
         methods: Vec<MethodDecl<'a>>,
     },
-    /// Import declaration `import module_path { items }`.
+    /// Import declaration `import module.path` or `import module.path.{items}`.
     ImportDecl {
         module_path: Vec<&'a str>,
         items: Option<Vec<ImportItem<'a>>>,
@@ -750,16 +901,16 @@ pub enum Decl<'a> {
 // TypeDef — type definition body
 // =========================================================================
 
-/// Type definition body: algebraic data type, record, alias, newtype, error newtype.
+/// Type definition body: algebraic data type, record, alias, or newtype.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeDef<'a> {
-    /// Algebraic data type `adt { Constructor1 | Constructor2 }`.
+    /// Algebraic data type, for example `| None | Some(T)`.
     Adt { constructors: Vec<ConstructorDef<'a>> },
-    /// Record type `record { field1: T1, field2: T2 }`.
+    /// Anonymous record type, for example `(x: T1, y: T2)`.
     Record { fields: Vec<RecordFieldType<'a>> },
-    /// Type alias `alias = target`.
+    /// Type alias body. The declaration supplies `type Name = ...`.
     Alias { target: TypeRef },
-    /// Newtype `newtype name = inner`.
+    /// Single-field positional type declaration, such as `type Meters = Meters(f64)`.
     Newtype { name: &'a str, inner: TypeRef },
 }
 

@@ -1516,29 +1516,6 @@ pub(crate) fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> 
     }
 }
 
-/// Never-corrupt execution of one optimization unit (see the stability policy
-/// on `optimize_with_analysis`): snapshot → run → on panic restore the
-/// snapshot, report, and return `None`. `--verify-strict` re-raises the panic unchanged so invariant
-/// violations stay loud in development.
-fn run_guarded<F, R>(graph: &mut DataFlowGraph, label: &str, f: F) -> Option<R>
-where
-    F: FnOnce(&mut DataFlowGraph) -> R,
-{
-    let snapshot = graph.clone();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(graph))) {
-        Ok(result) => Some(result),
-        Err(payload) => {
-            eprintln!(
-                "[OPT] internal error in {}: {}\n[OPT] optimization stopped; graph restored to its last consistent state — the compile continues with a less-optimized (still correct) result. Set --verify-strict to re-raise this.",
-                label,
-                panic_payload_message(&payload)
-            );
-            *graph = snapshot;
-            None
-        }
-    }
-}
-
 /// Optimization entry point (with analysis report): performs fixpoint-iterated optimization on the graph.
 ///
 /// Two-phase pipeline (enabled by `level`):
@@ -1549,16 +1526,30 @@ where
 /// Without an analysis report, Phase 1 is skipped, degrading to a pure traditional optimization pipeline.
 /// When `level == O0`, the entire optimizer is skipped.
 ///
-/// Stability policy (never-corrupt): every optimization unit (phase / fixpoint
-/// round, including its `rebuild`) runs against a snapshot of the last
-/// consistent graph. Any panic inside the unit — an invariant tripwire such as
-/// `rebuild: ref node not live`, an unexpected index, anything — restores the
-/// snapshot and stops optimizing; the compile then continues with the
-/// unoptimized-but-correct graph instead of crashing the process. Set
-/// `--verify-strict` to re-raise the original panic for debugging.
+/// Optimization invariant violations propagate to the compile pipeline's
+/// internal-error handler. The optimizer does not clone the complete graph
+/// for rollback on each phase and fixpoint round.
 pub fn optimize_with_analysis(
     graph: &mut DataFlowGraph,
     analysis: Option<&AnalysisReport>,
+    level: OptLevel,
+) {
+    optimize_graph(graph, analysis.is_some(), analysis.map(|r| &r.loop_analysis), level);
+}
+
+/// Compile pipeline entry. Compute loop facts after pruning, when needed.
+pub(crate) fn optimize_compiled_graph(
+    graph: &mut DataFlowGraph,
+    debug_loops: Option<&crate::pass::Analyzer::LoopAnalysisReport>,
+    level: OptLevel,
+) {
+    optimize_graph(graph, true, debug_loops, level);
+}
+
+fn optimize_graph(
+    graph: &mut DataFlowGraph,
+    optimize_loops: bool,
+    loop_analysis: Option<&crate::pass::Analyzer::LoopAnalysisReport>,
     level: OptLevel,
 ) {
     // O0: no optimization
@@ -1584,8 +1575,7 @@ pub fn optimize_with_analysis(
     // authority pass_func_dce uses in-round (fresh ctx ⇒ is_live ≡ true ⇒
     // strictly more conservative — everything removed here was already
     // doomed in round 1). Pruning physically FIRST also shrinks phase 1's
-    // run_guarded snapshot by ~30× (the Never-corrupt deep-copy of the
-    // unpruned closure cost ~25ms while the LICM/Unroll bodies are µs).
+    // work performed by LICM/Unroll on the pruned graph is much smaller.
     // Phase 1's loop analysis is then RE-DERIVED on the pruned graph
     // (`analyze_loops` is its original producer) instead of remapping stale
     // pre-rebuild NodeIds.
@@ -1594,30 +1584,25 @@ pub fn optimize_with_analysis(
     let prepass_killed = prepass_ctx.has_changes();
     if prepass_killed {
         let ctx = prepass_ctx;
-        run_guarded(graph, "prepass reachability prune", |graph| {
-            graph.rebuild(&ctx.dead, &ctx.redirect, &ctx.dead_sgs);
-        });
+        graph.rebuild(&ctx.dead, &ctx.redirect, &ctx.dead_sgs);
     }
 
     // ── Phase 1: structural transforms (one-time, level >= 2) ──
-    if level >= OptLevel::O2 && analysis.is_some() {
-        let la_fresh;
-        let la: &crate::pass::Analyzer::LoopAnalysisReport = if prepass_killed {
-            la_fresh = crate::pass::Analyzer::analyze_loops(graph);
-            &la_fresh
-        } else {
-            &analysis.unwrap().loop_analysis
+    if level >= OptLevel::O2 && optimize_loops {
+        let fresh;
+        let la = match loop_analysis {
+            Some(report) if !prepass_killed => report,
+            _ => {
+                fresh = crate::pass::Analyzer::analyze_loops(graph);
+                &fresh
+            }
         };
         let mut ctx = OptimizerContext::default();
-        run_guarded(graph, "phase1 (LICM/Unroll)", |graph| {
-            pass_licm(graph, &mut ctx, la);
-            pass_loop_unroll(graph, &mut ctx, la);
-            if ctx.has_changes() {
-                graph.rebuild(&ctx.dead, &ctx.redirect, &ctx.dead_sgs);
-            }
-        });
-        // On failure `run_guarded` already restored the pre-phase1 graph;
-        // phase 2 still runs on the (unoptimized) consistent graph.
+        pass_licm(graph, &mut ctx, la);
+        pass_loop_unroll(graph, &mut ctx, la);
+        if ctx.has_changes() {
+            graph.rebuild(&ctx.dead, &ctx.redirect, &ctx.dead_sgs);
+        }
     }
     // ── Phase 2: fixpoint iteration (Inline + traditional optimization, level >= 1) ──
     // Termination guard (replaces the former fixed 48/198-round cap): the loop stops
@@ -1635,38 +1620,23 @@ pub fn optimize_with_analysis(
     let stall_window: u32 = if level >= OptLevel::O3 { 30 } else { 10 };
     let mut best = fixpoint_measure(graph);
     let mut stalled: u32 = 0;
-    let mut round: u32 = 0;
     loop {
-        round += 1;
         let mut ctx = OptimizerContext::default();
 
-        // Never-corrupt policy: the round (passes + rebuild + verify) runs
-        // against a snapshot of the last consistent state; a panic restores it
-        // and ends optimization instead of killing the compile.
-        let progressed = run_guarded(graph, &format!("phase2 round {round}"), |graph| {
-            pass_inline(graph, &mut ctx, None);
-            pass_ctor_prop(graph, &mut ctx);
-            pass_const_fold(graph, &mut ctx);
-            pass_strength_reduction(graph, &mut ctx);
-            pass_cse(graph, &mut ctx, &pure_set);
-            pass_copy_prop(graph, &mut ctx);
-            pass_dce(graph, &mut ctx, &pure_set);
-            pass_dse(graph, &mut ctx);
-            pass_func_dce(graph, &mut ctx);
+        pass_inline(graph, &mut ctx, None);
+        pass_ctor_prop(graph, &mut ctx);
+        pass_const_fold(graph, &mut ctx);
+        pass_strength_reduction(graph, &mut ctx);
+        pass_cse(graph, &mut ctx, &pure_set);
+        pass_copy_prop(graph, &mut ctx);
+        pass_dce(graph, &mut ctx, &pure_set);
+        pass_dse(graph, &mut ctx);
+        pass_func_dce(graph, &mut ctx);
 
-            if !ctx.has_changes() {
-                return false; // converged
-            }
-
-            let _old_to_new = graph.rebuild(&ctx.dead, &ctx.redirect, &ctx.dead_sgs);
-            true
-        });
-        if progressed != Some(true) {
-            // Either converged, or the round failed and the graph was restored
-            // (run_guarded already reported) — stop in both cases. On failure
-            // this leaves the last consistent (possibly unoptimized) graph.
+        if !ctx.has_changes() {
             break;
         }
+        graph.rebuild(&ctx.dead, &ctx.redirect, &ctx.dead_sgs);
 
         let m = fixpoint_measure(graph);
         if m < best {
@@ -2001,7 +1971,7 @@ pub fn pass_inline(
         return;
     }
 
-    for (i, candidate) in candidates.iter().enumerate() {
+    for candidate in &candidates {
         inline_call(graph, ctx, candidate);
     }
 }

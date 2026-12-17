@@ -1,0 +1,83 @@
+// A mutable UTF-8 buffer for assembling strings with amortized linear copying.
+
+import std.core.mem.Mem
+
+type Builder = Builder(buffer: u8[], count: usize) {
+
+    // Number of UTF-8 bytes currently stored.
+    pub fun len(): usize { count }
+
+    pub fun is_empty(): bool { count == 0 }
+
+    // Retain the allocated buffer for subsequent appends.
+    pub fun &clear(): void {
+        count = 0
+    }
+
+    // Append the UTF-8 encoding of a string.
+    pub fun &append(text: str): void {
+        val added = text.bytes().len()
+        val end = count + added
+        ensure_capacity(end)
+        Mem.copy(buffer, count, text.bytes(), 0, added)
+        count = end
+    }
+
+    // Append one Unicode scalar value. Invalid cast values become U+FFFD.
+    pub fun &append_char(value: char): void {
+        val raw = value as i32
+        val code = if raw < 0 || raw > 1114111 || (raw >= 55296 && raw <= 57343) {
+            65533
+        } else {
+            raw
+        }
+        val width = if code < 128 { 1 as usize }
+            else if code < 2048 { 2 as usize }
+            else if code < 65536 { 3 as usize }
+            else { 4 as usize }
+        ensure_capacity(count + width)
+        if width == 1 as usize {
+            buffer[count] = code as u8
+        } else if width == 2 as usize {
+            buffer[count] = (192 | (code >> 6)) as u8
+            buffer[count + 1] = (128 | (code & 63)) as u8
+        } else if width == 3 as usize {
+            buffer[count] = (224 | (code >> 12)) as u8
+            buffer[count + 1] = (128 | ((code >> 6) & 63)) as u8
+            buffer[count + 2] = (128 | (code & 63)) as u8
+        } else {
+            buffer[count] = (240 | (code >> 18)) as u8
+            buffer[count + 1] = (128 | ((code >> 12) & 63)) as u8
+            buffer[count + 2] = (128 | ((code >> 6) & 63)) as u8
+            buffer[count + 3] = (128 | (code & 63)) as u8
+        }
+        count = count + width
+    }
+
+    // Return an immutable string containing the current bytes.
+    pub fun to_str(): str {
+        (buffer[0..count]) as str
+    }
+
+    fun &ensure_capacity(required: usize): void {
+        if required > buffer.len() {
+            var capacity = if buffer.len() == 0 { 16 as usize } else { buffer.len() * 2 }
+            while capacity < required {
+                capacity = capacity * 2
+            }
+            val grown: u8[] = [0, ..capacity]
+            Mem.copy(grown, 0, buffer, 0, count)
+            buffer = grown
+        }
+    }
+}
+
+// Create a builder that grows geometrically from an empty buffer.
+pub fun new(): Builder {
+    Builder([], 0)
+}
+
+// Create a builder with an initial byte capacity.
+pub fun with_capacity(capacity: usize): Builder {
+    Builder([0, ..capacity], 0)
+}

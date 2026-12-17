@@ -9,6 +9,8 @@
 // halves first so I128.MIN never overflows on its way to u128.
 
 // Digit byte for a nibble-and-up value 0..35 (lowercase 0-9a-z).
+import std.core.fmt.FmtError
+import std.core.reflect.Reflect
 fun digit_byte(d: u8): u8 {
     if d < 10 { (48 + (d as i32)) as u8 } else { (87 + (d as i32)) as u8 }
 }

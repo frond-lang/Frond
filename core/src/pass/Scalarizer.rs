@@ -15,8 +15,8 @@
 //!
 //! [`DataFlowGraph`]: crate::ir::Ir::DataFlowGraph
 
-use crate::ir::Ir::{DataFlowGraph, NodeId, SubGraphId};
-use crate::value::Value;
+use crate::ir::Ir::{DataFlowGraph, Frame, NodeId, SubGraphId};
+use crate::value::{Value, ValueTag};
 
 //
 // A pure-leaf scalar plan that consists solely of const/noop, seq, f64
@@ -93,6 +93,7 @@ pub enum Sop {
     /// Scalar arithmetic/comparison/bitwise/shift op over full-width inputs
     /// (extra effect-chain inputs tolerated). Unary ops ignore `b`.
     Scalar { dst: u32, a: u32, b: u32, ty: STy, op: SOp, unary: bool },
+    Convert { dst: u32, src: u32, conversion: ScalarConversion },
     /// cf=47: slots[dst] = last input's value (VOID when inputless).
     Seq { dst: u32, src: Option<u32> },
     /// cf=29/288: record/Adt/Newtype construction — fields from slots in
@@ -142,6 +143,7 @@ pub enum OpRef {
 /// an effect, and operands point at their ultimate definitions.
 pub enum DSop {
     Scalar { a: OpRef, b: OpRef, ty: STy, op: SOp, unary: bool },
+    Convert { src: OpRef, conversion: ScalarConversion },
     /// Real (escaping) Cell allocation.
     CellAlloc { src: OpRef },
     /// Real Cell write: cell.set(val); the op's result IS the value.
@@ -160,6 +162,13 @@ pub enum DSop {
     ArrayStore { arr: OpRef, idx: OpRef, val: OpRef },
 }
 
+#[derive(Clone, Copy)]
+pub enum ScalarConversion {
+    Cast(ValueTag),
+    /// A forwarded field still undergoes the constructor's storage conversion.
+    PackedField(ValueTag),
+}
+
 pub(crate) struct ScalarProg {
     ops: Vec<DSop>,
     /// Immutable constant pool (owned; cloned only at use sites that need an
@@ -176,6 +185,12 @@ pub(crate) struct ScalarProg {
     /// tight-loop driver collects these per iteration and feeds them to the
     /// condition program's `OpRef::Body` references. Empty for plain programs.
     pub(crate) exports: Vec<(u32, u32)>,
+}
+
+impl ScalarProg {
+    pub(crate) fn temp_capacity(&self) -> usize {
+        self.ops.len()
+    }
 }
 
 
@@ -1080,7 +1095,7 @@ pub fn classify_scalar_cf(cf: u32) -> Option<(STy, SOp)> {
     if let Some((base, ty)) = flt {
         return Some((ty, FLOAT_OPS[(cf - base) as usize]));
     }
-    if let Some(r) = (match cf {
+    if let Some(r) = match cf {
         1 => Some((I32, Add)),
         2 => Some((F64, Add)),
         3 => Some((I32, Mul)),
@@ -1132,7 +1147,7 @@ pub fn classify_scalar_cf(cf: u32) -> Option<(STy, SOp)> {
         300..=305 => Some((F128, CMP_OPS[(cf - 300) as usize])),
         341..=346 => Some((U128, CMP_OPS[(cf - 341) as usize])),
         _ => None,
-    }) {
+    } {
         return Some(r);
     }
     // Legacy i64/i128 blocks: add,sub,mul,div,mod,eq,ne,lt,gt,le,ge.
@@ -1299,15 +1314,50 @@ pub fn exec_scalar_op(ty: STy, op: SOp, unary: bool, a: &Value, b: &Value) -> Va
     }
 }
 
+/// Shared by all scalar programs built for one graph. Pure arithmetic
+/// programs need neither table, so the first expanded gate initializes them.
+pub(crate) struct SelectIndex {
+    owners: Vec<u32>,
+    launchers: rustc_hash::FxHashMap<u32, Vec<u32>>,
+}
+
+impl SelectIndex {
+    fn new(graph: &DataFlowGraph) -> Self {
+        let mut owners = vec![u32::MAX; graph.node_count()];
+        for (idx, sg) in graph.subgraphs.iter().enumerate() {
+            let (start, end) = sg.node_range;
+            if start.0 >= end.0 { continue; }
+            for owner in &mut owners[start.0 as usize..end.0 as usize] {
+                if let Some(previous) = graph.subgraphs.get(*owner as usize) {
+                    let (lo, hi) = previous.node_range;
+                    if hi.0 - lo.0 <= end.0 - start.0 { continue; }
+                }
+                *owner = idx as u32;
+            }
+        }
+        let mut launchers = rustc_hash::FxHashMap::default();
+        for gate in graph.gate_branches.iter().flatten() {
+            for (_, target, params) in &gate.branches {
+                launchers.entry(target.0).or_insert_with(|| params.iter().map(|p| p.0).collect());
+            }
+        }
+        Self { owners, launchers }
+    }
+}
+
 /// Compiles the sg's linear plan into a ScalarProg. Returns None for any
 /// unsupported node shape — the subgraph then stays on the generic executor.
-pub(crate) fn build_scalar_prog(graph: &DataFlowGraph, sg_id: SubGraphId) -> Option<std::sync::Arc<ScalarProg>> {
-    let plan: Vec<NodeId> = graph.linear_plan(sg_id.0 as usize)?.to_vec();
+pub(crate) fn build_scalar_prog(
+    graph: &DataFlowGraph,
+    sg_id: SubGraphId,
+    select_index: &std::cell::OnceCell<SelectIndex>,
+) -> Option<std::sync::Arc<ScalarProg>> {
+    let plan = graph.linear_plan(sg_id.0 as usize)?;
     if plan.is_empty() {
         return None;
     }
     let ret = graph.subgraphs[sg_id.0 as usize].return_node;
-    build_scalar_prog_for_ex(graph, sg_id, &plan, ret, &[], &rustc_hash::FxHashMap::default())
+    build_scalar_prog_for_ex(graph, sg_id, plan, ret, &[], &rustc_hash::FxHashMap::default(), select_index)
 }
 
 
@@ -1330,6 +1380,7 @@ fn expand_selects(
     graph: &DataFlowGraph,
     sg_id: SubGraphId,
     plan: &[NodeId],
+    select_index: &std::cell::OnceCell<SelectIndex>,
 ) -> Option<(Vec<NodeId>, rustc_hash::FxHashMap<u32, (u32, u32, u32)>, rustc_hash::FxHashMap<u32, u32>)> {
     use rustc_hash::FxHashMap;
 
@@ -1353,35 +1404,20 @@ fn expand_selects(
     // a placeholder of an ENCLOSING wrap (the else-chain's scrutinee hops).
     // Register each placeholder against its ULTIMATE source — an outer
     // forward (SEQ chain) resolves further in the main loop's input mapping.
-    let mut sg_of: FxHashMap<u32, usize> = FxHashMap::default();
-    for (si, s) in graph.subgraphs.iter().enumerate() {
-        let (sns, sne) = s.node_range;
-        if sns.0 >= sne.0 {
-            continue;
-        }
-        for g in sns.0..sne.0 {
-            sg_of.entry(g).and_modify(|e| {
-                let cur = graph.subgraphs[*e].node_range;
-                let mine = graph.subgraphs[si].node_range;
-                if (mine.1 .0 - mine.0 .0) < (cur.1 .0 - cur.0 .0) {
-                    *e = si;
-                }
-            }).or_insert(si);
-        }
-    }
+    let index = select_index.get_or_init(|| SelectIndex::new(graph));
     let resolve_ph = |mut gid: u32, launcher: &FxHashMap<u32, Vec<u32>>| -> u32 {
         for _ in 0..16 {
             let n = graph.node(gid as usize);
             if n.compute_fn.0 != 0 || graph.const_value(gid as usize).is_some() {
                 return gid;
             }
-            let Some(&owner) = sg_of.get(&gid) else { return gid };
-            let osg = &graph.subgraphs[owner];
+            let owner = index.owners[gid as usize];
+            let Some(osg) = graph.subgraphs.get(owner as usize) else { return gid };
             let pidx = gid.wrapping_sub(osg.node_range.0 .0);
             if pidx >= osg.param_count as u32 {
                 return gid;
             }
-            let Some(params) = launcher.get(&(owner as u32)) else { return gid };
+            let Some(params) = launcher.get(&owner) else { return gid };
             let Some(nx) = params.get(pidx as usize) else { return gid };
             if *nx == gid {
                 return gid;
@@ -1542,19 +1578,6 @@ fn expand_selects(
         Some(())
     }
 
-    // Launcher table (target sg → branch param source gids) for the
-    // transitive placeholder resolution.
-    let mut launcher_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    for g in 0..graph.node_count() {
-        if let Some(gb) = graph.gate_branches_at(g) {
-            for (_, tgt, params) in gb.branches.iter() {
-                launcher_of
-                    .entry(tgt.0)
-                    .or_insert_with(|| params.iter().map(|p| p.0).collect());
-            }
-        }
-    }
-
     // Expand every gate in the ORIGINAL plan (in plan order).
     let gates: Vec<u32> = plan
         .iter()
@@ -1571,7 +1594,7 @@ fn expand_selects(
             &arm_ok,
             &ret_value,
             0,
-            &launcher_of,
+            &index.launchers,
             &resolve_ph,
         )?;
     }
@@ -1583,30 +1606,24 @@ fn expand_selects(
     // Undef/NULL.
     {
         let (ns2, ne2) = graph.subgraphs[sg_id.0 as usize].node_range;
-        let mut set: std::collections::HashSet<u32> = nodes.iter().map(|g| g.0).collect();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let snapshot: Vec<u32> = nodes.iter().map(|g| g.0).collect();
-            for g2 in snapshot {
-                let n = graph.node(g2 as usize);
-                let ins = graph.inputs(n.inputs_offset, n.input_count);
-                for &inp0 in ins {
-                    let inp = param_src.get(&inp0.0).copied().unwrap_or(inp0.0);
-                    if inp >= ns2.0 && inp < ne2.0 && set.insert(inp) {
-                        nodes.push(NodeId(inp));
-                        changed = true;
-                    }
+        let mut set: rustc_hash::FxHashSet<u32> = nodes.iter().map(|g| g.0).collect();
+        let mut next = 0;
+        while next < nodes.len() {
+            let gid = nodes[next].0;
+            next += 1;
+            let mut include = |input: u32| {
+                if input >= ns2.0 && input < ne2.0 && set.insert(input) {
+                    nodes.push(NodeId(input));
                 }
-                // Select arm/cond values arrive via gate_info — same rule.
-                if let Some(&(c, a, b)) = gate_info.get(&g2) {
-                    for v in [c, a, b] {
-                        if v >= ns2.0 && v < ne2.0 && set.insert(v) {
-                            nodes.push(NodeId(v));
-                            changed = true;
-                        }
-                    }
-                }
+            };
+            let n = graph.node(gid as usize);
+            for inp in graph.inputs(n.inputs_offset, n.input_count) {
+                include(param_src.get(&inp.0).copied().unwrap_or(inp.0));
+            }
+            if let Some(&(cond, a, b)) = gate_info.get(&gid) {
+                include(cond);
+                include(a);
+                include(b);
             }
         }
     }
@@ -1656,14 +1673,15 @@ fn expand_selects(
 
 /// Builds a program over an EXPLICIT node list (topological order) with an
 /// explicit return node — the sg's full plan for leaf/body programs, or the
-/// condition-tree node set for loop-condition programs (`build_cond_prog`).
+/// condition-tree node set for loop-condition programs.
 pub(crate) fn build_scalar_prog_for(
     graph: &DataFlowGraph,
     sg_id: SubGraphId,
     plan: &[NodeId],
     return_node: NodeId,
+    select_index: &std::cell::OnceCell<SelectIndex>,
 ) -> Option<std::sync::Arc<ScalarProg>> {
-    build_scalar_prog_for_ex(graph, sg_id, plan, return_node, &[], &rustc_hash::FxHashMap::default())
+    build_scalar_prog_for_ex(graph, sg_id, plan, return_node, &[], &rustc_hash::FxHashMap::default(), select_index)
 }
 
 /// `export_slots`: sg-local slots whose per-iteration values the caller needs
@@ -1676,6 +1694,7 @@ pub(crate) fn build_scalar_prog_for_ex(
     return_node: NodeId,
     export_slots: &[u32],
     undef_remap: &rustc_hash::FxHashMap<u32, OpRef>,
+    select_index: &std::cell::OnceCell<SelectIndex>,
 ) -> Option<std::sync::Arc<ScalarProg>> {
     let sg = &graph.subgraphs[sg_id.0 as usize];
     let (ns, ne) = sg.node_range;
@@ -1684,7 +1703,7 @@ pub(crate) fn build_scalar_prog_for_ex(
     // the arm gids are nested inside this sg's range, so they reuse its slot
     // space. Gate → Sop::Select{cond, a, b}; the recursive node list is then
     // topologically sorted (arm nodes reference the gate's own operands).
-    let (node_list, gate_info, param_src) = expand_selects(graph, sg_id, plan)?;
+    let (node_list, gate_info, param_src) = expand_selects(graph, sg_id, plan, select_index)?;
     if node_list.len() > 512 {
         return None;
     }
@@ -1693,8 +1712,8 @@ pub(crate) fn build_scalar_prog_for_ex(
     // cell alloc) in an arm would execute UNCONDITIONALLY instead of only on
     // the selected path. Original-plan nodes are exempt (they execute anyway
     // in order; the normal classification still gates them).
-    {
-        let in_plan: std::collections::HashSet<u32> =
+    if !gate_info.is_empty() {
+        let in_plan: rustc_hash::FxHashSet<u32> =
             plan.iter().map(|g| g.0).collect();
         for &g in node_list.iter() {
             if in_plan.contains(&g.0) {
@@ -1742,7 +1761,7 @@ pub(crate) fn build_scalar_prog_for_ex(
             outer_gids
                 .iter()
                 .position(|&g| g == gid)
-                .map(|i| (slot_count as u32 + i as u32))
+                .map(|i| slot_count as u32 + i as u32)
                 .or_else(|| {
                     outer_gids.push(gid);
                     Some((slot_count + outer_gids.len() - 1) as u32)
@@ -1752,6 +1771,7 @@ pub(crate) fn build_scalar_prog_for_ex(
     let param_count = sg.param_count as usize;
     let mut ops: Vec<Sop> = Vec::with_capacity(plan.len());
     let mut cell_slots = vec![false; slot_count];
+    let mut inputs = Vec::new();
     for &gid in node_list.iter() {
         let n = graph.node(gid.0 as usize);
         let dst = match gid.0.wrapping_sub(ns.0) < slot_count as u32 {
@@ -1765,7 +1785,7 @@ pub(crate) fn build_scalar_prog_for_ex(
         if (dst as usize) < param_count {
             continue;
         }
-        let mut inputs: Vec<u32> = Vec::with_capacity(n.input_count as usize);
+        inputs.clear();
         for &inp0 in graph.inputs(n.inputs_offset, n.input_count) {
             // Inlined arm/wrap param placeholders resolve to their ultimate
             // source BEFORE slot mapping — the source may be body-local OR
@@ -1783,8 +1803,8 @@ pub(crate) fn build_scalar_prog_for_ex(
         }
         match n.compute_fn.0 {
             CF_NOOP_OR_CONST => {
-                if !graph.const_cache.is_empty() {
-                    let val = graph.const_cache.get(gid.0 as usize)?.clone();
+                if let Some(val) = graph.cached_const(gid.0 as usize) {
+                    let val = val.clone();
                     ops.push(Sop::Const { dst, val });
                 } else if let Some(cv) = graph.const_value(gid.0 as usize) {
                     let val = crate::engine::alloc_const_value(cv, graph.string_pool_slice());
@@ -1816,6 +1836,15 @@ pub(crate) fn build_scalar_prog_for_ex(
             CF_SEQ => {
                 let src = inputs.last().copied();
                 ops.push(Sop::Seq { dst, src });
+            }
+            cf if cf == crate::ir::Ir::CF_CAST_SCALAR.0 => {
+                let target = ValueTag::from_name(graph.cast_target_type(gid.0 as usize)?)?;
+                if !target.is_scalar() {
+                    return None;
+                }
+                ops.push(Sop::Convert {
+                    dst, src: *inputs.first()?, conversion: ScalarConversion::Cast(target),
+                });
             }
             cf if classify_scalar_cf(cf).is_some() => {
                 let (ty, op) = classify_scalar_cf(cf).unwrap();
@@ -1869,13 +1898,7 @@ pub(crate) fn build_scalar_prog_for_ex(
             }
             CF_RECORD_CONSTRUCT | CF_RECORD_CONSTRUCT_STACK => {
                 // The generic path maps ALL inputs to fields in order.
-                if graph.record_lit_info_at(gid.0 as usize).is_none() {
-                    return None;
-                }
-                if graph.record_shapes.is_empty() {
-                    return None;
-                }
-                let shape = graph.record_shapes.get(gid.0 as usize)?.clone();
+                let shape = graph.record_shapes.get(gid.0 as usize)?.as_ref()?.clone();
                 if inputs.is_empty() {
                     // Nullary construct: the value is metadata-determined —
                     // build it ONCE at compile time (E8's insight) and treat
@@ -1886,7 +1909,7 @@ pub(crate) fn build_scalar_prog_for_ex(
                     ));
                     ops.push(Sop::Const { dst, val: built });
                 } else {
-                    ops.push(Sop::RecordConstruct { dst, shape, srcs: inputs });
+                    ops.push(Sop::RecordConstruct { dst, shape, srcs: std::mem::take(&mut inputs) });
                 }
             }
             32 /* CF_ARRAY_INDEX */ => {
@@ -1920,6 +1943,20 @@ pub(crate) fn build_scalar_prog_for_ex(
 
     let (dops, consts, return_ref, slot_ops) =
         lower_to_def_use_ex(ops, param_count, slot_count, outer_count, return_slot, undef_remap);
+    // The graph executor forces lazy cast operands. Only bypass it when the
+    // producer proves the operand is already evaluated. A cast of a parameter,
+    // for example, must still be able to execute the caller's thunk.
+    for op in &dops {
+        if let DSop::Convert { src, conversion: ScalarConversion::Cast(_) } = op {
+            match src {
+                OpRef::Const(_) => {}
+                OpRef::Op(i) if matches!(&dops[*i as usize],
+                    DSop::Convert { .. } | DSop::Scalar { op: SOp::Add | SOp::Sub | SOp::Mul, .. }
+                ) => {}
+                _ => return None,
+            }
+        }
+    }
     let mut exports: Vec<(u32, u32)> = Vec::new();
     for &s in export_slots {
         match slot_ops.get((s as usize).min(total - 1)) {
@@ -1940,18 +1977,6 @@ pub(crate) fn build_scalar_prog_for_ex(
     Some(prog)
 }
 
-/// Builds the loop-CONDITION program for a While sg: the precomputed
-/// condition_tree_plan node set (topological) lowered to a scalar program
-/// whose return is the condition value. Eligibility (checked here, cheap):
-/// While-kind with a plan-based reset, no phi carries, no For-style
-/// reset_to_zero/one entries — the tight-loop driver's contract.
-pub(crate) fn build_cond_prog(
-    graph: &DataFlowGraph,
-    sg_id: SubGraphId,
-) -> Option<std::sync::Arc<ScalarProg>> {
-    build_cond_with_body(graph, sg_id).map(|(c, _)| c)
-}
-
 /// Joint condition+body builder for the tight-loop driver. Optimizer-rotated
 /// loops wire condition operands to the BODY's computed values (slots defined
 /// by body nodes, absent from the condition tree) — those lower to
@@ -1963,6 +1988,8 @@ pub(crate) fn build_cond_prog(
 pub(crate) fn build_cond_with_body(
     graph: &DataFlowGraph,
     sg_id: SubGraphId,
+    body_id: SubGraphId,
+    select_index: &std::cell::OnceCell<SelectIndex>,
 ) -> Option<(std::sync::Arc<ScalarProg>, std::sync::Arc<ScalarProg>)> {
     let sg = &graph.subgraphs[sg_id.0 as usize];
     if sg.loop_kind != crate::ir::Ir::LoopKind::While {
@@ -2016,7 +2043,7 @@ pub(crate) fn build_cond_with_body(
         tree = sorted;
     }
     let cond = sg.cond_node?;
-    let probe = build_scalar_prog_for(graph, sg_id, &tree, cond)?;
+    let probe = build_scalar_prog_for(graph, sg_id, &tree, cond, select_index)?;
     // Collect distinct Undef slots in first-seen order.
     let mut undef: Vec<u32> = Vec::new();
     {
@@ -2031,6 +2058,7 @@ pub(crate) fn build_cond_with_body(
             match op {
                 DSop::Scalar { a, b, .. } => { note(a, &mut undef); note(b, &mut undef); }
                 DSop::CellAlloc { src } => note(src, &mut undef),
+                DSop::Convert { src, .. } => note(src, &mut undef),
                 DSop::DerefWrite { cell, val } => { note(cell, &mut undef); note(val, &mut undef); }
                 DSop::DerefRead { cell } => note(cell, &mut undef),
                 DSop::RecordConstruct { fields, .. } => {
@@ -2055,11 +2083,7 @@ pub(crate) fn build_cond_with_body(
         }
         note(&probe.return_ref, &mut undef);
     }
-    let body_idx = (0..graph.subgraphs.len()).find(|&i| {
-        let b = &graph.subgraphs[i];
-        b.loop_kind == crate::ir::Ir::LoopKind::LoopBody
-            && b.loop_parent_sg == Some(sg_id)
-    })?;
+    let body_idx = body_id.0 as usize;
     let bsg = &graph.subgraphs[body_idx];
     let (wns, wne) = (sg.node_range.0 .0, sg.node_range.1 .0);
     let (bns, bne) = (bsg.node_range.0 .0, bsg.node_range.1 .0);
@@ -2074,17 +2098,18 @@ pub(crate) fn build_cond_with_body(
         body_slots.push(bl);
     }
     // Body program with export slots (seeded live, exported as op temps).
-    let bplan: Vec<NodeId> = graph.linear_plan(body_idx)?.to_vec();
+    let bplan = graph.linear_plan(body_idx)?;
     if bplan.is_empty() {
         return None;
     }
     let body = build_scalar_prog_for_ex(
         graph,
         SubGraphId(body_idx as u32),
-        &bplan,
+        bplan,
         bsg.return_node,
         &body_slots,
         &rustc_hash::FxHashMap::default(),
+        select_index,
     )?;
     // Condition rebuild: Undef(slot) → Body(i). PLUS: body outer inputs
     // that land INSIDE the while sg (condition-tree nodes — e.g. the loop
@@ -2103,7 +2128,7 @@ pub(crate) fn build_cond_with_body(
             cond_exports.push(local);
         }
     }
-    let cprog = build_scalar_prog_for_ex(graph, sg_id, &tree, cond, &cond_exports, &remap)?;
+    let cprog = build_scalar_prog_for_ex(graph, sg_id, &tree, cond, &cond_exports, &remap, select_index)?;
     let _ = &plan;
     Some((cprog, body))
 }
@@ -2216,6 +2241,11 @@ pub fn lower_to_def_use_ex(
                 dops.push(DSop::CellAlloc { src: rsrc });
                 slot_def[dst as usize] = Some(Binding::Op(idx));
             }
+            Sop::Convert { dst, src, conversion } => {
+                let src = as_ref(&slot_def[src as usize], src);
+                slot_def[dst as usize] = Some(Binding::Op(dops.len() as u32));
+                dops.push(DSop::Convert { src, conversion });
+            }
             Sop::DerefWriteCell { dst, cell, val } => {
                 let rcell = as_ref(&slot_def[cell as usize], cell);
                 let rval = as_ref(&slot_def[val as usize], val);
@@ -2249,6 +2279,17 @@ pub fn lower_to_def_use_ex(
                 let rc = as_ref(&slot_def[cond as usize], cond);
                 let ra = as_ref(&slot_def[a as usize], a);
                 let rb = as_ref(&slot_def[b as usize], b);
+                // Forward an existing temp through a redundant select. Keeping
+                // its op index also preserves the body/condition export mapping.
+                let selected = match rc {
+                    OpRef::Const(c) => Some(if consts[c as usize].as_bool() { ra } else { rb }),
+                    _ if ra == rb => Some(ra),
+                    _ => None,
+                };
+                if let Some(OpRef::Op(i)) = selected {
+                    slot_def[dst as usize] = Some(Binding::Op(i));
+                    continue;
+                }
                 let idx = dops.len() as u32;
                 dops.push(DSop::Select { cond: rc, a: ra, b: rb });
                 slot_def[dst as usize] = Some(Binding::Op(idx));
@@ -2305,7 +2346,7 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
     // record_field_get's position-based find_field. The construct loses its
     // last consumer and the DCE below drops it (allocation + registration
     // vanish — zero-copy layer-0 without frame plumbing).
-    let ops = {
+    let ops = if ops.iter().any(|op| matches!(op, Sop::FieldGet { .. })) {
         // def map: dst slot → defining op (index), precomputed once.
         let mut def_by_slot: rustc_hash::FxHashMap<u32, usize> =
             rustc_hash::FxHashMap::default();
@@ -2317,6 +2358,7 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
                 | Sop::DerefWriteCell { dst, .. }
                 | Sop::DerefReadCell { dst, .. }
                 | Sop::Scalar { dst, .. }
+                | Sop::Convert { dst, .. }
                 | Sop::Seq { dst, .. }
                 | Sop::RecordConstruct { dst, .. }
                 | Sop::FieldGet { dst, .. }
@@ -2336,27 +2378,35 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
             }
             None
         };
-        let mut rewritten: Vec<Sop> = ops;
+        let mut rewritten = ops;
         for wi in 0..rewritten.len() {
             let (dst, src, name) = match &rewritten[wi] {
                 Sop::FieldGet { dst, src, name } => (*dst, *src, name.clone()),
                 _ => continue,
             };
             let Some(di) = resolve_seq(src, &def_by_slot, &rewritten) else { continue };
-            let fields = match &rewritten[di] {
+            let (src, pack) = match &rewritten[di] {
                 Sop::RecordConstruct { srcs, shape, .. } => match shape
                     .field_names
-                    .iter()
-                    .position(|n| n.as_deref() == Some(name.as_str()))
+                    .position(&name)
                 {
-                    Some(j) if j < srcs.len() => srcs[j],
+                    Some(j) if j < srcs.len() && j < shape.field_packs.len() => (srcs[j], shape.field_packs[j]),
                     _ => continue,
                 },
                 _ => continue,
             };
-            rewritten[wi] = Sop::Seq { dst, src: Some(fields) };
+            rewritten[wi] = if pack == crate::value::PACK_VALUE_SLOT {
+                Sop::Seq { dst, src: Some(src) }
+            } else if let Ok(tag) = ValueTag::try_from(pack) {
+                if !tag.is_scalar() { continue; }
+                Sop::Convert { dst, src, conversion: ScalarConversion::PackedField(tag) }
+            } else {
+                continue;
+            };
         }
         rewritten
+    } else {
+        ops
     };
     let is_cell: Vec<bool> = ops
         .iter()
@@ -2374,29 +2424,21 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
         escapes[return_slot as usize] = true;
     }
     for op in &ops {
-        let (uses, deref_use): (Vec<u32>, bool) = match op {
-            Sop::Const { .. } | Sop::Void { .. } => (vec![], false),
-            Sop::CellAlloc { src, .. } => (vec![*src], false),
-            Sop::DerefWriteCell { cell, val, .. } => (vec![*cell, *val], true),
-            Sop::DerefReadCell { cell, .. } => (vec![*cell], true),
+        let mut mark = |slot: u32| escapes[slot as usize] = true;
+        match op {
+            Sop::Void { .. } | Sop::Const { .. }
+            | Sop::DerefReadCell { .. } | Sop::DerefWriteCell { .. } => {}
+            Sop::CellAlloc { src, .. } | Sop::FieldGet { src, .. }
+            | Sop::Convert { src, .. } | Sop::Seq { src: Some(src), .. } => mark(*src),
+            Sop::Seq { src: None, .. } => {}
             Sop::Scalar { a, b, unary, .. } => {
-                (if *unary { vec![*a] } else { vec![*a, *b] }, false)
+                mark(*a);
+                if !unary { mark(*b); }
             }
-            Sop::Seq { src, .. } => (src.iter().copied().collect(), false),
-            // Field values escape into the record (cells stored as fields
-            // stay reachable through it).
-            Sop::RecordConstruct { srcs, .. } => (srcs.clone(), false),
-            Sop::FieldGet { src, .. } => (vec![*src], false),
-            Sop::Select { cond, a, b, .. } => (vec![*cond, *a, *b], false),
-            // The array slot is only BORROWED (in-place store through the
-            // Arc) — not an escaping read.
-            Sop::ArrayIndex { arr, idx, .. } => (vec![*arr, *idx], false),
-            Sop::ArrayStore { arr, idx, val, .. } => (vec![*arr, *idx, *val], false),
-        };
-        if !deref_use {
-            for u in uses {
-                escapes[u as usize] = true;
-            }
+            Sop::RecordConstruct { srcs, .. } => srcs.iter().copied().for_each(mark),
+            Sop::Select { cond, a, b, .. } => [*cond, *a, *b].into_iter().for_each(mark),
+            Sop::ArrayIndex { arr, idx, .. } => [*arr, *idx].into_iter().for_each(mark),
+            Sop::ArrayStore { arr, idx, val, .. } => [*arr, *idx, *val].into_iter().for_each(mark),
         }
     }
     let devirt = |slot: u32| -> bool {
@@ -2405,18 +2447,19 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
 
     // Rewrite pass (devirtualized cells become value slots). A write updates
     // BOTH the cell slot and its own dst (later reads see the new value).
-    let prog: Vec<Sop> = ops
-        .into_iter()
-        .flat_map(|op| match op {
-            Sop::CellAlloc { dst, src } if devirt(dst) => vec![Sop::Seq { dst, src: Some(src) }],
-            Sop::DerefWriteCell { dst, cell, val } if devirt(cell) => vec![
-                Sop::Seq { dst: cell, src: Some(val) },
-                Sop::Seq { dst, src: Some(val) },
-            ],
-            Sop::DerefReadCell { dst, cell } if devirt(cell) => vec![Sop::Seq { dst, src: Some(cell) }],
-            other => vec![other],
-        })
-        .collect();
+    let mut prog = Vec::with_capacity(ops.len());
+    for op in ops {
+        let op = match op {
+            Sop::CellAlloc { dst, src } if devirt(dst) => Sop::Seq { dst, src: Some(src) },
+            Sop::DerefWriteCell { dst, cell, val } if devirt(cell) => {
+                prog.push(Sop::Seq { dst: cell, src: Some(val) });
+                Sop::Seq { dst, src: Some(val) }
+            }
+            Sop::DerefReadCell { dst, cell } if devirt(cell) => Sop::Seq { dst, src: Some(cell) },
+            other => other,
+        };
+        prog.push(op);
+    }
 
     // Backward liveness DCE.
     let mut live = vec![false; slot_count];
@@ -2432,14 +2475,15 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
         }
     }
     let mut kept: Vec<Sop> = Vec::with_capacity(prog.len());
-    for op in prog.iter().rev() {
-        let dst = match op {
+    for op in prog.into_iter().rev() {
+        let dst = match &op {
             Sop::Const { dst, .. }
             | Sop::Void { dst }
             | Sop::CellAlloc { dst, .. }
             | Sop::DerefWriteCell { dst, .. }
             | Sop::DerefReadCell { dst, .. }
             | Sop::Scalar { dst, .. }
+            | Sop::Convert { dst, .. }
             | Sop::Seq { dst, .. }
             | Sop::RecordConstruct { dst, .. }
             | Sop::FieldGet { dst, .. }
@@ -2457,13 +2501,15 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
         // constructs drop like pure ops — inlined select arms rely on this
         // (the unselected construct chains vanish entirely).
         let effectful =
-            matches!(op, Sop::DerefWriteCell { .. } | Sop::ArrayStore { .. });
+            matches!(op, Sop::DerefWriteCell { .. } | Sop::ArrayStore { .. }
+                | Sop::Convert { conversion: ScalarConversion::Cast(_), .. });
         if !live[dst as usize] && !effectful {
             continue;
         }
-        match op {
+        match &op {
             Sop::Const { .. } | Sop::Void { .. } => {}
             Sop::CellAlloc { src, .. } => live[*src as usize] = true,
+            Sop::Convert { src, .. } => live[*src as usize] = true,
             Sop::DerefWriteCell { cell, val, .. } => {
                 live[*cell as usize] = true;
                 live[*val as usize] = true;
@@ -2499,7 +2545,7 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
                 live[*val as usize] = true;
             }
         }
-        kept.push(op.clone());
+        kept.push(op);
     }
     kept.reverse();
     kept
@@ -2513,163 +2559,198 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Runs the compiled def-use program: params in, straight-line ops in plan
-/// order, return reference out. `outers` carries the launch-time values of
-/// `prog.outer_gids` (read from the launching frame; empty for leaf calls
-/// with no outward references). Borrow discipline: every Op(i) operand is
-/// read before the next push (plan order guarantees the producer ran), and
-/// arith reads borrow — no Value clones on the compute path.
-pub(crate) fn run_scalar_prog(prog: &ScalarProg, args: &[Value], outers: &[Value]) -> Value {
-    run_scalar_prog_ex(prog, args, outers, &[], None)
+/// Execute the def-use program against the caller's current frame slots.
+pub(crate) fn run_scalar_prog(prog: &ScalarProg, args: &[Value], frame: &Frame) -> Value {
+    run_scalar_prog_ex(prog, args, frame, &[], None)
 }
 
-/// Extended runner: `body_exports` feeds `OpRef::Body` refs (the tight-loop
-/// condition's body-defined operands); `export_out` collects the program's
-/// per-launch export values (the body's gift to the condition).
+/// The body exports supply operands for the condition. Frame slots can be
+/// borrowed throughout one invocation because write-back follows execution.
 pub(crate) fn run_scalar_prog_ex(
     prog: &ScalarProg,
     args: &[Value],
-    outers: &[Value],
+    frame: &Frame,
     body_exports: &[Value],
     export_out: Option<&mut Vec<Value>>,
 ) -> Value {
+    SCALAR_TEMPS.with(|cell| {
+        let mut temps = cell.borrow_mut();
+        run_scalar_prog_ex_with_temps(prog, args, frame, body_exports, export_out, &mut temps)
+    })
+}
+
+/// Execute a scalar program using a caller-owned temporary buffer. Tight loop
+/// drivers reuse one buffer for both the body and condition across iterations,
+/// avoiding a thread-local lookup and borrow on every program launch.
+pub(crate) fn run_scalar_prog_ex_with_temps(
+    prog: &ScalarProg,
+    args: &[Value],
+    frame: &Frame,
+    body_exports: &[Value],
+    export_out: Option<&mut Vec<Value>>,
+    temps: &mut Vec<Value>,
+) -> Value {
+    #[inline(always)]
     fn fetch<'a>(
         r: &OpRef,
         temps: &'a [Value],
-        consts: &'a [Value],
+        prog: &'a ScalarProg,
         args: &'a [Value],
-        outers: &'a [Value],
+        frame: &'a Frame,
         body_exports: &'a [Value],
-        param_count: usize,
     ) -> &'a Value {
         match r {
             OpRef::Op(i) => &temps[*i as usize],
-            OpRef::Const(c) => &consts[*c as usize],
+            OpRef::Const(c) => &prog.consts[*c as usize],
             OpRef::Body(i) => body_exports.get(*i as usize).unwrap_or(&Value::NULL),
             // Unseeded slot: read as NULL (generic-path parity).
             OpRef::Undef(_) => &Value::NULL,
-            // Param(p): p < param_count → launch arg; beyond → outer slice.
+            // Param(p): p < prog.param_count → launch arg; beyond → outer slice.
             OpRef::Param(p) => {
                 let p = *p as usize;
-                if p < param_count {
+                if p < prog.param_count {
                     args.get(p).unwrap_or(&Value::NULL)
                 } else {
-                    outers.get(p - param_count).unwrap_or(&Value::NULL)
+                    prog.outer_gids.get(p - prog.param_count)
+                        .map_or(&Value::NULL, |&gid| frame.get_value_by_global_ref(NodeId(gid)))
                 }
             }
         }
     }
-    let pc = prog.param_count;
-    SCALAR_TEMPS.with(|cell| {
-        let mut temps = cell.borrow_mut();
-        temps.clear();
-        let prog_consts = &prog.consts;
-        for op in &prog.ops {
-            let v = match op {
-                DSop::Scalar { a, b, ty, op, unary } => {
-                    let va = fetch(a, &temps, prog_consts, args, outers, body_exports, pc);
-                    let vb = fetch(b, &temps, prog_consts, args, outers, body_exports, pc);
-                    exec_scalar_op(*ty, *op, *unary, va, vb)
-                }
-                DSop::CellAlloc { src } => {
-                    let init = fetch(src, &temps, prog_consts, args, outers, body_exports, pc);
-                    Value::ref_val(crate::value::HeapObj::Cell(crate::value::Cell::new(
-                        init.clone(),
-                    )))
-                }
-                DSop::DerefWrite { cell, val } => {
-                    let cell_v = fetch(cell, &temps, prog_consts, args, outers, body_exports, pc).clone();
-                    let new_val = fetch(val, &temps, prog_consts, args, outers, body_exports, pc).clone();
-                    if let Some(crate::value::HeapObj::Cell(c)) = cell_v.heap_obj() {
-                        c.set(new_val.clone());
-                    }
-                    new_val
-                }
-                DSop::DerefRead { cell } => {
-                    let cv = fetch(cell, &temps, prog_consts, args, outers, body_exports, pc);
-                    match cv.heap_obj() {
-                        Some(crate::value::HeapObj::Cell(c)) => c.get(),
-                        _ => cv.clone(),
-                    }
-                }
-                DSop::RecordConstruct { fields, shape } => {
-                    // Mirrors compute_record_construct: fields in input
-                    // order, written straight into the block tail.
-                    let vals: Vec<Value> = fields
-                        .iter()
-                        .map(|f| fetch(f, &temps, prog_consts, args, outers, body_exports, pc).clone())
-                        .collect();
-                    Value::Record(crate::value::RecordRef::new_from_iter(
-                        shape.clone(),
-                        vals,
-                    ))
-                }
-                DSop::Select { cond, a, b } => {
-                    let c = fetch(cond, &temps, prog_consts, args, outers, body_exports, pc);
-                    let pick = if c.as_bool() { a } else { b };
-                    fetch(pick, &temps, prog_consts, args, outers, body_exports, pc).clone()
-                }
-                DSop::ArrayIndex { arr, idx } => {
-                    // Mirrors compute_array_index exactly.
-                    let rv = fetch(arr, &temps, prog_consts, args, outers, body_exports, pc);
-                    let iv = fetch(idx, &temps, prog_consts, args, outers, body_exports, pc);
-                    let idx_raw = iv.as_i32();
-                    if idx_raw < 0 {
-                        panic!("index {} out of bounds (negative index)", idx_raw);
-                    }
-                    let i = idx_raw as usize;
-                    if let Some(s) = rv.as_str() {
-                        s.chars().nth(i).map(Value::char_val).unwrap_or_else(|| {
-                            panic!("index {} out of bounds (len {})", i, s.chars().count())
-                        })
-                    } else {
-                        match rv.heap_obj() {
-                            Some(crate::value::HeapObj::Array(a)) => {
-                                a.get(i).unwrap_or_else(|| {
-                                    panic!("index {} out of bounds (len {})", i, a.len())
-                                })
-                            }
-                            _ => panic!("index on non-indexable type"),
-                        }
-                    }
-                }
-                DSop::ArrayStore { arr, idx, val } => {
-                    let av =
-                        fetch(arr, &temps, prog_consts, args, outers, body_exports, pc).clone();
-                    let iv = fetch(idx, &temps, prog_consts, args, outers, body_exports, pc);
-                    let vv =
-                        fetch(val, &temps, prog_consts, args, outers, body_exports, pc).clone();
-                    if let Value::Ref(arc) = av {
-                        crate::ir::Compute::array_store_inplace(&arc, iv.as_usize(), &vv);
-                    }
-                    Value::VOID
-                }
-                DSop::FieldGet { src, name } => {
-                    // Mirrors compute_record_field_get exactly: by-name
-                    // record lookup, heap-object fallback, FieldError throw.
-                    let rv = fetch(src, &temps, prog_consts, args, outers, body_exports, pc);
-                    if let Some(v) = rv.record_field_get(name) {
-                        v
-                    } else {
-                        match rv.heap_obj().and_then(|h| h.field_get(name)) {
-                            Some(v) => v,
-                            None => crate::ir::Compute::make_error_throw(
-                                "FieldError",
-                                &format!("no such field '{}' on record", name),
-                            ),
-                        }
-                    }
-                }
+    // A common loop condition is one cell read followed by a comparison.
+    // Its producer fits in a local value; exports can read the two results
+    // directly. Read the cell anew on each call (the body can alias it).
+    if let [DSop::DerefRead { cell }, DSop::Scalar { a: OpRef::Op(0), b, ty, op, unary: false }] = prog.ops.as_slice() {
+        if prog.return_ref == OpRef::Op(1) {
+            temps.clear();
+            let source = fetch(cell, &[], prog, args, frame, body_exports);
+            let value = match source.heap_obj() {
+                Some(crate::value::HeapObj::Cell(c)) => c.get(),
+                _ => source.clone(),
             };
-            temps.push(v);
-        }
-        if let Some(out) = export_out {
-            for &(_, op_idx) in &prog.exports {
-                if let Some(v) = temps.get(op_idx as usize) {
-                    out.push(v.clone());
+            let rhs = fetch(b, std::slice::from_ref(&value), prog, args, frame, body_exports);
+            let result = match (ty, op) {
+                (STy::I32, SOp::Lt) => Value::bool_val(value.as_i32() < rhs.as_i32()),
+                (STy::I64, SOp::Lt) => Value::bool_val(value.as_i64() < rhs.as_i64()),
+                _ => exec_scalar_op(*ty, *op, false, &value, rhs),
+            };
+            if let Some(out) = export_out {
+                for &(_, index) in &prog.exports {
+                    out.push(if index == 0 { value.clone() } else { result.clone() });
                 }
             }
+            return result;
         }
-        fetch(&prog.return_ref, &temps, prog_consts, args, outers, body_exports, pc).clone()
-    })
+    }
+    temps.clear();
+    for op in &prog.ops {
+        let v = match op {
+            DSop::Scalar { a, b, ty, op, unary } => {
+                let va = fetch(a, &temps, prog, args, frame, body_exports);
+                let vb = fetch(b, &temps, prog, args, frame, body_exports);
+                exec_scalar_op(*ty, *op, *unary, va, vb)
+            }
+            DSop::Convert { src, conversion } => {
+                let v = fetch(src, &temps, prog, args, frame, body_exports);
+                match *conversion {
+                    ScalarConversion::Cast(_) if v.is_null() => Value::NULL,
+                    ScalarConversion::Cast(tag) => crate::ir::Compute::cast_scalar_value(v, tag),
+                    ScalarConversion::PackedField(tag) => v.packed_field_value(tag),
+                }
+            }
+            DSop::CellAlloc { src } => {
+                let init = fetch(src, &temps, prog, args, frame, body_exports);
+                Value::ref_val(crate::value::HeapObj::Cell(crate::value::Cell::new(
+                    init.clone(),
+                )))
+            }
+            DSop::DerefWrite { cell, val } => {
+                let cell_v = fetch(cell, &temps, prog, args, frame, body_exports);
+                let new_val = fetch(val, &temps, prog, args, frame, body_exports).clone();
+                if let Some(crate::value::HeapObj::Cell(c)) = cell_v.heap_obj() {
+                    c.set(new_val.clone());
+                }
+                new_val
+            }
+            DSop::DerefRead { cell } => {
+                let cv = fetch(cell, &temps, prog, args, frame, body_exports);
+                match cv.heap_obj() {
+                    Some(crate::value::HeapObj::Cell(c)) => c.get(),
+                    _ => cv.clone(),
+                }
+            }
+            DSop::RecordConstruct { fields, shape } => {
+                // Mirrors compute_record_construct: fields in input
+                // order, written straight into the block tail.
+                let vals = fields.iter().map(|f| {
+                    fetch(f, &temps, prog, args, frame, body_exports).clone()
+                });
+                Value::Record(crate::value::RecordRef::new_from_iter(shape.clone(), vals))
+            }
+            DSop::Select { cond, a, b } => {
+                let c = fetch(cond, &temps, prog, args, frame, body_exports);
+                let pick = if c.as_bool() { a } else { b };
+                fetch(pick, &temps, prog, args, frame, body_exports).clone()
+            }
+            DSop::ArrayIndex { arr, idx } => {
+                // Mirrors compute_array_index exactly.
+                let rv = fetch(arr, &temps, prog, args, frame, body_exports);
+                let iv = fetch(idx, &temps, prog, args, frame, body_exports);
+                let idx_raw = iv.as_i32();
+                if idx_raw < 0 {
+                    panic!("index {} out of bounds (negative index)", idx_raw);
+                }
+                let i = idx_raw as usize;
+                if let Some(s) = rv.as_str() {
+                    s.chars().nth(i).map(Value::char_val).unwrap_or_else(|| {
+                        panic!("index {} out of bounds (len {})", i, s.chars().count())
+                    })
+                } else {
+                    match rv.heap_obj() {
+                        Some(crate::value::HeapObj::Array(a)) => {
+                            a.get(i).unwrap_or_else(|| {
+                                panic!("index {} out of bounds (len {})", i, a.len())
+                            })
+                        }
+                        _ => panic!("index on non-indexable type"),
+                    }
+                }
+            }
+            DSop::ArrayStore { arr, idx, val } => {
+                let av = fetch(arr, &temps, prog, args, frame, body_exports);
+                let iv = fetch(idx, &temps, prog, args, frame, body_exports);
+                let vv =
+                    fetch(val, &temps, prog, args, frame, body_exports).clone();
+                if let Value::Ref(arc) = av {
+                    crate::ir::Compute::array_store_inplace(arc, iv.as_usize(), &vv);
+                }
+                Value::VOID
+            }
+            DSop::FieldGet { src, name } => {
+                // Mirrors compute_record_field_get exactly: by-name
+                // record lookup, heap-object fallback, FieldError throw.
+                let rv = fetch(src, &temps, prog, args, frame, body_exports);
+                if let Some(v) = rv.record_field_get(name) {
+                    v
+                } else {
+                    match rv.heap_obj().and_then(|h| h.field_get(name)) {
+                        Some(v) => v,
+                        None => crate::ir::Compute::make_error_throw(
+                            "FieldError",
+                            &format!("no such field '{}' on record", name),
+                        ),
+                    }
+                }
+            }
+        };
+        temps.push(v);
+    }
+    if let Some(out) = export_out {
+        for &(_, op_idx) in &prog.exports {
+            if let Some(v) = temps.get(op_idx as usize) {
+                out.push(v.clone());
+            }
+        }
+    }
+    fetch(&prog.return_ref, temps, prog, args, frame, body_exports).clone()
 }

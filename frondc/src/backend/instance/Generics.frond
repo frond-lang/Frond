@@ -1,0 +1,450 @@
+import syntax.Ast
+import sema.Semares
+import sema.Data
+import sema.Mono
+import sema.Populate.{expand_type_alias}
+import sema.Relate.{match_type_param, types_equal}
+import types.Arena
+import types.Ty
+import std.collections.List
+import std.collections.Map
+import backend.layout.Types.{sanitize_arg}
+
+// 提取由标识符和字段访问组成的接收者路径，并保留源代码中的段顺序。
+pub fun recv_segs(ast: AstArena, recv0: i64): str[]? {
+    val rev = List.empty<str>()
+    var recv = recv0
+    var go = true
+    while go {
+        match ast.expr(recv).node {
+            Ident(name) => {
+                rev.push(name)
+                go = false
+            },
+            FieldAccessE(r, field) => {
+                rev.push(field)
+                recv = r
+            },
+            _ => { return null }
+        }
+    }
+    var out: str[] = []
+    var i: i64 = rev.len() as i64 - 1
+    while i >= 0 {
+        out = out ++ [rev.get(i as usize) ?? ""]
+        i = i - 1
+    }
+    if out.len() == 0 {
+        null
+    } else {
+        if true { out } else { null }
+    }
+}
+
+// 泛型实例代换——声明位类型(ctor 字段/方法签名)的
+// TAdt("T") 名字占位按 type_params → type_args 代换;结构族(数组/
+// nullable/throw/泛型聚合实参)递归;标量与无参聚合原样。代换键 =
+// 声明中的类型参数以同名 TAdt 占位表示，按 type_params 与 type_args 对应项替换。
+pub fun subst_ty(a: TypeArena, tps: str[], args: u32[], h: u32): u32 {
+    subst_ty_d(a, tps, args, h, (a.types.len() as i64) + 1)
+}
+
+// 深度上限只保护损坏的循环 arena 图，不限制合法的嵌套类型。
+fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
+    if depth <= 0 {
+        return h
+    }
+    val r = Arena.resolve(a, h)
+    val raw = Arena.get(a, r)
+    // 名字命中。
+    var hit: i64 = -1
+    match raw {
+        TAdt(_) => {
+            val p = Arena.adt_parts(a, r)
+            if p.b.len() == 0 {
+                var k: usize = 0
+                while k < tps.len() {
+                    if tps[k] == p.a {
+                        hit = k as i64
+                    }
+                    k = k + 1
+                }
+            }
+        },
+        TGeneric(_) => {
+            val p2 = Arena.generic_parts(a, r)
+            if p2.b.len() == 0 {
+                var k2: usize = 0
+                while k2 < tps.len() {
+                    if tps[k2] == p2.a {
+                        hit = k2 as i64
+                    }
+                    k2 = k2 + 1
+                }
+            }
+        },
+        _ => {},
+    }
+    if hit >= 0 && (hit as usize) < args.len() {
+        return args[hit as usize]
+    }
+    // 结构族递归。
+    match raw {
+        TArray(_) => {
+            val pp = Arena.array_parts(a, r)
+            Arena.make_array(a, subst_ty_d(a, tps, args, pp.a, depth - 1), pp.b)
+        },
+        TNullable(_) => {
+            Arena.make_nullable(a, subst_ty_d(a, tps, args, Arena.nullable_inner(a, r), depth - 1))
+        },
+        TRef(_) => {
+            val ref = Arena.ref_parts(a, r)
+            Arena.make_ref(a, subst_ty_d(a, tps, args, ref.a, depth - 1), ref.b)
+        },
+        TLazy(_) => Arena.make_lazy(a, subst_ty_d(a, tps, args, Arena.lazy_value(a, r), depth - 1)),
+        TThrow(_) => {
+            val tp = Arena.thr_parts(a, r)
+            Arena.make_throw(a, subst_ty_d(a, tps, args, tp.a, depth - 1), subst_ty_d(a, tps, args, tp.b, depth - 1))
+        },
+        TAdt(_) => {
+            val p = Arena.adt_parts(a, r)
+            var na: u32[] = []
+            var i: usize = 0
+            while i < p.b.len() {
+                na = na ++ [subst_ty_d(a, tps, args, p.b[i], depth - 1)]
+                i = i + 1
+            }
+            Arena.make_adt(a, p.a, na)
+        },
+        TGeneric(_) => {
+            val p2 = Arena.generic_parts(a, r)
+            var na2: u32[] = []
+            var i2: usize = 0
+            while i2 < p2.b.len() {
+                na2 = na2 ++ [subst_ty_d(a, tps, args, p2.b[i2], depth - 1)]
+                i2 = i2 + 1
+            }
+            Arena.make_generic(a, p2.a, na2)
+        },
+        _ => r,
+    }
+}
+
+// 泛型聚合句柄的 (type_params, 实参) 对——TAdt(canonical,
+// args);canonical 取 TDef 查 type_params。非泛型/非 TAdt = null。
+fun generic_bind_of(a: TypeArena, s: SemaRes, h: u32): TPair? {
+    val r = Arena.resolve(a, h)
+    match Arena.get(a, r) {
+        TAdt(_) => {
+            val p = Arena.adt_parts(a, r)
+            match Semares.get_type_def(s, p.a) {
+                null => {}
+                d0 => {
+                    val d = d0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])
+                    if d.type_params.len() > 0 {
+                        return if true { TPair(d.type_params, p.b) } else { null }
+                    }
+                },
+            }
+        },
+        _ => {},
+    }
+    null
+}
+
+// 根据构造器字段类型和实参类型结构推导泛型实参。未能从字段中推导出的
+// 类型参数以 0 表示，由调用方决定是否报告类型信息不足。
+pub fun infer_ctor_args(a: TypeArena, s: SemaRes, tps: str[], fts: u32[], arghs: u32[]): u32[] {
+    var args: u32[] = []
+    var ti: usize = 0
+    while ti < tps.len() {
+        var bound: u32 = 0
+        var fi: usize = 0
+        while fi < fts.len() && bound == 0 {
+            if fi < arghs.len() {
+                bound = match_param_arg(a, tps[ti], fts[fi], arghs[fi])
+            }
+            fi = fi + 1
+        }
+        args = args ++ [bound]
+        ti = ti + 1
+    }
+    args
+}
+
+// 将字段类型中的泛型占位与实参类型递归匹配，返回推导出的类型参数；
+// 0 表示没有可用于推导的信息。
+pub fun match_param_arg(a: TypeArena, tp: str, param_h: u32, arg_h: u32): u32 {
+    match_type_param(a, tp, param_h, arg_h) ?? 0
+}
+
+// 泛型绑定对载体(免 Map 双型)。
+pub type TPair = TPair(pub tps: str[], pub args: u32[])
+
+// 按名称将类型参数替换为实例实参。其他类型节点使用常规解析，数组、nullable
+// 和泛型聚合递归解析。
+pub fun inst_param_ty(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64?,
+    tps: str[], type_args: u32[]): u32 {
+    match tn {
+        null => { return Arena.fresh_type_var(a) }
+        t0 => {
+            val t = t0 ?? 0
+            match ast.ty(t).node {
+                TNamed(name) => {
+                    var k: usize = 0
+                    while k < tps.len() {
+                        if tps[k] == name && k < type_args.len() {
+                            return type_args[k]
+                        }
+                        k = k + 1
+                    }
+                    match Mono.resolve_tn_flat(a, s, t, [], ast) {
+                        null => Arena.fresh_type_var(a)
+                        h => h ?? 0
+                    }
+                },
+                TArray(elem, _) => {
+                    val eh = inst_param_ty(a, s, ast, elem, tps, type_args)
+                    Arena.make_array(a, eh, null)
+                },
+                TGeneric(gname, gargs) => {
+                    // 实参递归代换先行(多参通用)。
+                    var ghs: u32[] = []
+                    var gi: usize = 0
+                    while gi < gargs.len() {
+                        ghs = ghs ++ [inst_param_ty(a, s, ast, gargs[gi], tps, type_args)]
+                        gi = gi + 1
+                    }
+                    // 内建泛型类型使用专用结构变体，并保留全部类型实参。
+                    if gname == "Throw" && ghs.len() == 2 {
+                        return Arena.make_throw(a, ghs[0], ghs[1])
+                    }
+                    if gname == "Channel" && ghs.len() == 1 {
+                        return Arena.make_channel(a, ghs[0])
+                    }
+                    if gname == "Async" && ghs.len() == 1 {
+                        return Arena.make_async(a, ghs[0])
+                    }
+                    if gname == "Lazy" && ghs.len() == 1 {
+                        return Arena.make_lazy(a, ghs[0])
+                    }
+                    if gname == "Atomic" && ghs.len() == 1 {
+                        return Arena.make_atomic(a, ghs[0])
+                    }
+                    if gname == "Sender" && ghs.len() == 1 {
+                        return Arena.make_sender(a, ghs[0])
+                    }
+                    if gname == "Receiver" && ghs.len() == 1 {
+                        return Arena.make_receiver(a, ghs[0])
+                    }
+                    if gname == "ForeignFn" && ghs.len() == 1 {
+                        return Arena.make_foreign_fn(a, ghs[0])
+                    }
+                    // 用户泛型聚合按规范名称和替换后的实参构造 TAdt 实例。
+                    val gcanon = Semares.resolve_type_key(s, gname)
+                    match Semares.declared_type(s, gcanon) {
+                        null => {}
+                        gd => {
+                            val alias = expand_type_alias(a, gd, ghs)
+                            if alias != null { return alias! }
+                            if gd.type_params.len() > 0 {
+                                return Arena.make_adt(a, gcanon, ghs)
+                            }
+                        },
+                    }
+                    match Mono.resolve_tn_flat(a, s, t, [], ast) {
+                        null => Arena.fresh_type_var(a)
+                        h => h ?? 0
+                    }
+                },
+                TRef(inner) => { Arena.make_ref(a, inst_param_ty(a, s, ast, inner, tps, type_args), false) }
+                TRawPtr(inner) => { Arena.make_ref(a, inst_param_ty(a, s, ast, inner, tps, type_args), true) }
+                TFunction(params, result) => {
+                    var ps: u32[] = []
+                    var i: usize = 0
+                    while i < params.len() {
+                        ps = ps ++ [inst_param_ty(a, s, ast, params[i], tps, type_args)]
+                        i = i + 1
+                    }
+                    Arena.make_fn(a, ps, inst_param_ty(a, s, ast, result, tps, type_args))
+                }
+                TNullable(inner) => {
+                    val ih = inst_param_ty(a, s, ast, inner, tps, type_args)
+                    Arena.make_nullable(a, ih)
+                },
+                _ => {
+                    match Mono.resolve_tn_flat(a, s, t, [], ast) {
+                        null => Arena.fresh_type_var(a)
+                        h => h ?? 0
+                    }
+                },
+            }
+        },
+    }
+}
+
+// 实例实参可解性门 —— check 期为泛型体内嵌套调用创建的
+// 自引用实例(实参 = 未解类型参 K/V,Adt 无 TDef 或开放 var)在
+// native 不可布局;重放产出的具体实例接管调用点,未解析实例不注册。
+pub fun args_resolvable(a: TypeArena, s: SemaRes, args: u32[]): bool {
+    var i: usize = 0
+    while i < args.len() {
+        // 先归一(sanitize):嵌套泛型聚合的 TGeneric 句柄可归一为 TAdt,
+        // 归一后再判形(误杀 = 调用点找不到实例行)。
+        val r = Arena.resolve(a, sanitize_arg(a, s, args[i]))
+        match Arena.get(a, r) {
+            TTypeVar(_) | TUnknown | TVoid | TGeneric(_) => { return false }
+            TAdt(_) => {
+                val p2 = Arena.adt_parts(a, r)
+                if p2.b.len() > 0 {
+                    if !args_resolvable(a, s, p2.b) {
+                        return false
+                    }
+                } else {
+                    val nm = p2.a
+                    if Semares.get_type_def(s, nm) == null && nm != "This" {
+                        return false
+                    }
+                }
+            },
+            TArray(_) => {
+                if !args_resolvable(a, s, [(Arena.array_parts(a, r)).a]) {
+                    return false
+                }
+            },
+            TNullable(_) => {
+                if !args_resolvable(a, s, [Arena.nullable_inner(a, r)]) {
+                    return false
+                }
+            },
+            _ => {},
+        }
+        i = i + 1
+    }
+    true
+}
+
+// 注解 AST → 句柄(注册期;inst_param_ty 空 tps/args = 名字占位解析)。
+pub fun type_repr_h(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64): u32 {
+    sanitize_arg(a, s, inst_param_ty(a, s, ast, tn, [], []))
+}
+
+// Match a return annotation or base declaration in its defining module.
+// Repeated type parameters must agree even when both lower to pointers.
+pub fun match_rt_pattern(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64?,
+    h: u32, tps: str[], module_name: str, bindings: Map<str, u32>): bool {
+    if tn == null { return false }
+    match_type_pattern(a, s, ast, tn!, h, module_name, tps, bindings)
+}
+
+fun match_type_pattern(a: TypeArena, s: SemaRes, ast: AstArena, ref: i64,
+    actual: u32, module_name: str, tps: str[], bindings: Map<str, u32>): bool {
+    val resolved = Arena.resolve(a, actual)
+    match ast.ty(ref).node {
+        TNamed(name) => {
+            var i: usize = 0
+            while i < tps.len() {
+                if tps[i] == name {
+                    match bindings.get(name) {
+                        null => { bindings.set(name, resolved) }
+                        old => {
+                            if !types_equal(a, old ?? 0, resolved) { return false }
+                        },
+                    }
+                    return true
+                }
+                i = i + 1
+            }
+            val saved = s.current_module_name
+            s.current_module_name = module_name
+            val expected = inst_param_ty(a, s, ast, ref, [], [])
+            s.current_module_name = saved
+            types_equal(a, expected, resolved)
+        },
+        TGeneric(name, args) => {
+            var actual_name = ""
+            var actual_args: u32[] = []
+            match Arena.get(a, resolved) {
+                TAdt(_) => {
+                    val p = Arena.adt_parts(a, resolved)
+                    actual_name = p.a
+                    actual_args = p.b
+                },
+                TGeneric(_) => {
+                    val p = Arena.generic_parts(a, resolved)
+                    actual_name = p.a
+                    actual_args = p.b
+                },
+                TThrow(_) => {
+                    val p = Arena.thr_parts(a, resolved)
+                    actual_name = "Throw"
+                    actual_args = [p.a, p.b]
+                },
+                TAsync(_) => {
+                    actual_name = "Async"
+                    actual_args = [Arena.async_value(a, resolved)]
+                },
+                TArray(_) => {
+                    actual_name = "array"
+                    actual_args = [Arena.array_parts(a, resolved).a]
+                },
+                TNullable(_) => {
+                    actual_name = "nullable"
+                    actual_args = [Arena.nullable_inner(a, resolved)]
+                },
+                _ => { return false },
+            }
+            if actual_name != Semares.resolve_type_key_in(s, module_name, name)
+                && actual_name != name {
+                return false
+            }
+            if args.len() != actual_args.len() { return false }
+            var i: usize = 0
+            while i < args.len() {
+                if !match_type_pattern(a, s, ast, args[i], actual_args[i],
+                    module_name, tps, bindings) {
+                    return false
+                }
+                i = i + 1
+            }
+            true
+        },
+        TArray(elem, _) => {
+            match Arena.get(a, resolved) {
+                TArray(_) => match_type_pattern(a, s, ast, elem,
+                    Arena.array_parts(a, resolved).a, module_name, tps, bindings)
+                _ => false
+            }
+        },
+        TNullable(inner) => {
+            match Arena.get(a, resolved) {
+                TNullable(_) => match_type_pattern(a, s, ast, inner,
+                    Arena.nullable_inner(a, resolved), module_name, tps, bindings)
+                _ => false
+            }
+        },
+        TRef(inner) => {
+            match Arena.get(a, resolved) {
+                TRef(_) => !Arena.ref_parts(a, resolved).b && match_type_pattern(a, s, ast, inner,
+                    Arena.ref_parts(a, resolved).a, module_name, tps, bindings)
+                _ => false
+            }
+        },
+        TRawPtr(inner) => {
+            match Arena.get(a, resolved) {
+                TRef(_) => Arena.ref_parts(a, resolved).b && match_type_pattern(a, s, ast, inner,
+                    Arena.ref_parts(a, resolved).a, module_name, tps, bindings)
+                _ => false
+            }
+        },
+        TKindAnn(inner, _) => match_type_pattern(a, s, ast, inner,
+            resolved, module_name, tps, bindings),
+        _ => {
+            val saved = s.current_module_name
+            s.current_module_name = module_name
+            val expected = inst_param_ty(a, s, ast, ref, [], [])
+            s.current_module_name = saved
+            types_equal(a, expected, resolved)
+        },
+    }
+}

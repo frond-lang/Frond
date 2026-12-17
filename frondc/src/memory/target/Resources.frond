@@ -1,0 +1,135 @@
+import builtin.address.Raw.{raw_load, raw_os_free, raw_store, raw_trap}
+import builtin.handles.Raw.{raw_dispose}
+import memory.target.concurrent.Threads.{drop_join}
+import memory.target.concurrent.Shared.{drop_shared}
+import memory.target.heap.Immix.{mature, owner, rt_frond_gc_bytes}
+import std.core.mem.internal.Storage.{reserve, zeroed}
+
+// The native handle lives in a separate control block shared by all Lib and
+// ForeignFn wrappers. Disposers run on the mutator, after the worker is joined.
+var holders: u64 = 0
+var exports: u64 = 0
+
+
+fun watch(obj: u64, resource: u64, kind: u64): void {
+    val h = reserve(32)
+    raw_store(h + 24, kind)
+    raw_store(h, holders)
+    raw_store(h + 8, resource)
+    raw_store(h + 16, obj)
+    holders = h
+    raw_store(obj - 8, raw_load(obj - 8) | 8)
+}
+
+fun retain(obj: u64, resource: u64): void {
+    watch(obj, resource, 0)
+    raw_store(resource + 16, raw_load(resource + 16) + 1)
+}
+
+fun foreign_holder(obj: u64): bool {
+    if (raw_load(obj - 8) & 8) == 0 { return false }
+    var h = holders
+    while h != 0 {
+        if raw_load(h + 16) == obj { return raw_load(h + 24) == 0 }
+        h = raw_load(h)
+    }
+    false
+}
+
+fun close_resource(resource: u64): void {
+    val handle = raw_load(resource)
+    if handle != 0 {
+        raw_store(resource, 0)
+        raw_dispose(raw_load(resource + 8), raw_load(resource + 40))
+    }
+}
+
+fun release_resource(resource: u64): void {
+    val count = raw_load(resource + 16)
+    if count == 0 { raw_trap() }
+    raw_store(resource + 16, count - 1)
+    if count == 1 {
+        close_resource(resource)
+        raw_os_free(resource)
+    }
+}
+
+fun rt_frond_gc_library(handle: u64, close: u64, argument: u64): u64 {
+    // Embedded libraries may also own a temporary file until unload.
+    val resource = zeroed(48)
+    raw_store(resource, handle)
+    raw_store(resource + 8, close)
+    raw_store(resource + 40, argument)
+    val cell = rt_frond_gc_bytes(8)
+    raw_store(cell, resource)
+    retain(cell, resource)
+    cell
+}
+
+fun rt_frond_gc_symbol(symbol: u64, cell: u64): u64 {
+    val fn_cell = rt_frond_gc_bytes(16)
+    raw_store(fn_cell, symbol)
+    raw_store(fn_cell + 8, raw_load(cell))
+    retain(fn_cell, raw_load(cell))
+    fn_cell
+}
+
+fun rt_frond_gc_export(cell: u64, symbol: u64): void {
+    val resource = raw_load(cell)
+    if symbol == 0 || raw_load(resource + 24) != 0 { return }
+    raw_store(resource + 24, 1)
+    raw_store(resource + 16, raw_load(resource + 16) + 1)
+    raw_store(resource + 32, exports)
+    exports = resource
+}
+
+fun rt_frond_gc_close(cell: u64): void {
+    val resource = raw_load(cell)
+    close_resource(resource)
+    if raw_load(resource + 24) != 0 {
+        if exports == resource { exports = raw_load(resource + 32) }
+        else {
+            var prev = exports
+            while raw_load(prev + 32) != resource { prev = raw_load(prev + 32) }
+            raw_store(prev + 32, raw_load(resource + 32))
+        }
+        raw_store(resource + 24, 0)
+        release_resource(resource)
+    }
+}
+
+fun pin_holders(): void {
+    var h = holders
+    while h != 0 {
+        val obj = raw_load(h + 16)
+        raw_store(obj - 8, raw_load(obj - 8) | 8)
+        h = raw_load(h)
+    }
+}
+
+fun release_holders(shutdown: bool): void {
+    var h = holders
+    var keep = 0u64
+    while h != 0 {
+        val next = raw_load(h)
+        val obj = raw_load(h + 16)
+        if shutdown || !mature(owner(obj), obj) {
+            if raw_load(h + 24) == 2 { drop_join(raw_load(h + 8)) }
+            else if raw_load(h + 24) == 3 { drop_shared(raw_load(h + 8)) }
+            else { release_resource(raw_load(h + 8)) }
+            raw_os_free(h)
+        } else {
+            raw_store(h, keep)
+            keep = h
+        }
+        h = next
+    }
+    holders = keep
+    if shutdown {
+        while exports != 0 {
+            val resource = exports
+            exports = raw_load(resource + 32)
+            release_resource(resource)
+        }
+    }
+}

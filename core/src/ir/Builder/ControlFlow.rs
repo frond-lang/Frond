@@ -254,12 +254,6 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    /// Compile a panic subgraph (used as match fallback when no arm matches).
-    /// The single node uses CF_MATCH_FALLBACK which panics at runtime.
-    pub(super) fn compile_panic_subgraph(&mut self) -> SubGraphId {
-        self.compile_panic_subgraph_labeled(String::new())
-    }
-
     /// `compile_panic_subgraph` with a match-arm label: carried on the panic
     /// node via `pattern_ctor_names` and printed by `compute_match_fallback`
     /// — identifies WHICH source match tripped at runtime.
@@ -375,7 +369,7 @@ impl<'a> IrBuilder<'a> {
             self.pattern_scrutinee_ty = self.expr_type_name(scrutinee).map(Box::from);
             self.pattern_scrutinee_nullable =
                 self.expr_type_handle(scrutinee).and_then(|h| self.handle_nullability(h));
-            let pattern_node = self.compile_pattern_match(scrutinee_in_frame, arm.pattern);
+            let pattern_node = self.compile_pattern_match(scrutinee_in_frame, arm.pattern, None);
             self.pattern_scrutinee_ty = None;
             self.pattern_scrutinee_nullable = None;
 
@@ -493,6 +487,7 @@ impl<'a> IrBuilder<'a> {
         &mut self,
         scrutinee_node: NodeId,
         pattern_id: crate::ast::Ast::PatternId,
+        parent_match: Option<NodeId>,
     ) -> NodeId {
         let pattern = self.current_module().arena.pattern(pattern_id);
         let module_name = self.current_module().name.to_string();
@@ -505,7 +500,7 @@ impl<'a> IrBuilder<'a> {
                     let type_name = self.sema.pattern_ctor_types
                         .get(&(module_name.clone(), pattern_id.0))
                         .map(|s| s.as_ref());
-                    self.compile_pattern_constructor(scrutinee_node, name, &[], type_name)
+                    self.compile_pattern_constructor(scrutinee_node, name, &[], type_name, parent_match)
                 } else {
                     self.bind_var(name, scrutinee_node);
                     self.compile_bool_const(true)
@@ -518,18 +513,18 @@ impl<'a> IrBuilder<'a> {
                 let type_name = self.sema.pattern_ctor_types
                     .get(&(module_name, pattern_id.0))
                     .map(|s| s.as_ref());
-                self.compile_pattern_constructor(scrutinee_node, name, patterns, type_name)
+                self.compile_pattern_constructor(scrutinee_node, name, patterns, type_name, parent_match)
             }
             crate::ast::Ast::Pattern::Record { fields } => {
-                self.compile_pattern_record(scrutinee_node, fields)
+                self.compile_pattern_record(scrutinee_node, fields, parent_match)
             }
             crate::ast::Ast::Pattern::OrPattern { left, right } => {
-                let left_match = self.compile_pattern_match(scrutinee_node, *left);
-                let right_match = self.compile_pattern_match(scrutinee_node, *right);
+                let left_match = self.compile_pattern_match(scrutinee_node, *left, parent_match);
+                let right_match = self.compile_pattern_match(scrutinee_node, *right, parent_match);
                 self.compile_bool_or(left_match, right_match)
             }
             crate::ast::Ast::Pattern::Guard { pattern, condition } => {
-                let pattern_match = self.compile_pattern_match(scrutinee_node, *pattern);
+                let pattern_match = self.compile_pattern_match(scrutinee_node, *pattern, parent_match);
                 let cond_node = self.compile_subexpr(*condition);
                 self.compile_bool_and(pattern_match, cond_node)
             }
@@ -688,6 +683,7 @@ impl<'a> IrBuilder<'a> {
         name: &str,
         patterns: &[crate::ast::Ast::PatternRef],
         type_name: Option<&str>,
+        parent_match: Option<NodeId>,
     ) -> NodeId {
         // Ctor-match null gate (three-way, driven by pattern_scrutinee_nullable):
         //   Some(false) — statically non-null: a runtime Null is an upstream
@@ -705,10 +701,16 @@ impl<'a> IrBuilder<'a> {
         //     pass-through, single input; the Compute-side warning stays.
         let null_gate_node = match self.pattern_scrutinee_nullable {
             Some(false) => {
-                let off = self.graph.inputs_pool.push(&[scrutinee_node]);
+                // The dataflow engine evaluates both operands of pattern AND.
+                // A field of another variant can legally contain null at this
+                // offset. Assert its declared type only on the matching path.
+                let (off, input_count) = match parent_match {
+                    Some(parent) => (self.graph.inputs_pool.push(&[scrutinee_node, parent]), 2),
+                    None => (self.graph.inputs_pool.push(&[scrutinee_node]), 1),
+                };
                 self.graph.add_node(Node {
                     kind: NodeKind::UnOp,
-                    input_count: 1,
+                    input_count,
                     inputs_offset: off,
                     compute_fn: CF_NON_NULL_ASSERT,
                 })
@@ -775,7 +777,11 @@ impl<'a> IrBuilder<'a> {
         };
 
         // Recursively process sub-patterns: extract fields + discriminate
-        let mut result = ctor_match_node;
+        let matched = match parent_match {
+            Some(parent) if !patterns.is_empty() => self.compile_bool_and(parent, ctor_match_node),
+            _ => ctor_match_node,
+        };
+        let mut result = matched;
         for (i, &sub_pattern_id) in patterns.iter().enumerate() {
             // Field-extraction node (by position)
             let field_get_off = self.graph.inputs_pool.push(&[scrutinee_node]);
@@ -794,7 +800,7 @@ impl<'a> IrBuilder<'a> {
             let outer_scrutinee_ty = self.pattern_scrutinee_ty.take();
             let outer_nullable = self.pattern_scrutinee_nullable.take();
             self.pattern_scrutinee_nullable = field_nullability.get(i).copied().flatten();
-            let sub_match = self.compile_pattern_match(field_get_node, sub_pattern_id);
+            let sub_match = self.compile_pattern_match(field_get_node, sub_pattern_id, Some(matched));
             self.pattern_scrutinee_ty = outer_scrutinee_ty;
             self.pattern_scrutinee_nullable = outer_nullable;
 
@@ -818,6 +824,7 @@ impl<'a> IrBuilder<'a> {
         &mut self,
         scrutinee_node: NodeId,
         fields: &[crate::ast::Ast::PatternRecordField<'_>],
+        parent_match: Option<NodeId>,
     ) -> NodeId {
         let mut result = self.compile_bool_const(true);
 
@@ -839,7 +846,7 @@ impl<'a> IrBuilder<'a> {
             // (conservative pass-through for the ctor-match null gate).
             let outer_scrutinee_ty = self.pattern_scrutinee_ty.take();
             let outer_nullable = self.pattern_scrutinee_nullable.take();
-            let sub_match = self.compile_pattern_match(field_get_node, field.pattern);
+            let sub_match = self.compile_pattern_match(field_get_node, field.pattern, parent_match);
             self.pattern_scrutinee_ty = outer_scrutinee_ty;
             self.pattern_scrutinee_nullable = outer_nullable;
 

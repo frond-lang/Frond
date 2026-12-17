@@ -1,8 +1,4 @@
-// std/core package declaration
-//
-// One import (`import std.core.types`) exposes every value-type module as a
-// short-qualified namespace: Str (string algorithms), I8..I128/U8..U128
-// (integer bounds + parse), F16/F32/F64/F128 (float bounds + parse), Bool.
+// Value-type namespaces for strings, integers, floating-point numbers, and booleans.
 pub pack Str
 pub pack I8
 pub pack I16

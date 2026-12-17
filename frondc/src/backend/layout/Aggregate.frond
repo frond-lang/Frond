@@ -1,0 +1,258 @@
+import backend.Llvm
+import sema.Semares
+import sema.Data
+import types.Arena
+import types.Ty
+import std.collections.Map
+import std.collections.List
+import backend.instance.Generics.{subst_ty}
+import backend.layout.Scalar.{llty_for, tmp}
+import backend.layout.Types.{llty_for_h, record_name_of, sanitize_arg, ty_key}
+import std.ffi.FfiError
+
+// Keep field indices and concrete types consistent across access, pattern
+// matching, extension, equality and formatting.
+pub fun field_index(a: TypeArena, s: SemaRes, h: u32, name: str): i64 {
+    val rh = Arena.resolve(a, h)
+    match record_name_of(a, rh) {
+        null => {
+            val fields = Arena.record_fields(a, rh)
+            var i: usize = 0
+            while i < fields.len() {
+                if fields[i].name == name { return i as i64 }
+                i = i + 1
+            }
+            -1i64
+        }
+        n => Semares.record_field_idx(s, n ?? "", name)
+    }
+}
+
+pub fun record_fields_h(a: TypeArena, s: SemaRes, h: u32): FT[] {
+    val rh = sanitize_arg(a, s, h)
+    match Arena.get(a, rh) {
+        TRecord(_) => { return Arena.record_fields(a, rh) }
+        _ => {}
+    }
+    val def = Semares.declared_type(s, record_name_of(a, rh) ?? "")
+    if def == null || def.constructors.len() != 1 { return [] }
+    val ctor = def!.constructors[0]
+    val args = Arena.adt_parts(a, rh).b
+    var result: FT[] = []
+    var i: usize = 0
+    while i < ctor.field_types.len() {
+        val ty = sanitize_arg(a, s, subst_ty(a, def!.type_params, args, ctor.field_types[i]))
+        result = result ++ [FT(ctor.field_names[i], ty)]
+        i = i + 1
+    }
+    result
+}
+
+// Records in an inheritance hierarchy and concrete Err implementations
+// that can be viewed as Error carry a concrete type tag.
+// It is a scalar, so it survives graph copies without becoming a GC edge.
+var record_bases: Map<str, bool> = Map.empty<str, bool>()
+var secondary: Map<str, bool> = Map.empty<str, bool>()
+var record_tags: Map<str, usize> = Map.empty<str, usize>()
+var concrete_records: List<u32> = List.empty<u32>()
+var error_fields: Map<str, usize> = Map.empty<str, usize>()
+
+pub fun error_field(name: str): usize? { error_fields.get(name) }
+
+// A secondary base and its ancestors can start at different byte offsets
+// in different subclasses. Primary-only bases always use a constant GEP.
+fun mark_secondary(s: SemaRes, name: str): void {
+    if secondary.has(name) { return }
+    secondary.set(name, true)
+    val td = Semares.declared_type(s, name)
+    if td == null { return }
+    var i: usize = 0
+    while i < td!.bases.len() {
+        mark_secondary(s, td!.bases[i])
+        i = i + 1
+    }
+}
+
+pub fun secondary_base(a: TypeArena, h: u32): bool {
+    secondary.has(record_name_of(a, h) ?? "")
+}
+
+pub fun reset_record_layouts(a: TypeArena, s: SemaRes): void {
+    secondary = Map.empty<str, bool>()
+    record_bases = Map.empty<str, bool>()
+    record_tags = Map.empty<str, usize>()
+    error_fields = Map.empty<str, usize>()
+    concrete_records = List.empty<u32>()
+    var i: usize = 0
+    while i < s.type_defs.len() {
+        val td = s.type_defs.get(i)!
+        // Only an actual Err witness with a string message can supply the
+        // Error view. The field need not come first (e.g. FfiError.kind).
+        if td.constructors.len() == 1 && td.type_params.len() == 0 &&
+            Semares.witness_implements(s, "Err", Semares.dynamic_type_id(i as i64)) {
+            val ctor = td.constructors[0]
+            var index: usize = 0
+            while index < ctor.field_names.len() {
+                if ctor.field_names[index] == "message" && Arena.get(a, Arena.resolve(a, ctor.field_types[index])) == TStr {
+                    error_fields.set(td.name, index)
+                    record_bases.set(td.name, true)
+                    if index != 0 { secondary.set("Error", true) }
+                    break
+                }
+                index = index + 1
+            }
+        }
+        if td.constructors.len() == 1 && td.bases.len() > 0 {
+            record_bases.set(td.name, true)
+            var j: usize = 0
+            while j < td.bases.len() {
+                record_bases.set(td.bases[j], true)
+                if j > 0 { mark_secondary(s, td.bases[j]) }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+pub fun record_header(a: TypeArena, h: u32): u32 {
+    if record_bases.has(record_name_of(a, h) ?? "") { 1u32 } else { 0u32 }
+}
+
+pub fun record_instances(): List<u32> { concrete_records }
+
+// Patterns can be lowered before the first construction of a given type.
+pub fun record_tag(a: TypeArena, s: SemaRes, h: u32): usize {
+    val key = ty_key(a, s, h)
+    val tag = record_tags.get(key) ?? concrete_records.len()
+    if tag == concrete_records.len() {
+        record_tags.set(key, tag)
+        concrete_records.push(h)
+    }
+    tag
+}
+
+pub fun init_record(lib: Lib, ctx: u64, b: u64, a: TypeArena, s: SemaRes, h: u32, obj: u64): Throw<void, FfiError> {
+    if record_header(a, h) == 0 { return Ok(void) }
+    val tag = record_tag(a, s, h)
+    Llvm.build_store(lib, b, Llvm.const_int(lib, Llvm.i64_type(lib, ctx)?, tag as u64, false)?, obj)?
+    Ok(void)
+}
+
+// Use the same concrete field sequence for layout, projection and tracing.
+pub fun record_layout_h(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    h: u32): Throw<u64, FfiError> {
+    val rh = sanitize_arg(a, s, h)
+    val key = "prec:" + ty_key(a, s, rh)
+    val hit = cache.get(key)
+    if hit != null { return Ok(hit!) }
+    val name = record_name_of(a, rh)
+    if name != null {
+        val def = Semares.declared_type(s, name!)
+        if def == null || def!.constructors.len() != 1 ||
+            def!.type_params.len() != Arena.adt_parts(a, rh).b.len() {
+            throw FfiError(Other, "invalid record layout for '{name!}'")
+        }
+    }
+    val fields = record_fields_h(a, s, rh)
+    var ftys: u64[] = []
+    if record_header(a, rh) != 0 { ftys = [Llvm.i64_type(lib, ctx)?] }
+    var i: usize = 0
+    while i < fields.len() {
+        ftys = ftys ++ [llty_for_h(lib, ctx, cache, a, s, fields[i].ty)?]
+        i = i + 1
+    }
+    val lt = if ftys.len() == 0 { Llvm.struct_type0(lib, ctx)? } else { Llvm.struct_type(lib, ctx, ftys)? }
+    cache.set(key, lt)
+    Ok(lt)
+}
+
+pub fun record_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes, name: str): Throw<u64, FfiError> {
+    record_layout_h(lib, ctx, cache, a, s, Arena.make_adt(a, name, []))
+}
+
+// 字符串块布局为 {i64, [N x i8]}，长度位于偏移 0，字节数据位于偏移 8。
+pub fun str_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, n: usize): Throw<u64, FfiError> {
+    val key = "strblk:{n}"
+    match cache.get(key) {
+        null => {}
+        h => { return Ok(h ?? 0) }
+    }
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val bytes = Llvm.array_type2(lib, i8ty, n as u64)?
+    val lt = Llvm.struct_type(lib, ctx, [i64ty, bytes])?
+    cache.set(key, lt)
+    Ok(lt)
+}
+
+// ── 聚合类型映射───────────────────────────────────
+// 多构造器 ADT 使用指针指向各构造器布局，布局为 {i64 tag, f0, f1, ...}。
+// 构造器标签位于偏移 0，负载字段从偏移 1 开始。
+// T? = ptr → {i64 tag, T payload}(2-ctor 特例:tag0=null,tag1=值);
+// null = 每类型一个私有 zeroinit 全局常量块(零 arena 消耗)。
+
+// One concrete field list drives construction, matching, equality and printing.
+// In particular, different instantiations can have different GC pointer maps.
+pub fun ctor_fields(a: TypeArena, s: SemaRes, h: u32, ctor_idx: i64): u32[] {
+    val rh = sanitize_arg(a, s, h)
+    val name = record_name_of(a, rh) ?? ""
+    val def = Semares.declared_type(s, name)
+    if def == null || ctor_idx < 0 || ctor_idx as usize >= def.constructors.len() { return [] }
+    val fields = def!.constructors[ctor_idx as usize].field_types
+    if fields.len() == 0 || def!.type_params.len() == 0 { return fields }
+    val args = Arena.adt_parts(a, rh).b
+    var result: u32[] = []
+    var i: usize = 0
+    while i < fields.len() {
+        result = result ++ [sanitize_arg(a, s, subst_ty(a, def!.type_params, args, fields[i]))]
+        i = i + 1
+    }
+    result
+}
+
+pub fun adt_ctor_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    h: u32, ctor_idx: i64): Throw<u64, FfiError> {
+    val key = "adtc:{ty_key(a, s, h)}:{ctor_idx}"
+    match cache.get(key) {
+        null => {}
+        h => { return Ok(h ?? 0) }
+    }
+    val type_name = record_name_of(a, h) ?? ""
+    if ctor_idx < 0 || ctor_idx >= Semares.adt_ctor_count(s, type_name) {
+        throw FfiError(Other, "no constructor #{ctor_idx} on '{type_name}'")
+    }
+    val fts = ctor_fields(a, s, h, ctor_idx)
+    var ftys: u64[] = [llty_for(lib, ctx, cache, TI64)?]
+    var i: usize = 0
+    while i < fts.len() {
+        ftys = ftys ++ [llty_for_h(lib, ctx, cache, a, s, fts[i])?]
+        i = i + 1
+    }
+    val lt = Llvm.struct_type(lib, ctx, ftys)?
+    cache.set(key, lt)
+    Ok(lt)
+}
+
+// nullable 块布局 {i64, T}(tag@0:0=null,1=Some;payload@1)。
+pub fun nullable_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    inner_h: u32): Throw<u64, FfiError> {
+    val key = "nulv:" + ty_key(a, s, inner_h)
+    match cache.get(key) {
+        null => {}
+        h => { return Ok(h ?? 0) }
+    }
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val pt = llty_for_h(lib, ctx, cache, a, s, inner_h)?
+    val lt = Llvm.struct_type(lib, ctx, [i64ty, pt])?
+    cache.set(key, lt)
+    Ok(lt)
+}
+
+// 地址装载(读路径收尾):标量 load 本体;聚合 load ptr(槽/字段/
+// 元素里存的是块地址)。llty_for_h 统一二形。
+pub fun load_at(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, addr: u64, ty_h: u32): Throw<u64, FfiError> {
+    val lt = llty_for_h(lib, ctx, cache, a, s, ty_h)?
+    Llvm.build_load(lib, builder, lt, addr, tmp())
+}

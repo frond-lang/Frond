@@ -1,0 +1,333 @@
+// Verification only. P-256 and P-384 share a 32-bit limb Montgomery
+// multiplier and a Jacobian accumulator. Inputs here are public values.
+import builtin.address.Raw.{raw_copy, raw_fill, raw_load8, raw_load32, raw_os_free, raw_store, raw_store8, raw_store32}
+import std.core.mem.internal.Storage.{zeroed}
+
+fun parameters(p: u64, order: u64, gx: u64, gy: u64, curve_b: u64, n: u64): void {
+    if n == 32 {
+        raw_store(p + 0, 0xffffffffffffffffu64)
+        raw_store(p + 8, 0x00000000ffffffffu64)
+        raw_store(p + 16, 0x0000000000000000u64)
+        raw_store(p + 24, 0xffffffff00000001u64)
+        raw_store(order + 0, 0xf3b9cac2fc632551u64)
+        raw_store(order + 8, 0xbce6faada7179e84u64)
+        raw_store(order + 16, 0xffffffffffffffffu64)
+        raw_store(order + 24, 0xffffffff00000000u64)
+        raw_store(gx + 0, 0xf4a13945d898c296u64)
+        raw_store(gx + 8, 0x77037d812deb33a0u64)
+        raw_store(gx + 16, 0xf8bce6e563a440f2u64)
+        raw_store(gx + 24, 0x6b17d1f2e12c4247u64)
+        raw_store(gy + 0, 0xcbb6406837bf51f5u64)
+        raw_store(gy + 8, 0x2bce33576b315eceu64)
+        raw_store(gy + 16, 0x8ee7eb4a7c0f9e16u64)
+        raw_store(gy + 24, 0x4fe342e2fe1a7f9bu64)
+        raw_store(curve_b + 0, 0x3bce3c3e27d2604bu64)
+        raw_store(curve_b + 8, 0x651d06b0cc53b0f6u64)
+        raw_store(curve_b + 16, 0xb3ebbd55769886bcu64)
+        raw_store(curve_b + 24, 0x5ac635d8aa3a93e7u64)
+    } else {
+        raw_store(p + 0, 0x00000000ffffffffu64)
+        raw_store(p + 8, 0xffffffff00000000u64)
+        raw_store(p + 16, 0xfffffffffffffffeu64)
+        raw_store(p + 24, 0xffffffffffffffffu64)
+        raw_store(p + 32, 0xffffffffffffffffu64)
+        raw_store(p + 40, 0xffffffffffffffffu64)
+        raw_store(order + 0, 0xecec196accc52973u64)
+        raw_store(order + 8, 0x581a0db248b0a77au64)
+        raw_store(order + 16, 0xc7634d81f4372ddfu64)
+        raw_store(order + 24, 0xffffffffffffffffu64)
+        raw_store(order + 32, 0xffffffffffffffffu64)
+        raw_store(order + 40, 0xffffffffffffffffu64)
+        raw_store(gx + 0, 0x3a545e3872760ab7u64)
+        raw_store(gx + 8, 0x5502f25dbf55296cu64)
+        raw_store(gx + 16, 0x59f741e082542a38u64)
+        raw_store(gx + 24, 0x6e1d3b628ba79b98u64)
+        raw_store(gx + 32, 0x8eb1c71ef320ad74u64)
+        raw_store(gx + 40, 0xaa87ca22be8b0537u64)
+        raw_store(gy + 0, 0x7a431d7c90ea0e5fu64)
+        raw_store(gy + 8, 0x0a60b1ce1d7e819du64)
+        raw_store(gy + 16, 0xe9da3113b5f0b8c0u64)
+        raw_store(gy + 24, 0xf8f41dbd289a147cu64)
+        raw_store(gy + 32, 0x5d9e98bf9292dc29u64)
+        raw_store(gy + 40, 0x3617de4a96262c6fu64)
+        raw_store(curve_b + 0, 0x2a85c8edd3ec2aefu64)
+        raw_store(curve_b + 8, 0xc656398d8a2ed19du64)
+        raw_store(curve_b + 16, 0x0314088f5013875au64)
+        raw_store(curve_b + 24, 0x181d9c6efe814112u64)
+        raw_store(curve_b + 32, 0x988e056be3f82d19u64)
+        raw_store(curve_b + 40, 0xb3312fa7e23ee7e4u64)
+    }
+}
+
+fun read_number(dst: u64, src: u64, n: u64): void {
+    var i = 0u64
+    while i < n { raw_store8(dst + i, raw_load8(src + n - 1 - i)); i = i + 1 }
+}
+
+fun is_zero(a: u64, n: u64): bool {
+    var i = 0u64
+    while i < n {
+        if raw_load32(a + i) != 0 { return false }
+        i = i + 4
+    }
+    true
+}
+
+fun compare(a: u64, b: u64, n: u64): i32 {
+    var i = n
+    while i != 0 {
+        i = i - 4
+        val x = raw_load32(a + i)
+        val y = raw_load32(b + i)
+        if x != y { return if x > y { 1 } else { -1 } }
+    }
+    0
+}
+
+fun plus(dst: u64, a: u64, b: u64, n: u64): u64 {
+    var i = 0u64
+    var c = 0u64
+    while i < n {
+        val x = (raw_load32(a + i) as u64) + (raw_load32(b + i) as u64) + c
+        raw_store32(dst + i, x as u32)
+        c = x >> 32
+        i = i + 4
+    }
+    c
+}
+
+fun minus(dst: u64, a: u64, b: u64, n: u64): u64 {
+    var i = 0u64
+    var borrow = 0u64
+    while i < n {
+        val x = (raw_load32(a + i) as u64) - (raw_load32(b + i) as u64) - borrow
+        raw_store32(dst + i, x as u32)
+        borrow = x >> 63
+        i = i + 4
+    }
+    borrow
+}
+
+fun add(dst: u64, a: u64, b: u64, m: u64, n: u64): void {
+    if plus(dst, a, b, n) != 0 || compare(dst, m, n) >= 0 { minus(dst, dst, m, n) }
+}
+
+fun sub(dst: u64, a: u64, b: u64, m: u64, n: u64): void {
+    if minus(dst, a, b, n) != 0 { plus(dst, dst, m, n) }
+}
+
+// Each modulus owns its inverse word, 2n + 4 scratch bytes and R mod m.
+fun prepare(m: u64, n: u64): void {
+    val x = raw_load32(m)
+    var inv = 1u32
+    var i = 0
+    while i < 5 {
+        inv = inv * (2u32 - x * inv)
+        i = i + 1
+    }
+    raw_store32(m + 48, 0u32 - inv)
+    raw_store32(m + 160, 1u32)
+    encode(m + 160, m, n)
+}
+
+fun encode(a: u64, m: u64, n: u64): void {
+    var i = 0u64
+    while i < n * 8 { add(a, a, a, m, n); i = i + 1 }
+}
+
+fun accumulate(dst: u64, x: u64, a: u64, n: u64): void {
+    var carry = 0u64
+    var j = 0u64
+    while j < n {
+        val v = x * (raw_load32(a + j) as u64) + (raw_load32(dst + j) as u64) + carry
+        raw_store32(dst + j, v as u32)
+        carry = v >> 32
+        j = j + 4
+    }
+    while carry != 0 {
+        val v = (raw_load32(dst + j) as u64) + carry
+        raw_store32(dst + j, v as u32)
+        carry = v >> 32
+        j = j + 4
+    }
+}
+
+fun mul(dst: u64, a: u64, b: u64, m: u64, n: u64): void {
+    val t = m + 56
+    raw_fill(t, 0u8, n * 2 + 4)
+    var i = 0u64
+    while i < n {
+        accumulate(t + i, raw_load32(a + i) as u64, b, n)
+        val q = raw_load32(t + i) * raw_load32(m + 48)
+        accumulate(t + i, q as u64, m, n)
+        i = i + 4
+    }
+    raw_copy(dst, t + n, n)
+    if raw_load32(t + n * 2) != 0 || compare(dst, m, n) >= 0 { minus(dst, dst, m, n) }
+}
+
+fun bit(a: u64, i: u64): bool { ((raw_load8(a + i / 8) as u64) & (1u64 << (i % 8))) != 0 }
+
+fun inverse(dst: u64, a: u64, m: u64, n: u64): void {
+    val exp = m + 208
+    raw_copy(exp, m, n)
+    raw_store32(exp, raw_load32(exp) - 2u32)
+    raw_copy(dst, m + 160, n)
+    var i = n * 8
+    while i > 0 {
+        i = i - 1
+        mul(dst, dst, dst, m, n)
+        if bit(exp, i) { mul(dst, dst, a, m, n) }
+    }
+}
+
+// Point at infinity has Z = 0. For both curves a = -3.
+fun double_point(q: u64, p: u64, n: u64): void {
+    val x = q
+    val y = q + 48
+    val z = q + 96
+    if is_zero(z, n) { return }
+    val delta = q + 144
+    val gamma = q + 192
+    val beta = q + 240
+    val alpha = q + 288
+    val t = q + 336
+    mul(delta, z, z, p, n)
+    mul(gamma, y, y, p, n)
+    mul(beta, x, gamma, p, n)
+    sub(t, x, delta, p, n)
+    add(alpha, x, delta, p, n)
+    mul(alpha, t, alpha, p, n)
+    add(t, alpha, alpha, p, n)
+    add(alpha, alpha, t, p, n)
+    mul(z, y, z, p, n)
+    add(z, z, z, p, n)
+    add(beta, beta, beta, p, n)
+    add(beta, beta, beta, p, n)
+    mul(x, alpha, alpha, p, n)
+    sub(x, x, beta, p, n)
+    sub(x, x, beta, p, n)
+    sub(t, beta, x, p, n)
+    mul(y, alpha, t, p, n)
+    mul(gamma, gamma, gamma, p, n)
+    add(gamma, gamma, gamma, p, n)
+    add(gamma, gamma, gamma, p, n)
+    add(gamma, gamma, gamma, p, n)
+    sub(y, y, gamma, p, n)
+}
+
+fun add_affine(q: u64, ax: u64, ay: u64, p: u64, n: u64): void {
+    val x = q
+    val y = q + 48
+    val z = q + 96
+    if is_zero(z, n) {
+        raw_copy(x, ax, n)
+        raw_copy(y, ay, n)
+        raw_copy(z, p + 160, n)
+        return
+    }
+    val h = q + 144
+    val r = q + 192
+    val t = q + 240
+    val cube = q + 288
+    val v = q + 336
+    mul(t, z, z, p, n)
+    mul(h, ax, t, p, n)
+    sub(h, h, x, p, n)
+    mul(r, ay, t, p, n)
+    mul(r, r, z, p, n)
+    sub(r, r, y, p, n)
+    if is_zero(h, n) {
+        if is_zero(r, n) { double_point(q, p, n) }
+        else { raw_fill(z, 0u8, n) }
+        return
+    }
+    mul(z, z, h, p, n)
+    mul(t, h, h, p, n)
+    mul(cube, h, t, p, n)
+    mul(v, x, t, p, n)
+    mul(x, r, r, p, n)
+    sub(x, x, cube, p, n)
+    sub(x, x, v, p, n)
+    sub(x, x, v, p, n)
+    sub(t, v, x, p, n)
+    mul(t, r, t, p, n)
+    mul(y, y, cube, p, n)
+    sub(y, t, y, p, n)
+}
+
+fun verify(mem: u64, xy: u64, hash: u64, sig: u64, n: u64): bool {
+    val p = mem
+    val order = mem + 256
+    val gx = mem + 512
+    val gy = gx + 48
+    val curve_b = gy + 48
+    val px = curve_b + 48
+    val py = px + 48
+    val r = py + 48
+    val s = r + 48
+    val u = s + 48
+    val v = u + 48
+    val tmp = v + 48
+    val one = tmp + 48
+    val q = one + 48
+    parameters(p, order, gx, gy, curve_b, n)
+    read_number(px, xy, n)
+    read_number(py, xy + n, n)
+    read_number(r, sig, n)
+    read_number(s, sig + n, n)
+    if is_zero(r, n) || is_zero(s, n) || compare(r, order, n) >= 0 || compare(s, order, n) >= 0 ||
+        compare(px, p, n) >= 0 || compare(py, p, n) >= 0 { return false }
+    raw_store32(one, 1u32)
+    prepare(p, n)
+    prepare(order, n)
+    encode(px, p, n)
+    encode(py, p, n)
+    encode(curve_b, p, n)
+    mul(u, py, py, p, n)
+    mul(v, px, px, p, n)
+    mul(v, v, px, p, n)
+    sub(v, v, px, p, n)
+    sub(v, v, px, p, n)
+    sub(v, v, px, p, n)
+    add(v, v, curve_b, p, n)
+    if compare(u, v, n) != 0 { return false }
+    encode(gx, p, n)
+    encode(gy, p, n)
+    encode(s, order, n)
+    inverse(tmp, s, order, n)
+    read_number(u, hash, n)
+    if compare(u, order, n) >= 0 { minus(u, u, order, n) }
+    // Multiplying an ordinary scalar by a Montgomery inverse yields an
+    // ordinary scalar, ready for the simultaneous double-and-add scan.
+    mul(u, u, tmp, order, n)
+    mul(v, r, tmp, order, n)
+    var i = n * 8
+    while i > 0 {
+        i = i - 1
+        double_point(q, p, n)
+        if bit(u, i) { add_affine(q, gx, gy, p, n) }
+        if bit(v, i) { add_affine(q, px, py, p, n) }
+    }
+    if is_zero(q + 96, n) { return false }
+    inverse(tmp, q + 96, p, n)
+    mul(tmp, tmp, tmp, p, n)
+    mul(tmp, q, tmp, p, n)
+    mul(tmp, tmp, one, p, n)
+    if compare(tmp, order, n) >= 0 { minus(tmp, tmp, order, n) }
+    compare(tmp, r, n) == 0
+}
+
+fun check_signature(pk: u64, pn: u64, hash: u64, hn: u64, sig: u64, sn: u64, n: u64): i64 {
+    if pn != n * 2 || hn != n || sn != n * 2 { return -1i64 }
+    val mem = zeroed(1536)
+    val valid = verify(mem, pk, hash, sig, n)
+    raw_os_free(mem)
+    if valid { 1i64 } else { 0i64 }
+}
+fun rt_ecdsa_p256_verify(pk: u64, pn: u64, hash: u64, hn: u64, sig: u64, sn: u64): i64 {
+    check_signature(pk, pn, hash, hn, sig, sn, 32)
+}
+fun rt_ecdsa_p384_verify(pk: u64, pn: u64, hash: u64, hn: u64, sig: u64, sn: u64): i64 {
+    check_signature(pk, pn, hash, hn, sig, sn, 48)
+}

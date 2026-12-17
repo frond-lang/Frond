@@ -4,20 +4,14 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write, Stdin, Stdout};
 use std::path::PathBuf;
 
-use bumpalo::Bump;
-use rustc_hash::FxHashSet;
 
 use crate::module::ModuleLoader;
-use crate::pass::Analyzer;
 use crate::sema::Sema::{SemaResult, TypeArena};
 use crate::tooling::Common::Diagnostic::Diagnostic;
-use crate::tooling::Common::Pipeline;
 use crate::tooling::Fmt::Engine::FmtConfig;
-use crate::tooling::Lint::{LintConfig, RuleRegistry};
+use crate::tooling::Lint::LintConfig;
 
-use super::DocState::{
-    extract_decl_signatures, extract_symbols, is_api_change, DocState, SymbolKind,
-};
+use super::DocState::{DocState, SymbolKind};
 use super::Index::WorkspaceIndex;
 
 /// JSON-RPC transport over stdio: reads/writes Content-Length framed messages.
@@ -89,7 +83,8 @@ pub struct ServerState {
     pub lint_config: LintConfig,
     pub fmt_config: FmtConfig,
     pub shutdown: bool,
-    /// Cached module loader for incremental sema (built on first didChange).
+    cache_uri: Option<String>,
+    /// Module loader for the cached entry and its dependencies.
     pub loader: Option<ModuleLoader>,
     /// Cached sema products (type_arena, sema_result) for incremental reuse.
     pub sema_cache: Option<(TypeArena, SemaResult)>,
@@ -105,6 +100,7 @@ impl Default for ServerState {
             lint_config: LintConfig::default(),
             fmt_config: FmtConfig::default(),
             shutdown: false,
+            cache_uri: None,
             loader: None,
             sema_cache: None,
             index: None,
@@ -226,22 +222,7 @@ impl LspServer {
         let text = params["textDocument"]["text"].as_str().unwrap_or("").to_string();
         let version = params["textDocument"]["version"].as_i64().unwrap_or(0) as i32;
 
-        let mut doc = DocState::new(text, version);
-        let diagnostics = doc.recheck(&self.state);
-
-        // Refresh the workspace index for this module so cross-file
-        // definition/completion stay in sync with the opened buffer.
-        if let Some(idx) = self.state.index.as_mut() {
-            if let Some(module_key) = uri_to_module_key(&uri) {
-                let arena = Bump::new();
-                let parse_result =
-                    Pipeline::parse_entry_module_lsp(&arena, &doc.text, "lsp_buffer.frond");
-                idx.update_module(&module_key, &parse_result.module);
-            }
-        }
-
-        self.state.docs.insert(uri.clone(), doc);
-        self.publish_diagnostics(&uri, version, &diagnostics);
+        self.check_document(uri, DocState::new(text, version));
     }
 
     fn handle_did_change(&mut self, params: &serde_json::Value) {
@@ -262,136 +243,54 @@ impl LspServer {
             None => return,
         };
 
-        // content_hash short-circuit: skip if text unchanged and we have diagnostics.
-        let prev_hash = doc.content_hash;
-        doc.update(text, version);
-        if doc.content_hash == prev_hash && !doc.diagnostics.is_empty() {
+        if doc.text == text {
+            doc.version = version;
+            self.publish_diagnostics(&uri, version, &doc.diagnostics);
             self.state.docs.insert(uri, doc);
             return;
         }
+        doc.update(text, version);
+        self.check_document(uri, doc);
+    }
 
-        // Parse (LSP-safe, never exits)
-        let arena = Bump::new();
-        let parse_result = Pipeline::parse_entry_module_lsp(&arena, &doc.text, "lsp_buffer.frond");
-        let mut all_diags = parse_result.diagnostics;
+    fn check_document(&mut self, uri: String, mut doc: DocState) {
+        let key = uri_to_module_key(&uri).unwrap_or_else(|| "lsp_buffer.frond".to_string());
+        let path = uri_to_path(&uri).unwrap_or_else(|| PathBuf::from(&key));
+        let cache = self
+            .state
+            .loader
+            .take()
+            .zip(self.state.sema_cache.take())
+            .filter(|_| self.state.cache_uri.as_ref() == Some(&uri))
+            .map(|(loader, (arena, sema))| (loader, arena, sema));
 
-        // Extract decl signatures for API change detection
-        let new_decls = extract_decl_signatures(&parse_result.module);
-        let is_api = match &doc.prev_decls {
-            Some(old) => is_api_change(old, &new_decls),
-            None => true,
-        };
-        doc.prev_decls = Some(new_decls);
-
-        // Update symbols
-        doc.symbols = extract_symbols(&parse_result.module);
-
-        // Resolve module key (cached on the doc for next didChange)
-        let module_key = doc
-            .module_key
-            .clone()
-            .or_else(|| uri_to_module_key(&uri));
-        doc.module_key = module_key.clone();
-
-        // Take loader and sema_cache out of state to avoid borrow conflicts
-        // during the sema/analyze/lint phase (publish_diagnostics needs &mut self).
-        let loader_opt = self.state.loader.take();
-        let cache_opt = self.state.sema_cache.take();
-
-        let (new_loader, type_arena, sema_result, sema_diags, dirty_closure) =
-            if let (Some(mut loader), Some((mut ta, mut sr))) = (loader_opt, cache_opt) {
-                // Replace the changed module in the loader
-                if let Some(key) = &module_key {
-                    loader.replace_module(key, &doc.text);
-                }
-
-                // Compute dirty closure: full reverse-dep closure on API change,
-                // just the changed module otherwise.
-                let dirty = if is_api {
-                    module_key
-                        .as_ref()
-                        .map(|k| loader.dirty_closure(k))
-                        .unwrap_or_default()
-                } else {
-                    module_key.iter().cloned().collect()
-                };
-                // Clone before run_sema_incremental borrows it, so the closure
-                // can be re-used for cross-document diagnostic publication.
-                let dirty_closure = dirty.clone();
-
-                match Pipeline::run_sema_incremental(&loader, &dirty, &mut ta, &mut sr) {
-                    Pipeline::SemaIncrementalOutcome::Ok {
-                        type_arena,
-                        sema_result,
-                        diagnostics,
-                        ..
-                    } => (Some(loader), type_arena, sema_result, diagnostics, dirty_closure),
-                    Pipeline::SemaIncrementalOutcome::NeedsFull => {
-                        // Fall back to full sema; old ta/sr are discarded.
-                        let (ta, sr, d) =
-                            full_sema(&loader, &parse_result.module, module_key.as_deref());
-                        (Some(loader), ta, sr, d, dirty_closure)
-                    }
-                    Pipeline::SemaIncrementalOutcome::Err(d) => {
-                        // Currently never returned by run_sema_incremental.
-                        // Handle gracefully: merge error diags into all_diags,
-                        // reuse the (partially modified) arena/sema_result.
-                        all_diags = merge_diagnostics(all_diags, d);
-                        (Some(loader), ta, sr, Vec::new(), dirty_closure)
-                    }
-                }
-            } else {
-                // No cache yet — build a fresh loader and run full sema.
-                let mut loader = ModuleLoader::new();
-                if let Some(root) = &self.state.root {
-                    loader.add_search_path(root);
-                }
-                let _ = loader.load_transitive_imports(&parse_result.module);
-                // Load all std modules (mirrors load_all_modules_or_exit without the exit).
-                for (key, _) in crate::module::STD_FILES {
-                    let parts: Vec<&str> =
-                        key.strip_suffix(".frond").unwrap().split('/').collect();
-                    let _ = loader.resolve_and_load(&parts);
-                }
-                let (ta, sr, d) =
-                    full_sema(&loader, &parse_result.module, module_key.as_deref());
-                (Some(loader), ta, sr, d, FxHashSet::default())
-            };
-
-        // Analyze (current module only)
-        let analysis = Analyzer::analyze(
-            &parse_result.module,
-            &parse_result.module.arena,
-            &sema_result,
-        );
-
-        // Lint
-        let registry = RuleRegistry::new();
-        let lint_diags = registry.run_all(
-            &parse_result.module,
-            &parse_result.module.arena,
-            &sema_result,
-            Some(&analysis),
+        let checked = doc.check_buffer(
+            &key,
+            &path.to_string_lossy(),
+            self.state.root.as_deref(),
             &self.state.lint_config,
+            self.state.index.as_mut(),
+            cache,
         );
-
-        // Merge diagnostics: parse + sema + lint
-        all_diags = merge_diagnostics(all_diags, sema_diags);
-        all_diags = merge_diagnostics(all_diags, lint_diags);
-        doc.diagnostics = all_diags;
-
-        // Restore loader and sema cache
-        self.state.loader = new_loader;
-        self.state.sema_cache = Some((type_arena, sema_result));
-
-        // Publish diagnostics for the dirty closure and re-insert doc
-        self.publish_diagnostics_for_closure(&uri, version, &doc.diagnostics, &dirty_closure);
+        if let Some((loader, arena, sema)) = checked {
+            self.state.loader = Some(loader);
+            self.state.sema_cache = Some((arena, sema));
+            self.state.cache_uri = Some(uri.clone());
+        } else {
+            self.state.cache_uri = None;
+        }
+        self.publish_diagnostics(&uri, doc.version, &doc.diagnostics);
         self.state.docs.insert(uri, doc);
     }
 
     fn handle_did_close(&mut self, params: &serde_json::Value) {
         let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
         self.state.docs.remove(&uri);
+        if self.state.cache_uri.as_ref() == Some(&uri) {
+            self.state.cache_uri = None;
+            self.state.loader = None;
+            self.state.sema_cache = None;
+        }
         // Clear diagnostics
         self.publish_diagnostics(&uri, 0, &[]);
     }
@@ -430,45 +329,6 @@ impl LspServer {
             }
         });
         let _ = self.transport.write_message(&msg);
-    }
-
-    /// Publish diagnostics for the changed document plus any other open
-    /// documents that fall inside the incremental sema dirty closure.
-    fn publish_diagnostics_for_closure(
-        &mut self,
-        changed_uri: &str,
-        changed_version: i32,
-        changed_diags: &[Diagnostic],
-        dirty: &FxHashSet<String>,
-    ) {
-        // 1. Current document
-        self.publish_diagnostics(changed_uri, changed_version, changed_diags);
-
-        // 2. Other open documents in dirty closure.
-        // Collect target URIs first to avoid borrow conflicts with self.state.docs
-        // while publishing (publish needs &mut self).
-        let other_uris: Vec<String> = dirty
-            .iter()
-            .filter_map(|mk| {
-                let uri = module_key_to_uri(mk);
-                if uri == changed_uri {
-                    return None;
-                }
-                if self.state.docs.contains_key(&uri) {
-                    Some(uri)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        for uri in other_uris {
-            if let Some(d) = self.state.docs.get(&uri) {
-                let version = d.version;
-                let diags = d.diagnostics.clone();
-                self.publish_diagnostics(&uri, version, &diags);
-            }
-        }
     }
 
     fn handle_hover(&mut self, id: Option<serde_json::Value>, params: &serde_json::Value) {
@@ -662,11 +522,24 @@ impl LspServer {
 
 /// Convert a file:// URI to a PathBuf.
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    if let Some(path) = uri.strip_prefix("file://") {
-        Some(PathBuf::from(path))
-    } else {
-        None
+    let path = uri.strip_prefix("file://")?;
+    let mut bytes = path.bytes();
+    let mut decoded = Vec::with_capacity(path.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            ((hi << 4) | lo) as u8
+        } else {
+            byte
+        });
     }
+    let path = String::from_utf8(decoded).ok()?;
+    #[cfg(windows)]
+    if path.starts_with('/') && path.as_bytes().get(2) == Some(&b':') {
+        return Some(PathBuf::from(&path[1..]));
+    }
+    Some(PathBuf::from(path))
 }
 
 /// Derive a module key (e.g. "src/Foo.frond" or "stdlib/io/File.frond") from a file URI.
@@ -784,45 +657,4 @@ fn complete_general(doc: &DocState, _index: &Option<WorkspaceIndex>) -> Vec<serd
         items.push(serde_json::json!({ "label": ctor, "kind": 3 }));
     }
     items
-}
-
-/// Merge two diagnostic vectors into one.
-fn merge_diagnostics(a: Vec<Diagnostic>, b: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let mut result = a;
-    result.extend(b);
-    result
-}
-
-/// Run full sema pipeline using an existing loader.
-///
-/// Computes std_keys and dep_keys from the loader's loaded modules, excluding
-/// the entry module (identified by `exclude_key`) to avoid double-checking.
-fn full_sema(
-    loader: &ModuleLoader,
-    module: &crate::ast::Ast::Module,
-    exclude_key: Option<&str>,
-) -> (TypeArena, SemaResult, Vec<Diagnostic>) {
-    let std_keys: Vec<String> = crate::module::STD_FILES
-        .iter()
-        .map(|(p, _)| p.to_string())
-        .collect();
-
-    let dep_keys: Vec<String> = loader
-        .loaded_keys()
-        .into_iter()
-        .filter(|k| {
-            !std_keys.contains(k)
-                && !crate::module::BUILTIN_FILES.iter().any(|(p, _)| *p == k)
-                && Some(k.as_str()) != exclude_key
-        })
-        .collect();
-
-    match Pipeline::run_sema_pipeline_lsp(loader, &std_keys, &dep_keys, module, "lsp_buffer.frond") {
-        Pipeline::SemaOutcome::Ok {
-            type_arena,
-            sema_result,
-            diagnostics,
-        } => (type_arena, sema_result, diagnostics),
-        Pipeline::SemaOutcome::Err(d) => (TypeArena::default(), SemaResult::new(), d),
-    }
 }

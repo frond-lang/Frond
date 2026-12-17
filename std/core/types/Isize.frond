@@ -8,6 +8,7 @@
 // same overflow-to-error contract as the float family (F*.parse), never a
 // silent wrap.
 
+import std.core.error.ParseError
 pub val MAX: isize = __os_isize_max()
 pub val MIN: isize = __os_isize_min()
 

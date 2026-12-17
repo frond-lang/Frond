@@ -1,0 +1,9 @@
+// Only the self-hosted compiler lowers this complete set to region operations.
+// Bootstrap compilers and the interpreter retain their own allocation policy.
+pub fun task_begin(): void {}
+pub fun task_end(): void {}
+pub fun persistent_begin(): void {}
+pub fun persistent_end(): void {}
+pub fun tokens_begin(): void {}
+pub fun tokens_ready(): void {}
+pub fun tokens_end(): void {}

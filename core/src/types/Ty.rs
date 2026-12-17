@@ -111,7 +111,7 @@ pub enum Type {
     Timer(DetailId),
 
     // -- Basic: 4 composite types (DetailId indexes structural details in the arena) --
-    /// Array `[T; N]` (arena stores `{ elem: TypeHandle, size: Option<u64> }`).
+    /// Array `T[]` or `T[N]` (arena stores `{ elem: TypeHandle, size: Option<u64> }`).
     Array(DetailId),
     /// Reference `&T` / raw pointer `*T` (arena stores `{ inner: TypeHandle, is_raw: bool }`).
     Ref(DetailId),
@@ -123,11 +123,11 @@ pub enum Type {
     // -- Other: user-defined types (DetailId indexes structural data) --
     /// Adt (algebraic data type) (arena stores `{ name: Box<str>, args: Box<[TypeHandle]> }`).
     Adt(DetailId),
-    /// Record type `{ x: i32, y: i32 }` (arena stores `{ fields: Box<[FieldType]>, name: Option<Box<str>> }`).
+    /// Record type `(x: i32, y: i32)` (arena stores `{ fields: Box<[FieldType]>, name: Option<Box<str>> }`).
     Record(DetailId),
     /// Trait type `Ord<T>` (arena stores `{ name: Box<str>, args: Box<[TypeHandle]> }`).
     Trait(DetailId),
-    /// Trait object type: the existential type of an `inline_trait` value
+    /// Trait object type: the existential type of a `trait { ... }` value
     /// (arena stores `{ trait_name: Box<str>, method_sigs: Box<[TraitMethodSig]> }`).
     TraitObject(DetailId),
     /// Module reference type (arena stores `{ path: Box<str>, env: EnvId }`).
@@ -504,7 +504,7 @@ pub enum TypeDetail {
     Receiver { elem: TypeHandle },
     /// `Type::ForeignFn`: `ForeignFn<R>` — the return type of `call`.
     ForeignFn { ret: TypeHandle },
-    /// `Type::Array`: `[T; N]`; `size == None` denotes a slice.
+    /// `Type::Array`: `T[]` or `T[N]`; `size == None` denotes a dynamic-size array.
     Array { elem: TypeHandle, size: Option<u64> },
     /// `Type::Ref`: `&T` / `*T`.
     Ref { inner: TypeHandle, is_raw: bool },
@@ -514,11 +514,11 @@ pub enum TypeDetail {
     Nullable { inner: TypeHandle },
     /// `Type::Adt`: algebraic data type, e.g. `Option<T>`.
     Adt { name: Box<str>, type_args: Box<[TypeHandle]> },
-    /// `Type::Record`: `{ x: i32, y: i32 }`.
+    /// `Type::Record`: `(x: i32, y: i32)`.
     Record { fields: Box<[FieldType]>, name: Option<Box<str>> },
     /// `Type::Trait`: trait type `Ord<T>`.
     Trait { name: Box<str>, type_args: Box<[TypeHandle]> },
-    /// `Type::TraitObject`: existential type of an `inline_trait` value.
+    /// `Type::TraitObject`: existential type of a `trait { ... }` value.
     TraitObject { trait_name: Box<str>, method_sigs: Box<[TraitMethodSig]> },
     /// `Type::ModuleRef`: module reference (path + env).
     ModuleRef { path: Box<str>, env: EnvId },

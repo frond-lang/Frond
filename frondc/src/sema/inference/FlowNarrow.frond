@@ -1,0 +1,305 @@
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{TypeArena, nullable_inner, record_fields, ref_parts, resolve}
+import sema.Data
+import sema.Envs.{lookup}
+import sema.Semares.{SemaRes, get_type_def, lookup_field_id}
+import sema.Ictx.{ICtx}
+import sema.Relate
+import sema.inference.Members.{receiver_field_type}
+
+// ─── Flow:流窄化上下文 ────────────────────────────────────────────
+
+pub fun flow_push_scope(ctx: ICtx): void {
+    ctx.flow.scopes.push(FlowScope(List.empty<FFact>(), Map.empty<str, List<i64>>()))
+}
+
+pub fun flow_pop_scope(ctx: ICtx): void {
+    if ctx.flow.scopes.len() > 1 {
+        val dropped = ctx.flow.scopes.pop()
+    }
+}
+
+pub fun flow_add_fact(ctx: ICtx, fact: FFact): void {
+    var i: i64 = ctx.flow.scopes.len() as i64 - 1
+    if i >= 0 {
+        match ctx.flow.scopes.get(i as usize) {
+            null => {}
+            top => {
+                val idx = top.facts.len() as i64
+                match top.by_path.get(fact.path) {
+                    null => {
+                        val l = List.empty<i64>()
+                        l.push(idx)
+                        top.by_path.set(fact.path, l)
+                    },
+                    l => { l.push(idx) },
+                }
+                top.facts.push(fact)
+            },
+        }
+    }
+}
+
+// 从内向外查找窄化后的类型。模式绑定的同名变量会遮蔽被匹配的值。
+pub fun flow_lookup_narrowed(ctx: ICtx, path: str): u32? {
+    var i: i64 = ctx.flow.scopes.len() as i64 - 1
+    while i >= 0 {
+        match ctx.flow.scopes.get(i as usize) {
+            null => {}
+            scope => {
+                match scope.by_path.get(path) {
+                    null => {}
+                    idxs => {
+                        val last = idxs.get(idxs.len() - 1) ?? 0
+                        match scope.facts.get(last as usize) {
+                            null => {}
+                            fact => {
+                                match fact.kind {
+                                    NKCtorMatch(_, bound_vars) => {
+                                        if arr_has_str(bound_vars, path) {
+                                        // 遮蔽:此 fact 不适用,继续向外层。
+                                        } else {
+                                            return fact.narrowed_ty
+                                        }
+                                    },
+                                    _ => { return fact.narrowed_ty },
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+        i = i - 1
+    }
+    null
+}
+
+// str[] 包含测试(流事实 bound_vars 为数组形态)。
+pub fun arr_has_str(arr: str[], key: str): bool {
+    var i: usize = 0
+    while i < arr.len() {
+        if arr[i] == key {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// 表达式规范路径:Ident → 名;FieldAccess → "recv.field";其余 null。
+pub fun expr_path(ast: AstArena, expr: i64): str? {
+    match ast.expr(expr).node {
+        Ident(name) => { name }
+        FieldAccessE(recv, field) => {
+            match expr_path(ast, recv) {
+                null => { null }
+                p => { "{p}.{field}" }
+            }
+        },
+        _ => { null }
+    }
+}
+
+// 点分路径字段类型静默解析(env 根变量 + 逐段字段)。
+fun resolve_field_path(ctx: ICtx, a: TypeArena, s: SemaRes, env: u32, path: str): u32? {
+    val pos = Str.index_of(path, ".")
+    if pos < 0 {
+        return null
+    }
+    val root = Str.substring(path, 0, pos as usize)
+    val rest = Str.substring(path, (pos + 1) as usize, path.len())
+    var ty = lookup(s.env, env, root)
+    if ty == null {
+        return null
+    }
+    var cur = ty ?? 0
+    val segs = Str.split(rest, ".")
+    var i: usize = 0
+    while i < segs.len() {
+        match try_field_type_quiet(ctx, a, s, cur, segs[i]) {
+            null => { return null }
+            t => { cur = t }
+        }
+        i = i + 1
+    }
+    cur
+}
+
+// 无诊断的字段类型解析(命名类型走 sema 定义;匿名 record 走字段表)。
+fun try_field_type_quiet(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, field: str): u32? {
+    val resolved = resolve(a, recv_ty)
+    match Arena.get(a, resolved) {
+        TRef(_) => {
+            return try_field_type_quiet(ctx, a, s, ref_parts(a, resolved).a, field)
+        },
+        _ => {},
+    }
+    match Relate.type_name(a, resolved) {
+        null => {}
+        name => {
+            match lookup_field_id(s, name, field) {
+                null => { return null }
+                field_id => {
+                    match get_type_def(s, name) {
+                        null => { return null }
+                        def => {
+                            var idx = field_id
+                            if def.kind != Data.TRecord {
+                                if field_id > 0 {
+                                    idx = field_id - 1
+                                } else {
+                                    idx = 0
+                                }
+                            }
+                            var ci: usize = 0
+                            while ci < def.constructors.len() {
+                                val ctor = def.constructors[ci]
+                                var fi: usize = 0
+                                while fi < ctor.field_names.len() {
+                                    match ctor.field_names[fi] {
+                                        null => {}
+                                        fname => {
+                                            if fname == field {
+                                                if idx >= 0 && (idx as usize) < ctor.field_type_reprs.len() {
+                                                    return receiver_field_type(ctx, a, s, resolved, def.type_params,
+                                                        ctor.field_type_reprs[idx as usize])
+                                                }
+                                                return null
+                                            }
+                                        },
+                                    }
+                                    fi = fi + 1
+                                }
+                                ci = ci + 1
+                            }
+                            return null
+                        },
+                    }
+                },
+            }
+        },
+    }
+    val r2 = resolve(a, recv_ty)
+    match Arena.get(a, r2) {
+        TRecord(_) => {
+            val fs = record_fields(a, r2)
+            var i: usize = 0
+            while i < fs.len() {
+                match fs[i].name {
+                    null => {}
+                    n => {
+                        if n == field {
+                            return fs[i].ty
+                        }
+                    },
+                }
+                i = i + 1
+            }
+            null
+        },
+        _ => { null },
+    }
+}
+
+// then/else 事实对。
+pub type FF2 = FF2(pub then_facts: List<FFact>, pub else_facts: List<FFact>)
+
+// nullable 路径 + null 字面 → NonNull 事实。
+fun nonnull_fact(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena, env: u32,
+    path_expr: i64, null_expr: i64): FFact? {
+    val path = expr_path(ast, path_expr)
+    if path == null {
+        return null
+    }
+    match ast.expr(null_expr).node {
+        NullLit => {}
+        _ => { return null }
+    }
+    var ty = lookup(s.env, env, path ?? "")
+    if ty == null {
+        ty = resolve_field_path(ctx, a, s, env, path ?? "")
+    }
+    if ty == null {
+        return null
+    }
+    val resolved = resolve(a, ty ?? 0)
+    match Arena.get(a, resolved) {
+        TNullable(_) => {
+            FFact(path ?? "", nullable_inner(a, resolved), NKNonNull)
+        },
+        _ => { null },
+    }
+}
+
+// A true conjunction or false disjunction establishes both operand outcomes.
+pub fun apply_condition_facts(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena,
+    cond: i64, env: u32, truth: bool): void {
+    match ast.expr(cond).node {
+        BinaryE(op, lhs, rhs) => {
+            if (truth && op == And) || (!truth && op == Or) {
+                apply_condition_facts(ctx, a, s, ast, lhs, env, truth)
+                apply_condition_facts(ctx, a, s, ast, rhs, env, truth)
+            } else if (truth && op == Neq) || (!truth && op == Ast.Eq) {
+                match nonnull_fact(ctx, a, s, ast, env, lhs, rhs) {
+                    null => {}
+                    fact => { flow_add_fact(ctx, fact) }
+                }
+                match nonnull_fact(ctx, a, s, ast, env, rhs, lhs) {
+                    null => {}
+                    fact => { flow_add_fact(ctx, fact) }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// 构造器模式 → (ctor 名, 绑定变量名集)。
+pub fun extract_constructor_pattern(ast: AstArena, pat: i64): PairCV? {
+    match ast.pat(pat).node {
+        PCtor(name, patterns) => {
+            val bound = List.empty<str>()
+            var i: usize = 0
+            while i < patterns.len() {
+                collect_pattern_binds(ast, patterns[i], bound)
+                i = i + 1
+            }
+            PairCV(name, bound)
+        },
+        _ => { null }
+    }
+}
+
+pub type PairCV = PairCV(pub name: str, pub bound: List<str>)
+
+fun collect_pattern_binds(ast: AstArena, pref: i64, out: List<str>): void {
+    match ast.pat(pref).node {
+        PVar(name) => { out.push(name) }
+        PCtor(_, patterns) => {
+            var i: usize = 0
+            while i < patterns.len() {
+                collect_pattern_binds(ast, patterns[i], out)
+                i = i + 1
+            }
+        },
+        PRecord(fields) => {
+            var i: usize = 0
+            while i < fields.len() {
+                collect_pattern_binds(ast, fields[i].pattern, out)
+                i = i + 1
+            }
+        },
+        POr(left, right) => {
+            collect_pattern_binds(ast, left, out)
+            collect_pattern_binds(ast, right, out)
+        },
+        PGuard(pattern, _) => {
+            collect_pattern_binds(ast, pattern, out)
+        },
+        _ => {},
+    }
+}

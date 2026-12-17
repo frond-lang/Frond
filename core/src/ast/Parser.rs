@@ -472,30 +472,35 @@ impl<'a> Lexer<'a> {
     /// On lexical errors, emits an `Err` token and continues scanning (does not abort),
     /// so that the parser can collect more errors.
     pub fn tokenize_into<S: TokenSink<'a>>(&mut self, sink: &mut S) {
+        self.tokenize_spanned(|token, _| sink.emit_token(token));
+    }
+
+    /// Emit the complete source range, including raw block delimiters.
+    pub fn tokenize_spanned(&mut self, mut emit: impl FnMut(Token<'a>, std::ops::Range<usize>)) {
         while self.pos < self.bytes.len() {
             let start = self.pos;
             let start_line = self.line;
             let start_col = self.column;
             match self.scan_token() {
-                Ok(Some(tok)) => sink.emit_token(tok),
+                Ok(Some(tok)) => emit(tok, start..self.pos),
                 Ok(None) => {}
                 Err(_) => {
                     // Emit an error Token covering the consumed range, then continue scanning
-                    sink.emit_token(Token {
+                    emit(Token {
                         kind: TokenKind::Err,
                         lexeme: &self.source[start..self.pos],
                         line: start_line,
                         column: start_col,
-                    });
+                    }, start..self.pos);
                 }
             }
         }
-        sink.emit_token(Token {
+        emit(Token {
             kind: TokenKind::Eof,
             lexeme: "",
             line: self.line,
             column: self.column,
-        });
+        }, self.pos..self.pos);
     }
 
     // --- Basic character operations ---
@@ -1462,10 +1467,11 @@ fn keyword_type(text: &str) -> TokenKind {
 // Recursive-descent parser
 //
 // Parses a Token sequence into an AST. Core features:
+// The accepted source syntax is documented in the repository-root `LANGUAGE.md`.
 // - Recursive descent + Pratt precedence climbing (driven by binary_op_table)
 // - Virtual token splitting (`>>` -> two `>`, `>=` -> `>` + `=`, `>>=` -> `>` + `>=`)
 // - Negative literal folding (`-42` -> IntLit, not Unary)
-// - Two lambda syntaxes (`fun(params) body` and `(params) => expr`)
+// - Lambda syntax: `fun(params): ReturnType body` (also prefixed by `async`)
 // - Three-way backtracking: record literal vs record extend vs grouping
 // - String interpolation (reuses Parser state to parse sub-expressions)
 // - Error recovery (synchronize skips to a declaration boundary)
@@ -1547,10 +1553,9 @@ impl ParseErrorHandler for ErrorCollector {
 
 /// Recursive-descent parser
 pub struct Parser<'a, H: ParseErrorHandler> {
-    tokens: &'a [Token<'a>],
+    tokens: Vec<Token<'a>>,
     current: usize,
-    /// bumpalo arena: used only for allocating dynamically built strings (negative literals,
-    /// unescaped text, int_to_key) and the token array for interpolation sub-expressions.
+    /// Bump arena for dynamically built strings (qualified names, unescaped text, int_to_key).
     /// AST nodes themselves are stored in `ast`.
     arena: &'a Bump,
     /// Unified AST node storage (replaces per-node bumpalo allocation)
@@ -1598,9 +1603,9 @@ macro_rules! impl_parse_comma_list {
 
 impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     /// Creates a parser; an error handler must be passed explicitly
-    pub fn new(tokens: &'a [Token<'a>], arena: &'a Bump, handler: H) -> Self {
+    pub fn new(tokens: impl Into<Vec<Token<'a>>>, arena: &'a Bump, handler: H) -> Self {
         Self {
-            tokens,
+            tokens: tokens.into(),
             current: 0,
             arena,
             ast: AstArena::new(),
@@ -2137,6 +2142,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         let extern_c_body = if self.check(TokenKind::RawBlock) {
             let tok = self.advance();
             Some(tok.lexeme)
+        } else if attributes.iter().any(|a| a.name == "extern") {
+            Some("")
         } else {
             None
         };
@@ -2957,7 +2964,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             joined.push('.');
             joined.push_str(seg.lexeme);
         }
-        Ok(self.ast.intern_string(joined))
+        Ok(self.arena.alloc_str(&joined))
     }
 
     fn parse_primary_type(&mut self) -> ParseResult<TypeRef> {
@@ -3569,14 +3576,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             let tok = self.previous();
             return Ok(self.alloc_expr(token_span(&tok), Expr::NullLit));
         }
-        // fun(params) body -> lambda
+        // fun(params): ReturnType body -> lambda
         if self.check(TokenKind::KwFun)
             && self.tokens.len() > self.current + 1
             && self.tokens[self.current + 1].kind == TokenKind::LParen
         {
             return self.parse_lambda_fun(false);
         }
-        // async fun(params) body -> async lambda
+        // async fun(params): ReturnType body -> async lambda
         if self.check(TokenKind::KwAsync)
             && self.tokens.len() > self.current + 1
             && self.tokens[self.current + 1].kind == TokenKind::KwFun
@@ -3866,16 +3873,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         let mut sink = TokenCollector::new();
         lexer.tokenize_into(&mut sink);
         let tokens = sink.into_tokens();
-        let tokens_ref: &'a [Token<'a>] = self.arena.alloc_slice_copy(&tokens);
 
-        let saved_tokens = self.tokens;
+        let saved_tokens = std::mem::replace(&mut self.tokens, tokens);
         let saved_current = self.current;
         let saved_pending_eq = self.pending_eq;
         let saved_pending_gt = self.pending_gt;
         let saved_pending_gt_eq = self.pending_gt_eq;
         let saved_error_count = self.handler.errors().len();
 
-        self.tokens = tokens_ref;
         self.current = 0;
         self.pending_eq = false;
         self.pending_gt = false;
@@ -4025,7 +4030,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     // Special expressions
     // =====================================================================
 
-    /// Parse a lambda starting with the fun keyword: `fun(params) body`
+    /// Parse a lambda: `fun(params): ReturnType body`.
     fn parse_lambda_fun(&mut self, is_async: bool) -> ParseResult<ExprRef> {
         let fun_tok = self.advance(); // 'fun'
         let span = token_span(&fun_tok);
@@ -4435,7 +4440,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
 
     /// Parse a fun statement
     /// Named fun -> LocalDecl(Decl::FunDecl) (unified nested declaration entry point)
-    /// Anonymous fun(params) body -> Expression(Lambda)
+    /// Anonymous fun(params): ReturnType body -> Expression(Lambda)
     fn parse_fun_stmt(&mut self) -> ParseResult<StmtRef> {
         let fun_tok = self.previous();
         let span = token_span(&fun_tok);

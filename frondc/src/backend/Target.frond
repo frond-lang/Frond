@@ -1,0 +1,90 @@
+import backend.Llvm
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import std.ffi.FfiError
+
+var cur_is_windows: bool = false
+var cur_is_macos: bool = false
+var cur_is_aarch64: bool = false
+var cur_td: u64 = 0
+var cur_module: u64 = 0
+
+// 当前 LLVM 函数句柄，供需要创建控制流的转换逻辑复用。
+var cur_fn_ref: u64 = 0
+var invariant_kind: u32 = 0
+var invariant_node: u64 = 0
+var managed_arrays: bool = false
+var loop_array_lengths: List<Map<i64, u64>> = List.empty<Map<i64, u64>>()
+
+pub fun set_managed_arrays(enabled: bool): void {
+    managed_arrays = enabled
+    loop_array_lengths = List.empty<Map<i64, u64>>()
+}
+
+pub fun begin_loop_array_lengths(): void {
+    loop_array_lengths.push(Map.empty<i64, u64>())
+}
+
+pub fun end_loop_array_lengths(): void {
+    val _ = loop_array_lengths.pop()
+}
+
+pub fun reset_loop_array_lengths(): void {
+    loop_array_lengths = List.empty<Map<i64, u64>>()
+}
+
+fun cached_loop_array_length(arr: u64): u64? {
+    var i = loop_array_lengths.len()
+    while i > 0 {
+        val found = loop_array_lengths.get(i - 1)!.get(arr as i64)
+        if found != null { return found }
+        i = i - 1
+    }
+    null
+}
+
+// Load in the preheader after its poll. Ordinary SSA values limit this reuse
+// to the proven loop and do not assert invariance after the object's lifetime.
+pub fun remember_loop_array_length(lib: Lib, builder: u64, i64ty: u64,
+    arr: u64): Throw<void, FfiError> {
+    if cached_loop_array_length(arr) == null {
+        val len = Llvm.build_load(lib, builder, i64ty, arr, "loop.array.len")?
+        loop_array_lengths.get(loop_array_lengths.len() - 1)!.set(arr as i64, len)
+    }
+    Ok(void)
+}
+
+// T[] has a fixed length during its lifetime. An Immix line can be
+// recycled and the entire managed heap is released on return from main.
+// invariant.load can sink a final length read past the inlined shutdown.
+pub fun array_length(lib: Lib, builder: u64, i64ty: u64, arr: u64): Throw<u64, FfiError> {
+    match cached_loop_array_length(arr) {
+        null => {},
+        found => { return Ok(found!) },
+    }
+    val len = Llvm.build_load(lib, builder, i64ty, arr, "alen")?
+    if !managed_arrays { Llvm.set_metadata(lib, len, invariant_kind, invariant_node)? }
+    Ok(len)
+}
+
+// 每次创建目标机都要刷新布局和元数据。LLVM 句柄直接保存在模块槽中。
+pub fun init_target(lib: Lib, ctx: u64, module: u64, tm: u64, triple: str): Throw<void, FfiError> {
+    cur_module = module
+    cur_is_windows = Str.contains(triple, "windows")
+    cur_is_macos = Str.contains(triple, "apple")
+    cur_is_aarch64 = Str.starts_with(triple, "aarch64-")
+    invariant_kind = Llvm.invariant_load_kind(lib, ctx)?
+    invariant_node = Llvm.empty_metadata(lib, ctx)?
+    cur_td = Llvm.create_target_data_layout(lib, tm)?
+    Ok(void)
+}
+
+pub fun target_windows(): bool { cur_is_windows }
+pub fun target_macos(): bool { cur_is_macos }
+pub fun target_aarch64(): bool { cur_is_aarch64 }
+pub fun target_data(): u64 { cur_td }
+pub fun current_module(): u64 { cur_module }
+
+pub fun set_current_function(fref: u64): void { cur_fn_ref = fref }
+pub fun current_function(): u64 { cur_fn_ref }

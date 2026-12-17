@@ -1,9 +1,5 @@
-// Relate.frond — 类型关系判断层(1E 片4b):Rust core/src/sema/Relations.rs
-// 的镜像(推断切片消费的子集):types_equal / is_subtype 族 / peer_type 族
-// / Ty 谓词 / 子节点枚举 / type_name(_concrete) / kind 检查(check_type_node)。
-//
-// 未移植:ModuleChecker(模块结构匹配,trait 声明期已消费)、int_rank 族
-// 的裸 Type 版(can_coerce_numeric 未在 HM 推断路径使用)。
+// 提供类型相等、子类型和公共父类型判断，以及类型节点遍历和 kind 检查。
+// 模块结构匹配由声明检查处理，数值提升规则由表达式推断调用。
 
 import std.collections.List
 import std.core.types.Str
@@ -89,7 +85,7 @@ pub fun ty_float_bits(t: Ty): i64 {
     }
 }
 
-// ─── 子节点枚举(for_each_child 等价;Rust 复合类型遍历单源)────────
+// ─── 复合类型的子节点枚举 ───────────────────────────────────────
 
 pub fun children(a: TypeArena, h: u32): u32[] {
     match Arena.get(a, h) {
@@ -164,7 +160,45 @@ pub fun children(a: TypeArena, h: u32): u32[] {
     }
 }
 
-// 深扫:类型内任意位置是否存活未绑 TypeVar/Unknown(Bug#103 候选门)。
+// A named parameter in a constructor field or an alias target can occur
+// inside several containers. Follow the corresponding path in the actual
+// value without mutating either type or mistaking a container for its element.
+pub fun match_type_param(a: TypeArena, name: str, pattern: u32, actual: u32): u32? {
+    val p = Arena.resolve(a, pattern)
+    val h = Arena.resolve(a, actual)
+    val left = Arena.get(a, p)
+    val right = Arena.get(a, h)
+    match left {
+        TAdt(_) | TGeneric(_) => {
+            val key = type_name(a, p) ?? ""
+            if key == name && children(a, p).len() == 0 { return h }
+            match right {
+                TAdt(_) | TGeneric(_) => {
+                    if key != (type_name(a, h) ?? "") { return null }
+                }
+                _ => { return null }
+            }
+        }
+        TNullable(_) => {
+            // Non-null arguments are implicitly lifted to nullable fields.
+            val inner = match right { TNullable(_) => Arena.nullable_inner(a, h), _ => h }
+            return match_type_param(a, name, Arena.nullable_inner(a, p), inner)
+        }
+        _ => { if !same_family(left, right) { return null } }
+    }
+    val ps = children(a, p)
+    val hs = children(a, h)
+    if ps.len() != hs.len() { return null }
+    var i: usize = 0
+    while i < ps.len() {
+        val found = match_type_param(a, name, ps[i], hs[i])
+        if found != null { return found }
+        i = i + 1
+    }
+    null
+}
+
+// 递归检查类型内部是否仍有未绑定的类型变量或未知类型。
 pub fun type_contains_typevar(a: TypeArena, h: u32): bool {
     val resolved = Arena.resolve(a, h)
     match Arena.get(a, resolved) {
@@ -185,7 +219,7 @@ pub fun type_contains_typevar(a: TypeArena, h: u32): bool {
     }
 }
 
-// fixpoint 重排队列判定:解析后是否仍含未绑 TypeVar。
+// 约束求解时，仍有未绑定类型变量的约束可以留待重试。
 pub fun resolve_has_typevar(a: TypeArena, h: u32): bool {
     val resolved = Arena.resolve(a, h)
     match Arena.get(a, resolved) {
@@ -401,7 +435,7 @@ pub fun types_equal(a: TypeArena, x: u32, y: u32): bool {
     }
 }
 
-// 判别式族比较(Rust std::mem::discriminant 等价)。
+// 比较两个类型的顶层变体，不检查变体载荷。
 fun same_family(x: Ty, y: Ty): bool {
     ty_family(x) == ty_family(y)
 }
@@ -469,35 +503,34 @@ fun named_args_equal(a: TypeArena, pa: SU, pb: SU): bool {
     true
 }
 
-// ─── is_subtype(规则链:自反 → null→nullable → nullable 内 →
-//     record 结构 → adt 同名 → throw 结构)──────────────────────────
+// ─── 子类型判定 ──────────────────────────────────────────────
 
 pub fun is_subtype(a: TypeArena, sub: u32, sup: u32): bool {
-    // 1. 自反。
+    // 同一类型可能有多个句柄，因此还需比较类型本身。
     val rs = Arena.resolve(a, sub)
     val rp = Arena.resolve(a, sup)
     if rs == rp || types_equal(a, rs, rp) {
         return true
     }
-    // 2. null 字面 <: 任意 nullable。
+    // null 可以赋给任意可空类型。
     if Arena.get(a, rs) == TNull && is_nullable_ct(Arena.get(a, rp)) {
         return true
     }
-    // 3. sub <: Nullable(inner) ⟹ sub <: inner。
+    // 其余情况递归检查可空类型的内部类型。
     if is_nullable_ct(Arena.get(a, rp)) {
         return is_subtype(a, sub, Arena.nullable_inner(a, rp))
     }
-    // 4. record 结构子类型:sub 字段集覆盖 sup 全部字段。
+    // 记录可以多出字段，但必须满足目标类型对每个字段的要求。
     val cs = Arena.get(a, rs)
     val cp = Arena.get(a, rp)
     if is_record_pair(cs, cp) {
         return is_record_subtype(a, Arena.record_fields(a, rs), Arena.record_fields(a, rp))
     }
-    // 5. adt 同名。
+    // ADT 按名称判断。
     if is_adt_pair(cs, cp) {
         return Arena.adt_parts(a, rs).a == Arena.adt_parts(a, rp).a
     }
-    // 6. throw 子类型:值/错两维都满足。
+    // Throw 的返回值和错误类型都必须分别满足子类型关系。
     if is_throw_pair(cs, cp) {
         val ps = Arena.thr_parts(a, rs)
         val pp = Arena.thr_parts(a, rp)
@@ -549,7 +582,7 @@ fun is_throw_pair(x: Ty, y: Ty): bool {
     }
 }
 
-// sub 提供, sup 要求;按名配对后递归 is_subtype。
+// 按字段名配对，递归检查每个必需字段的类型。
 pub fun is_record_subtype(a: TypeArena, sub_fields: FT[], sup_fields: FT[]): bool {
     var i: usize = 0
     while i < sup_fields.len() {
@@ -655,25 +688,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     if all_numeric {
         return peer_numeric(a, non_trivial)
     }
-    // 全 nullable → Nullable<peer(inners)>。
-    var all_nullable = true
-    i = 0
-    while i < non_trivial.len() && all_nullable {
-        if !is_nullable_ct(Arena.get(a, Arena.resolve(a, non_trivial[i]))) {
-            all_nullable = false
-        }
-        i = i + 1
-    }
-    if all_nullable {
-        var inners: u32[] = []
-        i = 0
-        while i < non_trivial.len() {
-            inners = inners ++ [Arena.nullable_inner(a, Arena.resolve(a, non_trivial[i]))]
-            i = i + 1
-        }
-        return Arena.make_nullable(a, peer_type(a, inners))
-    }
-    // nullable + 非 nullable 混合 → Nullable<peer(全部内型)>。
+    // null 字面量带来可空性，其尚未绑定的内型由其他分支确定。
     var has_nullable = false
     i = 0
     while i < non_trivial.len() && !has_nullable {
@@ -684,17 +699,39 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     }
     if has_nullable {
         var inners: u32[] = []
+        var unbound: u32[] = []
         i = 0
         while i < non_trivial.len() {
             val r = Arena.resolve(a, non_trivial[i])
             match Arena.get(a, r) {
-                TNullable(_) => { inners = inners ++ [Arena.nullable_inner(a, r)] }
+                TNullable(_) => {
+                    val inner = Arena.nullable_inner(a, r)
+                    match Arena.get(a, Arena.resolve(a, inner)) {
+                        TTypeVar(idx) => {
+                            if Arena.tvar_is_rigid(a, idx) {
+                                inners = inners ++ [inner]
+                            } else {
+                                unbound = unbound ++ [inner]
+                            }
+                        }
+                        _ => { inners = inners ++ [inner] }
+                    }
+                }
                 TNull => { inners = inners ++ [Arena.make(a, TUnknown)] }
                 _ => { inners = inners ++ [non_trivial[i]] },
             }
             i = i + 1
         }
-        return Arena.make_nullable(a, peer_type(a, inners))
+        val inner = if inners.len() == 0 { unbound[0] } else { peer_type(a, inners) }
+        i = 0
+        while i < unbound.len() {
+            match Arena.unify(a, unbound[i], inner) {
+                Ok(_) => {}
+                Error(_) => { return Arena.make_nullable(a, Arena.make(a, TUnknown)) }
+            }
+            i = i + 1
+        }
+        return Arena.make_nullable(a, inner)
     }
     // 全 throw → Throw<peer(values), peer(errors)>。
     var all_throw = true
@@ -816,7 +853,7 @@ fun peer_numeric(a: TypeArena, types: u32[]): u32 {
     Arena.make(a, widest_i)
 }
 
-// ─── kind 检查(check_type_node;check 循环第 7 步)─────────────────
+// ─── 类型 kind 检查 ──────────────────────────────────────────────
 
 // 内建泛型类型名的 kind 元数。
 pub fun generic_type_arity(name: str): i64? {

@@ -8,6 +8,7 @@
 // Malformed on bad syntax, Overflow when the value overflows to infinity;
 // underflow rounds to 0.0 or a subnormal per IEEE 754.
 
+import std.core.error.ParseError
 pub val MAX: f32 = 0x1.fffffep+127f32
 pub val MIN: f32 = 0x1p-126f32
 pub val MIN_SUBNORMAL: f32 = 0x1p-149f32

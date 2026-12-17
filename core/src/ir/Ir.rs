@@ -477,7 +477,13 @@ compute_fn_ids! {
     //    Unlike CF_REF_OF (which shares heap-object Arcs), this ALWAYS boxes
     //    the value into a fresh Cell — the binding's storage location.
     349 => CF_CELL_ALLOC,
-    350 => CF_LIB_ADDRESS_OF,}
+    350 => CF_LIB_ADDRESS_OF,
+    351 => CF_SORT_SCALARS,
+    352 => CF_THREAD_SPAWN,
+    353 => CF_THREAD_JOIN,
+    354 => CF_THREAD_CURRENT_ID,
+    355 => CF_THREAD_YIELD_NOW,
+}
 
 /// Number of entries in `build_compute_fn_table()`.
 ///
@@ -486,7 +492,7 @@ compute_fn_ids! {
 /// by a binary with a different table length is rejected at load instead of
 /// silently mis-dispatching node compute fns. `build_compute_fn_table()`
 /// asserts equality so this constant cannot drift silently.
-pub const COMPUTE_FN_TABLE_LEN: u32 = 351;
+pub const COMPUTE_FN_TABLE_LEN: u32 = 356;
 
 // =========================================================================
 // NodeKind — node category (not an op; 9 variants for readiness checks)
@@ -543,6 +549,28 @@ pub struct Node {
 // Layout: kind(1) + input_count(1) + pad(2) + inputs_offset(4) + compute_fn(4) = 12B
 // align(16) forces 16B alignment; size is rounded up to 16B (4-byte trailing pad).
 const _: () = assert!(std::mem::size_of::<Node>() == 16);
+
+/// Decoded node with the file's 16-bit compute index and resolved input offset.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct PackedNode {
+    pub kind: NodeKind,
+    pub input_count: u8,
+    pub compute_fn: u16,
+    pub inputs_offset: u32,
+}
+const _: () = assert!(std::mem::size_of::<PackedNode>() == 8);
+
+impl From<PackedNode> for Node {
+    fn from(node: PackedNode) -> Self {
+        Self {
+            kind: node.kind,
+            input_count: node.input_count,
+            inputs_offset: node.inputs_offset,
+            compute_fn: ComputeFnId(u32::from(node.compute_fn)),
+        }
+    }
+}
 
 // =========================================================================
 // BatchInfo — compile-time SIMD/parallel batching marker (per-Node, modeled after tail_call_flags)
@@ -629,7 +657,7 @@ impl Default for InputsPool {
 // ValueTable — value table (SoA layout, runtime, one per frame)
 // =========================================================================
 
-/// Value table (SoA layout): values / ready / refcounts stored separately.
+/// Value table (SoA layout): values and ready bits stored separately.
 ///
 /// Compared to AoS (Vec<ValueSlot>), SoA keeps Value contiguous (stride = sizeof(Value)),
 /// eliminating bool/u16 interleaving and improving cache density and vectorization
@@ -637,19 +665,14 @@ impl Default for InputsPool {
 ///
 /// - `values`: node output values (indexed by local NodeId within the frame)
 /// - `ready`: whether the value has been produced
-/// - `refcounts`: slot-level RC (remaining downstream consumers; 0 means reclaimable)
-///
-/// Slot-level RC: when a node produces a value, refcount is set to the downstream count;
-/// each downstream consumer decrements it by 1; when it reaches zero the slot can be cleared.
-/// Frame-level fallback: at frame end, all non-zero slots are reclaimed uniformly
-/// (heap object Arc Drop auto-decrefs).
+/// Values remain in their slots until a frame reset or drop. Heap objects are reclaimed by
+/// their normal reference counts at those boundaries.
 #[derive(Clone)]
 pub struct ValueTable {
     pub values: Vec<Value>,
     /// Ready bitmap (each bit represents one node's readiness state).
     /// Replaces the original Vec<bool>, 8x compression (N nodes: N B → N/8 B).
     pub ready: Vec<u8>,
-    pub refcounts: Vec<u16>,
     /// E6 delta-reset bookkeeping: `dirty_gen[idx] == gen` ⟺ slot idx was written during the
     /// current generation. `dirty_list` holds this generation's written slots (dedup via the
     /// stamp — a slot is pushed at most once per generation). A generation boundary is any
@@ -660,7 +683,7 @@ pub struct ValueTable {
     /// body frames consume dirty lists (per-iteration delta reset), so every other frame
     /// skips the bookkeeping entirely (one bool check per set_value).
     track_dirty: bool,
-    dirty_gen: Vec<u32>,
+    dirty_gen: Option<Vec<u32>>,
     gen: u32,
     dirty_list: Vec<u32>,
 }
@@ -671,9 +694,8 @@ impl ValueTable {
         Self {
             values: Vec::new(),
             ready: Vec::new(),
-            refcounts: Vec::new(),
             track_dirty: false,
-            dirty_gen: Vec::new(),
+            dirty_gen: None,
             gen: 1,
             dirty_list: Vec::new(),
         }
@@ -684,9 +706,8 @@ impl ValueTable {
         Self {
             values: vec![Value::NULL; n],
             ready: vec![0u8; (n + 7) / 8],
-            refcounts: vec![0; n],
             track_dirty: false,
-            dirty_gen: vec![0; n],
+            dirty_gen: None,
             gen: 1,
             dirty_list: Vec::new(),
         }
@@ -696,12 +717,15 @@ impl ValueTable {
     /// the caller's full-copy synchronization — are deliberately not recorded).
     pub fn enable_dirty_tracking(&mut self) {
         if !self.track_dirty {
+            self.dirty_gen = Some(vec![0; self.values.len()]);
             self.track_dirty = true;
         }
         self.dirty_list.clear();
         self.gen = self.gen.wrapping_add(1);
         if self.gen == 0 {
-            self.dirty_gen.fill(0);
+            if let Some(dirty_gen) = &mut self.dirty_gen {
+                dirty_gen.fill(0);
+            }
             self.gen = 1;
         }
     }
@@ -709,7 +733,8 @@ impl ValueTable {
     /// Disables delta-reset tracking (frame re-targeting: pool acquire / subgraph switch).
     pub fn disable_dirty_tracking(&mut self) {
         self.track_dirty = false;
-        self.dirty_list.clear();
+        self.dirty_gen = None;
+        self.dirty_list = Vec::new();
     }
 
     /// Whether delta-reset tracking is on (the delta path requires BOTH frames tracked).
@@ -723,8 +748,11 @@ impl ValueTable {
         if !self.track_dirty {
             return;
         }
-        if self.dirty_gen[idx] != self.gen {
-            self.dirty_gen[idx] = self.gen;
+        let Some(dirty_gen) = &mut self.dirty_gen else {
+            return;
+        };
+        if dirty_gen[idx] != self.gen {
+            dirty_gen[idx] = self.gen;
             self.dirty_list.push(idx as u32);
         }
     }
@@ -753,7 +781,9 @@ impl ValueTable {
         self.dirty_list.clear();
         self.gen = self.gen.wrapping_add(1);
         if self.gen == 0 {
-            self.dirty_gen.fill(0);
+            if let Some(dirty_gen) = &mut self.dirty_gen {
+                dirty_gen.fill(0);
+            }
             self.gen = 1;
         }
     }
@@ -771,8 +801,18 @@ impl ValueTable {
     pub fn resize(&mut self, n: usize) {
         self.values.resize(n, Value::NULL);
         self.ready.resize((n + 7) / 8, 0);
-        self.refcounts.resize(n, 0);
-        self.dirty_gen.resize(n, 0);
+        if let Some(dirty_gen) = &mut self.dirty_gen {
+            dirty_gen.resize(n, 0);
+        }
+    }
+
+    pub fn retained_capacity_bytes(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<Value>()
+            + self.ready.capacity() * std::mem::size_of::<u8>()
+            + self.dirty_gen.as_ref().map_or(0, |stamps| {
+                stamps.capacity() * std::mem::size_of::<u32>()
+            })
+            + self.dirty_list.capacity() * std::mem::size_of::<u32>()
     }
 
     /// Checks whether node idx is ready.
@@ -793,22 +833,20 @@ impl ValueTable {
         self.ready[idx >> 3] &= !(1 << (idx & 7));
     }
 
-    /// Sets the output value and downstream consumer count (local index).
+    /// Sets the output value (local index).
     #[inline(always)]
-    pub fn set_value(&mut self, idx: usize, value: Value, consumer_count: u16) {
+    pub fn set_value(&mut self, idx: usize, value: Value, _consumer_count: u16) {
         self.values[idx] = value;
         self.set_ready(idx);
-        self.refcounts[idx] = consumer_count;
         self.record_dirty(idx);
     }
 
-    /// Copies slot idx from `src` (value + ready bit, refcount zeroed — the copy is never
+    /// Copies slot idx from `src` (value + ready bit — the copy is never
     /// consumed in the destination frame). Records the write for E6 delta bookkeeping.
     /// `src` must have idx ready (mirror of `copy_outer_ready_values`'s ready-only copy).
     pub fn copy_slot_from(&mut self, idx: usize, src: &ValueTable) {
         self.values[idx] = src.values[idx].clone();
         self.set_ready(idx);
-        self.refcounts[idx] = 0;
         self.record_dirty(idx);
     }
 
@@ -822,39 +860,65 @@ impl ValueTable {
         self.values.get_mut(idx)
     }
 
-    /// Consumes once (downstream read). Returns true if refcount is still > 0 (not zeroed);
-    /// returns false if it has reached zero and can be reclaimed.
-    pub fn consume(&mut self, idx: usize) -> bool {
-        if self.refcounts[idx] > 0 {
-            self.refcounts[idx] -= 1;
-        }
-        self.refcounts[idx] > 0
-    }
-
-    /// Whether all consumers have finished consuming (refcount reached zero).
-    pub fn is_consumed(&self, idx: usize) -> bool {
-        self.is_ready(idx) && self.refcounts[idx] == 0
-    }
-
     /// Resets a single slot to unready (heap object Arc Drop auto-decrefs).
     pub fn reset_slot(&mut self, idx: usize) {
         self.values[idx] = Value::NULL;
         self.clear_ready(idx);
-        self.refcounts[idx] = 0;
         self.record_dirty(idx);
+    }
+
+    /// Resets a slot range by visiting only values marked ready. Unready slots
+    /// already contain `Value::NULL`, so clearing them individually only
+    /// repeats stores while reusing sparse branch frames.
+    pub fn reset_ready_range(&mut self, start: usize, end: usize) {
+        let start = start.min(self.values.len());
+        let end = end.min(self.values.len());
+        if start >= end {
+            return;
+        }
+
+        let first_byte = start >> 3;
+        let last_byte = (end - 1) >> 3;
+        for byte in first_byte..=last_byte {
+            let low_bit = if byte == first_byte { start & 7 } else { 0 };
+            let high_bit = if byte == last_byte { ((end - 1) & 7) + 1 } else { 8 };
+            let mask = (((1u16 << high_bit) - 1) & !((1u16 << low_bit) - 1)) as u8;
+            let ready = self.ready[byte] & mask;
+            self.ready[byte] &= !mask;
+
+            let mut bits = ready;
+            while bits != 0 {
+                let idx = byte * 8 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.values[idx] = Value::NULL;
+                self.record_dirty(idx);
+            }
+        }
     }
 
     /// Resets all slots to unready (heap object Arc Drop auto-decrefs).
     /// E6: also ends the current dirty generation — a reset_all is a generation boundary,
     /// everything written before it is wiped anyway.
     pub fn reset_all(&mut self) {
-        self.values.fill(Value::NULL);
-        self.ready.fill(0);
-        self.refcounts.fill(0);
+        // Unready slots already contain NULL. Walk the readiness bitmap so
+        // sparse frames only drop values that were actually produced.
+        for (byte_idx, ready_byte) in self.ready.iter_mut().enumerate() {
+            let mut bits = *ready_byte;
+            *ready_byte = 0;
+            while bits != 0 {
+                let idx = byte_idx * 8 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if idx < self.values.len() {
+                    self.values[idx] = Value::NULL;
+                }
+            }
+        }
         self.dirty_list.clear();
         self.gen = self.gen.wrapping_add(1);
         if self.gen == 0 {
-            self.dirty_gen.fill(0);
+            if let Some(dirty_gen) = &mut self.dirty_gen {
+                dirty_gen.fill(0);
+            }
             self.gen = 1;
         }
     }
@@ -872,6 +936,59 @@ impl std::fmt::Debug for ValueTable {
             .field("len", &self.values.len())
             .field("ready_count", &(0..self.values.len()).filter(|&i| self.is_ready(i)).count())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod value_table_tests {
+    use super::ValueTable;
+    use crate::value::Value;
+
+    #[test]
+    fn reset_ready_range_clears_only_ready_slots_inside_range() {
+        let mut table = ValueTable::with_unready(18);
+        for slot in [0, 3, 7, 8, 15, 17] {
+            table.set_value(slot, Value::i32(slot as i32), 1);
+        }
+        table.enable_dirty_tracking();
+        table.end_dirty_generation();
+
+        table.reset_ready_range(3, 16);
+
+        for slot in [3, 7, 8, 15] {
+            assert!(!table.is_ready(slot));
+            assert!(table.values[slot].is_null());
+        }
+        for slot in [0, 17] {
+            assert!(table.is_ready(slot));
+        }
+        assert_eq!(table.dirty_len(), 4);
+        assert_eq!(
+            (0..table.dirty_len())
+                .map(|i| table.dirty_slot(i))
+                .collect::<Vec<_>>(),
+            [3, 7, 8, 15]
+        );
+    }
+
+    #[test]
+    fn reset_all_clears_ready_values_and_starts_a_new_dirty_generation() {
+        let mut table = ValueTable::with_unready(18);
+        table.enable_dirty_tracking();
+        table.set_value(2, Value::i32(2), 3);
+        table.set_value(17, Value::i32(17), 1);
+
+        table.reset_all();
+
+        for slot in 0..table.len() {
+            assert!(!table.is_ready(slot));
+            assert!(table.values[slot].is_null());
+        }
+        assert_eq!(table.dirty_len(), 0);
+
+        table.set_value(4, Value::i32(4), 1);
+        assert_eq!(table.dirty_len(), 1);
+        assert_eq!(table.dirty_slot(0), 4);
     }
 }
 
@@ -952,7 +1069,7 @@ impl ConstValue {
     pub fn from_value(v: &crate::value::Value) -> Option<ConstValue> {
         use crate::value::{ValueTag, Value};
         match v {
-            Value::Scalar(sv, tag) => match tag {
+            Value::Scalar(sv) => match sv.tag() {
                 ValueTag::I8 => Some(ConstValue::I8(unsafe { sv.i8_val })),
                 ValueTag::I16 => Some(ConstValue::I16(unsafe { sv.i16_val })),
                 ValueTag::I32 => Some(ConstValue::I32(unsafe { sv.i32_val })),
@@ -980,7 +1097,7 @@ impl ConstValue {
                     let bits: u128 = (lo as u128) | ((hi as u128) << 64);
                     Some(ConstValue::F128(bits.to_le_bytes()))
                 }
-                ValueTag::Bool => Some(ConstValue::Bool(unsafe { sv.bool_val })),
+                ValueTag::Bool => Some(ConstValue::Bool(unsafe { sv.u8_val != 0 })),
                 ValueTag::Char => Some(ConstValue::Char(unsafe { sv.u32_val })),
                 _ => None,
             },
@@ -1118,8 +1235,10 @@ pub enum FrameState {
     Running,
     /// Suspended waiting for an event (async; implemented in phase 5).
     Suspended,
-    /// Being cancelled (implemented in phase 5).
+    /// Unwinding registered defers at a cancellation point.
     Cancelling,
+    /// Cancellation finished, including all async cleanup.
+    Cancelled,
     /// Completed.
     Completed,
     /// Failed.
@@ -1140,6 +1259,8 @@ pub enum FrameState {
 pub enum SuspendState {
     NotSuspended,
     WaitingSubgraph(FrameId),
+    /// A defer body is running. Remember how the parent should finish.
+    WaitingDefer { child: FrameId, cancelled: bool },
     WaitingEvent(NodeId),
 }
 
@@ -1230,8 +1351,6 @@ pub enum NodeResult {
     Call(PendingCall),
     /// Await suspension (waiting for a channel/timer/async event).
     Await(PendingAwait),
-    /// Channel notification (a Send operation triggers ChannelReady to wake waiting frames).
-    ChannelNotify(ChannelId),
     /// Cancel an async operation.
     Cancel(AsyncHandleId),
     /// Select wait (suspends when no Gate branch is ready).
@@ -1323,6 +1442,8 @@ pub struct Frame {
     pub id: FrameId,
     /// Subgraph node start offset (global NodeId = local NodeId + node_offset).
     pub node_offset: u32,
+    /// Last scheduled node, reused when its compute function reads node metadata.
+    last_node: Option<(u32, Node)>,
     /// Control signal (triggered by return/break/continue).
     pub control_signal: ControlSignal,
     /// Suspend state (set when a call/await node suspends).
@@ -1380,6 +1501,67 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[inline(always)]
+    pub(crate) fn cache_node(&mut self, id: NodeId, node: Node) {
+        self.last_node = Some((id.0, node));
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_for_compute(&self, id: NodeId, graph: &DataFlowGraph) -> Node {
+        self.last_node
+            .filter(|(cached_id, _)| *cached_id == id.0)
+            .map(|(_, node)| node)
+            .unwrap_or_else(|| graph.node(id.0 as usize))
+    }
+
+    /// Drops frame links and auxiliary values before its retained capacity is measured.
+    /// The main value table is cleared separately only if the frame fits in the pool.
+    pub fn prepare_for_pool(&mut self) {
+        self.value_table.disable_dirty_tracking();
+        self.control_signal = ControlSignal::None;
+        self.defer_stack.clear();
+        self.suspend_event = None;
+        self.select_timers.clear();
+        self.root_frame_ptr = std::ptr::null_mut();
+        self.parent_frame_ptr = std::ptr::null_mut();
+        self.cached_child_frame = None;
+        self.hot_body = None;
+        self.same_fn_prep_cache = None;
+        self.closure_val = None;
+        self.branch_relays.clear();
+        self.construct_cache.clear();
+        self.ready_queue.clear();
+        self.caller = None;
+        self.suspend_state = SuspendState::NotSuspended;
+        self.state = FrameState::Ready;
+        self.linear_fresh = false;
+        self.node_offset = 0;
+        self.last_node = None;
+    }
+
+    /// Estimates heap memory retained by this frame, including reusable vector capacities.
+    pub fn retained_capacity_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.value_table.retained_capacity_bytes()
+            + self.pending_inputs.capacity() * std::mem::size_of::<u16>()
+            + self.ready_queue.capacity() * std::mem::size_of::<NodeId>()
+            + self.defer_stack.capacity() * std::mem::size_of::<RuntimeDefer>()
+            + self.defer_stack.iter().map(|defer| {
+                defer.captured_nodes.capacity() * std::mem::size_of::<NodeId>()
+                    + defer.captured_values.capacity() * std::mem::size_of::<Value>()
+            }).sum::<usize>()
+            + self.select_timers.capacity() * std::mem::size_of::<(usize, TimerId)>()
+            + self.branch_relays.capacity() * std::mem::size_of::<(NodeId, NodeId)>()
+            + self.construct_cache.capacity() * std::mem::size_of::<(u32, Value)>()
+            + self.same_fn_prep_cache.as_ref().map_or(0, |cache| {
+                std::mem::size_of::<(u32, Vec<u8>, Vec<u16>, Vec<NodeId>)>()
+                    + cache.1.capacity() * std::mem::size_of::<u8>()
+                    + cache.2.capacity() * std::mem::size_of::<u16>()
+                    + cache.3.capacity() * std::mem::size_of::<NodeId>()
+            })
+            + self.hot_body.as_ref().map_or(0, |(_, frame)| frame.retained_capacity_bytes())
+    }
+
     /// Creates a new frame; value_table and pending_inputs are initialized to the subgraph's node count.
     pub fn new(id: FrameId, subgraph_id: SubGraphId, node_count: usize, graph: std::sync::Arc<DataFlowGraph>) -> Self {
         Self {
@@ -1392,6 +1574,7 @@ impl Frame {
             caller: None,
             id,
             node_offset: 0,
+            last_node: None,
             control_signal: ControlSignal::None,
             suspend_state: SuspendState::NotSuspended,
             defer_stack: Vec::new(),
@@ -1432,31 +1615,32 @@ impl Frame {
     /// On out-of-bounds, traverses the call chain via parent_frame_ptr (intermediate-frame variables),
     /// then falls back to root_frame_ptr (function root frame).
     pub fn get_value_by_global(&self, global_node: NodeId) -> Value {
-        let local = global_node.0.wrapping_sub(self.node_offset);
-        if (local as usize) < self.value_table.len() {
-            if self.value_table.is_ready(local as usize) {
-                self.value_table.get_value(local as usize)
-            } else if self.pending_inputs[local as usize] > 0 {
-                // The node is within the current frame's range but will never become ready
-                // (nested subgraph nodes have pending_inputs=MAX, or nodes depending on
-                // nested nodes have pending_inputs>0 and will never reach zero).
-                // Walk up to the parent frame to get the value.
-                if !self.parent_frame_ptr.is_null() {
-                    unsafe { (*self.parent_frame_ptr).get_value_by_global(global_node) }
-                } else if !self.root_frame_ptr.is_null() {
-                    unsafe { (*self.root_frame_ptr).get_value_by_global(global_node) }
-                } else {
-                    Value::NULL
-                }
-            } else {
-                self.value_table.get_value(local as usize)
+        self.get_value_by_global_ref(global_node).clone()
+    }
+
+    /// Resolve an input without copying the value. An unready slot with no
+    /// pending inputs still belongs to this frame, even if its parent is ready.
+    #[inline]
+    pub(crate) fn get_value_by_global_ref(&self, global_node: NodeId) -> &Value {
+        let mut frame = self;
+        loop {
+            let local = global_node.0.wrapping_sub(frame.node_offset) as usize;
+            if local < frame.value_table.len()
+                && (frame.value_table.is_ready(local) || frame.pending_inputs[local] == 0)
+            {
+                return &frame.value_table.values[local];
             }
-        } else if !self.parent_frame_ptr.is_null() {
-            unsafe { (*self.parent_frame_ptr).get_value_by_global(global_node) }
-        } else if !self.root_frame_ptr.is_null() {
-            unsafe { (*self.root_frame_ptr).get_value_by_global(global_node) }
-        } else {
-            Value::NULL
+            let parent = if frame.parent_frame_ptr.is_null() {
+                frame.root_frame_ptr
+            } else {
+                frame.parent_frame_ptr
+            };
+            // SAFETY: the engine keeps ancestor frames alive and suspended
+            // while their child is executing.
+            match unsafe { parent.as_ref() } {
+                Some(ancestor) => frame = ancestor,
+                None => return &Value::NULL,
+            }
         }
     }
 
@@ -1926,6 +2110,19 @@ pub enum LoopKind {
 /// All side effects are passed explicitly via the NodeResult return value.
 pub type ComputeFn = fn(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult;
 
+/// Shared slow path for all scalar kernels. Allocate the batch only after
+/// finding a second ready node with matching operands and operation types.
+#[inline(never)]
+fn compute_ready_batch(frame: &Frame, node: NodeId, ctx: &EvalContext, info: BatchInfo) -> Option<Vec<(NodeId, Value)>> {
+    let mut matches = frame.ready_queue.iter().copied().filter(|local| {
+        ctx.graph.batch_info((ctx.node_start + local.0) as usize) == Some(info)
+    });
+    let second = matches.next()?;
+    let mut locals = vec![NodeId(node.0.wrapping_sub(ctx.node_start)), second];
+    locals.extend(matches);
+    super::Compute::do_simd_batch(frame, &locals, info, ctx.node_start)
+}
+
 /// Wrapper macro: wraps the old signature `fn(&mut Frame, NodeId) -> Value` into the new signature
 /// `fn(&mut Frame, NodeId, &EvalContext) -> NodeResult`.
 ///
@@ -1940,31 +2137,20 @@ macro_rules! wrap_fn {
             // without executing subsequent computation (field access/method call/intrinsic, etc.).
             // A unified data-driven short-circuit logic, triggered by the compile-time set_safe_op flag.
             if frame.graph.safe_op_flag(node.0 as usize) {
-                let n = ctx.graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, ctx.graph);
                 if n.input_count > 0 {
                     let inputs = ctx.graph.inputs(n.inputs_offset, n.input_count);
-                    let recv = frame.get_value_by_global(inputs[0]);
+                    let recv = frame.get_value_by_global_ref(inputs[0]);
                     if recv.is_null() {
                         return NodeResult::Value(Value::Null);
                     }
                 }
             }
             // SIMD batch decision: check batch_infos; if there are same-type ready nodes, compute in batch
-            if let Some(info) = ctx.graph.batch_info(node.0 as usize) {
-                let graph = ctx.graph;
-                let candidates = ctx.collect_batch_candidates(frame, node, |gid| {
-                    graph.batch_info(gid.0 as usize) == Some(info)
-                });
-                if !candidates.is_empty() {
-                    let mut all_locals = Vec::with_capacity(candidates.len() + 1);
-                    all_locals.push(NodeId(node.0.wrapping_sub(ctx.node_start)));
-                    for &gid in &candidates {
-                        all_locals.push(NodeId(gid.0.wrapping_sub(ctx.node_start)));
-                    }
-                    if let Some(results) = super::Compute::do_simd_batch(
-                        frame, &all_locals, info, ctx.node_start,
-                    ) {
-                        return NodeResult::Batch(results);
+            if !frame.ready_queue.is_empty() {
+                if let Some(info) = ctx.graph.batch_info(node.0 as usize) {
+                    if let Some(batch) = compute_ready_batch(frame, node, ctx, info) {
+                        return NodeResult::Batch(batch);
                     }
                 }
             }
@@ -2312,7 +2498,7 @@ pub fn build_compute_fn_table() -> Vec<ComputeFn> {
         280 => super::Compute::compute_deref_write,
         // Channel operations (281-283)
         281 => super::Compute::compute_channel_create,
-        282 => super::Compute::noop_compute_real, // compute_channel_send — new signature, table override
+        282 => super::Compute::compute_channel_send,
         283 => super::Compute::compute_channel_close,
         // Partial application construction (284)
         284 => super::Compute::compute_partial_construct,
@@ -2406,6 +2592,11 @@ pub fn build_compute_fn_table() -> Vec<ComputeFn> {
         349 => super::Compute::compute_cell_alloc,
         // Lib raw symbol address (350): bio callbacks / JIT targets
         350 => super::Compute::compute_lib_address_of,
+        351 => super::Compute::compute_sort_scalars,
+        352 => super::Compute::compute_thread_spawn,
+        353 => super::Compute::compute_thread_join,
+        354 => super::Compute::compute_thread_current_id,
+        355 => super::Compute::compute_thread_yield_now,
     };
     // Replace index 0 with compute_const (unwrapped, uses the new signature directly)
     // Const nodes use CF_NOOP(0); compute_const materializes the value from const_values
@@ -2420,7 +2611,6 @@ pub fn build_compute_fn_table() -> Vec<ComputeFn> {
     table[42] = super::Compute::compute_cancel_async_handle;
     table[43] = super::Compute::compute_select_gate;
     table[46] = super::Compute::compute_propagate;
-    table[282] = super::Compute::compute_channel_send;
     table[308] = super::Compute::compute_return;
     table[309] = super::Compute::compute_break;
     table[310] = super::Compute::compute_continue;
@@ -2510,18 +2700,20 @@ pub fn effect_class(cf: ComputeFnId) -> EffectClass {
     match cf.0 {
         // ── Pure: legacy arithmetic/comparison ranges (equivalence-tested) ──
         1..=27 | 48..=89 | 90..=257 => Pure,
-        34 | 258 | 259 | 263 | 272 | 274 | 276 | 277 | 285 | 340 => Pure, // reads/queries
+        34 | 258 | 259 | 263 | 272 | 274 | 276 | 285 | 340 => Pure, // reads/queries
         341..=346 => Pure, // u128 comparisons (pure reads)
         290..=298 | 300..=305 => Pure, // string/obj/bool/f128 comparison
         // ── Reads of mutable state (aliasing) ──
         30 | 32 | 35 | 273 => ReadMutable,      // field/array/pattern-ADT reads (aliasing_read_cfs)
         268 | 279 | 306 | 312 | 331 | 332 => ReadMutable, // global/deref/memo/atomic/reflect-value reads
         // ── In-place writes ──
-        33 | 280 | 299 | 307 | 313 | 314 | 315 => WriteMutable,
+        33 | 280 | 299 | 307 | 313 | 314 | 315 | 351 => WriteMutable,
         // ── Graph-location writes ──
         269 => WriteLocal, // global_store
         // ── Control flow / dispatch ──
-        28 | 37 | 46 | 308 | 309 | 310 | 311 => ControlFlow,
+        // A non-null assertion can panic. Hoisting it out of a guarded loop
+        // would evaluate it even when the assertion's branch never runs.
+        28 | 37 | 46 | 277 | 308 | 309 | 310 | 311 => ControlFlow,
         // ── Ordering ──
         47 => Seq, // CF_SEQ
         // ── Async runtime ──
@@ -2531,6 +2723,7 @@ pub fn effect_class(cf: ComputeFnId) -> EffectClass {
         // ── FFI ──
         322 | 334..=339 | 350 => Ffi,
         // ── Engine/frame effects ──
+        352..=355 => Runtime, // std.os.Thread
         319 | 320 | 321 => Runtime, // defer register/run/block-register
         // ── Allocation (distinct object per run) ──
         29 | 31 | 40 | 44 | 45 | 260 | 261 | 262 | 264 | 265 | 266 | 267 | 270 | 271
@@ -2572,6 +2765,7 @@ pub fn is_versioned_write_cf(cf: ComputeFnId) -> bool {
         cf,
         CF_RECORD_FIELD_SET
             | CF_ARRAY_STORE
+            | CF_SORT_SCALARS
             | CF_DEREF_WRITE
             | CF_ATOMIC_STORE
             | CF_ATOMIC_SWAP
@@ -2741,7 +2935,9 @@ macro_rules! metadata_setters {
     ( $( opt($f:ident, $t:ty, $s:ident) )* ; $( bool_flag($bf:ident, $bs:ident) )* ; $( bool_val($vf:ident, $vs:ident) )* ) => {
         $(
             pub fn $s(&mut self, node: NodeId, v: $t) {
-                self.$f[node.0 as usize] = Some(v);
+                // Most entries store the value inline. Large, rare entries
+                // use Box<T> while the setter takes the same T as before.
+                self.$f[node.0 as usize] = Some(v.into());
             }
         )*
         $(
@@ -2785,6 +2981,8 @@ macro_rules! metadata_clone {
 pub struct DataFlowGraph {
     /// All nodes (globally contiguous, indexed by NodeId).
     pub nodes: Vec<Node>,
+    /// Compact decoded node records for mmap-backed loaded graphs.
+    pub(crate) packed_nodes: Vec<PackedNode>,
     /// Standalone input pool.
     pub inputs_pool: InputsPool,
     /// All function subgraphs.
@@ -2797,11 +2995,14 @@ pub struct DataFlowGraph {
     pub downstreams: Vec<Vec<NodeId>>,
     /// Raw values for constant nodes (indexed by NodeId; None for non-Const nodes).
     pub const_values: Vec<Option<ConstValue>>,
-    /// E0 perf: one-time materialized Const values, parallel to `nodes` (empty until the engine
-    /// populates it at startup — see EngineRef::new). Non-const slots hold `Value::VOID`.
+    /// E0 perf: one-time materialized Const values, populated at engine startup.
+    /// Contains only actual constants, not placeholder slots for other nodes.
     /// Derived data: never serialized; recomputed at engine start (after build/optimize/load),
     /// so optimizer `rebuild` renumbering cannot invalidate it.
     pub const_cache: Vec<crate::value::Value>,
+    /// Node index to `const_cache` index, with `u32::MAX` for non-constant nodes.
+    /// This compact side table replaces a full `Value` slot for every IR node.
+    pub const_cache_indices: Vec<u32>,
     /// E3 perf: per-subgraph initial pending_inputs templates for cross-function frames
     /// (indexed by sg idx; includes PENDING_EXTERNAL sentinels for nested/EventSource nodes).
     /// Derived data: populated at EngineRef::new (after build/optimize/load) — never serialized.
@@ -2809,7 +3010,6 @@ pub struct DataFlowGraph {
     /// E3 perf: per-subgraph ready-queue seed lists (local NodeIds of 0-input non-Param
     /// non-nested nodes), parallel to sg_initial_pending.
     pub sg_initial_seed: Vec<Vec<NodeId>>,
-    pub downstream_counts: Vec<u16>,
     /// E5 perf: per-subgraph linearized execution plans (topological order of sg-own
     /// nodes; None = not linearizable: EventSource present or cyclic). Populated once at
     /// EngineRef::new — derived data, never serialized (F-7 safe by construction).
@@ -2820,13 +3020,16 @@ pub struct DataFlowGraph {
     /// ranges, descendants all same-function). Derived data: populated once at
     /// EngineRef::new — never serialized.
     pub sg_callee_same_frame: Vec<bool>,
+    /// Whether a branch subgraph's own nodes can run without a control signal.
+    /// Filled at engine creation after the final graph has been built or loaded.
+    pub(crate) branch_control_free: Vec<bool>,
     /// Compiled scalar-chain programs per subgraph (None = ineligible),
     /// built once at engine construction and shared by the engine's
     /// synchronous fast path.
-    pub scalar_progs: Vec<Option<std::sync::Arc<crate::pass::Scalarizer::ScalarProg>>>,
+    pub(crate) scalar_progs: Vec<Option<std::sync::Arc<crate::pass::Scalarizer::ScalarProg>>>,
     /// Loop-condition scalar programs per While sg (the tight-loop driver's
     /// condition half; None = ineligible). Derived at EngineRef::new.
-    pub cond_progs: Vec<Option<std::sync::Arc<crate::pass::Scalarizer::ScalarProg>>>,
+    pub(crate) cond_progs: Vec<Option<std::sync::Arc<crate::pass::Scalarizer::ScalarProg>>>,
     /// SIMD map plans per While sg (None = not a recognized map loop).
     pub simd_maps: Vec<Option<std::sync::Arc<crate::pass::Scalarizer::SimdMapPlan>>>,
     /// Builder-time flag: subgraphs added while set are stamped
@@ -2841,11 +3044,11 @@ pub struct DataFlowGraph {
     /// Record construction info (indexed by NodeId).
     pub record_lit_infos: Vec<Option<RecordLitInfo>>,
     /// Per-node shared Record/Adt/Newtype shapes (parallel to `nodes`;
-    /// empty shape Arc for non-construct nodes). Derived data: materialized
+    /// `None` for non-construct nodes). Derived data: materialized
     /// once at EngineRef::new from `record_lit_infos` — never serialized,
     /// and renumbering passes can never invalidate it (same pattern as
     /// `const_cache`).
-    pub record_shapes: Vec<std::sync::Arc<crate::value::RecordShape>>,
+    pub record_shapes: Vec<Option<std::sync::Arc<crate::value::RecordShape>>>,
     /// Per-pattern-node acceptable constructor discriminants (M1): empty =
     /// no fast path (fall back to the string compare). Set =
     /// {disc(T', ctor) : T' == pattern type or inherits from it}. Derived
@@ -2854,7 +3057,7 @@ pub struct DataFlowGraph {
     /// @extern("C") function name for FFI call nodes (used for compute_ffi_call dispatch).
     pub ffi_call_names: Vec<Option<String>>,
     /// stdlib @extern("C") #{ }# inline FFI call info (used by compute_dyn_ffi_call dispatch).
-    pub dyn_ffi_infos: Vec<Option<DynFfiInfo>>,
+    pub dyn_ffi_infos: Vec<Option<Box<DynFfiInfo>>>,
     /// Field assignment info (indexed by NodeId; stores field name; used by compute_record_field_set).
     pub field_set_names: Vec<Option<String>>,
     /// Subgraph id → function mangled name (debug dumps; empty for
@@ -2952,7 +3155,10 @@ pub struct DataFlowGraph {
     /// GraphMemory (load path): binary backing of mmap or owned bytes.
     /// Build path is None (directly accesses owned Vec fields);
     /// Load path is Some(GraphMemory); zerocopy tables are read from this backing via accessor methods.
-    pub mem: Option<crate::solidify::Spec::GraphMemory>,
+    pub mem: Option<Arc<crate::solidify::Spec::GraphMemory>>,
+    /// Lazily freeze a source-built program once. A loaded graph already
+    /// has immutable backing in mem. Neither image holds live Values.
+    pub(crate) thread_image: std::sync::OnceLock<Result<Arc<crate::solidify::Spec::GraphMemory>, String>>,
     /// CSR offset table for SubGraph upvalue_outer_nodes (load path).
     /// Each element = (byte_offset_into_SgUpvalueNodes, count).
     /// Build path is empty (accessor falls back to SubGraph.upvalue_outer_nodes Vec).
@@ -2967,10 +3173,6 @@ pub struct DataFlowGraph {
     pub select_info_offsets: Vec<u32>,
     pub trait_construct_info_offsets: Vec<u32>,
     pub record_extend_info_offsets: Vec<u32>,
-    /// Per-node inputs-pool offsets, materialized at load when the `.fndo` v2
-    /// Nodes section elides them (inputs pool contiguous in node-id order).
-    /// Build path / non-elided files: empty.
-    pub node_input_offsets: Vec<u32>,
     /// Flat CSR downstream table, derived at load from inputs + gate condition
     /// edges (the `.fndo` v2 format no longer serializes Downstreams).
     /// `downstream_csr_offsets` has node_count+1 entries; slices of
@@ -2982,12 +3184,10 @@ pub struct DataFlowGraph {
 
 impl Clone for DataFlowGraph {
     /// Deep clone with runtime-shared storage (global vars / memo tables stay
-    /// shared via their Arcs). Used by the optimizer's per-round snapshot for
-    /// the never-corrupt fallback policy: any optimization-round failure
-    /// restores the snapshot instead of propagating a panic.
+    /// shared via their Arcs). Used by explicit graph cloning callers.
     ///
-    /// Only build-path graphs (`mem = None`) are cloned; mmap-backed loaded
-    /// graphs are never snapshotted (optimization never runs on them).
+    /// Only build-path graphs (`mem = None`) can be cloned; mmap-backed loaded
+    /// graphs do not have clone support.
     fn clone(&self) -> Self {
         debug_assert!(
             self.mem.is_none(),
@@ -2995,6 +3195,7 @@ impl Clone for DataFlowGraph {
         );
         Self {
             nodes: self.nodes.clone(),
+            packed_nodes: self.packed_nodes.clone(),
             inputs_pool: self.inputs_pool.clone(),
             subgraphs: self.subgraphs.clone(),
             sg_names: self.sg_names.clone(),
@@ -3003,11 +3204,12 @@ impl Clone for DataFlowGraph {
             downstreams: self.downstreams.clone(),
             const_values: self.const_values.clone(),
             const_cache: self.const_cache.clone(),
+            const_cache_indices: self.const_cache_indices.clone(),
             sg_initial_pending: self.sg_initial_pending.clone(),
             sg_initial_seed: self.sg_initial_seed.clone(),
-            downstream_counts: self.downstream_counts.clone(),
             linear_plans: self.linear_plans.clone(),
             sg_callee_same_frame: self.sg_callee_same_frame.clone(),
+            branch_control_free: self.branch_control_free.clone(),
             scalar_progs: self.scalar_progs.clone(),
             cond_progs: self.cond_progs.clone(),
             simd_maps: Vec::new(),
@@ -3053,13 +3255,13 @@ impl Clone for DataFlowGraph {
             inheritance_links: self.inheritance_links.clone(),
             string_pool: self.string_pool.clone(),
             mem: None,
+            thread_image: Default::default(),
             sg_uv_offsets: self.sg_uv_offsets.clone(),
             gate_branch_offsets: self.gate_branch_offsets.clone(),
             record_lit_info_offsets: self.record_lit_info_offsets.clone(),
             select_info_offsets: self.select_info_offsets.clone(),
             trait_construct_info_offsets: self.trait_construct_info_offsets.clone(),
             record_extend_info_offsets: self.record_extend_info_offsets.clone(),
-            node_input_offsets: self.node_input_offsets.clone(),
             downstream_csr_offsets: self.downstream_csr_offsets.clone(),
             downstream_csr_flat: self.downstream_csr_flat.clone(),
         }
@@ -3067,6 +3269,19 @@ impl Clone for DataFlowGraph {
 }
 
 impl DataFlowGraph {
+    /// First loop body per parent in this graph's current subgraph order.
+    pub(crate) fn loop_bodies(&self) -> Vec<Option<SubGraphId>> {
+        let mut bodies = vec![None; self.subgraphs.len()];
+        for (index, sg) in self.subgraphs.iter().enumerate() {
+            if sg.loop_kind == LoopKind::LoopBody {
+                if let Some(slot) = sg.loop_parent_sg.and_then(|parent| bodies.get_mut(parent.0 as usize)) {
+                    slot.get_or_insert(SubGraphId(index as u32));
+                }
+            }
+        }
+        bodies
+    }
+
     /// E5: linearized execution plan for subgraph `sg_idx` (None = not linearizable or the
     /// engine has not materialized plans). Global NodeIds in topological order.
     pub fn linear_plan(&self, sg_idx: usize) -> Option<&[NodeId]> {
@@ -3080,7 +3295,7 @@ impl DataFlowGraph {
     }
 
     /// The subgraph's compiled scalar-chain program (None = ineligible).
-    pub fn scalar_prog(
+    pub(crate) fn scalar_prog(
         &self,
         sg_idx: usize,
     ) -> Option<std::sync::Arc<crate::pass::Scalarizer::ScalarProg>> {
@@ -3089,7 +3304,7 @@ impl DataFlowGraph {
 
     /// Tight-loop driver: the While sg's condition program (None when the
     /// loop shape is ineligible).
-    pub fn cond_prog(
+    pub(crate) fn cond_prog(
         &self,
         sg_idx: usize,
     ) -> Option<std::sync::Arc<crate::pass::Scalarizer::ScalarProg>> {
@@ -3100,16 +3315,18 @@ impl DataFlowGraph {
     pub fn new() -> Self {
         Self {
             const_cache: Vec::new(),
+            const_cache_indices: Vec::new(),
             sg_initial_pending: Vec::new(),
             sg_initial_seed: Vec::new(),
-            downstream_counts: Vec::new(),
             linear_plans: Vec::new(),
             sg_callee_same_frame: Vec::new(),
+            branch_control_free: Vec::new(),
             scalar_progs: Vec::new(),
             cond_progs: Vec::new(),
             simd_maps: Vec::new(),
             converter_scope: false,
             nodes: Vec::new(),
+            packed_nodes: Vec::new(),
             inputs_pool: InputsPool::new(),
             subgraphs: Vec::new(),
             entry_subgraph: None,
@@ -3159,13 +3376,13 @@ impl DataFlowGraph {
             inheritance_links: Vec::new(),
             string_pool: Arc::from(Vec::new()),
             mem: None,
+            thread_image: Default::default(),
             sg_uv_offsets: Vec::new(),
             gate_branch_offsets: Vec::new(),
             record_lit_info_offsets: Vec::new(),
             select_info_offsets: Vec::new(),
             trait_construct_info_offsets: Vec::new(),
             record_extend_info_offsets: Vec::new(),
-            node_input_offsets: Vec::new(),
             downstream_csr_offsets: Vec::new(),
             downstream_csr_flat: Vec::new(),
         }
@@ -3466,17 +3683,19 @@ impl DataFlowGraph {
                 }
             }
         }
-        // Prefix sums → offsets.
+        // Turn the degree buffer into write cursors as we build the offsets.
         let mut offsets = Vec::with_capacity(n + 1);
         let mut acc = 0u32;
-        offsets.push(0u32);
-        for &d in &degrees {
-            acc += d;
+        for d in &mut degrees {
             offsets.push(acc);
+            let degree = *d;
+            *d = acc;
+            acc += degree;
         }
+        offsets.push(acc);
         // Pass 2: scatter with a moving cursor per producer.
         let mut flat: Vec<NodeId> = vec![NodeId(0); acc as usize];
-        let mut cursor = offsets.clone();
+        let mut cursor = degrees;
         for nid in 0..n {
             let node = self.node(nid);
             let inputs = self.inputs(node.inputs_offset, node.input_count);
@@ -3725,63 +3944,28 @@ impl DataFlowGraph {
         let mut new_to_old: Vec<usize> = Vec::with_capacity(total);
         let mut new_nodes: Vec<Node> = Vec::with_capacity(total);
 
-        // 1a. Compute the owning function-level subgraph for each node (keep a
-        // copy for step 5, since step 3b compaction would otherwise clobber it).
-        // Only true function-level subgraphs (id == function_id) set node_owner.
-        // Branch subgraphs (if/match arms) have loop_kind=None, loop_parent=None
-        // but id != function_id — their nodes are owned by the parent function subgraph.
-        let mut node_owner: Vec<u32> = vec![u32::MAX; total];
-        for sg in &self.subgraphs {
-            if sg.loop_kind != LoopKind::None || sg.loop_parent_sg.is_some() {
-                continue;
-            }
-            // Skip branch subgraphs: their nodes are owned by the function-level subgraph
-            // whose node_range encompasses them. This prevents hoisted nodes (whose
-            // hoisted_owners points to the function-level subgraph) from being
-            // incorrectly attributed to a branch subgraph, which would extend the
-            // branch subgraph's new node_range past the Gate node and cause infinite recursion.
-            if sg.id.0 != sg.function_id {
-                continue;
-            }
-            let start = sg.node_range.0.0 as usize;
-            let end = (sg.node_range.1.0 as usize).min(total);
-            for idx in start..end {
-                node_owner[idx] = sg.id.0;
-            }
-        }
-        // Ownership of hoisted nodes (not inside any node_range; determined via
-        // hoisted_owners). Branch-owned hoisted nodes (Inline's cloned bodies —
-        // hoisted_owners points at the INNERMOST sg containing the inlined call
-        // site) KEEP their branch owner: step 1c places them immediately after
-        // that branch's native nodes, so the branch's recomputed range covers
-        // them while the dispatching Gate (outside the branch's old range in id
-        // order) stays outside — the recursion hazard the old function-level
-        // flattening guarded against cannot occur
-        // verifies it after every rebuild. Out-of-range owners still fall back
-        // sanely below.
-        for idx in 0..total {
-            if self.hoisted_node[idx] && node_owner[idx] == u32::MAX {
-                let raw_owner = self.hoisted_owners[idx].0 as usize;
-                let owner = if raw_owner < self.subgraphs.len() {
-                    self.subgraphs[raw_owner].id.0
-                } else {
-                    self.hoisted_owners[idx].0
-                };
-                node_owner[idx] = owner;
-            }
-        }
-        // Save a copy of node_owner indexed by old indices (step 5 still needs
-        // old-index access after step 3b compaction).
-        let node_owner_old = node_owner.clone();
-
-        // 1b. Collect the function-level subgraph list (sorted by node_range.0
-        // to preserve original order). Only true function-level subgraphs (id == function_id).
-        let mut func_sgs: Vec<u32> = self
-            .subgraphs
-            .iter()
-            .filter(|sg| sg.loop_kind == LoopKind::None && sg.loop_parent_sg.is_none() && sg.id.0 == sg.function_id)
-            .map(|sg| sg.id.0)
+        // 1a. Keep hoisted nodes in old-id order. A containing function's
+        // native range overrides the recorded owner, in subgraph-table order
+        // when ranges overlap. Nodes outside those ranges keep their owner.
+        let mut hoisted: Vec<(usize, SubGraphId)> = self.hoisted_node.iter().enumerate()
+            .filter(|(_, flag)| **flag)
+            .map(|(idx, _)| {
+                let owner = self.hoisted_owners[idx];
+                (idx, self.subgraphs.get(owner.0 as usize).map_or(owner, |sg| sg.id))
+            })
             .collect();
+        let mut func_sgs = Vec::new();
+        for sg in &self.subgraphs {
+            if sg.loop_kind != LoopKind::None || sg.loop_parent_sg.is_some() || sg.id.0 != sg.function_id {
+                continue;
+            }
+            func_sgs.push(sg.id.0);
+            let (start, end) = sg.node_range;
+            let first = hoisted.partition_point(|&(idx, _)| idx < start.0 as usize);
+            for (_, owner) in hoisted[first..].iter_mut().take_while(|(idx, _)| *idx < end.0 as usize) {
+                *owner = sg.id;
+            }
+        }
         func_sgs.sort_by_key(|&sg_id| self.subgraphs[sg_id as usize].node_range.0);
 
         // Branch-span flush points: every non-function sg's OLD exclusive end
@@ -3792,11 +3976,11 @@ impl DataFlowGraph {
         // dispatching Gate (later in id order) stays outside the range.
         let mut branch_hoisted: rustc_hash::FxHashMap<u32, Vec<usize>> =
             rustc_hash::FxHashMap::default();
-        for idx in 0..total {
-            if !self.hoisted_node[idx] {
-                continue;
-            }
-            let owner = node_owner[idx] as usize;
+        let mut hoisted_by_owner: rustc_hash::FxHashMap<SubGraphId, Vec<usize>> =
+            rustc_hash::FxHashMap::default();
+        for (idx, owner_id) in hoisted {
+            hoisted_by_owner.entry(owner_id).or_default().push(idx);
+            let owner = owner_id.0 as usize;
             if owner < self.subgraphs.len()
                 && self.subgraphs[owner].id.0 != self.subgraphs[owner].function_id
             {
@@ -3882,24 +4066,8 @@ impl DataFlowGraph {
 
             // Hoisted live nodes (owner == this FUNCTION sg): still placed
             // after the function's native nodes (LICM loop-preheader hoists).
-            for old_idx in 0..total {
-                if !self.hoisted_node[old_idx] {
-                    continue;
-                }
-                if node_owner[old_idx] != sg_id {
-                    continue;
-                }
-                let old_id = NodeId(old_idx as u32);
-                if dead.contains(&old_id) || redirect.contains_key(&old_id) {
-                    continue;
-                }
-                if old_to_new[old_idx].is_some() {
-                    continue;
-                }
-                let new_id = NodeId(new_nodes.len() as u32);
-                old_to_new[old_idx] = Some(new_id);
-                new_to_old.push(old_idx);
-                new_nodes.push(self.nodes[old_idx]);
+            if let Some(ids) = hoisted_by_owner.get(&sg.id) {
+                flush_hoisted(ids, dead, redirect, &mut old_to_new, &mut new_to_old, &mut new_nodes, &self.nodes);
             }
         }
         // Leftover branch-hoisted nodes (boundary outside every function span —
@@ -4190,22 +4358,16 @@ impl DataFlowGraph {
                 update_range(old_to_new[old_idx].unwrap());
             }
 
-            // Hoisted live nodes belonging to this subgraph (use node_owner_old,
-            // because self.hoisted_owners was already compacted to the new array
-            // in step 3b2 and can no longer be accessed by old index).
-            for old_idx in 0..total {
-                if node_owner_old[old_idx] != sg_id.0 {
-                    continue;
+            // Only hoisted nodes can belong to this sg outside its native range.
+            // old_to_new is still None for dead and redirected nodes at this point.
+            if let Some(ids) = hoisted_by_owner.get(&sg_id) {
+                for &old_idx in ids {
+                    if !(old_start..old_end).contains(&old_idx) {
+                        if let Some(nid) = old_to_new[old_idx] {
+                            update_range(nid);
+                        }
+                    }
                 }
-                // Skip nodes within the native range (already handled above).
-                if old_idx >= old_start && old_idx < old_end {
-                    continue;
-                }
-                let old_id = NodeId(old_idx as u32);
-                if dead.contains(&old_id) || redirect.contains_key(&old_id) {
-                    continue;
-                }
-                update_range(old_to_new[old_idx].unwrap());
             }
 
             // DEBUG: if this subgraph is a Gate branch and the new range contains the Gate node, print details.

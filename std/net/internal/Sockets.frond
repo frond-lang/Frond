@@ -1,0 +1,239 @@
+import builtin.address.Raw.{raw_copy, raw_load, raw_load8, raw_load32, raw_os_free, raw_os___instant_now_ns, raw_store8, raw_store32}
+import builtin.socket.Raw.{raw_os_socket, raw_os_connect, raw_os_bind, raw_os_listen, raw_os_accept, raw_os_getsockname, raw_os_recvfrom, raw_os_setsockopt, raw_os_send, raw_os_recv, raw_os_sendto, raw_os_getaddrinfo, raw_os_freeaddrinfo}
+import builtin.thread.Raw.{raw_darwin}
+import std.core.mem.internal.Storage.{zeroed}
+import std.net.internal.Poll.{close_waiters, wait_fd}
+import std.net.internal.Platform.{net_error, would_block, interrupted, set_nonblocking, connected, timeout_ns}
+import std.net.internal.Platform.{net_start, net_end, net_close, inet6, socket_level, reuse_option, send_flags, timeouts, address_offset}
+
+fun big_endian(dst: u64, value: u64, bytes: u64): void {
+    var i = 0u64
+    while i < bytes {
+        raw_store8(dst + bytes - i - 1, (value >> (i * 8)) as u8)
+        i = i + 1
+    }
+}
+
+fun address(buf: u64, v6: bool, hi: u64, lo: u64, port: u32): i32 {
+    val size = if v6 { 28 } else { 16 }
+    val family = if v6 { inet6() } else { 2 }
+    if raw_darwin() != 0 {
+        raw_store8(buf, size as u8)
+        raw_store8(buf + 1, family as u8)
+    } else { raw_store8(buf, family as u8) }
+    big_endian(buf + 2, port as u64, 2)
+    if v6 {
+        big_endian(buf + 8, hi, 8)
+        big_endian(buf + 16, lo, 8)
+    } else { big_endian(buf + 4, lo, 4) }
+    size
+}
+
+// sockaddr_in and sockaddr_in6 share the port offset on all target ABIs.
+// The word after the address holds socklen_t (int on Windows).
+fun endpoint(addr: u64, out: u64): bool {
+    val size = raw_load32(addr + 32)
+    val family = raw_load8(if raw_darwin() != 0 { addr + 1 } else { addr }) as i32
+    if family == 2 && size >= 16 {
+        raw_copy(out, addr + 4, 4)
+        raw_store8(out + 16, 4u8)
+    } else if family == inet6() && size >= 28 {
+        raw_copy(out, addr + 8, 16)
+        raw_store8(out + 16, 6u8)
+    } else { return false }
+    raw_copy(out + 17, addr + 2, 2)
+    true
+}
+
+fun rt_net_local_addr(fd: i64, out: u64, capacity: u64): i64 {
+    if capacity < 19 { return -1i64 }
+    val addr = zeroed(40)
+    defer raw_os_free(addr)
+    raw_store32(addr + 32, 32u32)
+    if raw_os_getsockname(fd, addr, addr + 32) != 0 || !endpoint(addr, out) { return -1i64 }
+    0i64
+}
+
+// One syscall path serves cooperative tasks and synchronous callers.
+// wait_fd returns 1 for readiness, 0 for timeout and -1 for failure.
+fun connect_to(fd: i64, buf: u64, size: i32, ns: i64): i64 {
+    if !timeouts(fd, ns, buf + 32) { return -1i64 }
+    val due = if ns > 0 { (raw_os___instant_now_ns() as u64) + (ns as u64) } else { 0u64 }
+    if raw_os_connect(fd, buf, size) == 0 { return fd }
+    if !would_block(net_error()) { return -1i64 }
+    val ready = wait_fd(fd, true, due)
+    if ready == 0 { return -2i64 }
+    if ready < 0 || !connected(fd, buf + 32) { return -1i64 }
+    fd
+}
+
+fun create(v6: bool, hi: u64, lo: u64, port: u32, udp: bool, bind_local: bool, reuse: bool, ns: i64): i64 {
+    if !net_start() { return -1i64 }
+    val fd = raw_os_socket(if v6 { inet6() } else { 2 }, if udp { 2 } else { 1 }, 0)
+    if fd == -1 { net_end(); return -1i64 }
+    val buf = zeroed(48)
+    val size = address(buf, v6, hi, lo, port)
+    var ok = set_nonblocking(fd, buf + 32)
+    if ok && reuse {
+        raw_store32(buf + 32, 1u32)
+        ok = raw_os_setsockopt(fd, socket_level(), reuse_option(), buf + 32, 4) == 0
+    }
+    var result = -1i64
+    if ok && bind_local {
+        if raw_os_bind(fd, buf, size) == 0 && (udp || raw_os_listen(fd, 128) == 0) { result = fd }
+    } else if ok {
+        result = connect_to(fd, buf, size, ns)
+    }
+    raw_os_free(buf)
+    if result < 0 { net_close(fd); net_end() }
+    result
+}
+
+fun rt_net_tcp_connect_v4(ip: u32, port: u32, ns: i64): i64 {
+    create(false, 0, ip as u64, port, false, false, false, ns)
+}
+fun rt_net_tcp_connect_v6(hi: u64, lo: u64, port: u32, ns: i64): i64 {
+    create(true, hi, lo, port, false, false, false, ns)
+}
+// Native connect_to already waits for readiness through the task scheduler.
+fun rt_net_tcp_connect_status(fd: i64): i32 { 1 }
+fun rt_net_tcp_listen_v4(ip: u32, port: u32, reuse: bool): i64 {
+    create(false, 0, ip as u64, port, false, true, reuse, 0)
+}
+fun rt_net_tcp_listen_v6(hi: u64, lo: u64, port: u32, reuse: bool): i64 {
+    create(true, hi, lo, port, false, true, reuse, 0)
+}
+fun rt_net_udp_bind_v4(ip: u32, port: u32, reuse: bool): i64 {
+    create(false, 0, ip as u64, port, true, true, reuse, 0)
+}
+fun rt_net_udp_bind_v6(hi: u64, lo: u64, port: u32, reuse: bool): i64 {
+    create(true, hi, lo, port, true, true, reuse, 0)
+}
+
+fun rt_net_tcp_accept(fd: i64, peer_addr: u64, capacity: u64): i64 {
+    if capacity < 19 { return -1i64 }
+    val native_addr = zeroed(40)
+    val native_len = native_addr + 32
+    defer raw_os_free(native_addr)
+    loop {
+        raw_store32(native_len, 32u32)
+        val peer = raw_os_accept(fd, native_addr, native_len)
+        if peer != -1 {
+            if !endpoint(native_addr, peer_addr) { net_close(peer); return -1i64 }
+            if !net_start() { net_close(peer); return -1i64 }
+            val ok = set_nonblocking(peer, native_addr)
+            if !ok { net_close(peer); net_end(); return -1i64 }
+            return peer
+        }
+        val error = net_error()
+        if interrupted(error) { continue }
+        if !would_block(error) || wait_fd(fd, false, 0) < 0 { return -1i64 }
+    }
+}
+
+fun rt_net_tcp_close_raw(fd: i64): i32 {
+    val rc = net_close(fd)
+    if rc == 0 { close_waiters(fd); net_end() }
+    rc
+}
+
+// Query the socket timeout only on the slow path. Keep the first deadline
+// if another reader or writer consumes readiness before this task runs.
+fun transfer(fd: i64, buf: u64, n: u64, writing: bool, addr: u64, size: i32): i64 {
+    var due = 0u64
+    var first = true
+    loop {
+        if !writing && addr != 0 { raw_store32(addr + 32, 32u32) }
+        val result = if !writing && addr != 0 { raw_os_recvfrom(fd, buf, n, 0, addr, addr + 32) }
+            else if !writing { raw_os_recv(fd, buf, n, 0) }
+            else if addr == 0 { raw_os_send(fd, buf, n, send_flags()) }
+            else { raw_os_sendto(fd, buf, n, send_flags(), addr, size) }
+        if result != -1 { return result }
+        val error = net_error()
+        if interrupted(error) { continue }
+        if !would_block(error) { return -1i64 }
+        if first {
+            val scratch = zeroed(24)
+            val ns = timeout_ns(fd, writing, scratch)
+            raw_os_free(scratch)
+            if ns < 0 { return -1i64 }
+            if ns > 0 { due = (raw_os___instant_now_ns() as u64) + (ns as u64) }
+            first = false
+        }
+        val ready = wait_fd(fd, writing, due)
+        if ready == 0 { return -2i64 }
+        if ready < 0 { return -1i64 }
+    }
+}
+
+fun rt_net_tcp_read(fd: i64, buf: u64, capacity: u64, n: u64): i64 {
+    if n > capacity || n > 2147483647 { return -1i64 }
+    transfer(fd, buf, n, false, 0, 0)
+}
+
+fun rt_net_tcp_write(fd: i64, buf: u64, capacity: u64, n: u64): i64 {
+    if n > capacity || n > 2147483647 { return -1i64 }
+    transfer(fd, buf, n, true, 0, 0)
+}
+
+fun datagram(fd: i64, v6: bool, hi: u64, lo: u64, port: u32, buf: u64, capacity: u64, n: u64): i64 {
+    if n > capacity || n > 2147483647 { return -1i64 }
+    val dst = zeroed(32)
+    val size = address(dst, v6, hi, lo, port)
+    val result = transfer(fd, buf, n, true, dst, size)
+    raw_os_free(dst)
+    result
+}
+
+fun rt_net_udp_send_to_v4(fd: i64, ip: u32, port: u32, buf: u64, cap: u64, n: u64): i64 {
+    datagram(fd, false, 0, ip as u64, port, buf, cap, n)
+}
+fun rt_net_udp_send_to_v6(fd: i64, hi: u64, lo: u64, port: u32, buf: u64, cap: u64, n: u64): i64 {
+    datagram(fd, true, hi, lo, port, buf, cap, n)
+}
+
+fun rt_net_udp_recv_from(fd: i64, buf: u64, cap: u64, src: u64, src_cap: u64): i64 {
+    if cap > 2147483647 || src_cap < 19 { return -1i64 }
+    val addr = zeroed(40)
+    defer raw_os_free(addr)
+    val n = transfer(fd, buf, cap, false, addr, 0)
+    if n >= 0 && !endpoint(addr, src) { return -1i64 }
+    n
+}
+
+fun rt_net_resolve_into(host: u64, len: u64, dst: u64, capacity: u64, limit: u64): i64 {
+    if limit > capacity / 17 { return -2i64 }
+    var i = 0u64
+    while i < len {
+        if raw_load8(host + i) == 0 { return -1i64 }
+        i = i + 1
+    }
+    if len == 0 || !net_start() { return -1i64 }
+    val hints = zeroed(64 + len + 1)
+    raw_copy(hints + 64, host, len)
+    raw_store32(hints + 8, 1u32)
+    val rc = raw_os_getaddrinfo(hints + 64, 0, hints, hints + 48)
+    val head = raw_load(hints + 48)
+    raw_os_free(hints)
+    if rc != 0 { net_end(); return -1i64 }
+    var entry = head
+    var used = 0u64
+    while entry != 0 && used < limit {
+        val family = raw_load32(entry + 4) as i32
+        val addr = raw_load(entry + address_offset())
+        val out = dst + used * 17
+        if addr != 0 && family == 2 {
+            raw_copy(out, addr + 4, 4)
+            raw_store8(out + 16, 4u8)
+            used = used + 1
+        } else if addr != 0 && family == inet6() {
+            raw_copy(out, addr + 8, 16)
+            raw_store8(out + 16, 6u8)
+            used = used + 1
+        }
+        entry = raw_load(entry + 40)
+    }
+    if head != 0 { raw_os_freeaddrinfo(head) }
+    net_end()
+    used as i64
+}

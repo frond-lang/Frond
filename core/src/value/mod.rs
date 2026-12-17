@@ -1,8 +1,9 @@
 #![allow(non_snake_case)]
 //! value — Frond unified value system
 //!
-//! Split into five submodules:
+//! Main submodules:
 //! - `Value`: value representation layer (scalar primitive types + heap object types)
+//! - Shared and Transfer: synchronized channels, atomics and thread snapshots
 //! - `Arena`: storage and query layer (Bucket + ValueArena + ValueTrait + equality)
 //! - `Ops`: operation layer (Num/BitOps + cast + batch/SIMD + allocator + pure arithmetic core)
 //! - `Reflect`: reflection layer (extern "C" primitives + format_value + layout queries)
@@ -21,6 +22,10 @@ mod value;
 pub mod Arena;
 
 pub mod Registry;
+mod Shared;
+pub(crate) mod Transfer;
+pub use Shared::{AtomicValue, ChannelSendError, ChannelValue, ReceiverValue, SenderValue};
+pub(crate) use Shared::ChannelInbox;
 
 pub mod Ops;
 pub mod Reflect;

@@ -1,5 +1,7 @@
 # 自举计划(BOOTSTRAP_PLAN)
 
+> 2026-12-16 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
+
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
 名称解析根治是支线,见 `Frond/core/NAME_RESOLUTION_PLAN.md`。
@@ -26,7 +28,7 @@
 | **Stage 0** | Rust 编译器+引擎(现状) | ✓ 存在 |
 | **Stage 1** | frondc 跑在 Rust 引擎上:词法+语法+全套 sema(含 monomorph)。**不碰 LLVM**——验证"Frond 语言表达力足以承载自己的语义系统" | ✓ **完成(2026-08-31:全节差分绿 + 终局验收三级)** |
 | **Stage 2** | frondc 的后端模块用 std.llvm(Frond 代码调 LLVM-C)lower AST→.obj,内嵌 lld 解出后 spawn 链接(零宿主工具链,见 四) | **切片 0/1/2 落地(2026-09-04~07):Back lowering 字面量/算术/main + 控制流 + 聚合(record/数组/str,bump arena);`native` 子命令端到端,退出码验收 16/16**;探针绿(2026-08-31 macOS 实证 + CI) |
-| **Stage 3** | 引擎里跑 frondc.frond 编译它自己 → 原生 fronc.exe。**此刻闭环达成** | 未开始 |
+| **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | Windows x86_64 与 Linux x86_64/arm64 已验证原生运行和目标文件固定点。macOS x86_64/arm64 已交叉生成并链接，原生运行与固定点检查已加入五平台 `native-selfhost` CI，完成状态以该 CI 的运行结果为准，见附二十九 |
 | **Stage 4** | (可选)Rust 引擎退役,fronc 为唯一编译器 | 未开始 |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
@@ -416,7 +418,7 @@ assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空�
 |---|---|---|
 | linux-gnu | manylinux_2_28 的 crt(Scrt1/crti/crtn)+ 真身 `libc/libm/libdl`(仅链接期,tarball 内置) | glibc ≥ 2.28(RHEL8+/Ubuntu 20.04+/Debian 10+) |
 | windows-msvc | mingw-w64 crt + import 档案(crt2/dllcrt2/libmingwex + kernel32/ws2_32/msvcrt 等,tarball 内置;来源 = niXman 16.1.0 **msvcrt** 定版下载,GCC 运行库在其版本化目录) | 一切 x64 Windows(msvcrt.dll 冻结随系统) |
-| apple-darwin | 零资产,链接旗标 `-platform_version macos 11.0 …` 钉住 | macOS ≥ 11 |
+| apple-darwin | 工具链的 `linkview/libSystem.tbd`；旧包通过 `SDKROOT` 读取 macOS SDK。链接参数 `-platform_version macos 11.0 …` 指定下限 | macOS ≥ 11 |
 
 - 符号版本绑定发生在**链接期** → C 层 `.obj` 版本中立,一套 `.obj`
   配不同链接视图即可(多版本全换不用重编)。
@@ -447,8 +449,7 @@ assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空�
   链接期失效(链接视图只在 SDK 的 libSystem.tbd,装 CLT 才有)。两个
   事实:① 零外部符号的程序可**零库链接**(产物无 LC_LOAD_DYLIB,dyld
   直跑 LC_MAIN——探针即此形态,零资产成立);② 真 C 层(frond_rt 调
-  libc)时代需要 macOS 链接视图,裁决待做:xcrun 探测 SDK tbd(要求
-  CLT)vs 资产自带 tbd(零依赖)。
+  libc)时代需要 macOS 链接视图。自举编译器使用的视图及验证范围见附二十九。
 
 ### 4d 验收口径
 
@@ -682,7 +683,7 @@ diff_load 12 + diff_tyops IDENTICAL + diff_sema 6 = **1167 用例零回归**。
    `icmp ne`(33u32)→ iscont 真 = 续字节却跳过计数,数的是续字节
    非 0 的("héllo"=5 字符数成 3);改 `icmp eq`(32u32)→ iscont
    真 = 续字节,跳过;首字节才 inc。diag16 退出码 71040016→87 实证。
-3. **ty_same 数组忽略 size**:`[T; N]` 宽化到 `T[]`(引擎允许,值
+3. **ty_same 数组忽略 size**:`T[N]` 宽化到 `T[]`(引擎允许,值
    形态同为 ptr);不忽略 size 时 conv_value 报 mismatched aggregate。
 4. **record 构造器 TAdt 名义引用**:CallE 推断为 TAdt(detail id
    每次新分配不可靠),布局按类型名解析;conv_value 的 (7,7) 分支
@@ -1550,7 +1551,7 @@ ref 参数(×142 吞错,Parser & 方法族);std.llvm Lib 型参数签名
 **三件**:
 1. **repr_value_ir 递归发射器**(引擎 Reflect.format_value 对齐):
    record = Name(f: v, ...)/ADT = Ctor(f: v, ...)(tag 运行期分派)/
-   数组 = [v, ...](循环拼接,槽位前置于循环块)/nullable = null|内层/
+   数组 = `[v, ...]`（循环拼接，槽位前置于循环块）/nullable = null|内层/
    Throw = Ok(v)|Err(e)(tag@0:0=Ok)/bool = true|false(select)/void/
    深度 > 5 = "..."。接线:StrInterp 复合面 + repr() intrinsic。
    ★坑:①sep 拼接勿丢累积(select 误用);②Ctor[] 是数组没有
@@ -1567,3 +1568,530 @@ ref 参数(×142 吞错,Parser & 方法族);std.llvm Lib 型参数签名
 `lib.add_function(...)`(**Lib 方法糖** —— std.llvm 全 FFI 面,
 注册吞错 ×167 家族:recv = TLib 值 + 方法名 → 糖调用 = 自由函数 +
 recv 作首参)。
+
+## 附十九:6g 第三续(2026-09-11 晚,自编 main 行全通,引擎级崩溃壁)
+
+**五修**(自编墙从 FieldAccess 推进到 main 行体内):
+1. **模块限定访问**(FieldAccessE 的 TModuleRef 接收者):①零参
+   ctor 值(Lex.RefEq 形 → adt_ctor_build tag 块);②模块常量 val
+   (I8.MAX 形 → gvar 槽读取;模块路径形键 + 裸名回退);
+2. **扁平数组形**(agg_kind 认 Adt("array") = kind 6 ——
+   Mono.resolve_tn_flat 的 TArray 签名存储形,值 = ptr);
+3. **缺 else 值位 if**(lower_if_noelse:隐式 else = 零值臂
+   (zero_value_ir:聚合 null ptr/标量零);引擎口径 peer_type(then,
+   void) 已 join);
+4. **conv 三补**:Throw→void(语句位丢弃)、值→Throw(V 开放 =
+   Ok 装箱)、Throw→void 与之配合的 `?` 传播链收尾;
+5. **namespace 归属缓存 + 内联**(ns_mod_cache:唯一路径 → 模块;
+   O(157 模块) 扫描每路径一次;mbp 循环内联进 Back)。
+
+**当前壁 = 引擎级段错误**(自编 main 行 `Path.from(path)` 派发域):
+- 复现:仅全量自编语境;minimal(同构嵌套)不现;常规 check/native
+  全绿;128MB PE 栈无效 → 非主线程栈溢出;
+- 已排除:非 ftabs_module_by_path 函数特异(内联仍崩);非缓存
+  (缓存后仍崩);31 次成功后第 32 次崩(状态相关);
+- 定性:疑似引擎堆损坏或 async main + 深嵌套下的 re-entry 协议缺陷
+  —— 需 Rust 侧调试(下片首刀,引擎 debug build + 最小化)。
+
+**副产物雷(已定位待修)**:`__str_utf8_decode_at` 族(str/str Raw
+的 C builtin 未入 rt 表 —— Path.from 体首撞,deep 语料可复现)。
+
+## 附二十:Stage 3 UTF-8 native 原语(2026-12-10)
+
+**已打通**:
+1. `Back.frond` 发射 `__str_utf8_decode_at` 与
+   `__str_utf8_char_len_at` LLVM 运行时函数,与
+   `builtin/str/Raw.frond` 的参数拆分、码点/字节长度及越界返回值
+   对齐;接入 `lower_entry` 的运行时发射序列;
+2. `Path.from` 依赖的 `__os_platform_into` 加入 native 运行时,
+   平台名按 LLVM host triple 填入 `u8[]`;
+3. x64 Windows 后端目标改为 `x86_64-w64-windows-gnu`,与项目内置
+   MinGW 链接视图一致;此前 MSVC triple 产生 `__chkstk`,该链接视图
+   无对应符号。
+
+**验收**:`native_slice6e/cases/56_utf8_str` 覆盖 ASCII、2/3/4 字节
+码点、越界、字符字节长度与 `Path.from("C:folder")`;Windows native
+全流程链接并运行,退出码 0。
+
+**配套修正**:`Path.frond` 的 `normalize_seps`、`split_segments` 与
+盘符/根前缀识别统一按 `str.bytes()` 扫描;修复 `str.len()`(字符数)
+与索引/切片(字节偏移)混用。回归覆盖盘符路径、Unicode 段解析与
+filename 保留。
+
+**自编复验**:引擎用 `native --std <std> frondc/src/Main.frond` 编译
+frondc 连跑三次,每次均输出 `M4 sema-ok`、`M5 pre-lower` 后宿主进程
+退出码 1,无 lowering 诊断;`RUST_BACKTRACE=1` 未给出 panic 栈。因而
+UTF-8/Path 原语已由独立 native 样例验收,frondc 自编仍卡引擎执行
+lowering 的静默崩溃,Stage 3 闭环尚未达成。
+
+**追加定位**:临时阶段标记确认 `dump_ast(text)` 的实参 lowering、
+`LLVMBuildCall2` 与 void call 清名均能完成;宿主随后在 Frond 的
+`Throw<u64, FfiError>` 返回/消费路径中以退出码 1 退出。标记移除后
+复现位置仍不稳定,暂不能把它归因于单一分支。普通函数、方法与
+`@extern` void call 现在统一返回非空 `i64 0` 内部占位值,避免将裸
+`0u64` 当作 `Throw` 结果。需继续从引擎的 Throw 返回处理或更小的
+自编入口定位;当前自编仍未通过,Stage 3 仍未闭环。
+
+**收尾复验**:`check --std <std> frondc/src/Main.frond` 退出码 0,
+0 errors、2 条 unreachable match arm warning。清除所有临时阶段标记
+后再跑 native 自编,宿主仍以退出码 1 静默结束;只见同样两条警告,
+没有 object 输出。void 占位值修复尚未解决这次自编退出。
+
+## 附二十一　Stage 3 泛型调用、默认值与同名构造器
+
+用更新后的 Rust 核心运行 `frondc native`，全量自编已通过入口
+`Main.frond` 的 `??`、词法器的 token 列表和 AST 编码端的
+`TypeN.TGeneric` 模式。自编后端开始对后续可达函数给出 lowering 诊断。
+
+- 自举语义分析在普通函数、模块限定调用及自由函数方法糖中消费显式类型参数。
+  `List.empty<u8[]>().get(0) ?? []` 的结果为 `u8[]`。
+  `Lex.tokenize` 显式使用 `List.empty<Tk>()`；无注解局部变量从后续写入
+  推回元素类型的问题仍待处理。
+- 原生后端按匹配值的类型选择 ADT 模式的 tag 和字段，构造值时使用调用的
+  结果类型选择同名构造器。`??` 对 nullable 和 `Throw` 按各自的 tag
+  短路，支持默认分支提前返回，也支持 `Throw<void, E>`。
+- 在 `Arena.resolve_kind` 的 `SKVar(idx)` 分支里再次使用 `kind` 时，
+  Rust 核心和自举前端现在都保留其声明类型 `SemKind`。匹配普通 ADT
+  变体时，绑定字段仍有各自的类型，被匹配值保留所属 ADT 的泛型实参。
+- Windows 原生样例已生成 object、链接并独立运行。逐行比对验证了空数组长度
+  为 0、成功分支跳过默认表达式、失败分支各执行一次，以及默认分支提前返回。
+  同一次执行正确打印了 `i64::MIN` 和 `i64::MAX` 对应的十进制数值。
+- 两个 ADT 共享构造器名，参数数量和 tag 各不相同。样例在匹配分支里
+  返回原值，再次解构。Rust 直接执行、O0 与 O2 的 `.fndo`、Windows
+  原生 exe 四种路径均输出 `73, -1, 29`。
+
+完整自编已越过 `AstCodec.rtypen` 和 `Arena.resolve_kind`，目前停在
+`std/os/Env.frond:11`。下一步是把 `__os_env_get_into` 接入原生运行时，
+对照 `builtin/os/Raw.frond` 的缺失键、缓冲区长度和 Unicode 约定，再运行
+完整自编。这一轮没有生成编译器自身的 object 或 exe。
+
+另外，同一进程依次对上述两个样例运行 `native --run`，第一个正常退出，
+第二个在后端发射期间触发 Windows 访问异常 `0xC0000005`。本轮已按
+LLVM 模块重新初始化外部函数句柄和类型缓存；单入口运行分别通过，
+多入口故障仍可复现。另一个样例以 `Value` 命名用户 ADT 时与内建
+反射 trait 同名，原生后端报告无法收集以该类型为参数的函数。
+
+## 附二十二　Stage 3 动态库句柄与架构信息（2026-12-11）
+
+完整自编越过了附二十一的环境变量读取和 `Back.lower_entry` 末尾的
+`lib.close()`。环境变量、当前目录、路径存在性和打包字符串拼接的原生
+实现已进入后端。语句位的 `if`、`match` 和块表达式保留分支副作用，
+仅在调用方消费结果时进行分支值转换。
+
+- `57_qualified_record` 在两个模块间调用 `Shapes.Pair(12, 30)`，通过
+  字段运算验证布局，并验证字符串方法糖和丢弃分支结果时的求值次数。
+- 原生 `Lib.open` 返回共享句柄。Windows 用 `LoadLibraryW` 加载 UTF-16
+  路径；符号查询和关闭使用同一份句柄状态。`58_lib_lifecycle` 覆盖缺失库的
+  `OpenFailed`、符号存在与缺失、重复关闭、别名失效，以及同一库两次独立
+  打开的生命周期。类型化的 `Lib.lookup` 和 `ForeignFn.call` 尚待实现。
+- 在中文工作目录运行 Rust 宿主时，`_getcwd` 曾令 UTF-8 转换失败。
+  Windows 标准库改用宽字符接口，按 UTF-8 字节数返回长度。重建宿主后，
+  `Os.current_dir()` 的路径与工作目录一致；自举编译器能在该目录生成
+  原生程序，程序成功加载中文文件名的 LLVM DLL 并找到 `LLVMContextCreate`。
+- 全量自编随后到达 `std/os/Info.frond` 的 `__os_arch_into`。后端现按
+  LLVM 目标三元组为平台名和架构名发射同一套缓冲区写入代码。
+  `59_os_arch` 在 Windows x86_64 原生进程验证了架构名、等长缓冲区
+  返回 `-2` 且保持内容，以及成功写入时保留末尾字节。
+
+用更新后的 Rust release 宿主构建 O2 的 `frondc.fndo`，再执行
+`native --std <std> <frondc/src/Main.frond>`，后端已越过 `Info.arch()`。
+当前首个报错位于 `std/io/File.frond:227` 的 `__file_open_raw`。
+下一步是对照 `builtin/io/Raw.frond` 实现文件描述符的打开、读取与关闭，
+用真实文件检验读取内容、EOF 和缺失文件错误，再跑完整自编。
+本次执行尚未生成编译器自身的 object 或 exe。
+
+Windows x86_64 上，`native_slice6e` 中有入口源码的 13 个样例均已编译、
+链接并独立运行，退出码全部符合各自的 `EXPECT-EXIT`。`51_map_str`
+的命中标志常量已显式指定为 `i64`，与相加的两个 Map 值一致，退出码为 16。
+
+另用已有的更新前、后两份 Rust release 宿主，在同一机器上各测三次并取
+进程峰值工作集的中位数。构建同一份编译器源码（O2）从 471.36 MiB 降为
+317.59 MiB。用同一份固化编译器解析同一份 `Back.frond` 从 172.04 MiB
+降为 160.48 MiB，六次语法树输出的 SHA-256 一致。完整 native 自编的
+执行范围随断点推进而变化，此处仅报告构建与解析的对照数据。
+
+## 附二十三　Stage 3 原生文件读写与缓冲读取（2026-12-11）
+
+数组实参进入 C ABI 时传递首元素地址与逻辑元素数。后端已同步更新内存拷贝、
+字节哈希、字符串拼接、命令行参数和 OS 缓冲区原语的 LLVM 函数签名。
+
+文件打开、读取、写入、关闭与删除已接入原生后端。Windows 使用宽字符路径与
+二进制文件描述符。读写取请求长度和数组长度的较小值，Rust 宿主的 C 实现也遵守
+这个约定。`60_file_io` 通过公开的 `File` 和 `Fs` API 检查中文文件名、缺失文件、
+零长度与部分写入、追加、短读、EOF、重复关闭及二进制缓冲读取。Windows x86_64
+原生产物退出码为 0，Rust 宿主直接执行也返回 0。
+
+完整自编越过 `__file_open_raw` 后暴露了隐式字段赋值问题。在
+`BufReader.read_to_end` 中，编译 `buf = inner.read(...).await()?` 的右侧会重新
+定位 `inner` 字段。后端现在在编译右侧前保存左侧地址与字段类型，模块变量写入也
+保存左侧地址。命令行运行时的全局变量随每个 LLVM 模块重新生成。
+同一 `native` 进程连续编译两个入口后，第二个原生产物通过了启动参数、中文环境变量、
+当前目录、字符串数组拼接和字节哈希检查。
+`native_slice6e` 中带入口的 14 个样例按每进程 2 至 4 个入口分批运行，
+Windows 上均成功编译、链接，独立进程的退出码均符合 `EXPECT-EXIT`。
+
+用 O2 的 `frondc.fndo` 再次对 `frondc/src/Main.frond` 执行 `native`，完整自编已经
+越过文件和缓冲读取。当前首条 lowering 错误位于 `std/core/types/Str.frond:20`，
+`find_bytes` 调用的 `__find_bytes` 尚缺原生实现。下一步对照 `builtin/str/Raw.frond`
+验证起始字节偏移、空搜索串和未命中的返回值，再运行自编。此次未生成编译器自身的
+目标文件或可执行程序。POSIX 文件分支本轮仅完成实现，运行验证限于 Windows x86_64。
+
+## 附二十四　Stage 3 原生链接器子进程与隐式接收者
+
+原生后端按可达调用声明 `Proc.spawn`、`Process.wait` 和 `Proc.capture` 使用的六个
+Raw 原语。[平台进程实现](../std/os/internal/process/) 和 [目标内存管理](src/memory/target/) 以 Frond 源码随
+编译器打包。后端按可达性生成到用户模块，共用一次 LLVM 校验、优化和目标文件输出。
+标准库的 `builtin/os` 只提供 Raw 接口及包声明。
+
+Windows x86_64 原生程序已验证子进程退出码、缺失程序错误、stdout/stderr 合并、
+跨 8192 字节缓冲区读取、空参数、引号和末尾反斜杠，以及中文工作目录和环境变量。
+以编译器自身的 `Toolchain.link` 和 `Toolchain.run` 生成的原生样例成功调用随附的
+lld、链接词法器样例并运行。故意传入缺失目标文件时，调用方收到了 lld 的错误文本
+和非零退出码。POSIX 实现通过 LLVM 校验，并生成 Linux x86_64 和 macOS arm64
+目标文件，尚待在相应系统运行。
+
+完整自编随后到达 `Lexer.scan_token`。语义分析现在记录绑定到隐式接收者的调用，
+后端将其与显式方法调用路由到同一方法。原生词法器样例同时调用四参数的
+`Lexer.make` 和两参数的同名自由函数，验证 token 数量和 EOF 位置后退出 0。
+属性解析遇到缺右括号时，由 `expect` 记录诊断并交给模块解析器统一报告。
+
+用更新后的 O2 `frondc.fndo` 对 `frondc/src/Main.frond` 完整自编，已越过
+`Lexer.scan_token` 和 `Parser.parse_attributes`。首条 lowering 错误现在位于
+`syntax/Parse.frond:703` 的 `val type_params = List.empty()`，后端报告该调用的
+`empty` 实例未收集。下一步跟踪 `parse_type_param_list(type_params)` 的
+`List<Tp>` 形参约束是否传回工厂调用，以及相应单态化实例是否注册。
+此次完整自编尚未生成编译器自身的目标文件或可执行文件。
+
+## 附二十五　Stage 3 局部泛型推断与解析器自编
+
+标识符推断按声明所在作用域识别局部 `val` 和 `var`。读取局部值时沿用初始化
+表达式的类型变量，后续方法实参给出的 `List<Tp>` 等约束可回传到 `List.empty()`。
+嵌套条件表达式合并可空分支时，用其他分支确定 `null` 的内型，保留刚性泛型参数。
+Windows x86_64 上，未注解的列表工厂经兄弟方法写入记录，独立原生程序返回 37。
+
+解析器按 AST 定义返回关联类型节点 `Atd`，数组填充直接复用首元素的节点 ID。
+二元表达式解析在读取优先级前显式解包已判空的运算符记录。记录类型试解析中的
+分隔符检查由 `expect` 记录诊断，和 Rust 解析器的恢复行为一致。宿主运行 O2
+`frondc.fndo`，有效样例中的记录、关联类型、泛型函数、运算符优先级及数组填充
+均与 Rust 的 AST 输出一致。字段缺冒号和记录缺右括号的诊断位置、文本也一致。
+
+模块导入处理按 `ItemsK` 的两个构造器匹配整模块导入和选择导入。此前多出的
+`null` 分支会使原生后端对非可空值生成模式检查时报错。
+
+真实解析器入口首次链接后，在 `Parser.parse_module` 读取首个 token 时触发了
+Windows 访问异常。词法器声明返回 `Throw<Tk?, LexErr>`，成功分支中的
+`Ok(Tk(...))` 却直接存入了 `Tk`。原生后端现按目的布局把成功值包装为可空值，
+错误分支直接传递原错误。首字段为零的记录从表示空值的错误分支恢复到正确的
+匹配分支，原生样例返回 37。同时覆盖成功、空值、错误三个分支的程序返回 0。
+
+单独编译解析器入口时，原生程序可以解析空模块、泛型函数、含关联类型的 trait、
+带算术表达式的数组填充，也能从同一段源码读出三个声明。按顺序编译多个入口时，
+同一段有效源码曾在第一个字符报错。后端此前在设置当前函数引用和清除控制流终止
+标记之前发射模块变量初始化。现在先建立入口的函数状态，再发射命令行参数序言
+和模块变量初始化。原先在第三个入口失败的解析程序已在同一顺序下退出 0。
+把它放在第二个入口时，空模块、三种单声明输入及组合输入的声明数依次为
+`0、1、1、1、3`。原生程序从文件读取解析器自身的 `Parse.frond`，得到 37 个
+声明、10043 个表达式和 1879 条语句。读取后端 `Back.frond`，得到 269 个声明、
+45904 个表达式和 6467 条语句。两个缺分隔符的输入也复现了宿主的诊断，
+分别位于 `1:31` 和 `2:1`，原生程序均按预期退出 1。
+模块变量初始化中执行 `Throw<T, E>` 到 `Throw<T?, E>` 的转换也经原生程序验证，
+成功和错误两个初值均可正确读取。
+
+原生解析器从磁盘逐个读取 `frondc/src` 下的全部 33 个 Frond 源文件，并与
+Rust 宿主运行的同版解析器对照。每个文件的声明数、表达式数和语句数均一致。
+
+完整自编随即到达后端自身的 `lower_expr_result`。其中字符串 `len()` 分支
+多用了一个传播运算符 `?`，使分支返回裸 LLVM 句柄，而同一条件的另一条路径
+返回 `Throw<u64, FfiError>`。直接返回 `str_len_chars` 的结果后，O2 自编已越过
+整个方法调用分支的类型合并。此次自编的首条错误为
+`field read on non-record (expr 21859)`。外层诊断定位在 `Back.frond:4455:5`，
+按 AST 节点回查，实际字段是 `Back.frond:4789:78` 的 `def.constructors`。
+`get_type_def` 返回 `TDef?`，该字段位于 `def != null && …` 的右侧。
+本次运行在 LLVM 发射之前结束，未生成编译器自身的 `Main.o` 或 `Main.exe`。
+最小复现 `item != null && item.value == 37` 报出相同的字段读取错误。
+对照样例在同一位置显式解包为 `item!.value`，传入空值和记录的两条路径都
+符合预期，原生程序退出 0。下一步检查短路右侧推断时如何传递左侧的非空事实。
+
+## 附二十六　Stage 3 短路条件中的非空推断
+
+Rust 宿主和 Frond 前端都在推断 `&&` 的右操作数时使用左侧为真的事实，在
+推断 `||` 的右操作数时使用左侧为假的事实。连续的合取与析取也将相应信息
+传给可达的条件分支。三种反例覆盖了未能证明非空的混合条件、相反的判断
+方向，以及离开条件后的读取。两个前端都在相同的三处拒绝将可空实参传入
+非空形参。
+
+原生后端按存储类型读取可空值，在使用点已确定非空时解包。保留在已判空
+操作数上的 `!` 可直接使用该值。Windows x86_64 上，回归样例
+`27_short_circuit_nullable` 对局部参数、模块变量、多级字段和短路副作用
+逐项断言，Rust 宿主和原生程序均退出 0。对实际空值单独执行 `!` 的原生
+样例仍触发 LLVM trap，Windows 进程异常码为 `0xc000001d`。
+
+自编随后越过 `def.constructors`，到达限定构造器检查中的
+`owner == record_name_of(a, my_ty)`。左侧是 `str`，右侧是 `str?`。后端现
+按从左到右的顺序各求值一次，检查可空标签，双方均有值时复用字符串的逐字节
+比较。`28_nullable_str_eq` 覆盖两种操作数顺序、两个可空字符串、空字符串
+与空值、动态拼接的 UTF-8 内容和求值副作用，Rust 宿主和原生程序均退出 0。
+
+## 附二十七　Stage 3 字节排序、可空标量比较与调用诊断
+
+语义分析器的 `Modenv.str_list_sort` 经 `Str.bytes_cmp` 比较 UTF-8 字节。
+原生后端已实现 `__str_bytes_cmp`，按公共前缀和长度返回 −1、0 或 1。
+`63_str_bytes_cmp` 覆盖前缀、非 ASCII 字节和内嵌零字节，在 Windows x86_64
+上通过宿主和原生运行。另将编译器自身的排序函数编为原生程序，空字符串、
+公共前缀、重复项和中文字符串的排序结果与宿主一致。
+
+原生后端现在先比较可空标签，仅在双方都有值时读取载荷。整数、布尔值和
+浮点数共用这条路径，浮点相等沿用普通浮点比较的 LLVM 谓词。
+`29_nullable_scalar_eq` 在修复前的原生程序中退出 1，首个差异为
+`null == 0`（通过 `i64?` 形参比较）。修复后的原生程序退出 0。
+Rust 宿主的 `frond run` 忽略入口的整数返回值。将结果显式打印时，该样例
+在宿主返回 2；单独打印比较结果，`false != (null as bool?)` 的等价形参
+调用返回 false，`f64?` 的空值与 0.0 比较返回 true。宿主与原生的这些
+结果仍有差异。
+
+完整自编越过字节比较后，停在 `Infer.infer_call_expr` 中的
+`Semares.new_err`。未定义函数现在通过 `add_error_at` 加入诊断列表并设置
+`has_error`。入口从定义模块 `Data` 导入 `SErr`，构造器诊断直接使用匹配
+到的构造器记录。没有自带文件名的诊断使用当前模块路径。Rust 宿主和新版 O2
+`frondc.fndo` 对缺失函数均报告第 2 行第 15 列，对不可达匹配臂均报告
+第 5 行第 9 列，警告含正确的源码路径。
+
+随后完整自编停在 `infer_method_call_expr`。类型枚举的 `TLib` 构造器没有
+载荷，方法分派与返回类型推断现均按零参数模式匹配；`58_lib_lifecycle` 在
+Windows x86_64 原生运行退出 0。基类方法的 `super` 调用和方法签名恢复还会
+对已经解包的返回类型再次匹配 `null`，现直接传递外层匹配得到的类型。
+修复后，`inheritance` 和 `super_delegate` 的完整语义输出分别为 220715
+和 216281 字节，均与 Rust 宿主逐字节一致。
+
+完整自编随后到达 `Infer.infer_pattern`。该函数返回 `void`，末尾的模式
+匹配有些分支只写状态，有些分支的最后一次调用返回 `bool`。后端现将函数
+是否消费返回值传给分支，保留求值与副作用。`30_void_match_tail` 同时检查
+丢弃结果的匹配和需要返回整数的匹配，Rust 宿主和原生程序都退出 0。
+修复后的 O2 编译器编译了 `native_slice3` 的全部 10 个样例，独立运行的
+退出码均符合各自的 `EXPECT-EXIT`。
+
+单独编译调用 `Infer.check_decl` 的验证入口，在 AST 中构造第 4 行第 10 列
+的 `missing_fn()`。Windows x86_64 原生程序检查 `has_error` 为真、诊断数为
+1、文本与行列正确且没有文件名覆盖，独立运行退出 0。
+
+完整自编已完成可达函数的 LLVM IR 生成。首次模块校验报告 13 处模式变量
+的栈槽没有支配其读取指令，涉及 `name`、`ta`、`n2` 和 `init`。
+对于 `A(x) | B(x)`，后端原先让右侧测试覆盖左侧的绑定地址。现在两侧
+独立测试，并在成功路径汇合处用 LLVM phi 选择匹配到的绑定地址，再执行
+守卫与分支体。`31_or_pattern_bindings` 覆盖嵌套或模式、绑定顺序不同、
+外层同名变量和守卫失败。旧版在 LLVM 校验时报同类错误，新版原生程序
+退出 0。Rust 宿主在右侧交换字段顺序的分支取值有差异，显式打印的样例
+返回值为 2。
+
+用更新的 O2 `frondc.fndo` 对 `frondc/src/Main.frond` 重新执行 `native`，
+完整模块通过 LLVM 校验、O2 优化、目标文件发射和 lld 链接。
+Windows x86_64 产物保存在 `frondc/out/fronc.o`（1675073 字节）和
+`frondc/out/fronc.exe`（1282048 字节）。同版编译器通过 `native_slice3`
+的全部 11 个样例。
+
+直接运行 `fronc.exe` 可打印用法。对于含两个函数的小程序，`lex` 和
+`parse` 输出与宿主运行同版 `frondc.fndo` 的结果逐字节一致；
+`loaddeps` 完成并报告零错误。原生 `check` 和 `native` 均在语义分析
+期间发生 Windows 访问异常 `0xc0000005`。用同一目标文件重新链接并生成
+符号映射，两者均定位在 `Populate.merge_base_fields_into_ctor+0x4dc`，
+处于检查已合并字段名是否重复的字符串比较循环。禁用 AST 缓存后也能复现。
+可独立复现该异常：从空的 `var names: str?[] = []` 开始，依次遍历字段
+`"a"` 和 `"b"`，每轮先取出已有名字比较，再执行
+`names = names ++ [field.name]`。Rust 宿主打印预期结果 0，同一源码编成
+原生程序后发生相同的访问异常。下一步检查数组拼接时 `str` 元素写入
+`str?[]` 的布局，再用原生编译器复验这个入口。
+
+## 附二十八　Windows x86_64 原生自举固定点（2026-12-11）
+
+Rust 宿主以 O2 构建 `frondc.fndo` 并运行其 `native` 命令，编译
+`frondc/src/Main.frond` 得到首代原生编译器。首代和二代各独立编译同一
+入口。二代与三代的 `Main.o` 逐字节一致，SHA-256 为
+`271fb60d4ff31172acf697cd6a8825cf61c273a353ec7e6806aea1e079799206`。
+两代 PE 可执行文件的差异仅限 COFF 时间戳字段。Windows 原生编译器通过
+`native_slice0` 至 `native_slice6e` 的全部 66 个用例，分别独立执行产物并核对
+`EXPECT-EXIT`。
+
+`++` 现在按各输入数组自己的元素布局读取，按结果元素类型转换并写入。
+`32_concat_nullable_elements` 覆盖了 `str[]` 与 `u8[]` 的元素装箱，也验证了
+再次拼接后已有的空值。整数的 `as str`、插值和 `repr()` 共用保留符号
+与位宽的十进制转换。`33_integer_as_str` 覆盖 8 至 128 位整数边界及
+语义报告中的 `type_name=#0`。Rust 宿主也按无符号数格式化 `u128`。
+
+原生 `check` 完整检查编译器源码，输出 466604 字节，报告零错误及一条
+已有的不可达匹配分支警告。完整源码的报告和 Hello 的 209784 字节报告
+均与宿主执行同版 `frondc.fndo` 的标准输出逐字节相同。完整源码的
+标准错误也给出同一条警告，两条路径的行尾分别为 LF 与 CRLF。
+报告收尾改用 `Str.join`，打包时
+按字节长度预分配，避免逐行复制累计前缀。以同一份源码和标准库为输入、
+关闭 AST 磁盘缓存，改动前后的原生编译器各运行一次完整 `check`，报告
+逐字节相同，Windows 峰值工作集从 6903 MiB 降至 4104 MiB。依赖模块的
+语义分析阶段仍占用数 GiB。
+
+从同时含 `Frond/` 与 `tests/` 的目录可复验原生固定点。脚本在临时目录
+连续编译三代，比较后两代目标文件，并用末代检查编译器源码。默认使用
+工作区的 `.toolchain`，也可通过 `FRONDC_TOOLCHAIN` 指定 LLVM 和 lld 资产目录。
+
+```powershell
+python tests/scripts/native_selfhost.py Frond/frondc/out/fronc.exe
+```
+
+## 附二十九　POSIX 原生自举与跨平台复验
+
+Linux x86_64 首代来自 Windows 上的临时交叉编译驱动。驱动以当前
+`frondc/src/Main.frond` 为输入，生成 ELF 目标文件，用发布工具链的
+manylinux_2_28 链接视图生成 PIE。Ubuntu 24.04 x86_64 虚拟机随后用
+首代编译出二代，再用二代编译出三代。二、三代 `Main.o` 经 `cmp`
+逐字节相同，SHA-256 为
+`03de7035a4a0d3a99533325924c57ca8c357d5801efd61dccda7dcb9c96f8358`。
+第三代检查完整编译器源码得到零错误和一条已有的不可达分支警告，
+并编译、运行了 `native_slice0` 至 `native_slice6e` 的 66 个样例，
+退出码全部符合 `EXPECT-EXIT`。Linux 链接命令增加了 `--as-needed`
+与 `libdl.so.2`，供编译器在 glibc 2.28 上解析动态加载函数。
+
+Linux arm64 用同样的交叉种子方法，在 QEMU 模拟的 Ubuntu 24.04 arm64
+系统中使用该架构的 LLVM 和 lld 完成二、三代自编。`cmp` 确认了固定点，
+目标文件的 SHA-256 为
+`e6ecb0f7e0d39cbd181c76c3b1ce43b088cd222b732f5ac09999cae127db3cb0`。
+第三代完整源码自检同样报告零错误，并通过全部 66 个原生样例。
+两个 Linux 目标均统计到 147577 项表达式类型。
+
+macOS x86_64 和 arm64 的完整编译器均已交叉发射目标文件。通过
+`Toolchain.link` 调用项目 lld，两个 Mach-O 可执行文件都含入口，
+最低系统版本为 11.0，依赖 `/usr/lib/libSystem.B.dylib`。工具链
+打包流程使用 Zig 0.14.1 的合并 `libSystem.tbd` 并核验 SHA-256。
+现有发布包可设置 `SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"`。
+这两种架构的原生执行及固定点仍待 macOS runner 验证。
+
+Windows x86_64 从 Rust 宿主构建的 O2 `.fndo` 重新生成首代原生编译器。
+本次二、三代目标文件的 SHA-256 均为
+`acef39a42a782c2e96a03fcc7fa463709bd98f96283b779b2a81f15c68321087`。
+三代完成源码自检；相同目标文件链接的本地编译器通过全部 66 个原生样例。
+
+五平台 CI 的 `native-selfhost` 作业从 Rust 宿主构建 O2 字节码，再以
+该字节码生成首代原生编译器。可在含 `Frond/` 和 `tests/` 的工作区
+运行同样的检查。以下命令适用于 Linux 和 macOS，Windows 的宿主文件名为
+`frond.exe`。开发机的 LLVM 资产默认取工作区的 `.toolchain`，也可设置
+`FRONDC_TOOLCHAIN`。
+
+```sh
+host="$PWD/Frond/core/target/release/frond"
+seed="$(mktemp -d)/frondc.fndo"
+(cd Frond/frondc && "$host" build -O 2 -o "$seed")
+python3 tests/scripts/native_selfhost.py "$seed" --host-frond "$host"
+```
+
+## 附三十　原生自编的内存与耗时（Windows x86_64，2026-12-11）
+
+用优化前后的 O2 原生编译器分别处理同一份优化前的编译器源码和标准库。
+设置 `FRONDC_NO_AST_CACHE=1`，每次启动新进程，每项各跑三次，取中位数。
+耗时为墙钟时间，内存为 Windows 记录的编译器进程峰值工作集。`native`
+包含 LLVM 优化、目标文件发射和 lld 链接，工作集不含链接器子进程。
+
+| 操作 | 优化前耗时 | 优化后耗时 | 优化前峰值 | 优化后峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| 完整源码 `check` | 3.919 s | 0.759 s | 4109.6 MiB | 502.3 MiB |
+| 完整源码 `native` | 19.220 s | 15.725 s | 5704.5 MiB | 1272.4 MiB |
+
+各模块的泛型实例收集共用一份函数表，按模块路径后缀查找其归属。
+类型和 trait 注册时建立短名索引，遇到重名保留歧义，导入路径按声明顺序存储。
+读源码时缓冲从 8 KiB 起步，连续读满后逐步扩大到 1 MiB，短读后继续读到 EOF。
+三轮中，两版对同一输入的语义报告、诊断和 `Main.o` 均逐字节相同。
+旧输入目标文件的 SHA-256 为 `acef39a42a782c2e96a03fcc7fa463709bd98f96283b779b2a81f15c68321087`。
+
+对优化后的源码执行三代自编，二、三代 `Main.o` 的 SHA-256 均为
+`b1baf4a9c67e5204b3bcc298ca15cbec022b85601bc7b83b85c4173dc3a4a17f`。
+三代完整自检得到零错误和一条已有警告，66 个原生样例全部通过。
+
+## 附三十一　表达式表与后端索引优化（Windows x86_64，2026-12-12）
+
+表达式类型表改为按模块保存稠密数组，以 AST 表达式编号直接索引。类型句柄加一存入数组，零值表示空项。模块内访问复用最近使用的数组，统计数量单独维护。语义报告与旧实现逐字节相同。
+
+原生后端的模块去重使用集合查询。命名空间接收者解析复用语义阶段已有的模块路径后缀索引，消除重复模块扫描。LLVM 临时 SSA 值省去仅用于调试的名称。
+
+用上一轮保留的完整源码与标准库快照，关闭 AST 缓存，分别以旧版和当前 O2 编译器运行，每项三次并取中位数。内存为编译器进程峰值工作集，`native` 耗时包含 LLVM 优化、目标文件发射与链接。
+
+| 操作 | 旧版耗时 | 当前耗时 | 旧版峰值 | 当前峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| 完整源码 `check` | 0.634 s | 0.493 s | 502.1 MiB | 404.7 MiB |
+| 完整源码 `native` | 14.376 s | 11.217 s | 1278.4 MiB | 955.7 MiB |
+
+`native` 编译耗时下降 22.0%，单位时间编译量增加 28.2%，峰值工作集下降 25.2%。`check` 耗时下降 22.2%，峰值工作集下降 19.4%。当前快照输出的 `Main.o` SHA-256 为 `7b28b209ed4fef6f15f8f80a94d336ab2e87bb435df470a0a420059ff37d9b3b`。
+
+当前源码的三代自编也达到固定点，第二代与第三代 `Main.o` 的 SHA-256 均为 `c08bb5acbfdbc0f82ed4043993b282e2e2af3a807d90d5c1d2af9a608df1876c`。第三代完整源码自检零错误，66 个原生样例全部通过。
+
+## 附三十二　模块索引与泛型重放（Windows x86_64，2026-12-13）
+
+加载完成后，`index_module_paths` 统一计算模块逻辑路径，按路径后缀登记有序候选集。
+语义分析优先使用显式导入。原生依赖收集按逻辑路径分组，按 AST 模块名去重，
+保留用户模块优先和同组内的加载顺序。
+
+泛型函数和方法重放共用按 AST 编号索引的暂存数组。首次写入时登记表达式编号，
+重复写入更新同一槽位。推断结束后只提交并清空本次访问过的槽位，再收集嵌套实例。
+对一个函数体的 n 次类型写入，查重和提交的总成本由最坏 O(n²) 降至摊销 O(n)，
+数组首次分配和扩容的成本取决于所在模块的表达式数。
+
+局部声明类型按语句编号索引，表达式类型槽的最低位记录该表达式是否经过重放。
+作用域首次定义名称时分配绑定表。后端按模块保存表达式类型覆写，切换泛型实例时
+递增批次号，使上一个实例的覆写失效。
+
+两版 O2 原生编译器使用同一份改动前源码和标准库，设置 `FRONDC_NO_AST_CACHE=1`。
+每次启动独立进程，逐轮交换两版的运行顺序，取中位数。完整源码与 160 个模块的
+样例各跑 5 对，大泛型样例跑 7 对。`native` 耗时包括 LLVM 优化、目标文件发射
+和链接。内存只统计编译器进程的 Windows 峰值工作集。
+
+| 输入与操作 | 原耗时 | 新耗时 | 原峰值 | 新峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| 完整源码 `check` | 0.4498 s | 0.4424 s | 380.2 MiB | 373.1 MiB |
+| 完整源码 `native` | 11.1275 s | 11.0995 s | 915.8 MiB | 853.4 MiB |
+| 160 个模块 `check` | 0.1173 s | 0.1072 s | 99.2 MiB | 88.6 MiB |
+| 160 个模块 `native` | 0.1768 s | 0.1624 s | 115.3 MiB | 104.5 MiB |
+| 大泛型 `check` | 0.1170 s | 0.1024 s | 91.9 MiB | 86.3 MiB |
+| 大泛型 `native` | 0.2104 s | 0.1772 s | 121.9 MiB | 109.0 MiB |
+
+多模块样例导入 160 个各自导出一个函数的模块，入口调用其中两个函数。大泛型样例
+在 `pick<T>` 中重复执行 1800 条赋值，分别以 `i32`、`str` 和 `bool` 实例化。
+完整源码的 `native` 峰值下降 6.8%，耗时差异在本次测量波动范围内。多模块和大泛型
+样例的 `native` 耗时分别下降 8.1% 和 15.8%。
+
+三种输入的语义报告、诊断和目标文件均与改动前逐字节一致。当前源码连续三代自编的
+`Main.o` SHA-256 均为 `601889ad62d988f490a659171afaecb05797713fabdfc2af6d1fb4ff2f2e049d`。
+第三代自检零错误，66 个原生样例的退出码均符合 `EXPECT-EXIT`。
+
+## 附三十三　类型驻留、实例类型复用与 SSA 分支合并（Windows x86_64，2026-12-13）
+
+编译用的类型竞技场按变体复用标量句柄。具名 ADT 和泛型类型按名称、类型类别和
+有序子句柄计算哈希，命中后逐项校验。类型变量、`unknown` 和 `never` 保留独立槽位。
+`tyops` 使用按创建顺序编号的竞技场，以维持转储格式和句柄编号。
+
+原生编译为类型稳定的泛型函数实例保存表达式及局部声明类型。发射前恢复这些类型，
+再按当前实例重新绑定嵌套调用。依赖可变类型或先前推断上下文的实例仍执行推断。
+在完整源码上单独插桩统计，282 次泛型函数发射中有 132 次命中缓存，复用 23100 项
+表达式类型。附三十二的大泛型样例中，三个实例均命中缓存。
+
+`if`、`match`、短路逻辑、`??` 和可空值比较直接在汇合块合并 SSA 值。
+单个可达前驱直接提供结果，多个前驱通过 `phi` 合并。通过 `FROND_NATIVE_DUMP_IR=1`
+统计完整源码优化前的 LLVM IR，`alloca` 从 18523 条降至 14880 条，`load` 从 99473 条
+降至 95593 条，`store` 从 41840 条降至 33431 条。
+
+两版 O2 原生编译器处理同一份本轮改动前的源码和标准库。关闭 AST 磁盘缓存及插桩，
+每轮交换执行顺序，每次启动独立进程。完整源码取 5 对中位数，大泛型样例取 9 对中位数。
+耗时包括 `native` 的 LLVM 优化、发射和链接，内存仅统计编译器进程的峰值工作集。
+
+| 输入与操作 | 原耗时 | 新耗时 | 原峰值 | 新峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| 完整源码 `check` | 0.4647 s | 0.4638 s | 373.7 MiB | 364.8 MiB |
+| 完整源码 `native` | 11.8436 s | 11.5806 s | 855.2 MiB | 756.0 MiB |
+| 大泛型 `check` | 0.1039 s | 0.1035 s | 86.3 MiB | 85.2 MiB |
+| 大泛型 `native` | 0.1842 s | 0.1786 s | 108.9 MiB | 104.5 MiB |
+
+完整源码 `native` 耗时下降 2.2%，峰值工作集下降 11.6%。两组 `check` 耗时差异
+均在测量波动范围内。两版的语义报告和诊断逐字节一致。SSA 生成方式改变后，完整
+源码的目标文件随之变化。当前源码二、三代自编的 `Main.o` SHA-256 均为
+`671e9e76bfe277bc1c52af0c9af25f8176d1feb1897a103fbae5d8492142f930`。
+第三代完整源码自检零错误，67 个原生样例在 O0、O1 和 O2 下均通过退出码验证。
+
+## 附三十四　Frond 运行时与自举内存管理（Windows x86_64，2026-12-14）
+
+自举编译器按任务和词法阶段使用 Region。普通程序默认使用 LXR。运行时源码随编译器打包，
+每次 `native` 按需将运行时和应用生成到同一 LLVM 模块。编译运行时函数时禁止隐式堆分配，
+并关闭 GC 插桩。构建流程、固定点哈希、696 组原生回归和暂停数据见[原生内存架构](MEMORY_ARCHITECTURE.md)。

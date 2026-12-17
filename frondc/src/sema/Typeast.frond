@@ -1,6 +1,4 @@
-// Typeast.frond — AST→类型解析(1E):Rust Inference/TypeAst.rs 的镜像。
-// 推断期的 Named 解析链:param_map → 绑定栈 → 内建标量/Lib → trait →
-// alias 展开(visiting 环检测)→ Adt(canonical)。
+// 将类型 AST 解析为类型句柄，并按作用域解析类型参数、内建类型、trait 和别名。
 
 import std.collections.List
 import std.collections.Map
@@ -10,31 +8,30 @@ import types.Arena.{make, make_adt, make_array, make_fn, make_generic, make_null
 import types.Ty
 
 import sema.Data
-import sema.Semares.{get_trait_def, get_type_def, list_has_str, list_remove_str, resolve_trait_key, resolve_type_key}
+import sema.Semares.{get_type_def, is_trait_annotation, list_has_str, list_remove_str, resolve_trait_key, resolve_type_key}
 import sema.Ictx.{current_this_type, is_builtin_generic_type, lookup_type_binding, make_builtin_generic}
-import sema.Populate.{from_type_name_full, substitute_named_adts_free}
+import sema.Populate.{expand_type_alias, from_type_name_full}
 
-// resolve_name_to_type:Named 解析核心(alias 展开 + 环检测)。
+// 解析命名类型并展开别名。visiting 用于检测别名循环。
 pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
     param_map: Map<str, u32>, visiting: List<str>): u32 {
-    // 1. 类型形参映射。
+    // 类型形参优先于外层名称解析。
     match param_map.get(name) {
         null => {}
         ty => { return ty }
     }
-    // 2. 绑定栈(generic 作用域)。
+    // 查找当前泛型作用域中的绑定。
     match lookup_type_binding(ctx, name) {
         null => {}
         ty => { return ty }
     }
-    // 3. 内建标量 + str/null/void。
+    // 解析内建类型名称。
     match from_type_name_full(name) {
         null => {}
         t => { return make(a, t) }
     }
-    // 3.5 不透明非泛型内建(Lib)在 from_type_name_full 已覆盖。
-    // 4. trait 定义 → Trait(canonical)。
-    if get_trait_def(s, name) != null {
+    // 解析 trait 名称。
+    if is_trait_annotation(s, name) {
         val canonical = resolve_trait_key(s, name)
         return make_trait(a, canonical, [])
     }
@@ -43,7 +40,7 @@ pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
         return make_adt(a, canonical, [])
     }
     visiting.push(canonical)
-    // 5. alias 展开:优先已解析 target_type,回退 target_type_name。
+    // 展开别名，优先使用已解析的目标类型。
     var alias_target_ty: u32? = null
     var alias_target_name: str? = null
     var param_count: i64 = 0
@@ -81,7 +78,7 @@ pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
         }
     }
     list_remove_str(visiting, canonical)
-    // 6. 用户类型 → Adt(canonical)。
+    // 其余名称作为规范化后的用户类型处理。
     make_adt(a, canonical, [])
 }
 
@@ -115,7 +112,7 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
                 new_args = new_args ++ [type_from_ast_with_params(ctx, a, s, args[i], ast, param_map)]
                 i = i + 1
             }
-            // HKT:param_map 命中(类型检查细节属推断切片,此处保持构造)。
+            // 类型参数优先使用 param_map 中的绑定句柄。
             match param_map.get(name) {
                 null => {}
                 param_handle => {
@@ -127,51 +124,24 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
                 return make_builtin_generic(a, name, new_args)
             }
             // trait 定义 → Trait(canonical)。
-            if get_trait_def(s, name) != null {
+            if is_trait_annotation(s, name) {
                 val canonical = resolve_trait_key(s, name)
                 return make_trait(a, canonical, new_args)
             }
             val canonical = resolve_type_key(s, name)
-            // 泛型 alias 应用:实参替换后展开。
-            match get_type_def(s, canonical) {
-                null => {}
-                td => {
-                    if td.kind == TAlias {
-                        match td.target_type {
-                            null => {}
-                            target => {
-                                if td.type_params.len() == new_args.len() {
-                                    val pairs = List.empty<PairStrH>()
-                                    var k: usize = 0
-                                    while k < td.type_params.len() {
-                                        pairs.push(PairStrH(td.type_params[k], new_args[k]))
-                                        k = k + 1
-                                    }
-                                    return subst_named_adts(a, target, pairs)
-                                }
-                                Semares.add_error(s, new_err(
-                                    "generic type alias '{name}' takes {td.type_params.len()} type argument(s), got {new_args.len()}",
-                                    st.span.line, st.span.column))
-                                return make(a, TUnknown)
-                            },
-                        }
-                    }
-                },
+            val td = Semares.declared_type(s, canonical)
+            if td != null {
+                if td!.kind == TAlias && td!.target_type != null {
+                    val alias = expand_type_alias(a, td!, new_args)
+                    if alias != null { return alias! }
+                    Semares.add_error(s, new_err(
+                        "generic type alias '{name}' takes {td!.type_params.len()} type argument(s), got {new_args.len()}",
+                        st.span.line, st.span.column))
+                    return make(a, TUnknown)
+                }
+                if td!.type_params.len() > 0 { return make_adt(a, canonical, new_args) }
             }
-            // 用户泛型 ADT。
-            var has_params = false
-            match get_type_def(s, canonical) {
-                null => {}
-                d => {
-                    if d.type_params.len() > 0 {
-                        has_params = true
-                    }
-                },
-            }
-            if has_params {
-                return make_adt(a, canonical, new_args)
-            }
-            // 回退:Generic(未定义或前向引用,后续使用处报)。
+            // 保留未定义或前向引用的名称，供后续类型检查报告错误。
             make_generic(a, name, new_args)
         },
         TNullable(inner) => {
@@ -222,10 +192,4 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
             type_from_ast_with_params(ctx, a, s, inner, ast, param_map)
         },
     }
-}
-
-// 名键结构替换(InferContext::substitute_named_adts 的镜像;复用注册期
-// 的 subst_inner 全臂逻辑)。
-pub fun subst_named_adts(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
-    substitute_named_adts_free(a, ty, pairs)
 }

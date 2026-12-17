@@ -1,0 +1,46 @@
+import backend.Llvm
+import backend.runtime.Externals.{runtime_fn}
+import backend.instance.Registry.{function_row, row_module, row_name, row_params, row_result, row_type}
+import backend.Symbols.{fn_key}
+import backend.lower.Globals.{save_compiler_globals}
+import types.Arena
+import types.Ty
+import std.ffi.FfiError
+
+var regions_enabled: bool = false
+
+fun hook(a: TypeArena, name: str): bool {
+    val row = function_row(fn_key("memory/Region.frond", name))
+    if row == null { return false }
+    val r = (row ?? 0) as usize
+    row_params(r).len() == 0 && Arena.get(a, Arena.resolve(a, row_result(r) ?? 0)) == TVoid
+}
+
+// These are compiler-private hooks. User functions with the same names
+// keep their bodies. Check all prototypes before replacing any of them.
+pub fun select_regions(a: TypeArena, entry: str): void {
+    regions_enabled = function_row(fn_key(entry, "native_entry")) != null &&
+        function_row(fn_key("module/Loader.frond", "new_loader")) != null &&
+        function_row(fn_key("backend/Back.frond", "lower_entry")) != null &&
+        hook(a, "task_begin") && hook(a, "task_end") &&
+        hook(a, "persistent_begin") && hook(a, "persistent_end") &&
+        hook(a, "tokens_begin") && hook(a, "tokens_ready") && hook(a, "tokens_end")
+}
+
+pub fun uses_regions(): bool { regions_enabled }
+
+pub fun emit_region_hook(lib: Lib, module: u64, b: u64, r: usize): Throw<bool, FfiError> {
+    if !regions_enabled || row_module(r) != "memory/Region.frond" { return Ok(false) }
+    val name = row_name(r)
+    if name != "task_begin" && name != "task_end" &&
+        name != "persistent_begin" && name != "persistent_end" &&
+        name != "tokens_begin" && name != "tokens_ready" && name != "tokens_end" { return Ok(false) }
+    if name == "task_begin" || name == "task_end" {
+        save_compiler_globals(lib, b, name == "task_begin")?
+    }
+    val ft = row_type(r)
+    val fnptr = runtime_fn(lib, module, "__frond_mem_" + name, ft)?
+    Llvm.build_call2_0(lib, b, ft, fnptr, "")?
+    Llvm.build_ret_void(lib, b)?
+    Ok(true)
+}

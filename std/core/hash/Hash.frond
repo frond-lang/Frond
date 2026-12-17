@@ -25,11 +25,12 @@
 // bare "array" — they digest as the empty byte sequence (= offset basis,
 // consistent with fnv1a_bytes(empty) and fnv1a("")); non-uniform arrays
 // report the same name and take the same path.
+import std.core.reflect.Reflect
 pub fun fnv1a<T>(data: T): u64 {
     match data.type_name() {
         "str" => {
             val s = data as str
-            fnv1a_bytes(s.bytes())
+            __fnv1a_str(s)
         },
         "u8[]" => fnv1a_bytes(data as u8[]),
         "array" => {

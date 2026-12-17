@@ -1,14 +1,6 @@
-// Semares.frond — SemaResult(1E):Rust Sema.rs 注册表族的镜像。
-//
-// 表示裁决(超越镜像原则):
-// - type_defs/trait_defs/func_sigs = List(位置即 u16 分配序,从不回收,
-//   差分管线无 incremental purge → 无空洞);
-// - 五张 Sym 键表 → Map<str, i64> / Map<str, str>(Rust 侧 Sym 是行为中立
-//   优化,dump 全节显式排序,str 键语义等价);
-// - ctor_def_index 多值 → Map<str, str>(packed u32 → 十进制串,',' 连接;
-//   查询侧解析。省一个 List 值类型);
-// - witness 表 = List<WEnt> + Map(trait\0type_id → entry 位);
-// - module_imports 多值 → Map<str, str>(',' 连接)。
+// 保存语义定义、查找索引、推断类型和诊断信息。
+// 定义列表保留注册顺序，索引将规范名称和复合键映射到列表位置。
+// 构造器索引允许同名定义，trait 见证和模块导入保留确定性顺序。
 
 import std.collections.List
 import std.collections.Map
@@ -17,20 +9,27 @@ import syntax.Ast
 import sema.Data
 import sema.Envs.{new_enva}
 
+type NodeTypes = NodeTypes(pub expressions: u64[], pub declarations: u64[])
+pub type TraitMethod = TraitMethod(pub owner: str, pub ast: AstArena, pub method: Md, pub args: u32[])
+
 pub type SemaRes = SemaRes(
     // ── 类型定义表 ──
     pub type_defs: List<TDef>,
     pub type_def_index: Map<str, i64>,
+    pub type_by_tail: Map<str, str>,
     // idx(str) → 注册模块(put_type_def 的同模块幂等判定)。
     pub type_def_owner: Map<str, str>,
     // ── trait 定义表 ──
     pub trait_defs: List<TTDef>,
     pub trait_def_index: Map<str, i64>,
+    pub trait_by_tail: Map<str, str>,
     // ── 函数签名表(键 = "module\0name")──
     pub func_sigs: List<FSig>,
     pub func_sig_index: Map<str, i64>,
     // 裸名 → 拥有模块(',' 连接,注册序;get_func_sig 裸名消歧用)。
     pub func_sig_owners: Map<str, str>,
+    pub func_sig_owner_members: Map<str, bool>,
+    pub func_sig_owner_counts: Map<str, i64>,
     // ── 构造器多值索引(ctor 名 → packed 列表,',' 连接)──
     pub ctor_def_index: Map<str, List<i64>>,
     // ── field_id(键 = "type\0field")──
@@ -40,51 +39,69 @@ pub type SemaRes = SemaRes(
     pub witness_index: Map<str, i64>,
     // ── 模块上下文 ──
     pub current_module_name: str,
-    pub module_imports: Map<str, str>,
+    pub module_imports: Map<str, str[]>,
     pub user_module_paths: List<str>,
+    pub user_modules_by_suffix: Map<str, List<str>>,
     pub pending_own_types: List<str>,
     pub pending_own_traits: List<str>,
+    pub pending_own_type_index: Map<str, bool>,
+    pub pending_own_trait_index: Map<str, bool>,
+    pub type_module_prefixes: Map<str, str>,
+    pub type_qualified_names: Map<str, Map<str, str>>,
+    pub tail_segments: Map<str, str>,
     pub module_envs: Map<str, u32>,
     pub env: EnvA,
-    // std 层绑定 → origin 模块(',' 连接;Bug#103 导入再输出清单)。
+    // std 层绑定 → origin 模块(',' 连接; 导入再输出清单)。
     pub std_binding_origins: Map<str, str>,
     // ── 实例表 ──
     pub monomorph_instances: List<Mono>,
     pub trait_default_instances: List<TDefI>,
     pub inherited_method_instances: List<InhI>,
-    // ── 表达式访问集(片4a:键 = module + NUL + expr_id,len = stats expr_types)──
-    pub expr_keys_len: i64,
-    // ── 片4b:表达式类型表(键 = module_expr_key;值 = 解析后类型句柄;
-    // put_expr 为 upsert,键集大小 = stats expr_types)。expr_keys_len
-    // (片4a 遍历计数)由真实推断取代,保留字段作探针遗留。──
-    pub expr_types: Map<str, u32>,
+    // 按模块和 AST 表达式编号存储类型句柄,零表示未登记。
+    pub expr_type_count: usize,
+    pub node_types: Map<str, NodeTypes>,
+    pub cached_node_module: str,
+    pub cached_node_types: NodeTypes?,
     // 方法分派表(intrinsic 标记 + 泛型方法糖 monomorph 条目;
     // 键 = module_expr_key)。
     pub method_dispatches: Map<str, bool>,
-    // ── 片5:monomorph 表 ──
+    pub implicit_method_calls: Map<str, bool>,
+    // ── monomorph 表 ──
     // 实例缓存键(module\0x01func\0x01args 展示串)→ instance_id。
     pub monomorph_index: Map<str, i64>,
     // 调用点 → 实例(键 = module_expr_key)。
     pub call_instantiations: Map<str, i64>,
-    // 实例化模式存储的解析类型(键 = module_expr_key;大小 = stats)。
-    pub resolved_types: Map<str, u32>,
-    // 模块函数接收者标记(Path 0a/0b/限定 ctor/Lib;monomorph 消费)。
+    // 至少经过一次泛型实例重放的不同模块表达式数。
+    pub resolved_expr_count: usize,
+    // 同一语义分析串行重放函数体。每次提交只清空本次访问过的槽位。
+    pub replay_types: u64[],
+    // 原生发射按单态化实例编号恢复类型，生命周期限于本次编译。
+    pub instance_types: Map<str, BodyTypes>?,
+    // 键存在表示接收者不占实参。true 为模块或限定构造器，false 为内建 Lib。
     pub module_func_recv_exprs: Map<str, bool>,
     // super 目标三元组 "type\0trait\0method"(trait-defaults 收集消费)。
     pub super_targets: Map<str, bool>,
+    // A super call names a specific default body, even when this overrides it.
+    pub super_traits: Map<str, str>,
     // std origin 子树/目录索引(process_import_decls 一次预建,查询 O(命中数))。
     pub origin_subtree: Map<str, List<str>>,
     pub origin_direct: Map<str, List<str>>,
     pub origin_index_built: bool,
     // alias/dup 检查水位(增量化:每模块只扫新增 type_defs)。
     pub checks_scan_base: usize,
-    // ── S2c:选择性导入条目归属(键 = module + NUL + 本地名 → true;
-    // 裸名多主零静默的显式豁免面;不进 dump/stats)──
-    pub import_alias_owners: Map<str, bool>,
-    // ── 切片 3:局部声明绑定类型(键 = module + NUL + "v" + stmt_id;
-    // 值 = check_local_decl 的 bind_ty——注解优先,无注解 = 初值类型;
-    // native 后端 ValDeclS 槽位/conv 消费)──
-    pub local_decl_types: Map<str, u32>,
+    // 选择性导入：(调用模块、本地名) → (声明模块、原名)，两端均用函数签名键。
+    pub import_alias_targets: Map<str, str>,
+    pub restricted: bool,
+    pub raw_owners: Map<str, str>,
+    pub private_functions: Map<str, bool>,
+    pub lambda_scopes: Map<i64, str>,
+    pub lambda_captures: Map<str, Map<str, bool>>,
+    pub captured_vars: Map<str, bool>,
+    // Mark the structural fallback only after ordinary method resolution.
+    pub reflect_calls: Map<str, bool>,
+    // Nullable safe-method calls retain their unwrapped result type for native lowering.
+    pub safe_method_returns: Map<str, u32>,
+    pub trait_methods: Map<str, TraitMethod>,
     // ── 诊断 ──
     pub errors: List<SErr>,
     pub warnings: List<SErr>,
@@ -93,22 +110,28 @@ pub type SemaRes = SemaRes(
 
 pub fun new_semares(): SemaRes {
     SemaRes(
-        List.empty<TDef>(), Map.empty<str, i64>(), Map.empty<str, str>(),
-        List.empty<TTDef>(), Map.empty<str, i64>(),
+        List.empty<TDef>(), Map.empty<str, i64>(), Map.empty<str, str>(), Map.empty<str, str>(),
+        List.empty<TTDef>(), Map.empty<str, i64>(), Map.empty<str, str>(),
         List.empty<FSig>(), Map.empty<str, i64>(), Map.empty<str, str>(),
+        Map.empty<str, bool>(), Map.empty<str, i64>(),
         Map.empty<str, List<i64>>(), Map.empty<str, i64>(),
         List.empty<WEnt>(), Map.empty<str, i64>(),
-        "", Map.empty<str, str>(), List.empty<str>(), List.empty<str>(), List.empty<str>(),
+        "", Map.empty<str, str[]>(), List.empty<str>(), Map.empty<str, List<str>>(),
+        List.empty<str>(), List.empty<str>(),
+        Map.empty<str, bool>(), Map.empty<str, bool>(), Map.empty<str, str>(),
+        Map.empty<str, Map<str, str>>(), Map.empty<str, str>(),
         Map.empty<str, u32>(), new_enva(), Map.empty<str, str>(),
         List.empty<Mono>(), List.empty<TDefI>(), List.empty<InhI>(),
         0,
-        Map.empty<str, u32>(), Map.empty<str, bool>(),
-        Map.empty<str, i64>(), Map.empty<str, i64>(), Map.empty<str, u32>(),
+        Map.empty<str, NodeTypes>(), "", null,
         Map.empty<str, bool>(), Map.empty<str, bool>(),
+        Map.empty<str, i64>(), Map.empty<str, i64>(), 0, [], null,
+        Map.empty<str, bool>(), Map.empty<str, bool>(), Map.empty<str, str>(),
         Map.empty<str, List<str>>(), Map.empty<str, List<str>>(), false,
         0,
-        Map.empty<str, bool>(),
-        Map.empty<str, u32>(),
+        Map.empty<str, str>(), false, Map.empty<str, str>(), Map.empty<str, bool>(),
+        Map.empty<i64, str>(), Map.empty<str, Map<str, bool>>(), Map.empty<str, bool>(),
+        Map.empty<str, bool>(), Map.empty<str, u32>(), Map.empty<str, TraitMethod>(),
         List.empty<SErr>(), List.empty<SErr>(), false,
     )
 }
@@ -143,25 +166,44 @@ pub fun list_remove_str(items: List<str>, key: str): void {
 }
 
 pub fun str_join(parts: str[], sep: str): str {
-    var out = ""
-    var i: usize = 0
-    while i < parts.len() {
-        if i > 0 {
-            out = out + sep
-        }
-        out = out + parts[i]
-        i = i + 1
-    }
-    out
+    Str.join(parts, sep)
 }
 
 // 尾段:last '.' 之后(无 '.' 则原样)。
 pub fun tail_seg(s: str): str {
-    val parts = Str.split(s, ".")
-    if parts.len() == 0 {
-        return s
+    val bytes = s.bytes()
+    var i: i64 = bytes.len() as i64 - 1
+    while i >= 0 && bytes[i as usize] != 46 { i = i - 1 }
+    if i < 0 { return s }
+    (bytes[((i + 1) as usize)..bytes.len()]) as str
+}
+
+pub fun cached_tail_seg(s: SemaRes, name: str): str {
+    match s.tail_segments.get(name) {
+        null => {
+            val tail = tail_seg(name)
+            s.tail_segments.set(name, tail)
+            tail
+        },
+        tail => { tail ?? name },
     }
-    parts[parts.len() - 1]
+}
+
+pub fun set_pending_own_names(s: SemaRes, types: List<str>, traits: List<str>): void {
+    s.pending_own_types = types
+    s.pending_own_traits = traits
+    s.pending_own_type_index = Map.empty<str, bool>()
+    s.pending_own_trait_index = Map.empty<str, bool>()
+    var i: usize = 0
+    while i < types.len() {
+        s.pending_own_type_index.set(types.get(i) ?? "", true)
+        i = i + 1
+    }
+    i = 0
+    while i < traits.len() {
+        s.pending_own_trait_index.set(traits.get(i) ?? "", true)
+        i = i + 1
+    }
 }
 
 // 子串最后出现位置(无 = -1)。
@@ -191,31 +233,18 @@ pub fun find_last_sub(s: str, sub: str): i64 {
 }
 
 // ',' 连接值追加(去重)。
-fun csv_push(m: Map<str, str>, key: str, item: str): void {
-    match m.get(key) {
-        null => { m.set(key, item) }
-        prev => {
-            val parts = Str.split(prev, ",")
-            var k: usize = 0
-            while k < parts.len() {
-                if parts[k] == item {
-                    return
-                }
-                k = k + 1
-            }
-            m.set(key, prev + ",{item}")
-        },
+fun csv_push_owner(s: SemaRes, key: str, item: str): void {
+    val member_key = key + "\u{0}" + item
+    if s.func_sig_owner_members.has(member_key) { return }
+    s.func_sig_owner_members.set(member_key, true)
+    match s.func_sig_owners.get(key) {
+        null => { s.func_sig_owners.set(key, item) }
+        prev => { s.func_sig_owners.set(key, prev + ",{item}") },
     }
+    s.func_sig_owner_counts.set(key, (s.func_sig_owner_counts.get(key) ?? 0) + 1)
 }
 
-fun csv_parts(joined: str): str[] {
-    if joined.len() == 0 {
-        return []
-    }
-    Str.split(joined, ",")
-}
-
-// ─── 键规则(Rust Sema.rs 自由函数)─────────────────────────────────
+// ─── 规范键与名称查找 ─────────────────────────────────────────────
 
 // "std/io/File.frond" → "std.io.File"(stdlib/ 前缀剥离;非 .frond 尾 = null)。
 pub fun module_logical_path(name: str): str? {
@@ -251,6 +280,39 @@ pub fun canonical_type_key(module_name: str, bare: str): str {
             }
             mp + "." + bare
         },
+    }
+}
+
+// The module prefix is stable for one semantic result and appears in nearly
+// every inferred type name. Cache it before resolving the per-use bare name.
+fun canonical_type_key_cached(s: SemaRes, module_name: str, bare: str): str {
+    val is_std = module_name.len() == 0 || Str.starts_with(module_name, "std/")
+        || Str.starts_with(module_name, "builtin/")
+    if is_std { return bare }
+    // Only spelling is cached. Declaration and import lookup must still
+    // observe declarations registered later in the same compilation.
+    val names = match s.type_qualified_names.get(module_name) {
+        null => {
+            val logical = module_logical_path(module_name) ?? ""
+            val pos = find_last_sub(logical, ".src.")
+            val prefix = if pos >= 0 {
+                Str.substring(logical, (pos + 1) as usize, logical.len())
+            } else { logical }
+            s.type_module_prefixes.set(module_name, if prefix.len() == 0 { "" } else { prefix + "." })
+            val fresh = Map.empty<str, str>()
+            s.type_qualified_names.set(module_name, fresh)
+            fresh
+        },
+        existing => existing ?? Map.empty<str, str>(),
+    }
+    match names.get(bare) {
+        null => {
+            val prefix = s.type_module_prefixes.get(module_name) ?? ""
+            val key = if prefix.len() == 0 { bare } else { prefix + bare }
+            names.set(bare, key)
+            key
+        },
+        hit => hit ?? bare,
     }
 }
 
@@ -292,8 +354,17 @@ pub fun type_def_has(s: SemaRes, name: str): bool {
     s.type_def_index.has(name)
 }
 
+// 全局回退仅匹配限定名。两个不同限定名同尾时，查询应返回原裸名。
+fun index_qualified_tail(s: SemaRes, index: Map<str, str>, name: str): void {
+    val tail = cached_tail_seg(s, name)
+    if tail == name { return }
+    val prior = index.get(tail) ?? name
+    index.set(tail, if prior == name { name } else { tail })
+}
+
 fun type_def_set(s: SemaRes, name: str, idx: i64): void {
     s.type_def_index.set(name, idx)
+    index_qualified_tail(s, s.type_by_tail, name)
 }
 
 pub fun trait_def_idx(s: SemaRes, name: str): i64? {
@@ -306,6 +377,7 @@ pub fun trait_def_has(s: SemaRes, name: str): bool {
 
 fun trait_def_set(s: SemaRes, name: str, idx: i64): void {
     s.trait_def_index.set(name, idx)
+    index_qualified_tail(s, s.trait_by_tail, name)
 }
 
 pub fun func_sig_idx_of(s: SemaRes, module: str, name: str): i64? {
@@ -356,7 +428,7 @@ fun ctor_packed_push(s: SemaRes, name: str, packed: i64): void {
 // ─── 类型定义注册 ─────────────────────────────────────────────────
 
 // 插入类型定义 + 索引 + field_id;同名冲突返回 false。
-// 同模块重注册(populate 跑两遍)= 静默 no-op;跨模块同名 = 硬错。
+// 同一模块重复注册不会创建重复定义。不同模块中的同名类型会报告冲突。
 pub fun put_type_def(s: SemaRes, def: TDef, module_name: str): bool {
     match type_def_idx(s, def.name) {
         null => {}
@@ -447,6 +519,14 @@ pub fun lookup_field_id(s: SemaRes, type_name: str, field_name: str): i64? {
 
 // ─── 类型定义查询 ─────────────────────────────────────────────────
 
+// Arena handles already carry the declaration key. Looking up a bare
+// standard-library key in the caller's scope can select a local shadow.
+pub fun declared_type(s: SemaRes, name: str): TDef? {
+    val idx = type_def_idx(s, name)
+    if idx != null { return s.type_defs.get(idx! as usize) }
+    get_type_def(s, name)
+}
+
 pub fun get_type_def(s: SemaRes, name: str): TDef? {
     val key = canonical_type_name(name)
     val resolved = resolve_type_key(s, key)
@@ -501,7 +581,7 @@ pub fun put_func_sig(s: SemaRes, sig: FSig): bool {
         return false
     }
     val idx = s.func_sigs.len() as i64
-    csv_push(s.func_sig_owners, sig.name, sig.module_name)
+    csv_push_owner(s, sig.name, sig.module_name)
     s.func_sig_index.set(qualified, idx)
     s.func_sigs.push(sig)
     true
@@ -512,11 +592,11 @@ pub fun get_func_sig(s: SemaRes, name: str): FSig? {
     match s.func_sig_owners.get(name) {
         null => { null }
         owners => {
-            val parts = csv_parts(owners)
-            if parts.len() != 1 {
+            if (s.func_sig_owner_counts.get(name) ?? 0) != 1
+                || Str.contains(owners ?? "", ",") {
                 return null
             }
-            match s.func_sig_index.get(func_sig_qualified_key(parts[0], name)) {
+            match s.func_sig_index.get(func_sig_qualified_key(owners ?? "", name)) {
                 null => { null }
                 idx => { s.func_sigs.get(idx as usize) }
             }
@@ -531,9 +611,22 @@ pub fun get_func_sig_in(s: SemaRes, module: str, name: str): FSig? {
     }
 }
 
+// 函数的导入目标与类型检查时生效的选择性绑定共用一张表。
+pub fun imported_func_sig(s: SemaRes, module: str, name: str): FSig? {
+    match s.import_alias_targets.get(func_sig_qualified_key(module, name)) {
+        null => null
+        target => {
+            match s.func_sig_index.get(target) {
+                null => null
+                idx => s.func_sigs.get(idx as usize)
+            }
+        },
+    }
+}
+
 // ─── 构造器查询 ───────────────────────────────────────────────────
 
-// 按构造器名取第一个 packed(type_idx<<16|ctor_idx);带 canonical 回退。
+// 按名称查找构造器定义。限定名称未命中时使用尾段名称查询。
 pub fun get_ctor_def(s: SemaRes, name: str): Ctor? {
     val list = ctor_packed_list(s, name)
     if list.len() > 0 {
@@ -553,7 +646,7 @@ pub fun get_ctor_def(s: SemaRes, name: str): Ctor? {
     if !Str.contains(name, ".") {
         return null
     }
-    val bare = tail_seg(name)
+    val bare = cached_tail_seg(s, name)
     val list2 = ctor_packed_list(s, bare)
     var i: usize = 0
     while i < list2.len() {
@@ -573,15 +666,10 @@ pub fun get_ctor_def(s: SemaRes, name: str): Ctor? {
     null
 }
 
-// ─── record 形状查询(切片 2 后端消费)─────────────────────────────
+// ─── record 形状查询(后端消费)─────────────────────────────
 
-// 名义 record 字段类型序列(声明序):null = 非单构造器非泛型聚合
-// (多 ctor ADT/alias/newtype/泛型/未知)。构造器调用推断产
-// TAdt(detail),detail 只挂名——字段序列必须经 type_defs 名义解析
-// (kind Record 单 ctor;Adt 单 ctor 同形收编)。字段序 = 声明序
-// (field_types 与 field_names 对齐)。返回 u32[](非 record 形 =
-// null,零字段 record = 空数组)——后端免 import Data(TDK 与 Ty
-// 变体撞名)。
+// 从类型定义读取按声明顺序排列的字段类型。newtype 也有单构造器布局。
+// 空数组表示没有字段，null 表示无法按记录布局处理。
 pub fun record_shape(s: SemaRes, name: str): u32[]? {
     match get_type_def(s, name) {
         null => null
@@ -590,7 +678,7 @@ pub fun record_shape(s: SemaRes, name: str): u32[]? {
             if d.type_params.len() > 0 || d.constructors.len() != 1 {
                 return null
             }
-            if d.kind == Data.TRecord || d.kind == Data.TAdt {
+            if d.kind == Data.TRecord || d.kind == Data.TAdt || d.kind == Data.TNewtype {
                 d.constructors[0].field_types
             } else {
                 null
@@ -599,9 +687,7 @@ pub fun record_shape(s: SemaRes, name: str): u32[]? {
     }
 }
 
-// 多 ctor 非泛型 TAdt 判定(切片 3 后端消费):类型存在、kind==TAdt、
-// 构造器 > 1。Back.frond 免 import Data(TDK 与 Ty 变体撞名),经此
-// 纯布尔接口取分类信息。
+// 判断该类型是否为需要区分多个构造器的 ADT。
 pub fun type_def_is_multi_ctor_adt(s: SemaRes, name: str): bool {
     match get_type_def(s, name) {
         null => false
@@ -612,8 +698,7 @@ pub fun type_def_is_multi_ctor_adt(s: SemaRes, name: str): bool {
     }
 }
 
-// 构造器名 → 在类型 constructors 里的 0 基索引(切片 3 后端 tag 口径;
-// -1 = 类型未知/无此构造器)。
+// 返回构造器在类型定义中的零基索引，作为后端标签；类型或构造器不存在时返回 -1。
 pub fun adt_ctor_count(s: SemaRes, type_name: str): i64 {
     match get_type_def(s, type_name) {
         null => -1
@@ -622,10 +707,14 @@ pub fun adt_ctor_count(s: SemaRes, type_name: str): i64 {
 }
 
 pub fun adt_ctor_index(s: SemaRes, type_name: str, ctor_name: str): i64 {
-    match get_type_def(s, type_name) {
+    match declared_type(s, type_name) {
         null => -1
         d => {
             val dd = d ?? TDef("", TAlias, [], [], null, null, [], [])
+            // RecordD uses its canonical type name as the implicit constructor.
+            // A call or pattern supplies the last segment of that same name.
+            if dd.kind == Data.TRecord && dd.constructors.len() == 1 &&
+                dd.constructors[0].name == dd.name && tail_seg(dd.name) == ctor_name { return 0 }
             var i: usize = 0
             while i < dd.constructors.len() {
                 if dd.constructors[i].name == ctor_name {
@@ -654,12 +743,10 @@ pub fun adt_ctor_fields(s: SemaRes, type_name: str, ctor_idx: i64): u32[]? {
     }
 }
 
-// 名义 record 字段名 → 声明序下标(0 基,即字段在构造器里的位置;
-// -1 = 无此字段/类型未知)。按 field_names 位置直接消歧——与
-// lookup_field_id 的 kind 基数口径(Record 0 基、Adt 1 基)等价,
-// 免去后端翻译;跨 ctor 不可能(单 ctor 消费面)。
+// 返回名义 record 字段在构造器声明中的零基位置；字段或类型不存在时返回 -1。
+// record 只有一个构造器，因此字段位置可直接由 field_names 确定。
 pub fun record_field_idx(s: SemaRes, type_name: str, field: str): i64 {
-    match get_type_def(s, type_name) {
+    match declared_type(s, type_name) {
         null => -1
         def => {
             val d = def ?? TDef("", TAlias, [], [], null, null, [], [])
@@ -689,8 +776,8 @@ pub fun record_field_idx(s: SemaRes, type_name: str, field: str): i64 {
 
 pub fun resolve_type_key_in(s: SemaRes, module_name: str, bare: str): str {
     if Str.contains(bare, ".") {
-        // 带点拼写:canonical 精确命中优先;否则按源码限定词映射
-        // (std.collections.List → std 裸键 List);映射失败原样。
+        // 限定名优先匹配已注册的完整名称，再按导入关系解析限定词。
+        // 例如 std.collections.List 注册时使用短名 List。
         if type_def_has(s, bare) {
             return bare
         }
@@ -700,47 +787,42 @@ pub fun resolve_type_key_in(s: SemaRes, module_name: str, bare: str): str {
         }
         return bare
     }
-    // 1. 本模块(含 pending 前向引用)。
-    val own = canonical_type_key(module_name, bare)
-    if type_def_has(s, own) || (own != bare && list_has_str(s.pending_own_types, bare)) {
+    // 本模块的声明优先，包括尚未完成注册的前向引用。
+    val own = canonical_type_key_cached(s, module_name, bare)
+    if type_def_has(s, own) || (own != bare && s.pending_own_type_index.has(bare)) {
         return own
     }
-    // 2. 导入的用户模块(声明序)。
+    resolve_imported_key(s, module_name, bare, s.type_def_index, s.type_by_tail)
+}
+
+// 类型和 trait 使用相同的导入顺序。唯一限定名且没有短名冲突时，
+// 它同时也是全局回退结果，避免逐个拼接导入模块的前缀。
+fun resolve_imported_key(s: SemaRes, module_name: str, bare: str,
+    index: Map<str, i64>, by_tail: Map<str, str>): str {
+    val candidate = by_tail.get(bare) ?? ""
+    if candidate.len() == 0 { return bare }
+    if candidate != bare && !index.has(bare) { return candidate }
     match s.module_imports.get(module_name) {
         null => {}
-        imports => {
-            val parts = csv_parts(imports)
+        parts => {
             var i: usize = 0
             while i < parts.len() {
+                if candidate != bare {
+                    if candidate.len() == parts[i].len() + 1 + bare.len() && Str.starts_with(candidate, parts[i]) {
+                        return candidate
+                    }
+                    i = i + 1
+                    continue
+                }
                 val key = parts[i] + "." + bare
-                if type_def_has(s, key) {
+                if index.has(key) {
                     return key
                 }
                 i = i + 1
             }
         },
     }
-    // 3. std/builtin 裸键。
-    if type_def_has(s, bare) {
-        return bare
-    }
-    // 4. 全局唯一用户类型(尾段匹配;竞争 → 落到裸回退)。
-    var unique_key = ""
-    val keys = s.type_def_index.keys()
-    var i: usize = 0
-    while i < keys.len() {
-        val key = keys[i]
-        if Str.contains(key, ".") && tail_seg(key) == bare {
-            if unique_key.len() > 0 {
-                return bare
-            }
-            unique_key = key
-        }
-        i = i + 1
-    }
-    if unique_key.len() > 0 {
-        return unique_key
-    }
+    // 标准库和内建类型直接用短名注册。
     bare
 }
 
@@ -748,9 +830,18 @@ pub fun resolve_type_key(s: SemaRes, bare: str): str {
     resolve_type_key_in(s, s.current_module_name, bare)
 }
 
+// A local type (including a forward declaration) can shadow a prelude
+// trait in a value type annotation. Trait bounds still resolve as traits.
+pub fun is_trait_annotation(s: SemaRes, name: str): bool {
+    if get_trait_def(s, name) == null { return false }
+    if Str.contains(name, ".") { return true }
+    val own = canonical_type_key_cached(s, s.current_module_name, name)
+    own == name || (!type_def_has(s, own) && !s.pending_own_type_index.has(name))
+}
+
 pub fun resolve_trait_key_in(s: SemaRes, module_name: str, bare: str): str {
     if Str.contains(bare, ".") {
-        // resolve_type_key_in 的 trait 孪生:精确命中 → 限定词映射 → 原样。
+        // 限定名优先匹配完整名称，再按导入关系解析限定词。无法解析时保留原名。
         if trait_def_has(s, bare) {
             return bare
         }
@@ -760,51 +851,18 @@ pub fun resolve_trait_key_in(s: SemaRes, module_name: str, bare: str): str {
         }
         return bare
     }
-    val own = canonical_type_key(module_name, bare)
-    if trait_def_has(s, own) || (own != bare && list_has_str(s.pending_own_traits, bare)) {
+    val own = canonical_type_key_cached(s, module_name, bare)
+    if trait_def_has(s, own) || (own != bare && s.pending_own_trait_index.has(bare)) {
         return own
     }
-    match s.module_imports.get(module_name) {
-        null => {}
-        imports => {
-            val parts = csv_parts(imports)
-            var i: usize = 0
-            while i < parts.len() {
-                val key = parts[i] + "." + bare
-                if trait_def_has(s, key) {
-                    return key
-                }
-                i = i + 1
-            }
-        },
-    }
-    if trait_def_has(s, bare) {
-        return bare
-    }
-    var unique_key = ""
-    val keys = s.trait_def_index.keys()
-    var i: usize = 0
-    while i < keys.len() {
-        val key = keys[i]
-        if Str.contains(key, ".") && tail_seg(key) == bare {
-            if unique_key.len() > 0 {
-                return bare
-            }
-            unique_key = key
-        }
-        i = i + 1
-    }
-    if unique_key.len() > 0 {
-        return unique_key
-    }
-    bare
+    resolve_imported_key(s, module_name, bare, s.trait_def_index, s.trait_by_tail)
 }
 
 pub fun resolve_trait_key(s: SemaRes, bare: str): str {
     resolve_trait_key_in(s, s.current_module_name, bare)
 }
 
-// trait 传递父闭包(声明序 BFS 去重;环/缺失安全,hops ≤ 128)。
+// trait 传递父闭包(声明序 BFS 去重;环/缺失安全)。
 pub fun trait_parent_closure(s: SemaRes, trait_name: str): List<str> {
     val out = List.empty<str>()
     val queue = List.empty<str>()
@@ -818,13 +876,8 @@ pub fun trait_parent_closure(s: SemaRes, trait_name: str): List<str> {
             }
         },
     }
-    var hops: i64 = 0
     var head: usize = 0
     while head < queue.len() {
-        hops = hops + 1
-        if hops > 128 {
-            break
-        }
         val t = queue.get(head) ?? ""
         head = head + 1
         if list_has_str(out, t) {
@@ -845,20 +898,46 @@ pub fun trait_parent_closure(s: SemaRes, trait_name: str): List<str> {
     out
 }
 
-// ─── 导入簿记(record_module_import)───────────────────────────────
+// 为完整路径及每个点分段后缀登记候选模块，顺序与加载器一致。
+pub fun index_user_module(s: SemaRes, path: str): void {
+    s.user_module_paths.push(path)
+    val bytes = path.bytes()
+    var start: usize = 0
+    while start <= bytes.len() {
+        val suffix = if start == 0 { path } else { Str.substring(path, start, bytes.len()) }
+        match s.user_modules_by_suffix.get(suffix) {
+            null => {
+                val paths = List.empty<str>()
+                paths.push(path)
+                s.user_modules_by_suffix.set(suffix, paths)
+            }
+            paths => { paths.push(path) }
+        }
+        while start < bytes.len() && bytes[start] != 46 { start = start + 1 }
+        start = start + 1
+    }
+}
 
-// 导入拼写 → 用户模块逻辑路径(精确或尾段匹配;std/builtin 跳过)。
+// 同名后缀可以命中多个模块，导入表按命中顺序去重。
 pub fun record_module_import(s: SemaRes, module_name: str, full_path: str): void {
     if Str.starts_with(full_path, "std.") || Str.starts_with(full_path, "builtin.") {
         return
     }
-    var i: usize = 0
-    while i < s.user_module_paths.len() {
-        val lp = s.user_module_paths.get(i) ?? ""
-        if lp == full_path || Str.ends_with(lp, ".{full_path}") {
-            csv_push(s.module_imports, module_name, lp)
+    match s.user_modules_by_suffix.get(full_path) {
+        null => {}
+        matches => {
+            var i: usize = 0
+            while i < matches.len() {
+                val lp = matches.get(i) ?? ""
+                val paths = s.module_imports.get(module_name) ?? []
+                var j: usize = 0
+                while j < paths.len() && paths[j] != lp { j = j + 1 }
+                if j == paths.len() {
+                    s.module_imports.set(module_name, paths ++ [lp])
+                }
+                i = i + 1
+            }
         }
-        i = i + 1
     }
 }
 
@@ -904,34 +983,94 @@ pub fun dynamic_type_id(type_def_index: i64): i64 {
     22 + type_def_index
 }
 
-// ─── 片4b:推断支撑 ───────────────────────────────────────────────
+// ─── 推断支撑 ───────────────────────────────────────────────
 
-// 模块内表达式键(复合键;内部表示自由,注入即可)。
+// 需要字符串索引的模块表达式表使用此键。
 pub fun module_expr_key(module_name: str, expr_id: i64): str {
     "{module_name}\u{0}{expr_id}"
 }
 
-// 表达式类型 upsert(put_expr 语义;键集大小 = stats expr_types)。
-pub fun put_expr(s: SemaRes, key: str, ty: u32): void {
-    s.expr_types.set(key, ty)
+// Function statements and lambda expressions have independent arena indices.
+pub fun address_key(module_name: str, name: str): str {
+    "{module_name}\u{0}address:{name}"
 }
 
-pub fun get_expr(s: SemaRes, key: str): u32? {
-    s.expr_types.get(key)
+pub fun local_function_key(module_name: str, stmt: i64): str {
+    "{module_name}\u{0}fun.{stmt}"
 }
 
-// 局部声明绑定类型键(切片 3:module + NUL + "v" + stmt_id;"v" 前缀
-// 与纯数字 expr 键区分;独立表,无碰撞面)。
-pub fun local_decl_key(module_name: str, stmt_id: i64): str {
-    "{module_name}\u{0}v{stmt_id}"
+// 模块内的表达式和声明共享一次模块查找，各自以对应 AST 编号直接索引。
+fun module_node_types(s: SemaRes, module_name: str): NodeTypes {
+    if s.cached_node_module == module_name {
+        match s.cached_node_types {
+            null => {}
+            hit => { return hit }
+        }
+    }
+    val table = match s.node_types.get(module_name) {
+        null => {
+            val fresh = NodeTypes([], [])
+            s.node_types.set(module_name, fresh)
+            fresh
+        }
+        items => { items ?? NodeTypes([], []) }
+    }
+    s.cached_node_module = module_name
+    s.cached_node_types = table
+    table
 }
 
-pub fun put_local_decl(s: SemaRes, key: str, ty: u32): void {
-    s.local_decl_types.set(key, ty)
+// 首次写入按 arena 大小分配。不同 arena 共用模块名时保留已有节点。
+fun grow_node_types(values: u64[], size: usize): u64[] {
+    if values.len() == 0 { return [0u64, ..size] }
+    values ++ [0u64, ..(size - values.len())]
 }
 
-pub fun get_local_decl(s: SemaRes, key: str): u32? {
-    s.local_decl_types.get(key)
+// 低位标记已重放，高位保存类型句柄加一，零为空槽。
+pub fun put_expr(s: SemaRes, module_name: str, expr_id: i64, ty: u32, replayed: bool, ast: AstArena): void {
+    val index = expr_id as usize
+    val table = module_node_types(s, module_name)
+    if index >= table.expressions.len() {
+        if index >= ast.exprs.len() { return }
+        table.expressions = grow_node_types(table.expressions, ast.exprs.len())
+    }
+    val previous = table.expressions[index]
+    if previous == 0u64 {
+        s.expr_type_count = s.expr_type_count + 1
+    }
+    var flag = previous & 1u64
+    if replayed && flag == 0u64 {
+        flag = 1u64
+        s.resolved_expr_count = s.resolved_expr_count + 1
+    }
+    table.expressions[index] = (((ty as u64) + 1u64) << 1u64) | flag
+}
+
+pub fun get_expr(s: SemaRes, module_name: str, expr_id: i64): u32? {
+    val index = expr_id as usize
+    val values = module_node_types(s, module_name).expressions
+    if index >= values.len() { return null }
+    val value = values[index] >> 1u64
+    if value == 0u64 { null } else { (value - 1u64) as u32 }
+}
+
+// 声明槽保存检查后的绑定类型，显式注解优先于初值推断。
+pub fun put_local_decl(s: SemaRes, module_name: str, stmt: i64, ty: u32, ast: AstArena): void {
+    val index = stmt as usize
+    val table = module_node_types(s, module_name)
+    if index >= table.declarations.len() {
+        if index >= ast.stmts.len() { return }
+        table.declarations = grow_node_types(table.declarations, ast.stmts.len())
+    }
+    table.declarations[index] = (ty as u64) + 1u64
+}
+
+pub fun get_local_decl(s: SemaRes, module_name: str, stmt: i64): u32? {
+    val index = stmt as usize
+    val values = module_node_types(s, module_name).declarations
+    if index >= values.len() { return null }
+    val value = values[index]
+    if value == 0u64 { null } else { (value - 1u64) as u32 }
 }
 
 // 方法分派标记(intrinsic await/recv;计数进 stats)。
@@ -1002,12 +1141,12 @@ pub type QRes = QRes(pub anchor: str, pub is_std: bool)
 pub fun resolve_module_qualifier(s: SemaRes, module_name: str, qual: str): QRes? {
     match s.module_imports.get(module_name) {
         null => {}
-        imports => {
-            val parts = csv_parts(imports)
+        parts => {
+            val suffix = "." + qual
             var i: usize = 0
             while i < parts.len() {
                 val path = parts[i]
-                if path == qual || Str.ends_with(path, ".{qual}") {
+                if path == qual || Str.ends_with(path, suffix) {
                     return QRes(anchored_logical_path(path), false)
                 }
                 i = i + 1
@@ -1018,20 +1157,14 @@ pub fun resolve_module_qualifier(s: SemaRes, module_name: str, qual: str): QRes?
         || qual == "builtin" || Str.starts_with(qual, "builtin.") {
         return QRes("", true)
     }
-    var unique = ""
-    var i: usize = 0
-    while i < s.user_module_paths.len() {
-        val lp = s.user_module_paths.get(i) ?? ""
-        if lp == qual || Str.ends_with(lp, ".{qual}") {
-            if unique.len() > 0 {
-                return null
+    match s.user_modules_by_suffix.get(qual) {
+        null => {}
+        matches => {
+            if matches.len() == 1 {
+                val unique = matches.get(0) ?? ""
+                if unique.len() > 0 { return QRes(anchored_logical_path(unique), false) }
             }
-            unique = lp
         }
-        i = i + 1
-    }
-    if unique.len() > 0 {
-        return QRes(anchored_logical_path(unique), false)
     }
     null
 }
@@ -1064,6 +1197,12 @@ pub fun map_qualified_key_in(s: SemaRes, module_name: str, dotted: str): str? {
 
 // (origin trait, 方法签名) 对。
 pub type ET = ET(pub origin: str, pub m: TMS)
+
+pub fun trait_method_key(origin: str, method: str): str { "{origin}\u{0}{method}" }
+
+pub fun inline_method_key(owner: str, eid: i64, name: str): str {
+    "{module_expr_key(owner, eid)}\u{0}{name}"
+}
 
 // 自身 + 传递父的方法面(自身条目遮蔽同名父条目)。
 pub fun trait_effective_methods(s: SemaRes, trait_name: str): List<ET> {
@@ -1120,19 +1259,25 @@ pub type MB =
 // (子 trait 遮蔽裁决优先)。
 pub fun resolve_method_binding(s: SemaRes, implemented_traits: List<str>,
     type_name: str, method_name: str): MB {
-    var declared: MSig? = null
-    match get_type_def(s, type_name) {
-        null => {}
-        td => {
-            var i: usize = 0
-            while i < td.methods.len() && declared == null {
-                if td.methods[i].name == method_name {
-                    declared = if true { td.methods[i] } else { null }
-                }
-                i = i + 1
+    val td = declared_type(s, type_name)
+    var overridden = false
+    if td != null {
+        var i: usize = 0
+        while i < td!.methods.len() {
+            val m = td!.methods[i]
+            if m.name == method_name {
+                if m.delegate_trait != null { return MBBound(m.delegate_trait!, m.has_body) }
+                overridden = m.has_body
+                break
             }
-        },
+            i = i + 1
+        }
     }
+    resolve_default_provider(s, implemented_traits, method_name, overridden)
+}
+
+// A super call in a trait only sees its own ancestors, independent of the receiver.
+pub fun resolve_default_provider(s: SemaRes, implemented_traits: List<str>, method_name: str, overridden: bool): MB {
     val providers = List.empty<str>()
     var ti: usize = 0
     while ti < implemented_traits.len() {
@@ -1154,20 +1299,6 @@ pub fun resolve_method_binding(s: SemaRes, implemented_traits: List<str>,
             providers.push(t)
         }
         ti = ti + 1
-    }
-    match declared {
-        null => {}
-        m0 => {
-            match m0.delegate_trait {
-                null => {}
-                t => { return MBBound(t, m0.has_body) }
-            }
-        },
-    }
-    var overridden = false
-    match declared {
-        null => {}
-        m0 => { overridden = m0.has_body },
     }
     // 子 trait 遮蔽:某提供者的父闭包包含其余全部 → 子声明胜出。
     if providers.len() > 1 {

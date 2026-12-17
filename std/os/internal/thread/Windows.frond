@@ -1,0 +1,39 @@
+import builtin.address.Raw.{raw_trap}
+import builtin.handles.Raw.{raw_os_WaitForSingleObject}
+import builtin.thread.Raw.{raw_os_ConvertFiberToThread, raw_os_ConvertThreadToFiber, raw_os_CreateFiberEx, raw_os_DeleteFiber, raw_os_GetCurrentThreadId, raw_os_Sleep, raw_os_SwitchToFiber, raw_os_SwitchToThread, raw_os_CreateEventW, raw_os_CreateThread, raw_os_SetEvent}
+import std.os.internal.handles.Windows.{close_handle, wait_handle}
+
+fun signal_new(): u64 { raw_os_CreateEventW(0, 0, 0, 0) }
+fun signal_free(handle: u64): void { close_handle(handle) }
+fun signal_send(handle: u64): void {
+    if raw_os_SetEvent(handle) == 0 { raw_trap() }
+}
+fun signal_wait(handle: u64): void {
+    if wait_handle(handle) != 0 { raw_trap() }
+}
+
+fun thread_create(entry: u64): u64 { raw_os_CreateThread(0, 0, entry, 0, 0, 0) }
+
+fun thread_join(token: u64): void {
+    if wait_handle(token) != 0 { raw_trap() }
+    close_handle(token)
+}
+
+fun start_thread(entry: u64, data: u64): u64 { raw_os_CreateThread(0, 0, entry, data, 0, 0) }
+fun detach_thread(thread: u64): void { close_handle(thread) }
+fun thread_id(): u64 { (raw_os_GetCurrentThreadId() as u32) as u64 }
+fun yield_thread(): void { raw_os_SwitchToThread() }
+fun pause_thread(): void { raw_os_Sleep(1) }
+
+fun scheduler_context(): u64 { raw_os_ConvertThreadToFiber(0) }
+fun scheduler_close(context: u64): void { raw_os_ConvertFiberToThread() }
+fun fiber_new(entry: u64): u64 { raw_os_CreateFiberEx(16384, 2097152, 1, entry, 0) }
+fun fiber_switch(from_ctx: u64, to_ctx: u64): void { raw_os_SwitchToFiber(to_ctx) }
+fun fiber_drop(context: u64): void { raw_os_DeleteFiber(context) }
+
+fun signal_timeout(handle: u64, ns: u64): void {
+    val ms = (ns + 999999) / 1000000
+    val interval = if ms > 4294967294 { 4294967294u64 } else { ms }
+    val status = raw_os_WaitForSingleObject(handle, interval as i32)
+    if status != 0 && status != 258 { raw_trap() }
+}

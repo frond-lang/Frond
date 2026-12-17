@@ -1,0 +1,275 @@
+import std.collections.List
+import syntax.Ast
+import types.Arena.{TypeArena, adt_parts, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, fresh_type_var, generic_parts, lazy_value, make_adt, make_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, make_trait_object, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_object_parts, trait_parts, tvar_is_rigid}
+import sema.Semares.{SemaRes}
+import sema.Ictx.{ICtx}
+import sema.Typeast.{type_from_ast}
+import sema.Relate.{children}
+
+// ─── Subst:类型变量替换与实例化 ───────────────────────────────────
+
+// (var_idx → 句柄) 对;小规模线性查表。
+type TypeSubstitution = TypeSubstitution(idx: u32, h: u32)
+
+fun sub_get(subst: List<TypeSubstitution>, idx: u32): u32? {
+    var i: usize = 0
+    while i < subst.len() {
+        val p = subst.get(i) ?? TypeSubstitution(0, 0)
+        if p.idx == idx {
+            return p.h
+        }
+        i = i + 1
+    }
+    null
+}
+
+// 递归收集类型内全部未绑 TypeVar idx(去重)。
+fun collect_type_vars(a: TypeArena, ty: u32, out: List<u32>): void {
+    val resolved = resolve(a, ty)
+    match Arena.get(a, resolved) {
+        TTypeVar(idx) => {
+            var has = false
+            var i: usize = 0
+            while i < out.len() && !has {
+                if (out.get(i) ?? 0) == idx {
+                    has = true
+                }
+                i = i + 1
+            }
+            if !has {
+                out.push(idx)
+            }
+        },
+        _ => {
+            val kids = children(a, resolved)
+            var i: usize = 0
+            while i < kids.len() {
+                collect_type_vars(a, kids[i], out)
+                i = i + 1
+            }
+        },
+    }
+}
+
+// 每次调用独立实例化。显式实参按签名中类型变量的首次出现顺序绑定。
+pub fun instantiate_fn_type(a: TypeArena, fn_ty: u32): u32 {
+    instantiate_fn_with_args(a, fn_ty, [])
+}
+
+pub fun instantiate_fn_type_with_hints(ctx: ICtx, a: TypeArena, s: SemaRes,
+    fn_ty: u32, hints: i64[], ast: AstArena): u32 {
+    var args: u32[] = []
+    var i: usize = 0
+    while i < hints.len() {
+        args = args ++ [type_from_ast(ctx, a, s, hints[i], ast)]
+        i = i + 1
+    }
+    instantiate_fn_with_args(a, fn_ty, args)
+}
+
+// Substitute only the local declaration's own parameters. Outer rigid
+// variables remain attached to the enclosing specialization.
+fun instantiate_fn_with_args(a: TypeArena, fn_ty: u32, args: u32[]): u32 {
+    val resolved = resolve(a, fn_ty)
+    match Arena.get(a, resolved) {
+        TFn(_) => {
+            val vars = List.empty<u32>()
+            collect_type_vars(a, resolved, vars)
+            if vars.is_empty() {
+                return resolved
+            }
+            val subst = List.empty<TypeSubstitution>()
+            var i: usize = 0
+            while i < vars.len() {
+                val replacement = if i < args.len() { args[i] } else { fresh_type_var(a) }
+                subst.push(TypeSubstitution(vars.get(i) ?? 0, replacement))
+                i = i + 1
+            }
+            substitute_type(a, resolved, subst)
+        },
+        _ => { resolved },
+    }
+}
+
+// 按替换表重建类型(命中的 TypeVar 换新;其余臂按结构重建)。
+fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
+    val resolved = resolve(a, ty)
+    match Arena.get(a, resolved) {
+        TTypeVar(idx) => {
+            match sub_get(subst, idx) {
+                null => { resolved }
+                h => { h }
+            }
+        },
+        TFn(_) => {
+            val f = fn_parts(a, resolved)
+            var ps: u32[] = []
+            var i: usize = 0
+            while i < f.ps.len() {
+                ps = ps ++ [substitute_type(a, f.ps[i], subst)]
+                i = i + 1
+            }
+            make_fn(a, ps, substitute_type(a, f.ret, subst))
+        },
+        TRecord(_) => {
+            val fs = record_fields(a, resolved)
+            var nfs: FT[] = []
+            var i: usize = 0
+            while i < fs.len() {
+                nfs = nfs ++ [FT(fs[i].name, substitute_type(a, fs[i].ty, subst))]
+                i = i + 1
+            }
+            make_record(a, nfs, record_name_local(a, resolved))
+        },
+        TAdt(_) => {
+            val p = adt_parts(a, resolved)
+            var args: u32[] = []
+            var i: usize = 0
+            while i < p.b.len() {
+                args = args ++ [substitute_type(a, p.b[i], subst)]
+                i = i + 1
+            }
+            make_adt(a, p.a, args)
+        },
+        TNullable(_) => {
+            make_nullable(a, substitute_type(a, nullable_inner(a, resolved), subst))
+        },
+        TGeneric(_) => {
+            val p = generic_parts(a, resolved)
+            var args: u32[] = []
+            var i: usize = 0
+            while i < p.b.len() {
+                args = args ++ [substitute_type(a, p.b[i], subst)]
+                i = i + 1
+            }
+            make_generic(a, p.a, args)
+        },
+        TArray(_) => {
+            val p = array_parts(a, resolved)
+            make_array(a, substitute_type(a, p.a, subst), p.b)
+        },
+        TThrow(_) => {
+            val p = thr_parts(a, resolved)
+            make_throw(a, substitute_type(a, p.a, subst), substitute_type(a, p.b, subst))
+        },
+        TTrait(_) => {
+            val p = trait_parts(a, resolved)
+            var args: u32[] = []
+            var i: usize = 0
+            while i < p.b.len() {
+                args = args ++ [substitute_type(a, p.b[i], subst)]
+                i = i + 1
+            }
+            make_trait(a, p.a, args)
+        },
+        TTraitObject(_) => {
+            val p = trait_object_parts(a, resolved)
+            make_trait_object(a, p.a, p.b)
+        },
+        TRef(_) => {
+            val p = ref_parts(a, resolved)
+            make_ref(a, substitute_type(a, p.a, subst), p.b)
+        },
+        TChannel(_) => {
+            make_channel(a, substitute_type(a, channel_elem(a, resolved), subst))
+        },
+        TAsync(_) => {
+            make_async(a, substitute_type(a, async_value(a, resolved), subst))
+        },
+        TLazy(_) => {
+            make_lazy(a, substitute_type(a, lazy_value(a, resolved), subst))
+        },
+        TAtomic(_) => {
+            make_atomic(a, substitute_type(a, atomic_elem(a, resolved), subst))
+        },
+        TSender(_) => {
+            make_sender(a, substitute_type(a, sender_elem(a, resolved), subst))
+        },
+        TReceiver(_) => {
+            make_receiver(a, substitute_type(a, receiver_elem(a, resolved), subst))
+        },
+        TForeignFn(_) => {
+            make_foreign_fn(a, substitute_type(a, foreign_fn_ret(a, resolved), subst))
+        },
+        // 标量/Never/Unknown/Void/Null/ModuleRef/Timer:无子节点。
+        _ => { resolved },
+    }
+}
+
+pub fun record_name_local(a: TypeArena, h: u32): str? {
+    match detail_of(a, detail_id_of_ty_local(a, h)) {
+        DRecord(_, name) => { name }
+        _ => { null }
+    }
+}
+
+fun detail_id_of_ty_local(a: TypeArena, h: u32): u32 {
+    match Arena.get(a, h) {
+        TThrow(id) => id
+        TChannel(id) => id
+        TAsync(id) => id
+        TLazy(id) => id
+        TAtomic(id) => id
+        TSender(id) => id
+        TReceiver(id) => id
+        TForeignFn(id) => id
+        TArray(id) => id
+        TRef(id) => id
+        TFn(id) => id
+        TNullable(id) => id
+        TAdt(id) => id
+        TRecord(id) => id
+        TTrait(id) => id
+        TTraitObject(id) => id
+        TModuleRef(id) => id
+        TGeneric(id) => id
+        _ => 0
+    }
+}
+
+// freshen:未绑非 rigid TypeVar → 全新 var(Fn 内部不收集,调用点由
+// instantiate_fn_type 统一实例化)。
+pub fun freshen_type(a: TypeArena, ty: u32): u32 {
+    val free_vars = List.empty<u32>()
+    collect_free_vars(a, ty, free_vars)
+    if free_vars.len() == 0 {
+        return ty
+    }
+    val subst = List.empty<TypeSubstitution>()
+    var i: usize = 0
+    while i < free_vars.len() {
+        subst.push(TypeSubstitution(free_vars.get(i) ?? 0, fresh_type_var(a)))
+        i = i + 1
+    }
+    substitute_type(a, ty, subst)
+}
+
+fun collect_free_vars(a: TypeArena, ty: u32, free_vars: List<u32>): void {
+    val resolved = resolve(a, ty)
+    match Arena.get(a, resolved) {
+        TTypeVar(idx) => {
+            if !tvar_is_rigid(a, idx) {
+                var has = false
+                var i: usize = 0
+                while i < free_vars.len() && !has {
+                    if (free_vars.get(i) ?? 0) == idx {
+                        has = true
+                    }
+                    i = i + 1
+                }
+                if !has {
+                    free_vars.push(idx)
+                }
+            }
+        },
+        TFn(_) => {},
+        _ => {
+            val kids = children(a, resolved)
+            var i: usize = 0
+            while i < kids.len() {
+                collect_free_vars(a, kids[i], free_vars)
+                i = i + 1
+            }
+        },
+    }
+}

@@ -1,0 +1,204 @@
+// AES-128/256 in counter mode with GHASH over the AAD and ciphertext.
+// Decryption authenticates the entire record before writing any plaintext.
+import builtin.address.Raw.{raw_copy, raw_fill, raw_load8, raw_os_free, raw_store8}
+import std.core.mem.internal.Storage.{zeroed}
+
+fun twice(x: u8): u8 { (x << 1) ^ ((0u8 - (x >> 7)) & 27u8) }
+
+fun multiply(a: u8, b: u8): u8 {
+    var x = a
+    var y = b
+    var result = 0u8
+    var i = 0
+    while i < 8 {
+        result = result ^ (x & (0u8 - (y & 1u8)))
+        x = twice(x)
+        y = y >> 1
+        i = i + 1
+    }
+    result
+}
+
+fun rotate(x: u8): u8 { (x << 1) | (x >> 7) }
+
+// Compute the inverse and affine transform without indexing by secret bytes.
+fun substitute(x: u8): u8 {
+    val x2 = multiply(x, x)
+    val x3 = multiply(x2, x)
+    val x6 = multiply(x3, x3)
+    val x12 = multiply(x6, x6)
+    val x15 = multiply(x12, x3)
+    val x30 = multiply(x15, x15)
+    val x60 = multiply(x30, x30)
+    val x120 = multiply(x60, x60)
+    val t = multiply(multiply(x120, x120), multiply(x12, x2))
+    val r = rotate(t)
+    val s = rotate(r)
+    val u = rotate(s)
+    t ^ r ^ s ^ u ^ rotate(u) ^ 99u8
+}
+
+fun schedule(keys: u64, key: u64, n: u64, rounds: u64): void {
+    raw_copy(keys, key, n)
+    var pos = n
+    var rc = 1u8
+    while pos < 16 * (rounds + 1) {
+        var i = 0u64
+        while i < 4 {
+            var b = raw_load8(keys + pos - 4 + i)
+            if pos % n == 0 {
+                b = substitute(raw_load8(keys + pos - 4 + ((i + 1) % 4)))
+                if i == 0 { b = b ^ rc }
+            } else if n == 32 && pos % n == 16 { b = substitute(b) }
+            raw_store8(keys + pos + i, b ^ raw_load8(keys + pos - n + i))
+            i = i + 1
+        }
+        if pos % n == 0 { rc = twice(rc) }
+        pos = pos + 4
+    }
+}
+
+fun encrypt(keys: u64, rounds: u64, input: u64, out: u64, tmp: u64): void {
+    var i = 0u64
+    while i < 16 {
+        raw_store8(out + i, raw_load8(input + i) ^ raw_load8(keys + i))
+        i = i + 1
+    }
+    var r = 1u64
+    while r <= rounds {
+        i = 0
+        while i < 16 {
+            raw_store8(tmp + i, substitute(raw_load8(out + ((i + 4 * (i % 4)) % 16))))
+            i = i + 1
+        }
+        i = 0
+        while i < 16 {
+            val col = tmp + i
+            val total = raw_load8(col) ^ raw_load8(col + 1) ^ raw_load8(col + 2) ^ raw_load8(col + 3)
+            var j = 0u64
+            while j < 4 {
+                var x = raw_load8(col + j)
+                if r < rounds { x = x ^ total ^ twice(x ^ raw_load8(col + ((j + 1) % 4))) }
+                raw_store8(out + i + j, x ^ raw_load8(keys + 16 * r + i + j))
+                j = j + 1
+            }
+            i = i + 4
+        }
+        r = r + 1
+    }
+}
+
+fun read_be(p: u64): u64 {
+    var x = 0u64
+    var i = 0u64
+    while i < 8 { x = (x << 8) | (raw_load8(p + i) as u64); i = i + 1 }
+    x
+}
+
+fun write_be(p: u64, x: u64): void {
+    var i = 0u64
+    while i < 8 { raw_store8(p + i, (x >> (56u64 - 8 * i)) as u8); i = i + 1 }
+}
+
+fun absorb(y: u64, h: u64, data: u64, n: u64): void {
+    var pos = 0u64
+    while pos < n {
+        var i = 0u64
+        while i < 16 && pos < n {
+            raw_store8(y + i, raw_load8(y + i) ^ raw_load8(data + pos))
+            i = i + 1
+            pos = pos + 1
+        }
+        var hi = read_be(h)
+        var lo = read_be(h + 8)
+        var a = 0u64
+        var b = 0u64
+        i = 0
+        while i < 128 {
+            val byte = raw_load8(y + i / 8) as u64
+            val mask = 0u64 - ((byte >> (7u64 - i % 8)) & 1)
+            a = a ^ (hi & mask)
+            b = b ^ (lo & mask)
+            val reduce = (0u64 - (lo & 1)) & 0xe100000000000000u64
+            lo = (lo >> 1) | (hi << 63)
+            hi = (hi >> 1) ^ reduce
+            i = i + 1
+        }
+        write_be(y, a)
+        write_be(y + 8, b)
+    }
+}
+
+fun counter(keys: u64, rounds: u64, iv: u64, src: u64, dst: u64, n: u64, stream: u64, tmp: u64): void {
+    var pos = 0u64
+    while pos < n {
+        var i = 16u64
+        var carry = 1u32
+        while i > 12 {
+            i = i - 1
+            val next = (raw_load8(iv + i) as u32) + carry
+            raw_store8(iv + i, next as u8)
+            carry = next >> 8
+        }
+        encrypt(keys, rounds, iv, stream, tmp)
+        i = 0
+        while i < 16 && pos < n {
+            raw_store8(dst + pos, raw_load8(src + pos) ^ raw_load8(stream + i))
+            i = i + 1
+            pos = pos + 1
+        }
+    }
+}
+
+fun gcm(key: u64, kn: u64, iv: u64, ivn: u64, aad: u64, an: u64, src: u64, n: u64,
+    dst: u64, cap: u64, tag: u64, tn: u64, decrypt: bool): i64 {
+    if (kn != 16 && kn != 32) || cap < n || tn != 16 || n > 68719476704u64 ||
+        ivn > 2305843009213693951u64 || an > 2305843009213693951u64 { return -1i64 }
+    val keys = zeroed(352)
+    val h = keys + 240
+    val j0 = keys + 256
+    val mask = keys + 272
+    val y = keys + 288
+    val lengths = keys + 304
+    val stream = keys + 320
+    val tmp = keys + 336
+    val rounds = 6u64 + kn / 4
+    schedule(keys, key, kn, rounds)
+    encrypt(keys, rounds, y, h, tmp)
+    if ivn == 12 {
+        raw_copy(j0, iv, 12)
+        raw_store8(j0 + 15, 1u8)
+    } else {
+        absorb(j0, h, iv, ivn)
+        write_be(lengths + 8, ivn * 8)
+        absorb(j0, h, lengths, 16)
+    }
+    encrypt(keys, rounds, j0, mask, tmp)
+    if !decrypt { counter(keys, rounds, j0, src, dst, n, stream, tmp) }
+    absorb(y, h, aad, an)
+    absorb(y, h, if decrypt { src } else { dst }, n)
+    write_be(lengths, an * 8)
+    write_be(lengths + 8, n * 8)
+    absorb(y, h, lengths, 16)
+    var diff = 0u8
+    var i = 0u64
+    while i < 16 {
+        val byte = raw_load8(y + i) ^ raw_load8(mask + i)
+        if decrypt { diff = diff | (raw_load8(tag + i) ^ byte) }
+        else { raw_store8(tag + i, byte) }
+        i = i + 1
+    }
+    if decrypt && diff == 0 { counter(keys, rounds, j0, src, dst, n, stream, tmp) }
+    raw_fill(keys, 0u8, 352)
+    raw_os_free(keys)
+    if diff == 0 { 0i64 } else { -1i64 }
+}
+
+fun rt_aes_gcm_seal(key: u64, kn: u64, iv: u64, ivn: u64, aad: u64, an: u64, src: u64, n: u64,
+    dst: u64, cap: u64, tag: u64, tn: u64): i64 {
+    gcm(key, kn, iv, ivn, aad, an, src, n, dst, cap, tag, tn, false)
+}
+fun rt_aes_gcm_open(key: u64, kn: u64, iv: u64, ivn: u64, aad: u64, an: u64, src: u64, n: u64,
+    tag: u64, tn: u64, dst: u64, cap: u64): i64 {
+    gcm(key, kn, iv, ivn, aad, an, src, n, dst, cap, tag, tn, true)
+}

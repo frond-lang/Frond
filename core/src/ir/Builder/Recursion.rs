@@ -191,7 +191,6 @@ impl<'a> IrBuilder<'a> {
         params: &[crate::ast::Ast::Param<'_>],
         info: &crate::pass::Analyzer::TailRecInfo,
     ) -> bool {
-        use crate::ast::Ast;
         if info.base_cases.len() != 1 || info.rec_branches.len() != 1 {
             return false;
         }

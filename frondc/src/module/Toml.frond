@@ -1,13 +1,7 @@
-// Toml.frond — mini-TOML 解析器(Stage 1 / 1C:Root.toml 子集)。
+// 解析 Root.toml 使用的 TOML 子集。
 //
-// 范围:表头 [name](单段裸键)/裸键 = 值/基本字符串(转义 \n \t \r \" \\)/
-// 整数(可选 +/-,拒前导零)/bool/数组(可跨行,容尾逗贝)/# 注释(含行尾)。
-// 差分口径:Rust 侧是 toml crate + serde Manifest;本解析器只对齐
-// "合法 Root.toml 解析一致 + 非法输入判 bad 一致",报错文案不对齐
-// (与 1B 报错文案后置同理)。表示为扁平 (表,键,值) 列表 — Manifest
-// 只需点查,不建嵌套表。
-//
-// 字节级扫描,风格对齐 std/json/Parse.frond。
+// 支持单段表名、键值对、基本字符串、整数、布尔值、数组和注释。
+// 解析结果使用扁平的表名、键和值列表，供清单字段按键查询。
 
 import std.collections.List
 import std.core.types.I64
@@ -22,7 +16,7 @@ pub type TKv = TKv(pub table: str, pub key: str, pub value: Tv)
 
 pub type TomlErr = TomlErr(pub message: str)
 
-// Root.toml 清单字段(默认值与 Rust cli/Manifest.rs 的 serde default 对位)。
+// Root.toml 工程清单字段及其默认值。
 pub type ManifestD = ManifestD(pub name: str, pub entry: str, pub output_dir: str, pub opt_level: i64)
 
 val SP: u8 = 32 as u8
@@ -276,11 +270,11 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
         if pos == digits_start {
             return fail("invalid integer")
         }
-        // 前导零:tomain crate 拒绝(与 Rust 侧判 bad 一致)。
+        // 拒绝带前导零的多位十进制整数。
         if pos - digits_start > 1 && data[digits_start as usize] == 48 as u8 {
             return fail("leading zero in integer")
         }
-        // 19 位以上直接判非法(i64 溢出防御;Rust 侧 toml 同样报错)。
+        // 超过 19 位的整数不可能落在 i64 范围内，直接报告溢出。
         if pos - digits_start > 19 {
             return fail("integer too large")
         }
@@ -336,8 +330,8 @@ fun find_kv(kvs: List<TKv>, table: str, key: str): Tv? {
     null
 }
 
-// [package].name 必填且为字符串;entry/output_dir 缺省用默认;
-// opt_level 需 0..=255(u8 口径);类型不符 → null(调用方判 bad)。
+// [package].name 必须是字符串。entry 和 output_dir 可省略；opt_level 必须是
+// 0 到 255 的整数。字段缺失或类型无效时返回 null。
 pub fun manifest_from(kvs: List<TKv>): ManifestD? {
     match find_kv(kvs, "package", "name") {
         TS(name) => {

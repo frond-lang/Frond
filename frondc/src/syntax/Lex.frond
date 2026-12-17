@@ -1,15 +1,12 @@
-// Lex.frond — frondc 词法器(Stage 1 / 1A)。
+// 将源码字节流转换为 Frond 词法单元。
 //
-// 忠实转写 Frond/core/src/ast/Parser.rs 的 Lexer(Rust 侧为唯一规范):
-// 字节级状态机;列按字节计;scan_char 的非 ASCII 分支整序列只进 1 列;
-// 未知非 ASCII 字节按 UTF-8 前导长度消费且不动列;#{...}# 原始块 lexeme
-// 为内芯(不含定界符);字符串插值 {expr} 支持嵌套串与转义跳过。
-// 差分口径:kind.repr()(即 Rust Debug 名)+ lexeme + line + column 与
-// `frond debug --stage tokens` 逐字节一致(见 tests/scripts/diff_lex.sh)。
+// 词法器按字节扫描源码。字符字面量中的非 ASCII 标量占一个列宽，未知
+// 非 ASCII 字节按 UTF-8 序列消费且不增加列号。原始块的词素不含定界符。
+// 字符串插值支持嵌套字符串，并跳过转义后的分隔符。
 
 import std.collections.List
 
-// ── Token 种类(名字与 Rust TokenKind 的 Debug 输出一一对应)──
+// ── 词法单元种类（名称与诊断转储格式保持一致）──
 
 pub type TokKind =
     | IntLiteral | FloatLiteral | CharLiteral | StringLiteral
@@ -35,7 +32,7 @@ pub type TokKind =
 // 词法单词:lexeme 用源字节区间表示(start 含 / end 不含)。
 pub type Tk = Tk(pub kind: TokKind, pub start: i64, pub end: i64, pub line: i64, pub column: i64)
 
-// ── 字节常量(与 Rust 的 b'..' 对位)──
+// ── ASCII 字节常量 ──
 
 val B_TAB: u8 = 9 as u8
 val B_LF: u8 = 10 as u8
@@ -95,7 +92,7 @@ val B_LBRK: u8 = 91 as u8
 val B_RBRK: u8 = 93 as u8
 val B_QUEST: u8 = 63 as u8
 
-// ── 字符类别(ASCII 判定,与 Rust 助手函数对位)──
+// ── ASCII 字符分类 ──
 
 fun is_digit(ch: u8): bool { ch >= B_U0 && ch <= B_U9 }
 
@@ -123,7 +120,7 @@ fun hex_value(ch: u8): i64 {
     }
 }
 
-// u32 环回语义(Rust wrapping_mul/wrapping_add 的对位)。
+// 将数值归约到 u32 范围内，以保留无符号 32 位环回语义。
 fun u32_wrap(v: i64): i64 { v % 4294967296 }
 
 // char::from_u32 的合法性:代理区与 > U+10FFFF 无字符形式。
@@ -182,21 +179,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
 
     fun at(i: i64): u8 { src[i as usize] }
 
-    // 消费当前字节并前进;换行更新行列(与 Rust advance 对位)。
-    fun &advance(): u8? {
-        if pos >= n() { return null }
-        val ch = at(pos)
-        pos = pos + 1
-        if ch == B_LF {
-            line = line + 1
-            column = 1
-        } else {
-            column = column + 1
-        }
-        ch
-    }
-
-    // 当前字节等于期望则消费(与 Rust match_char 对位)。
+    // 匹配时消费一个字节，并同步更新源码位置。
     fun &match_char(expected: u8): bool {
         if pos >= n() { return false }
         if at(pos) != expected { return false }
@@ -220,7 +203,20 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
             val start = pos
             val sl = line
             val sc = column
-            match scan_token() {
+            val ch = at(pos)
+            if ch == B_SP || ch == B_TAB || ch == B_CR || ch == B_LF || ch == B_SEMI {
+                pos = pos + 1
+                if ch == B_LF {
+                    line = line + 1
+                    column = 1
+                } else {
+                    column = column + 1
+                }
+                continue
+            }
+            pos = pos + 1
+            column = column + 1
+            match scan_token(ch, start, sl, sc) {
                 Ok(tok) => {
                     match tok {
                         null => {}
@@ -233,20 +229,9 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         out.push(Tk(Eof, pos, pos, line, column))
     }
 
-    // 扫单个单词;Ok(null) = 空白/注释/分号(不产单词)。
-    fun &scan_token(): Throw<Tk?, LexErr> {
-        val start = pos
-        val sl = line
-        val sc = column
-        val got = advance()
-        if got == null { return Ok(null) }
-        val ch = match got {
-            null => B_U0
-            c => c
-        }
-        if ch == B_SP || ch == B_TAB || ch == B_CR || ch == B_LF {
-            Ok(null)
-        } else if ch == B_SLASH {
+    // The caller has consumed the leading byte and handled whitespace.
+    fun &scan_token(ch: u8, start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
+        if ch == B_SLASH {
             if match_char(B_SLASH) {
                 skip_line_comment()
                 Ok(null)
@@ -272,9 +257,6 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
             Ok(make(RBrace, start, sl, sc))
         } else if ch == B_COMMA {
             Ok(make(Comma, start, sl, sc))
-        } else if ch == B_SEMI {
-            // 分号视作空白跳过
-            Ok(null)
         } else if ch == B_COLON {
             Ok(make(Colon, start, sl, sc))
         } else if ch == B_PCT {
@@ -1025,8 +1007,12 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
 
 // 源文本 → 单词表(含尾部 Eof)。
 pub fun tokenize(source: str): List<Tk> {
-    val out = List.empty()
-    val lx = Lexer(source.bytes(), 0, 1, 1)
+    tokenize_bytes(source.bytes())
+}
+
+pub fun tokenize_bytes(source: u8[]): List<Tk> {
+    val out = List.empty<Tk>()
+    val lx = Lexer(source, 0, 1, 1)
     lx.run(out)
     out
 }

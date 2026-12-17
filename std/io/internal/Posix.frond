@@ -1,0 +1,169 @@
+import builtin.address.Raw.{raw_copy, raw_load, raw_load8, raw_load32, raw_os_free, raw_store, raw_store32, raw_store8}
+import builtin.filesystem.Raw.{raw_os_statvfs}
+import builtin.filesystem.Raw.{raw_os_chdir, raw_os_chmod, raw_os_closedir, raw_os_fstat, raw_os_ftruncate, raw_os_open, raw_os_opendir, raw_os_readdir, raw_os_realpath, raw_os_write}
+import builtin.process.Raw.{raw_os_close, raw_os_memchr, raw_os_read, raw_os_strlen}
+import builtin.thread.Raw.{raw_darwin}
+import std.core.mem.internal.Storage.{reserve}
+import std.os.internal.process.Platform.{terminated}
+import builtin.filesystem.Raw.{raw_os_mkstemp, raw_os_unlink, raw_os_dlopen, raw_os_dlclose}
+
+fun rt_embed_close(handle: u64): i32 { raw_os_dlclose(handle) }
+
+fun rt_embed_open(image: u64, size: u64, context: u64): u64 {
+    val path = reserve(24)
+    // "/tmp/frond-XXXXXX" with a private mode-0600 file from mkstemp.
+    raw_store(path, 0x6f72662f706d742fu64)
+    raw_store(path + 8, 0x58585858582d646eu64)
+    raw_store(path + 16, 88u64)
+    val fd = raw_os_mkstemp(path)
+    if fd < 0 { raw_os_free(path); return 0u64 }
+    var pos = 0u64
+    while pos < size {
+        val written = raw_os_write(fd, image + pos, size - pos)
+        if written <= 0 { break }
+        pos = pos + (written as u64)
+    }
+    val closed = raw_os_close(fd)
+    var handle = 0u64
+    if closed == 0 && pos == size { handle = raw_os_dlopen(path, 2) }
+    raw_os_unlink(path)
+    raw_os_free(path)
+    raw_store(context, handle)
+    handle
+}
+
+fun path_text(path: u64, n: u64): u64 {
+    if n == 0 || raw_os_memchr(path, 0, n) != 0 { return 0u64 }
+    terminated(path, n)
+}
+
+fun rt_os_set_cwd(path: u64, n: u64): i32 {
+    val text = path_text(path, n)
+    if text == 0 { return -1 }
+    val rc = raw_os_chdir(text)
+    raw_os_free(text)
+    rc
+}
+
+fun rt_os_disk_space_into(path: u64, n: u64, buf: u64, cap: u64): i32 {
+    if cap < 16 { return -1 }
+    val text = path_text(path, n)
+    if text == 0 { return -1 }
+    val stats = reserve(256)
+    val rc = raw_os_statvfs(text, stats)
+    raw_os_free(text)
+    if rc == 0 {
+        // LP64 statvfs begins with two unsigned longs, followed by f_blocks,
+        // f_bfree and f_bavail. Darwin uses 32-bit fsblkcnt_t.
+        val unit = raw_load(stats + 8)
+        val darwin = raw_darwin() != 0
+        val blocks = if darwin { raw_load32(stats + 16) as u64 } else { raw_load(stats + 16) }
+        val avail = if darwin { raw_load32(stats + 24) as u64 } else { raw_load(stats + 32) }
+        raw_store(buf, avail * unit)
+        raw_store(buf + 8, blocks * unit)
+    }
+    raw_os_free(stats)
+    rc
+}
+
+fun rt_file_chmod_raw(path: u64, n: u64, mode: i32): i32 {
+    val text = path_text(path, n)
+    if text == 0 { return -1 }
+    val rc = raw_os_chmod(text, mode)
+    raw_os_free(text)
+    rc
+}
+
+fun rt_fs_realpath_into(path: u64, n: u64, dst: u64, cap: u64): i64 {
+    val text = path_text(path, n)
+    if text == 0 { return -1i64 }
+    val full = raw_os_realpath(text, 0)
+    raw_os_free(text)
+    if full == 0 { return -1i64 }
+    val len = raw_os_strlen(full)
+    if len <= cap { raw_copy(dst, full, len) }
+    raw_os_free(full)
+    if len > cap { -2i64 } else { len as i64 }
+}
+
+fun copy_bytes(src: i32, dst: i32, buf: u64): i32 {
+    // Compare st_dev and st_ino on the two open descriptors before truncation.
+    // This also protects hard links and paths through symlinks to the source.
+    if raw_os_fstat(src, buf) != 0 || raw_os_fstat(dst, buf + 256) != 0 { return -1 }
+    val same_device = if raw_darwin() != 0 { raw_load32(buf) == raw_load32(buf + 256) }
+        else { raw_load(buf) == raw_load(buf + 256) }
+    if same_device && raw_load(buf + 8) == raw_load(buf + 264) { return -1 }
+    var n = raw_os_read(src, buf, 65536)
+    if n < 0 || raw_os_ftruncate(dst, 0) != 0 { return -1 }
+    while n > 0 {
+        var offset = 0u64
+        while offset < n as u64 {
+            val written = raw_os_write(dst, buf + offset, n as u64 - offset)
+            if written <= 0 { return -1 }
+            offset = offset + written as u64
+        }
+        n = raw_os_read(src, buf, 65536)
+    }
+    if n == 0 { 0 } else { -1 }
+}
+
+fun rt_file_copy_raw(src: u64, sn: u64, dst: u64, dn: u64): i32 {
+    val from = path_text(src, sn)
+    if from == 0 { return -1 }
+    val input = raw_os_open(from, 0, 0)
+    raw_os_free(from)
+    if input < 0 { return -1 }
+    val to = path_text(dst, dn)
+    var rc = -1
+    if to != 0 {
+        val flags = if raw_darwin() != 0 { 513 } else { 65 }
+        val output = raw_os_open(to, flags, 0o666)
+        raw_os_free(to)
+        if output >= 0 {
+            val buf = reserve(65536)
+            rc = copy_bytes(input, output, buf)
+            raw_os_free(buf)
+            if raw_os_close(output) != 0 { rc = -1 }
+        }
+    }
+    raw_os_close(input)
+    rc
+}
+
+fun collect_names(dir: u64, names: u64, cap: u64, offsets: u64, offset_cap: u64,
+    kinds: u64, kind_cap: u64, limit: u64): i64 {
+    // LP64 dirent has d_type followed immediately by d_name.
+    val type_offset = if raw_darwin() != 0 { 20u64 } else { 18u64 }
+    var count = 0u64
+    var pos = 0u64
+    loop {
+        val entry = raw_os_readdir(dir)
+        if entry == 0 { break }
+        val text = entry + type_offset + 1
+        val size = raw_os_strlen(text)
+        if raw_load8(text) == 46 && (size == 1 || (size == 2 && raw_load8(text + 1) == 46)) { continue }
+        if count >= limit { return -3i64 }
+        if count >= offset_cap / 4 || count >= kind_cap || pos > 4294967295u64 || size > cap - pos { return -2i64 }
+        val typ = raw_load8(entry + type_offset)
+        val kind = if typ == 8 { 0u8 } else if typ == 4 { 1u8 } else if typ == 10 { 2u8 } else { 3u8 }
+        raw_copy(names + pos, text, size)
+        raw_store32(offsets + count * 4, pos as u32)
+        raw_store8(kinds + count, kind)
+        pos = pos + size
+        count = count + 1
+    }
+    if pos < cap { raw_store8(names + pos, 0u8) }
+    count as i64
+}
+
+fun rt_dir_list_into(path: u64, n: u64, names: u64, cap: u64, offsets: u64,
+    offset_cap: u64, kinds: u64, kind_cap: u64, limit: u64): i64 {
+    val text = path_text(path, n)
+    if text == 0 { return -1i64 }
+    val dir = raw_os_opendir(text)
+    raw_os_free(text)
+    if dir == 0 { return -1i64 }
+    val result = collect_names(dir, names, cap, offsets, offset_cap, kinds, kind_cap, limit)
+    raw_os_closedir(dir)
+    result
+}

@@ -39,10 +39,8 @@ fn canonical_std_entry_name(entry_path: &str, source: &str) -> String {
         } else {
             format!("std/{rel}")
         };
-        for (p, content) in crate::module::STD_FILES {
-            if *p == key && *content == source {
-                return key;
-            }
+        if crate::module::StdlibEmbed::find(&key) == Some(source) {
+            return key;
         }
     }
     norm
@@ -310,7 +308,7 @@ fn ty_str(ta: &TypeArena, h: TypeHandle) -> String {
 ///   corpus avoids module parse failures.
 /// 1D oracle: canonical type-arena operations dump.
 ///
-/// `frond debug --stage tyops <any-file>` runs a FIXED battery of arena
+/// `frond debug --stage ty-ops <any-file>` runs a FIXED battery of arena
 /// operations (construct / unify / occurs / resolve / kind / display) and
 /// prints one line per operation plus a stats block. The Frond-side frondc
 /// `tyops` command must reproduce this output byte-for-byte (BOOTSTRAP_PLAN
@@ -683,9 +681,8 @@ pub fn dump_load(entry_path: &str) {
     let mut sink = crate::ast::Parser::TokenCollector::new();
     lexer.tokenize_into(&mut sink);
     let tokens: Vec<crate::ast::Parser::Token<'_>> = sink.into_tokens();
-    let tokens_ref = arena.alloc_slice_copy(&tokens);
     let mut parser =
-        crate::ast::Parser::Parser::new(tokens_ref, &arena, crate::ast::Parser::ErrorCollector::new());
+        crate::ast::Parser::Parser::new(tokens, &arena, crate::ast::Parser::ErrorCollector::new());
     let entry_module = match parser.parse_module(entry_path) {
         Ok(m) => m,
         Err(err) => {

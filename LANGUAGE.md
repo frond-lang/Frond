@@ -1,0 +1,293 @@
+# Frond language reference
+
+This document describes the source syntax accepted by the Rust compiler in `core/src/ast/Parser.rs`. Type checking and runtime support are separate. A construct can parse successfully and still fail type checking, execution, or the `frondc native` backend.
+
+The grammar below is a readable summary of the parser, not a generated parser input. When behavior is unclear, the parser and the positive and negative fixtures are authoritative.
+
+## Source files
+
+Source files use the `.frond` extension. Names are case-sensitive.
+
+```text
+letter       = "A".."Z" | "a".."z" ;
+digit        = "0".."9" ;
+identifier   = (letter | "_") { letter | digit | "_" } ;
+line-comment = "//" { any-character-except-newline } ;
+block-comment = "/*" { character | block-comment } "*/" ;
+```
+
+Identifiers are ASCII-only and case-sensitive. The lexer recognizes these case-sensitive keywords:
+
+```text
+fun type trait override pack pub import as
+val var match if else async channel select atomic loop for in while
+break continue return throw lazy defer this super
+```
+
+`true`, `false`, and `null` are literal tokens. The parser recognizes `void` as a literal in expression position. `This` is an identifier spelling that the type parser also accepts as the current type name.
+
+Whitespace and comments separate tokens. Block comments can nest. Newlines are not statement terminators. A semicolon is also skipped as whitespace, so use braces and expression boundaries to make statements clear. Line breaks matter where the parser distinguishes a new expression from a call or index suffix, or from unary negation, reference, or dereference operators.
+
+Integer literals include decimal, hexadecimal, octal, binary, underscore separators, and optional type suffixes. Examples include `42`, `1_000`, `0xFF`, `0o755`, `0b1010`, and `42u64`. Floating-point literals include decimal fractions, decimal exponents, hexadecimal floats, and optional type suffixes, as in `3.14`, `.5`, `1e-3`, `0x1.8p1`, and `3.14f32`.
+
+The built-in numeric suffixes are `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f16`, `f32`, `f64`, and `f128`. Unsuffixed integer and float literals use an expected type when one is available, then default to `i32` and `f64` respectively.
+
+Character and string literals support UTF-8 text. Escapes include `\n`, `\r`, `\t`, `\0`, `\\`, escaped quotes, `\xHH`, `\uHHHH`, and `\u{H...}`. Strings interpolate expressions with `{expression}`. Write `{{` and `}}`, or escape braces, to include literal braces. Raw newlines are not allowed in string text outside an interpolation expression.
+
+## Modules and declarations
+
+```ebnf
+module          = { module_item } ;
+module_item     = declaration | top_level_statement | expression_item ;
+top_level_statement = val_decl | var_decl | return_stmt | throw_stmt
+                    | defer_stmt | while_stmt | for_stmt | loop_stmt ;
+expression_item = expression [ "=" expression ] ;
+
+declaration     = function_decl | type_decl | trait_decl
+                | import_decl | pack_decl | public_global ;
+
+function_decl   = { attribute } [ "pub" ] [ "async" ] "fun" identifier
+                  [ type_params ] "(" [ parameters ] ")" ":" type
+                  ( expression | raw_c_block ) ;
+
+public_global   = "pub" ( val_decl | var_decl ) ;
+import_decl     = [ "pub" ] "import" module_path
+                  [ "." "{" [ import_items ] "}" ] ;
+import_items    = import_item { "," import_item } [ "," ] ;
+import_item     = identifier [ "as" identifier ] ;
+pack_decl       = [ "pub" ] "pack" identifier ;
+module_path     = identifier { "." identifier } ;
+
+attribute       = "@" identifier
+                  [ "(" [ attribute_arg { "," attribute_arg } [ "," ] ")"
+                  | string ] ;
+attribute_arg   = string | identifier ;
+raw_c_block     = "#{" { character } "}#" ;
+```
+
+Imports use dotted paths. Selective imports use `.{...}`, with optional member aliases. The parser does not have a whole-module `import A as B` form. `pack.frond` files declare directory submodules with `pub pack Name`.
+
+Attributes are parsed on function declarations. `@extern`, `@c_include`, `@internal`, and raw C bodies have additional builtin-module restrictions enforced by semantic analysis.
+
+Top-level functions must declare a return type. `async fun f(): T` and `async fun f(): Async<T>` are both accepted. In an async declaration, the written return type denotes the value produced by awaiting the function.
+
+```frond
+import std.time
+import std.io.File.{read_file as read}
+
+pub async fun fetch(): i32 {
+    Timer(1_000_000).await()
+    42
+}
+```
+
+## Types
+
+```ebnf
+type            = prefix_type | function_type ;
+prefix_type     = "&" type | "&&" type | "*" type ;
+function_type   = ( "(" [ type_list ] ")" | nullable_type ) "->" type
+                | nullable_type ;
+nullable_type   = primary_type { nullable_suffix } ;
+nullable_suffix = "?" | "??" | "[]" | "[" integer "]" ;
+primary_type    = module_path [ type_args ]
+                | "This" | "this"
+                | "(" type ")"
+                | "(" record_type_fields ")" ;
+type_args       = "<" type_list ">" ;
+type_list       = type { "," type } [ "," ] ;
+record_type_fields = identifier ":" type
+                     { "," identifier ":" type } [ "," ] ;
+```
+
+Common built-in types are the numeric types above, `bool`, `char`, `str`, `void`, and `never`. Generic applications include `List<i32>`, `Map<str, i64>`, `Throw<T, E>`, and `Async<T>`. Function types include `() -> R`, `A -> R`, and `(A, B) -> R`.
+
+Suffixes apply from left to right. For example, `i32?[]` is an array of nullable integers, while `i32[]?` is a nullable array. `T??` can be tokenized and parsed as two nullable suffixes, but semantic analysis rejects explicit nested nullable types.
+
+`T[N]` is accepted as a sized-array type annotation. The current type checker does not enforce that size against an array value. `*T` is raw-pointer syntax intended for FFI. `&T` and `&&T` are reference types.
+
+Type parameters can carry trait bounds or kinds.
+
+```ebnf
+type_params     = "<" type_param { "," type_param } [ "," ] ">" ;
+type_param      = identifier [ ":" ( type_param_bounds | kind ) ] ;
+type_param_bounds = trait_name | "(" trait_name { "," trait_name } [ "," ] ")" ;
+trait_name      = module_path ;
+trait_ref       = trait_name [ type_args ] ;
+trait_refs      = trait_ref { "," trait_ref } [ "," ] ;
+named_type_ref  = module_path [ type_args ] ;
+named_type_refs = named_type_ref { "," named_type_ref } [ "," ] ;
+kind            = "*" [ "->" kind ] | "(" kind ")" ;
+```
+
+Examples include `<T: Show>`, `<T: (Show, Counted)>`, and `<F: * -> *>`. Type-parameter bounds currently take trait names without type arguments. Implemented-trait and base-type entries may include them.
+
+## Type, trait, and method declarations
+
+```ebnf
+type_decl       = [ "pub" ] "type" identifier [ type_params ] [ base_types ]
+                  [ implemented_trait_clause ] "=" type_def [ method_block ] ;
+base_types      = "(" [ named_type_refs ] ")" ;
+implemented_trait_clause = ":" ( trait_refs | "(" [ trait_refs ] ")" ) ;
+type_def        = sum_type | record_type_def | single_constructor | type ;
+sum_type        = "|" constructor { "|" constructor } ;
+record_type_def = "(" [ type_record_fields ] ")" ;
+single_constructor = identifier "(" [ constructor_fields ] ")" ;
+constructor     = identifier [ "(" [ constructor_fields ] ")" ] [ ":" type ] ;
+constructor_fields = constructor_field { "," constructor_field } [ "," ] ;
+constructor_field = [ "pub" ] identifier ":" type | type ;
+type_record_fields = [ "pub" ] identifier ":" type
+                     { "," [ "pub" ] identifier ":" type } [ "," ] ;
+method_block    = "{" { method_decl } "}" ;
+
+trait_decl      = [ "pub" ] "trait" identifier [ type_params ] [ trait_parents ]
+                  "{" { associated_type | method_decl } "}" ;
+trait_parents   = "(" [ trait_refs ] ")" ;
+associated_type = "type" identifier [ ":" kind ] ;
+method_decl     = [ "pub" ] [ "override" ] [ "async" ] "fun" [ "&" ]
+                  identifier [ type_params ] "(" [ parameters ] ")" ":" type
+                  [ "=" identifier "." identifier ] [ block ] ;
+```
+
+The leading `|` is required before the first variant in a sum type. A single constructor can also be written without it. A one-field positional constructor such as `type Meters = Meters(f64)` declares a newtype. Named fields use `name: Type`; positional fields use just a type.
+
+Concrete base types appear before the `:` that lists implemented traits. For example, `type Dog(Animal): Pet = Dog(name: str) { ... }`.
+
+Method receivers are implicit. `fun &name(...)` marks the receiver as `&this`; without `&`, the receiver is by value. A method can delegate with `= Trait.method`, optionally followed by its own block body.
+
+Associated types and kind annotations have parser representations, but their semantic support is limited. Parsing them successfully does not guarantee that declarations using them can be checked or compiled.
+
+## Functions, statements, and blocks
+
+```ebnf
+parameters      = parameter { "," parameter } [ "," ] ;
+parameter       = identifier [ ":" type ] ;
+block           = "{" { statement } [ expression ] "}" ;
+
+statement       = val_decl | var_decl | local_function | local_type | local_trait
+                | return_stmt | throw_stmt | defer_stmt
+                | "break" | "continue" | while_stmt | for_stmt | loop_stmt
+                | expression_stmt ;
+val_decl        = "val" identifier [ ":" type ] "=" expression ;
+var_decl        = "var" identifier [ ":" type ] "=" expression ;
+local_function  = "fun" identifier [ type_params ] "(" [ parameters ] ")"
+                  [ ":" type ] expression ;
+local_type      = "type" identifier [ type_params ] [ base_types ]
+                  [ implemented_trait_clause ] "=" type_def [ method_block ] ;
+local_trait     = "trait" identifier [ type_params ] [ trait_parents ]
+                  "{" { associated_type | method_decl } "}" ;
+return_stmt     = "return" [ expression ] ;
+throw_stmt      = "throw" expression ;
+defer_stmt      = "defer" expression [ "=" expression ] ;
+while_stmt      = "while" expression unary_expr ;
+for_stmt        = "for" identifier "in" expression unary_expr ;
+loop_stmt       = "loop" unary_expr ;
+expression_stmt = expression [ assignment ] ;
+assignment      = "=" expression | compound_assignment expression ;
+compound_assignment = "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+```
+
+The last expression in a block supplies its value. Declarations and statements do not need trailing semicolons. Local functions may omit their return annotation when it can be inferred. Parameters may omit annotations when inference can determine their types. Top-level assignment items accept `=`, while compound assignment is parsed as a block statement.
+
+`if`, `while`, `for`, `match`, and match guards normally take conditions without C-style wrapping parentheses. Parentheses that group only part of a larger expression remain valid, as in `if (n & 1) == 0 { ... }`.
+
+## Lambdas and expressions
+
+The lambda syntax accepted by the parser is `fun(params): ReturnType body` and `async fun(params): ReturnType body`. The return annotation is required. `(params) => expression` is not a Frond lambda form.
+
+```frond
+val double = fun(x: i32): i32 { x * 2 }
+val add = fun(a: i32, b: i32): i32 a + b
+val async_value = async fun(): i32 { 42 }
+```
+
+Expressions include literals, names, calls, member access, method calls, arrays, record values, blocks, conditionals, matches, lambdas, casts, propagation, and operators.
+
+```ebnf
+expression      = cast_expr { binary_operator cast_expr } ;
+cast_expr       = unary_expr { "as" cast_type } ;
+unary_expr      = { unary_operator } postfix_expr ;
+unary_operator  = "!" | "~" | "&" | "&&" | "*" | "-" ;
+postfix_expr    = primary { call_suffix | member_suffix | index_or_slice | "?" | "!" } ;
+primary         = literal | identifier | "channel" | "this" | "super"
+                | parenthesized_expr | array | record | block | if_expr
+                | match_expr | lambda | select_expr | "lazy" expression
+                | "atomic" primary | inline_trait ;
+parenthesized_expr = "()" | "(" expression ")" ;
+call_suffix     = [ type_args ] "(" [ arguments ] ")" ;
+member_suffix   = "." identifier [ call_args ]
+                | "?." identifier [ call_args ] ;
+index_or_slice  = "[" expression "]"
+                | "[" expression ( ".." | "..=" ) expression "]" ;
+call_args       = [ type_args ] "(" [ arguments ] ")" ;
+cast_type       = "&" cast_type | "&&" cast_type | "*" cast_type
+                | cast_name { nullable_suffix } ;
+cast_name       = module_path | "This" | "this" ;
+arguments       = expression { "," expression } [ "," ] ;
+if_expr         = "if" expression unary_expr [ "else" unary_expr ] ;
+match_expr      = "match" expression "{" { match_arm [ "," ] } "}" ;
+match_arm       = pattern [ "if" expression ] "=>" ( expression | control_stmt ) ;
+control_stmt    = return_stmt | throw_stmt | "break" | "continue" ;
+lambda          = [ "async" ] "fun" "(" [ parameters ] ")" ":" type expression ;
+inline_trait    = "trait" "{" { method_decl } "}" ;
+literal         = integer | float | character | string
+                | "true" | "false" | "null" | "void" ;
+array           = "[" [ array_elements | expression "," ".." expression ] "]" ;
+array_elements  = expression { "," expression } [ "," ] ;
+record          = "(" record_expr_fields ")"
+                | "(" "..." expression [ "," record_expr_fields ] ")"
+                | "(" record_expr_fields "," "..." expression [ "," record_expr_fields ] ")" ;
+record_expr_fields = record_expr_field { "," record_expr_field } [ "," ] ;
+record_expr_field = identifier ":" expression ;
+binary_operator = "??" | "||" | "&&" | "|" | "^" | "&"
+                | "<<" | ">>" | "==" | "!=" | "===" | "!=="
+                | "<" | ">" | "<=" | ">=" | ".." | "..="
+                | "+" | "-" | "++" | "*" | "/" | "%" ;
+```
+
+Repeated direct function calls such as `f(a)(b)` are rejected. Bind a partial result or use a normal function value instead.
+
+Operator precedence, from strongest to weakest, is postfix operations, unary operations, `as`, `* / %`, `+ - ++`, `<< >>`, ranges, comparisons, equality, bitwise `&`, `^`, `|`, logical `&&`, `||`, then right-associative `??`. Equality also includes reference identity `===` and `!==`. Cast targets exclude generic and function types.
+
+Match and select arms can be separated by commas. The parser also accepts omitted commas when it can identify the end of an arm expression.
+
+## Patterns
+
+```ebnf
+pattern         = primary_pattern { "|" primary_pattern } ;
+primary_pattern = "_" | binding_pattern | pattern_literal
+                | constructor_pattern | record_pattern ;
+binding_pattern = identifier | ( "val" | "var" ) identifier ;
+pattern_literal = integer | float | character | string
+                | "true" | "false" | "null" ;
+constructor_pattern = module_path [ "(" [ pattern_list ] ")" ] ;
+record_pattern  = "()" | "(" record_pattern_fields ")"
+                | "(" pattern [ "," pattern_list ] [ "," ] ")" ;
+record_pattern_fields = identifier ":" pattern
+                         { "," identifier ":" pattern } [ "," ] ;
+pattern_list    = pattern { "," pattern } [ "," ] ;
+```
+
+Patterns support wildcard and variable bindings, literal values, constructors, nested patterns, record fields, or-patterns, and `if` guards on match arms. A negative numeric literal is not a direct pattern. Use a guard such as `n if n < 0`. Positional record patterns parse, but named-field patterns or constructor patterns should be used where correct field binding matters.
+
+## Coroutine handles
+
+Calling an `async fun` returns an `Async<T>` handle. The Rust host and the LLVM backend schedule the task on the current thread. `task.await()` returns `T` on completion and propagates cancellation if the task was cancelled. `task.cancel()` returns `void` and requests cooperative cancellation. Both use ordinary method-call syntax. See [coroutines](README.md#coroutines) for scheduling, cleanup and thread boundaries.
+
+## Async selection
+
+```ebnf
+select_expr     = "select" "{" { select_arm [ "," ] } "}" ;
+select_arm      = "timeout" "(" expression ")" "=>" expression
+                | expression "=>" [ identifier "=>" ] expression ;
+```
+
+Receive arms are normally written as `ch.recv() => value => body`. Their event-source expression may also be a channel expression. Timeout durations are nanoseconds.
+
+## Support boundaries
+
+This reference documents parser syntax. The interpreter, type checker, and native backend have separate support boundaries. The Rust interpreter supports a wider feature set than the current `frondc native` backend. A native-backend limitation does not make the syntax invalid.
+
+Current semantic restrictions include rejecting explicit nested nullable types (`T??`), requiring `for` values to implement `Iterator`, and rejecting iteration over nullable elements because `null` marks the end of iteration. Array size annotations such as `i32[8]` parse, but their declared size is not currently enforced. Attributes and inline C blocks have builtin-module permission rules. See [the syntax and typing restrictions](../tests/BUG_REPORT.md#已知语法与类型限制) and the test suites for the current behavior.
+
+To inspect each compiler phase, use `frond debug --stage ast`, `frond debug --stage check`, and `frond run`. `debug --stage ast` shows parse acceptance, `debug --stage check` shows type checking, and `run` also exercises IR construction and execution.

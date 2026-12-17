@@ -14,6 +14,7 @@ use wide::{i32x4, i64x4};
 pub use super::Tag::ValueTag;
 
 use super::value::*;
+use super::{AtomicValue, ChannelValue, ReceiverValue, SenderValue};
 use super::Ops::SIMD_LANES;
 use super::Ops::PARALLEL_THRESHOLD;
 use super::Ops::par_chunk_size;
@@ -336,10 +337,10 @@ impl ValueArena {
         match v {
             Value::Null => ValueHandle::NULL,
             Value::Void => ValueHandle::VOID,
-            Value::Scalar(sv, tag) => unsafe {
-                match tag {
-                    ValueTag::Bool => if sv.bool_val { ValueHandle::TRUE } else { ValueHandle::FALSE },
-                    ValueTag::Char => self.alloc_char(sv.char_val),
+            Value::Scalar(sv) => unsafe {
+                match sv.tag() {
+                    ValueTag::Bool => if v.as_bool() { ValueHandle::TRUE } else { ValueHandle::FALSE },
+                    ValueTag::Char => self.alloc_char(v.as_char() as u32),
                     ValueTag::I8 => self.alloc_i8(sv.i8_val),
                     ValueTag::I16 => self.alloc_i16(sv.i16_val),
                     ValueTag::I32 => self.alloc_i32(sv.i32_val),
@@ -356,7 +357,7 @@ impl ValueArena {
                     ValueTag::F32 => self.alloc_f32(sv.f32_val),
                     ValueTag::F64 => self.alloc_f64(sv.f64_val),
                     ValueTag::F128 => self.alloc_f128(F128(std::mem::transmute(sv.f128_val))),
-                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", tag),
+                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", sv.tag()),
                 }
             },
             Value::Str(s) => self.alloc_heap_value(Value::Str(s.clone())),
@@ -371,7 +372,7 @@ impl ValueArena {
             ValueTag::Null => Value::Null,
             ValueTag::Void => Value::Void,
             ValueTag::Bool => Value::bool_val(self.get_bool(h)),
-            ValueTag::Char => Value::char_val(unsafe { char::from_u32_unchecked(self.get_char(h)) }),
+            ValueTag::Char => Value::char_val(char::from_u32(self.get_char(h)).unwrap_or('\0')),
             ValueTag::I8 => Value::i8(self.get_i8(h)),
             ValueTag::I16 => Value::i16(self.get_i16(h)),
             ValueTag::I32 => Value::i32(self.get_i32(h)),
@@ -416,8 +417,7 @@ impl ValueArena {
     ) {
         let slot = self.ref_bucket.get_mut(handle.index() as u32);
         let r = match slot { Value::Record(r) => r, _ => return };
-        let idx = r.shape().field_names.iter()
-            .position(|n| n.as_deref() == Some(field_name));
+        let idx = r.shape().field_names.position(field_name);
         if let Some(i) = idx {
             if i < r.field_count() {
                 let mut fields: Vec<Value> =
@@ -436,7 +436,7 @@ impl ValueArena {
                 std::sync::Arc::new(crate::value::RecordShape {
                     type_name: tn,
                     constructor: "".into(),
-                    field_names: Vec::new(),
+                    field_names: Vec::new().into(),
                     kind: crate::value::ShapeKind::Newtype,
                     field_packs: fp,
                     pack_offsets: po,
@@ -558,11 +558,11 @@ pub fn optimize_array_soa(&mut self, arr: &mut ArrayValue) {
             ValueTag::Usize => ScalarSoA::Usize(arr.elements.iter().map(|h| h.as_usize()).collect()),
             // F16/F128: read the union bit pattern directly, without f64 intermediate (preserves NaN bit exactness)
             ValueTag::F16 => ScalarSoA::F16(arr.elements.iter().map(|h| {
-                let Value::Scalar(sv, _) = h else { unreachable!("tag checked above") };
+                let Value::Scalar(sv) = h else { unreachable!("tag checked above") };
                 unsafe { sv.f16_val }
             }).collect()),
             ValueTag::F128 => ScalarSoA::F128(arr.elements.iter().map(|h| {
-                let Value::Scalar(sv, _) = h else { unreachable!("tag checked above") };
+                let Value::Scalar(sv) = h else { unreachable!("tag checked above") };
                 unsafe { F128(std::mem::transmute(sv.f128_val)) }
             }).collect()),
             _ => return,
@@ -1016,8 +1016,6 @@ impl ValueTrait for ValueHandle {
         arena.get_ref(*self).as_record()
     }
     #[inline]
-    #[inline]
-    #[inline]
     fn as_cell<'a>(&self, arena: &'a ValueArena) -> Option<&'a Cell> {
         match arena.heap_obj_opt(*self)? {
             HeapObj::Cell(c) => Some(c),
@@ -1341,108 +1339,6 @@ fn simd_eq_i64_chunk(a: &[i64], b: &[i64]) -> bool {
         .all(|(&x, &y)| x == y)
 }
 
-/// f32 bitwise comparison (avoids NaN inequality issues).
-#[inline]
-fn simd_eq_f32_bits(a: &[f32], b: &[f32]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let n = a.len();
-    if n == 0 {
-        return true;
-    }
-    if n >= PARALLEL_THRESHOLD {
-        let chunk = par_chunk_size(n);
-        return a.par_chunks(chunk)
-            .zip(b.par_chunks(chunk))
-            .all(|(ca, cb)| simd_eq_f32_bits_chunk(ca, cb));
-    }
-    simd_eq_f32_bits_chunk(a, b)
-}
-
-#[inline]
-fn simd_eq_f32_bits_chunk(a: &[f32], b: &[f32]) -> bool {
-    let n = a.len();
-    let simd_len = (n / SIMD_LANES) * SIMD_LANES;
-    for (ca, cb) in a[..simd_len]
-        .chunks_exact(SIMD_LANES)
-        .zip(b[..simd_len].chunks_exact(SIMD_LANES))
-    {
-        let va = i32x4::new([
-            ca[0].to_bits() as i32,
-            ca[1].to_bits() as i32,
-            ca[2].to_bits() as i32,
-            ca[3].to_bits() as i32,
-        ]);
-        let vb = i32x4::new([
-            cb[0].to_bits() as i32,
-            cb[1].to_bits() as i32,
-            cb[2].to_bits() as i32,
-            cb[3].to_bits() as i32,
-        ]);
-        let mask = va.simd_eq(vb);
-        let arr = mask.to_array();
-        if arr.contains(&0) {
-            return false;
-        }
-    }
-    a[simd_len..]
-        .iter()
-        .zip(&b[simd_len..])
-        .all(|(&x, &y)| x.to_bits() == y.to_bits())
-}
-
-/// f64 bitwise comparison (avoids NaN inequality issues).
-#[inline]
-fn simd_eq_f64_bits(a: &[f64], b: &[f64]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let n = a.len();
-    if n == 0 {
-        return true;
-    }
-    if n >= PARALLEL_THRESHOLD {
-        let chunk = par_chunk_size(n);
-        return a.par_chunks(chunk)
-            .zip(b.par_chunks(chunk))
-            .all(|(ca, cb)| simd_eq_f64_bits_chunk(ca, cb));
-    }
-    simd_eq_f64_bits_chunk(a, b)
-}
-
-#[inline]
-fn simd_eq_f64_bits_chunk(a: &[f64], b: &[f64]) -> bool {
-    let n = a.len();
-    let simd_len = (n / SIMD_LANES) * SIMD_LANES;
-    for (ca, cb) in a[..simd_len]
-        .chunks_exact(SIMD_LANES)
-        .zip(b[..simd_len].chunks_exact(SIMD_LANES))
-    {
-        let va = i64x4::new([
-            ca[0].to_bits() as i64,
-            ca[1].to_bits() as i64,
-            ca[2].to_bits() as i64,
-            ca[3].to_bits() as i64,
-        ]);
-        let vb = i64x4::new([
-            cb[0].to_bits() as i64,
-            cb[1].to_bits() as i64,
-            cb[2].to_bits() as i64,
-            cb[3].to_bits() as i64,
-        ]);
-        let mask = va.simd_eq(vb);
-        let arr = mask.to_array();
-        if arr.contains(&0) {
-            return false;
-        }
-    }
-    a[simd_len..]
-        .iter()
-        .zip(&b[simd_len..])
-        .all(|(&x, &y)| x.to_bits() == y.to_bits())
-}
-
 // -------------------- SoA SIMD batch hash --------------------
 
 /// Hashes SoA data in SIMD batches.
@@ -1573,7 +1469,7 @@ fn simd_soa_deep_clone(soa: &ScalarSoA) -> Vec<Value> {
 pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
     match (a, b) {
         (HeapObj::Array(x), HeapObj::Array(y)) => {
-            if x.fixed_size != y.fixed_size || x.elements.len() != y.elements.len() {
+            if x.fixed_size != y.fixed_size || x.len() != y.len() {
                 return false;
             }
             // SoA SIMD fast path: both sides have scalar_soa of the same type
@@ -1581,6 +1477,11 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
                 if let Some(result) = try_simd_soa_equals(sa, sb) {
                     return result;
                 }
+            }
+            if x.scalar_soa.is_some() || y.scalar_soa.is_some() {
+                return (0..x.len()).all(|i| {
+                    value_equals_with_arena(&x.get(i).unwrap(), &y.get(i).unwrap(), arena)
+                });
             }
             // Fall back: element-wise comparison (elements are Values)
             x.elements
@@ -1655,6 +1556,9 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
             }
         }
         (HeapObj::AtomicVal(x), HeapObj::AtomicVal(y)) => {
+            if x.same_storage(y) {
+                return true;
+            }
             let xv = x.load();
             let yv = y.load();
             value_equals_with_arena(&xv, &yv, arena)
@@ -1662,11 +1566,12 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
         // AsyncVal: each AsyncHandle represents an independent async operation; two distinct instances are never equal
         // (equality of the same instance is guaranteed by the upper-layer Arc::ptr_eq)
         (HeapObj::AsyncVal(_), HeapObj::AsyncVal(_)) => false,
-        // Arc-wrapped shared resources: compared by pointer identity (semantically correct—only the same channel is equal)
-        (HeapObj::ChannelVal(x), HeapObj::ChannelVal(y)) => std::sync::Arc::ptr_eq(x, y),
-        (HeapObj::SenderVal(x), HeapObj::SenderVal(y)) => std::sync::Arc::ptr_eq(&x.channel, &y.channel),
-        (HeapObj::ReceiverVal(x), HeapObj::ReceiverVal(y)) => std::sync::Arc::ptr_eq(&x.channel, &y.channel),
+        // A round trip through another heap reconstructs the wrappers.
+        (HeapObj::ChannelVal(x), HeapObj::ChannelVal(y)) => x.id() == y.id(),
+        (HeapObj::SenderVal(x), HeapObj::SenderVal(y)) => x.channel.id() == y.channel.id(),
+        (HeapObj::ReceiverVal(x), HeapObj::ReceiverVal(y)) => x.channel.id() == y.channel.id(),
         (HeapObj::CoroutineFrame, HeapObj::CoroutineFrame) => false,
+        (HeapObj::ThreadHandle(x), HeapObj::ThreadHandle(y)) => x.same_handle(y),
         // FFI opaque pointers: equal iff raw pointer value matches
         (HeapObj::OpaquePtr(x), HeapObj::OpaquePtr(y)) => x.ptr == y.ptr,
         // Lib/ForeignFn: identity via the shared handle (Arc ptr_eq), like ChannelVal
@@ -1689,7 +1594,9 @@ pub fn value_equals(a: &Value, b: &Value) -> bool {
 pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) | (Value::Void, Value::Void) => true,
-        (Value::Scalar(av, at), Value::Scalar(bv, bt)) => {
+        (Value::Scalar(av), Value::Scalar(bv)) => {
+            let at = av.tag();
+            let bt = bv.tag();
             if at != bt {
                 // Cross-tag scalar pair: `i64? == 42` routes through this
                 // generic eq (the nullable dispatch in the IR builder sends
@@ -1697,14 +1604,16 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
                 // The dedicated scalar comparison paths promote numerically;
                 // this generic path must compare by numeric value too, not
                 // silently return false.
-                return scalar_cross_tag_eq(av, *at, bv, *bt);
+                return scalar_cross_tag_eq(av, at, bv, bt);
             }
             // Compare the union field bit pattern by tag.
             // Note: when a match arm body starts with `unsafe {}`, Rust parses it as an "expression block"
             // and treats it as the entire arm body; a subsequent `==` would be parsed as the next arm's
             // pattern. The comparison expression must be wrapped in parentheses.
             match at {
-                ValueTag::Bool => (unsafe { av.bool_val } == unsafe { bv.bool_val }),
+                ValueTag::Bool => {
+                    (unsafe { av.u8_val != 0 } == unsafe { bv.u8_val != 0 })
+                }
                 ValueTag::Char => (unsafe { av.char_val } == unsafe { bv.char_val }),
                 ValueTag::I8 => (unsafe { av.i8_val } == unsafe { bv.i8_val }),
                 ValueTag::I16 => (unsafe { av.i16_val } == unsafe { bv.i16_val }),
@@ -1729,8 +1638,8 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
                 // flip to IEEE false (NaN != NaN), aligning deep equality
                 // with bare NaN semantics.
                 ValueTag::F16 | ValueTag::F32 | ValueTag::F64 => {
-                    let va = Value::Scalar(av.clone(), *at);
-                    let vb = Value::Scalar(bv.clone(), *bt);
+                    let va = Value::Scalar(av.clone());
+                    let vb = Value::Scalar(bv.clone());
                     va.as_float_f64() == vb.as_float_f64()
                 }
                 // F128: byte-wise for now — F128's PartialEq is byte-derived
@@ -1778,7 +1687,7 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
 /// the dedicated scalar comparison paths apply: integers compare exactly
 /// (signed/unsigned mixed by magnitude), floats compare by value (f128
 /// involved → compare as f128 to keep full precision).
-fn scalar_cross_tag_eq(av: &crate::value::ScalarValue, at: ValueTag, bv: &crate::value::ScalarValue, bt: ValueTag) -> bool {
+fn scalar_cross_tag_eq(av: &crate::value::Scalar, at: ValueTag, bv: &crate::value::Scalar, bt: ValueTag) -> bool {
     use crate::value::ValueTag;
     let unsigned = |t: ValueTag| {
         matches!(
@@ -1786,8 +1695,8 @@ fn scalar_cross_tag_eq(av: &crate::value::ScalarValue, at: ValueTag, bv: &crate:
             ValueTag::U8 | ValueTag::U16 | ValueTag::U32 | ValueTag::U64 | ValueTag::U128 | ValueTag::Usize
         )
     };
-    let a = Value::Scalar(av.clone(), at);
-    let b = Value::Scalar(bv.clone(), bt);
+    let a = Value::Scalar(av.clone());
+    let b = Value::Scalar(bv.clone());
     match (at.is_int(), bt.is_int()) {
         (true, true) => match (unsigned(at), unsigned(bt)) {
             (false, false) => a.as_int_i128() == b.as_int_i128(),
@@ -1819,7 +1728,7 @@ struct DeepCloneCache {
 /// Value-path deep clone: scalars/nulls clone directly (cheap); Ref recursively clones the HeapObj.
 fn deep_clone_value(v: &Value, arena: &mut ValueArena, cache: &mut DeepCloneCache) -> Value {
     match v {
-        Value::Null | Value::Void | Value::Scalar(_, _) | Value::Str(_) => v.clone(),
+        Value::Null | Value::Void | Value::Scalar(_) | Value::Str(_) => v.clone(),
         Value::Record(r) => {
             let key = crate::value::record_tagged_ptr(r);
             if let Some(cached) = cache.value.get(&key) {
@@ -1968,6 +1877,7 @@ fn deep_clone_heap(
                 self_upvalue_idx: c.self_upvalue_idx,
                 upvalue_ref_bits: c.upvalue_ref_bits,
                 cell_upvalues: c.cell_upvalues,
+                detached: c.detached,
             })
         }
         HeapObj::Partial(p) => {
@@ -1987,6 +1897,7 @@ fn deep_clone_heap(
                 bound_args,
                 remaining_arity: p.remaining_arity,
                 self_upvalue_idx: p.self_upvalue_idx,
+                detached: p.detached,
             })
         }
         HeapObj::ThrowVal(t) => match &t.payload {
@@ -2002,13 +1913,14 @@ fn deep_clone_heap(
         HeapObj::TraitVal(t) => HeapObj::TraitVal(t.clone()),
         HeapObj::LazyVal(l) => HeapObj::LazyVal(l.clone()),
         HeapObj::ErrorVal(e) => HeapObj::ErrorVal(e.clone()),
-        // AtomicValue.data is a Value; deep-copy recursively
+        // Explicit deep copies start with an independent atomic.
         HeapObj::AtomicVal(a) => HeapObj::AtomicVal(AtomicValue::new(deep_clone_value(&a.load(), arena, cache))),
         HeapObj::AsyncVal(a) => HeapObj::AsyncVal(a.clone()),
         HeapObj::ChannelVal(c) => HeapObj::ChannelVal(c.clone()),
         HeapObj::SenderVal(s) => HeapObj::SenderVal(s.clone()),
         HeapObj::ReceiverVal(r) => HeapObj::ReceiverVal(r.clone()),
         HeapObj::CoroutineFrame => HeapObj::CoroutineFrame,
+        HeapObj::ThreadHandle(h) => HeapObj::ThreadHandle(h.clone()),
         HeapObj::OpaquePtr(op) => HeapObj::OpaquePtr(op.clone()),
         HeapObj::LibVal(l) => HeapObj::LibVal(l.clone()),
         HeapObj::ForeignFnVal(f) => HeapObj::ForeignFnVal(f.clone()),
@@ -2141,7 +2053,7 @@ impl ValueArena {
     ) -> ValueHandle {
         self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
             {
-                let n = field_names.len();
+                let n = fields.len();
                 let (fp, po, vr) =
                     crate::value::RecordShape::compute_layout(&vec![0xFF; n]);
                 let tn_owned: String = type_name.into();
@@ -2171,14 +2083,14 @@ impl ValueArena {
     ) -> ValueHandle {
         self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
             {
-                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&[]);
+                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&vec![0xFF; fields.len()]);
                 let tn_owned: String = type_name.into();
                 let ct_owned: String = constructor.into();
                 let disc = crate::value::ctor_disc(&tn_owned, &ct_owned);
                 std::sync::Arc::new(crate::value::RecordShape {
                     type_name: tn_owned.into(),
                     constructor: ct_owned.into(),
-                    field_names: Vec::new(),
+                    field_names: Vec::new().into(),
                     kind: crate::value::ShapeKind::Adt,
                     field_packs: fp,
                     pack_offsets: po,
@@ -2198,7 +2110,7 @@ impl ValueArena {
                 std::sync::Arc::new(crate::value::RecordShape {
                     type_name: tn,
                     constructor: "".into(),
-                    field_names: Vec::new(),
+                    field_names: Vec::new().into(),
                     kind: crate::value::ShapeKind::Newtype,
                     field_packs: fp,
                     pack_offsets: po,
@@ -2376,7 +2288,7 @@ impl ValueArena {
 /// of the resource it refers to.
 pub fn deep_clone_data_value(v: &Value) -> Value {
     match v {
-        Value::Null | Value::Void | Value::Scalar(_, _) | Value::Str(_) => v.clone(),
+        Value::Null | Value::Void | Value::Scalar(_) | Value::Str(_) => v.clone(),
         Value::Record(r) => Value::Record(crate::value::RecordRef::new(
             r.shape().clone(),
             (0..r.field_count()).map(|i| deep_clone_data_value(&r.field(i))).collect(),

@@ -7,6 +7,7 @@
 // ─── trunc (truncation toward zero) ───
 // Implemented by casting to integer and back to achieve truncation
 
+import std.core.reflect.Reflect
 fun trunc_f64_impl(x: f64): f64 {
     (x as i64) as f64
 }

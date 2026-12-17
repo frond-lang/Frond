@@ -5,6 +5,7 @@
 // Generic functions use match x.type_name() to dispatch to corresponding precision implementations by type.
 
 // ─── f64 constants (hexadecimal floating point literals, IEEE 754 exact bit patterns) ───
+import std.core.reflect.Reflect
 pub val PI: f64      = 0x1.921fb54442d18p+1
 pub val E: f64       = 0x1.5bf0a8b145769p+1
 pub val LN2: f64     = 0x1.62e42fefa39efp-1

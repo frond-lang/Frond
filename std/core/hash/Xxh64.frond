@@ -7,6 +7,7 @@
 // cryptographic. Spec vectors: xxh64("") = 0xEF46DB3751D8E999,
 // sum("a") = 0xD24EC4F1A98C6E5B.
 
+import std.core.reflect.Reflect
 val P1: u64 = 0x9E3779B185EBCA87
 val P2: u64 = 0xC2B2AE3D27D4EB4F
 val P3: u64 = 0x165667B19E3779F9

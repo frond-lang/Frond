@@ -30,6 +30,7 @@ pub mod Schedule;
 pub mod Frame;
 pub mod Subgraph;
 pub mod Strategy;
+pub mod Thread;
 
 pub use EngineCore::{Engine, EngineRef};
 pub use Schedule::{prepare_frame_nodes, notify_downstream, alloc_const_value};

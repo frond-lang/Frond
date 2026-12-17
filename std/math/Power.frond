@@ -1,6 +1,7 @@
 // Math standard library — Power/exponential/logarithm + number theory
 //
-// Pure Frond implementation, algorithm: Newton-Raphson (sqrt/cbrt), Taylor + argument reduction (exp/log).
+// Native code uses LLVM sqrt for the f32 and f64 helpers. The portable
+// implementations use Newton-Raphson (sqrt/cbrt) and Taylor series (exp/log).
 // Depends on Round.frond floor/trunc/fmod/ldexp implementation.
 // Generic functions use match x.type_name() to dispatch to corresponding precision implementations by type.
 
@@ -9,6 +10,7 @@
 // First normalize x to [1, 4) to extract even exponent e, iterate on mantissa then restore with ldexp
 
 import std.math.Round.{ldexp_f32_impl, ldexp_f64_impl}
+import std.core.reflect.Reflect
 
 @export
 fun sqrt_f64_impl(x: f64): f64 {

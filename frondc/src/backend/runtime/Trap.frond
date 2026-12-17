@@ -1,0 +1,16 @@
+import backend.Llvm
+import std.ffi.FfiError
+
+var trap_fn: u64 = 0
+var trap_ft: u64 = 0
+
+pub fun initialize(lib: Lib, ctx: u64, module: u64): Throw<void, FfiError> {
+    trap_ft = Llvm.function_type0(lib, Llvm.void_type(lib, ctx)?, false)?
+    trap_fn = Llvm.add_function(lib, module, "llvm.trap", trap_ft)?
+    Ok(void)
+}
+
+pub fun emit_trap(lib: Lib, builder: u64): Throw<void, FfiError> {
+    Llvm.build_call2_0(lib, builder, trap_ft, trap_fn, "")?
+    Ok(void)
+}

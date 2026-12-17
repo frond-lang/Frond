@@ -1,0 +1,63 @@
+// One process-wide control block holds the graph lock, the notification
+// generation and a list of sleeping schedulers. All heap roots remain local.
+import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
+import builtin.atomics.Raw.{raw_cas, raw_fetch_add, raw_load_atomic, raw_store_atomic}
+import builtin.thread.Raw.{raw_shared_guard}
+import std.core.mem.internal.Storage.{zeroed}
+import std.os.internal.thread.Platform.{signal_free, signal_new, signal_send, signal_timeout, signal_wait, pause_thread, yield_thread}
+
+var tls_waiter: u64 = 0
+
+fun lock_graph(): void {
+    val lock = raw_shared_guard()
+    while raw_cas(lock, 0, 1) != 0 { yield_thread() }
+}
+fun unlock_graph(): void { raw_store_atomic(raw_shared_guard(), 0) }
+
+fun generation(): u64 { raw_load_atomic(raw_shared_guard() + 8) + 1 }
+
+// Called under the graph lock after committing a send or close.
+fun notify_channels(): void {
+    val state = raw_shared_guard()
+    raw_fetch_add(state + 8, 1)
+    var waiter = raw_load(state + 16)
+    while waiter != 0 {
+        signal_send(raw_load(waiter + 8))
+        waiter = raw_load(waiter)
+    }
+}
+
+// The caller sampled the generation before probing its inputs. Rechecking
+// under the publication lock closes the race between probing and parking.
+fun park(observed: u64, duration: u64): void {
+    if tls_waiter == 0 {
+        val event = signal_new()
+        if event == 0 { pause_thread() return }
+        tls_waiter = zeroed(16)
+        raw_store(tls_waiter + 8, event)
+    }
+    val head = raw_shared_guard() + 16
+    lock_graph()
+    if observed != generation() {
+        unlock_graph()
+        return
+    }
+    raw_store(tls_waiter, raw_load(head))
+    raw_store(head, tls_waiter)
+    unlock_graph()
+    val event = raw_load(tls_waiter + 8)
+    if duration == 0 { signal_wait(event) } else { signal_timeout(event, duration) }
+    lock_graph()
+    var slot = head
+    while raw_load(slot) != tls_waiter { slot = raw_load(slot) }
+    raw_store(slot, raw_load(tls_waiter))
+    unlock_graph()
+}
+
+fun close_waiter(): void {
+    if tls_waiter != 0 {
+        signal_free(raw_load(tls_waiter + 8))
+        raw_os_free(tls_waiter)
+        tls_waiter = 0
+    }
+}

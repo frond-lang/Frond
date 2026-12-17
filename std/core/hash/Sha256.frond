@@ -1,6 +1,6 @@
 // Sha256.frond — SHA-256 digest, HMAC-SHA256, HKDF-SHA256 (part of std.core.hash)
 //
-// The digest primitive is the embedded-C __sha256_into (builtin/crypto);
+// The digest primitive is the __sha256_into (builtin/crypto);
 // HMAC and HKDF are pure-Frond compositions over it (two/few hash calls —
 // graph-VM speed is plenty for these short messages).
 // First cryptographic members of the hash family (Crc32/Adler32/Xxh64 are

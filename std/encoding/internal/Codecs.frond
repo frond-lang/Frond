@@ -1,0 +1,104 @@
+// Target-only byte kernels. Lengths are byte counts supplied by the array
+// and string ABI. Keep the caller's buffers alive without allocating here.
+import builtin.address.Raw.{raw_load8, raw_store8, raw_trap}
+
+fun hex_digit(n: u8): u8 {
+    if n < 10 { n + 48 } else { n + 87 }
+}
+
+fun hex_value(c: u8): u8 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    255u8
+}
+
+fun rt_hex_encode(dst: u64, cap: u64, src: u64, len: u64): void {
+    if len > cap / 2 { raw_trap() }
+    var i = 0u64
+    while i < len {
+        val byte = raw_load8(src + i)
+        raw_store8(dst + i * 2, hex_digit(byte >> 4))
+        raw_store8(dst + i * 2 + 1, hex_digit(byte & 15))
+        i = i + 1
+    }
+}
+
+fun rt_hex_decode(dst: u64, cap: u64, src: u64, len: u64): i64 {
+    if len % 2 != 0 || len / 2 > cap { return -1i64 }
+    var i = 0u64
+    while i < len / 2 {
+        val hi = hex_value(raw_load8(src + i * 2))
+        val lo = hex_value(raw_load8(src + i * 2 + 1))
+        if hi > 15 || lo > 15 { return -1i64 }
+        raw_store8(dst + i, (hi << 4) | lo)
+        i = i + 1
+    }
+    i as i64
+}
+
+fun b64_digit(n: u32): u8 {
+    if n < 26 { return (65 + n) as u8 }
+    if n < 52 { return (71 + n) as u8 }
+    if n < 62 { return (n - 4) as u8 }
+    if n == 62 { 43u8 } else { 47u8 }
+}
+
+fun b64_value(c: u8): u32 {
+    if c >= 65 && c <= 90 { return (c - 65) as u32 }
+    if c >= 97 && c <= 122 { return (c - 71) as u32 }
+    if c >= 48 && c <= 57 { return (c + 4) as u32 }
+    if c == 43 { return 62u32 }
+    if c == 47 { return 63u32 }
+    64u32
+}
+
+fun rt_b64_encode(dst: u64, cap: u64, src: u64, len: u64): void {
+    var i = 0u64
+    var j = 0u64
+    while i < len {
+        if cap - j < 4 { raw_trap() }
+        val remaining = len - i
+        var bits = (raw_load8(src + i) as u32) << 16
+        if remaining > 1 { bits = bits | ((raw_load8(src + i + 1) as u32) << 8) }
+        if remaining > 2 { bits = bits | (raw_load8(src + i + 2) as u32) }
+        raw_store8(dst + j, b64_digit(bits >> 18))
+        raw_store8(dst + j + 1, b64_digit((bits >> 12) & 63))
+        raw_store8(dst + j + 2, if remaining > 1 { b64_digit((bits >> 6) & 63) } else { 61u8 })
+        raw_store8(dst + j + 3, if remaining > 2 { b64_digit(bits & 63) } else { 61u8 })
+        i = i + 3
+        j = j + 4
+    }
+}
+
+fun rt_b64_decode(dst: u64, cap: u64, src: u64, len: u64): i64 {
+    if len % 4 != 0 { return -1i64 }
+    // Only the last one or two bytes may be '='. Any earlier '=' goes
+    // through b64_value and fails, including a third padding byte.
+    var end = len
+    if end > 0 && raw_load8(src + end - 1) == 61 { end = end - 1 }
+    if end > 0 && raw_load8(src + end - 1) == 61 { end = end - 1 }
+    val size = len / 4 * 3 - (len - end)
+    if size > cap { return -1i64 }
+    var i = 0u64
+    var j = 0u64
+    while i < len {
+        var bits = 0u32
+        var k = 0u64
+        while k < 4 {
+            bits = bits << 6
+            if i + k < end {
+                val digit = b64_value(raw_load8(src + i + k))
+                if digit > 63 { return -1i64 }
+                bits = bits | digit
+            }
+            k = k + 1
+        }
+        raw_store8(dst + j, (bits >> 16) as u8)
+        if j + 1 < size { raw_store8(dst + j + 1, (bits >> 8) as u8) }
+        if j + 2 < size { raw_store8(dst + j + 2, bits as u8) }
+        i = i + 4
+        j = j + 3
+    }
+    size as i64
+}

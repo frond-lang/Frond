@@ -1,0 +1,106 @@
+import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
+import memory.target.heap.Immix.{account, extent, owner, promoted}
+import memory.target.lxr.Trace.{edge}
+import memory.target.lxr.Work.{log_slot}
+import memory.target.lxr.Lxr.{worker_signal}
+import memory.target.lxr.Worker.{join_worker, start_worker, worker_unavailable}
+import std.core.atomics.internal.Word.{compare_exchange_relaxed, fetch_add_relaxed, load_acquire, store_release}
+import std.core.mem.internal.Storage.{zeroed}
+import std.core.mem.internal.WordBuffer.{buffer_free, buffer_len, buffer_new, buffer_pop, buffer_push, buffer_trim}
+
+// The paused mutator and the collector share a large increment frontier.
+// Each lane owns its promotion list. An atomic cursor hands out disjoint
+// slices of the array or dirty-field log, including the final partial slice.
+// No sweep, forwarding or index mutation occurs between dispatch and join.
+var increments: u64 = 0
+var parallel_allowed: bool = false
+var parallel_batches: u64 = 0
+var cursor_word: u64 = 0
+var bulk_source: u64 = 0
+var bulk_count: u64 = 0
+var local_claims: u64 = 0
+var helper_claims: u64 = 0
+
+fun claim_edge(slot: u64, claims: u64): void {
+    var obj = raw_load(slot)
+    if owner(obj) == 0 { return }
+    var state = load_acquire(obj - 8)
+    if state == 0 {
+        // The sequential prefix of this pause may already have copied it.
+        obj = raw_load(obj - 16)
+        raw_store(slot, obj)
+        state = load_acquire(obj - 8)
+    }
+    while (state & 3) != 3 {
+        val observed = compare_exchange_relaxed(obj - 8, state, state + 1)
+        if observed == state {
+            if (state & 3) == 0 { buffer_push(claims, obj) }
+            return
+        }
+        state = observed
+    }
+}
+
+fun increment_ranges_step(claims: u64, range_limit: u64): bool {
+    var ranges = 0u64
+    while ranges < range_limit {
+        var i = fetch_add_relaxed(cursor_word, 256)
+        if i >= bulk_count { return true }
+        val end = if bulk_count - i > 256 { i + 256 } else { bulk_count }
+        while i < end {
+            val slot = if bulk_source == 0 { log_slot(i) } else { edge(bulk_source, i) }
+            claim_edge(slot, claims)
+            i = i + 1
+        }
+        ranges = ranges + 1
+    }
+    load_acquire(cursor_word) >= bulk_count
+}
+
+fun increment_ranges(claims: u64): void {
+    while !increment_ranges_step(claims, 0x7fffffffffffffffu64) {}
+}
+
+fun help_increments_step(): bool { increment_ranges_step(helper_claims, 4) }
+
+fun publish_claims(claims: u64): void {
+    // Promote in place for a bulk job. Copying would require a second pass
+    // over every incoming slot, including all aliases claimed by the peer.
+    while buffer_len(claims) != 0 {
+        val obj = buffer_pop(claims)
+        account(owner(obj), obj, true)
+        promoted = promoted + extent(obj)
+        if raw_load(obj - 16) != 0 { buffer_push(increments, obj) }
+    }
+}
+
+fun parallel_increment(source: u64, count: u64): bool {
+    if !parallel_allowed || worker_unavailable() { return false }
+    if cursor_word == 0 {
+        cursor_word = zeroed(8)
+        local_claims = buffer_new()
+        helper_claims = buffer_new()
+    }
+    bulk_source = source
+    bulk_count = count
+    store_release(cursor_word, 0)
+    val token = start_worker(3, worker_signal)
+    if token == 0 { return false }
+    worker_signal = raw_load(token + 32)
+    increment_ranges(local_claims)
+    join_worker(token)
+    publish_claims(local_claims)
+    publish_claims(helper_claims)
+    buffer_trim(local_claims, 65536)
+    buffer_trim(helper_claims, 65536)
+    parallel_batches = parallel_batches + 1
+    true
+}
+
+fun free_parallel(): void {
+    if cursor_word == 0 { return }
+    raw_os_free(cursor_word)
+    cursor_word = 0
+    buffer_free(local_claims)
+    buffer_free(helper_claims)
+}

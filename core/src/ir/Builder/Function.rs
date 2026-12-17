@@ -83,6 +83,28 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         is_async: bool,
         fn_returns_throw: bool,
     ) -> NodeId {
+        // Bind only the standard declarations. This path covers ordinary
+        // functions, monomorphized spawn<T> and the implicit this of join().
+        if self.current_module().name == "std/os/Thread.frond" {
+            let primitive = match (self_type, name, params.len()) {
+                (None, "spawn", 1) => Some(CF_THREAD_SPAWN),
+                (Some("JoinHandle"), "join", 1) => Some(CF_THREAD_JOIN),
+                (None, "current_id", 0) => Some(CF_THREAD_CURRENT_ID),
+                (None, "yield_now", 0) => Some(CF_THREAD_YIELD_NOW),
+                _ => None,
+            };
+            if let Some(compute_fn) = primitive {
+                let first = [NodeId(self.current_sg_start)];
+                let inputs_offset = self.graph.inputs_pool.push(&first[..params.len()]);
+                return self.graph.add_node(Node {
+                    kind: NodeKind::BinOp,
+                    input_count: params.len() as u8,
+                    inputs_offset,
+                    compute_fn,
+                });
+            }
+        }
+
         let prev_tail = self.in_tail_position;
         self.in_tail_position = !is_void_fn;
         let prev_fn_throw = self.fn_returns_throw;
@@ -198,12 +220,8 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             }
             _ => {
                 let node = self.compile_expr(body_expr);
-                // Bug #79: Auto-await forwarding. If this is an async function and the body
-                // expression's inferred type is Async<T>, the body produces an async handle (a
-                // raw i32 async_id) rather than the resolved value T. Insert an implicit await
-                // node to resolve it, so the function returns T (which the runtime wraps back
-                // into Async<T> for the caller). Sema already validates type compatibility
-                // (unify_return_type handles Async<X> vs Async<Y> by unifying inner types).
+                // Forward an async tail expression by awaiting its task.
+                // The outer task must complete with T, not with another handle.
                 if is_async && self.expr_type_is_async(body_expr) {
                     self.build_await_node(body_expr, node)
                 } else {
@@ -556,15 +574,7 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                     _ => { self.compiling_builtin = prev_builtin; continue; }
                 };
                 let init_node = self.compile_subexpr(value_expr);
-                // Resolve the slot the same way collection keyed it: mangled
-                // (module_path.name) first — the bare name is only a first-wins
-                // alias and points at ANOTHER module's slot when top-level vals
-                // share a name across modules (std.core.I8.MAX vs I64.MAX).
-                let mangled_slot = crate::sema::Sema::module_logical_path(module.name)
-                    .map(|mp| format!("{}.{}", mp, name))
-                    .and_then(|m| self.global_var_slots.get(&m).copied());
-                let slot = mangled_slot
-                    .or_else(|| self.global_var_slots.get(name).copied())
+                let slot = self.lookup_global_var(name)
                     .expect("global var slot must exist after collection");
                 let store_node = self.compile_global_store(init_node, slot);
                 self.current_effect = Some(store_node);
@@ -773,7 +783,22 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         let fn_returns_throw = self.sema.get_func_sig_in(module.name, func_name)
             .map(|sig| self.handle_returns_throw(sig.return_type))
             .unwrap_or_else(|| Self::type_ref_returns_throw(&module.arena, return_type));
-        let return_node = self.compile_function_body(func_name, None, body_expr, &params, is_void_fn, fn_is_async, fn_returns_throw);
+        // The host stores scalar arrays as contiguous typed columns. Specialize
+        // this one standard declaration without exposing an extra user primitive.
+        let return_node = if module.name == "std/core/sort/Sort.frond" && func_name == "sort"
+            && params.len() == 1 && instance.type_args.len() == 1
+            && self.type_arena.get(instance.type_args[0]).is_scalar()
+        {
+            let offset = self.graph.inputs_pool.push(&[NodeId(node_start)]);
+            self.graph.add_node(Node {
+                kind: NodeKind::BinOp,
+                input_count: 1,
+                inputs_offset: offset,
+                compute_fn: CF_SORT_SCALARS,
+            })
+        } else {
+            self.compile_function_body(func_name, None, body_expr, &params, is_void_fn, fn_is_async, fn_returns_throw)
+        };
         self.exit_scope();
         self.current_effect = prev_effect;
         self.current_sg_start = prev_sg_start;
@@ -793,11 +818,6 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         // Restore the outer type_args context
         self.current_type_args = prev_type_args;
         self.current_instance_id = prev_instance_id;
-    }
-
-    /// Compile a TypeDecl method in a builtin module (looked up in method_subgraphs via (type_id, method_idx)).
-    pub(super) fn compile_builtin_method(&mut self, type_name: &str, method_idx: usize) {
-        self.compile_builtin_method_in(None, type_name, method_idx)
     }
 
     /// Module-qualified variant: `only_mod` restricts the scan to one module

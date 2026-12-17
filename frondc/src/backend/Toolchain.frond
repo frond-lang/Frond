@@ -1,16 +1,15 @@
-// backend/Toolchain.frond — Stage 2 工具链消费(BOOTSTRAP_PLAN 4b/4c)。
+// 解析本地编译使用的 LLVM 和链接器资源。
+// FRONDC_TOOLCHAIN 可覆盖默认的 assets/toolchain 目录。
 //
-// 资产解析序(单产物 + 全内嵌 + 无工具链子命令,2026-08-31 裁决):
-//   发布态默认 = Assets.extract 从内嵌字节解出(落地前的过渡形态 =
-//   下方两级)→ FRONDC_TOOLCHAIN 环境变量(开发态换版本不重编)→
-//   <cwd>/assets/toolchain(套件/便携形态)。
-// lld 是通用驱动:按 -flavor 分派 darwin/gnu/link。链接参数表按
-// 4c 下限矩阵:macOS 零库(无外部符号的程序)+ -platform_version 11.0;
-// Linux 用资产 linkview 的 crt + 真身 libc;Windows 用 mingw 视图。
+// lld 通过 flavor 参数选择平台链接器。macOS 使用 libSystem 视图，Linux 使用
+// 资源包中的 CRT 和系统 libc，Windows 使用 MinGW 运行库视图。
+import std.io.Console.{println}
 import std.os.Env
 import std.os.Info
 import std.os.Proc
 import std.core.types.Str
+import backend.runtime.System.{uses_network_runtime}
+import std.ffi.FfiError
 
 pub fun toolchain_dir(): str {
     val env = Env.get("FRONDC_TOOLCHAIN")
@@ -37,21 +36,24 @@ pub fun open_llvm(): Throw<Lib, FfiError> {
 
 pub fun link_args(tc: str, os: str, arch: str, obj: str, exe: str): str[] {
     if os == "macos" {
-        // 零外部符号 → 零库链接(产物无 LC_LOAD_DYLIB)。真 C 层时代
-        // 需 macOS 链接视图(系统盘上已无 libSystem 真身),见 4c 记账。
         val a = if arch == "aarch64" { "arm64" } else { "x86_64" }
+        // Older toolchain packages only contain a README in linkview.
+        val sdk = Env.get("SDKROOT")
+        val sdk_args: str[] = if sdk == "" { [] } else { ["-syslibroot", sdk] }
         return ["-flavor", "darwin", obj,
-                "-arch", a, "-platform_version", "macos", "11.0", "15.0",
+                "-arch", a, "-platform_version", "macos", "11.0", "15.0"]
+                ++ sdk_args ++ ["-L", tc + "/linkview", "-lSystem",
                 "-o", exe]
     }
     if os == "windows" {
+        val sockets: str[] = if uses_network_runtime() { [tc + "/linkview/libws2_32.a"] } else { [] }
         return ["-flavor", "link", obj,
                 tc + "/linkview/crt2.o",
                 tc + "/linkview/libmingw32.a",
                 tc + "/linkview/libmingwex.a",
                 tc + "/linkview/libgcc.a",
                 tc + "/linkview/libmsvcrt.a",
-                tc + "/linkview/libkernel32.a",
+                tc + "/linkview/libkernel32.a"] ++ sockets ++ [
                 "/entry:mainCRTStartup", "/subsystem:console",
                 "/out:" + exe]
     }
@@ -66,13 +68,13 @@ pub fun link_args(tc: str, os: str, arch: str, obj: str, exe: str): str[] {
             tc + "/linkview/crtn.o",
             tc + "/linkview/libc.so.6",
             tc + "/linkview/libc_nonshared.a",
+            "--as-needed", tc + "/linkview/libdl.so.2",
             "-pie",
             "-dynamic-linker", loader,
             "-o", exe]
 }
 
-// 链接失败必须透传诊断:spawn 的子进程输出不落控制台,失败时逐行回显
-// (llvm_probe CI 首跑教训——没有它每轮失败都是盲改)。
+// 链接失败时将 lld 的诊断逐行输出，便于定位目标文件和链接参数错误。
 pub fun link(tc: str, os: str, arch: str, obj: str, exe: str): Throw<i32, str> {
     val out = match Proc.capture(tc + "/bin/lld", link_args(tc, os, arch, obj, exe)) {
         Ok(o) => o,

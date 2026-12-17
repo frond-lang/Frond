@@ -1,0 +1,43 @@
+// Only the outer wrapper is borrowed. Payloads retain their normal lifetime.
+import syntax.Ast
+import types.Arena
+import types.Ty
+
+// The same decision is used for declarations, call sites and function bodies.
+// The hidden pointer is optional. Null requests an independently owned result.
+pub fun has_result_slot(a: TypeArena, h: u32): bool {
+    match Arena.get(a, Arena.resolve(a, h)) {
+        TNullable(_) | TThrow(_) => true,
+        _ => false,
+    }
+}
+
+// No alternative may bind the entire box. A constructor binds only its
+// fields. A bare identifier may be a variable rather than a constructor.
+fun destructures(ast: AstArena, pattern: i64): bool {
+    match ast.pat(pattern).node {
+        PWild | PLit(_) | PCtor(_, _) => true,
+        POr(left, right) => destructures(ast, left) && destructures(ast, right),
+        PGuard(inner, _) => destructures(ast, inner),
+        _ => false,
+    }
+}
+
+pub fun consumes_match(ast: AstArena, arms: Marm[], nullable: bool): bool {
+    var narrowed = false
+    var i: usize = 0
+    while i < arms.len() {
+        val arm = arms[i]
+        if !narrowed && !destructures(ast, arm.pattern) { return false }
+        // Following arms receive the unboxed payload only after an
+        // unconditional null test. A failing guard does not narrow it.
+        if nullable && arm.guard == null {
+            match ast.pat(arm.pattern).node {
+                PLit(PLNull) => { narrowed = true }
+                _ => {}
+            }
+        }
+        i = i + 1
+    }
+    true
+}

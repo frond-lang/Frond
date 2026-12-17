@@ -1,0 +1,14 @@
+import builtin.address.Raw.{raw_os_calloc, raw_os_malloc, raw_trap}
+
+// Each returned buffer is owned by the caller and paired with raw_os_free.
+fun reserve(bytes: u64): u64 {
+    val ptr = raw_os_malloc(bytes)
+    if ptr == 0 { raw_trap() }
+    ptr
+}
+
+fun zeroed(bytes: u64): u64 {
+    val ptr = raw_os_calloc(1, bytes)
+    if ptr == 0 { raw_trap() }
+    ptr
+}

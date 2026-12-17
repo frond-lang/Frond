@@ -1,0 +1,89 @@
+
+// 十进制下标解析(PRecord 按位模式的 Prf.name = int_to_key 形态;
+// 非全数字 → null)。
+pub fun parse_dec_idx(name: str): i64? {
+    val b = name.bytes()
+    if b.len() == 0 {
+        return null
+    }
+    var v: i64 = 0
+    var i: usize = 0
+    while i < b.len() {
+        val c = b[i]
+        if c < 48 || c > 57 {
+            return null
+        }
+        v = v * 10 + ((c - 48) as i64)
+        i = i + 1
+    }
+    v
+}
+
+// ── 字面量文本(LLVMConstIntOfString 的 radix/数字段分离)──────────
+
+// 前缀识别:0x/0X=16,0o/0O=8,0b/0B=2,其余 10。
+pub fun int_radix(text: str): u8 {
+    val b = text.bytes()
+    if b.len() > 2 && b[0] == (48 as u8) {
+        val p = b[1]
+        if p == (120 as u8) || p == (88 as u8) {
+            return 16u8
+        }
+        if p == (111 as u8) || p == (79 as u8) {
+            return 8u8
+        }
+        if p == (98 as u8) || p == (66 as u8) {
+            return 2u8
+        }
+    }
+    10u8
+}
+
+// 移除整数基数前缀和数字分隔符，再将规范化文本传递给 LLVM；保留负号。
+pub fun int_digits(text: str): str {
+    val b = text.bytes()
+    var start: usize = 0
+    if b.len() > 2 && b[0] == (48 as u8) {
+        val p = b[1]
+        if p == (120 as u8) || p == (88 as u8) || p == (111 as u8)
+            || p == (79 as u8) || p == (98 as u8) || p == (66 as u8) {
+            start = 2
+        }
+    }
+    var i = start
+    while i < b.len() && b[i] != (95 as u8) { i = i + 1 }
+    if start == 0 && i == b.len() { return text }
+    var w = 0 as usize
+    i = start
+    while i < b.len() {
+        if b[i] != (95 as u8) {
+            b[w] = b[i]
+            w = w + 1
+        }
+        i = i + 1
+    }
+    b[0..w] as str
+}
+
+// ── 聚合部件─────────────────────────────────
+
+// 无符号整数字面量解析(fill count 编译期取值;int_digits 已剥前缀/'_')。
+pub fun parse_int_digits(digits: str, radix: u8): u64 {
+    val b = digits.bytes()
+    var v: u64 = 0u64
+    var i: usize = 0
+    while i < b.len() {
+        val c = b[i]
+        var d: u64 = 0u64
+        if c >= 48 && c <= 57 {
+            d = (c - 48) as u64
+        } else if c >= 97 && c <= 122 {
+            d = (c - 97 + 10) as u64
+        } else if c >= 65 && c <= 90 {
+            d = (c - 65 + 10) as u64
+        }
+        v = v * (radix as u64) + d
+        i = i + 1
+    }
+    v
+}

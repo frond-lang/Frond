@@ -1,23 +1,14 @@
-// backend/Llvm.frond — frondc 后端的 LLVM C API 绑定(Stage 2)。
-// 单一来源(2026-09-04 裁决删除 libs/llvm 模板:零 import 消费者、
-// 三副本发散、val 参数名 bug 潜伏数日无人发现);llvm_bind/llvm_probe
-// 测试仍持各自副本,随引擎验收演进。
+// 本地后端使用的 LLVM C API 绑定。
+// 句柄统一使用 u64，每个封装函数都以动态库句柄为首参。C 字符串使用 cstr ABI，
+// 输出缓冲区使用 cbuf，空句柄表示为 0u64。
 //
-// v1 形态:句柄一律裸 u64,API 全自由函数(lib 为首参)。
-// 裸 u64 形态保留原因(历史注记更正 2026-09-04):曾因"record 字段读回
-// 软类型值,FFI marshal 只认硬 tag"禁 record 封装——该洞已被引擎治好
-// (handleprobe 实证:单字段/混合家族/嵌套/List 装载的 record 字段读回
-// 值过 LLVMTypeOf 全绿);裸形态纯属简洁,非性能或正确性约束。
-//
-// 其余约定:
-// - const char* 参数走 cstr 原子(单槽 NUL 结尾);缓冲/出参走 cbuf;
-//   裸句柄参数位传 0u64 表示 NULL。
-// - 每个 API 内部 lookup + call:正确性优先(lookup 的 parse + dlsym 相对
-//   LLVM 操作本身是小开销);热路径用户应直接缓存 ForeignFn。
-// - 平台自适应:target 初始化按 arch 选 X86/AArch64;read_cstr 的 CRT
-//   库名按 os 选。
+// 封装函数按名称解析符号。重复调用同一符号时应复用 ForeignFn 句柄。
+// 目标初始化根据宿主平台信息选择架构和 CRT 库。
 
+import std.io.Console.{eprintln}
 import std.os.Info
+import std.core.types.Str
+import std.ffi.FfiError
 
 // ── 平台映射 ────────────────────────────────────────────────────────
 
@@ -55,10 +46,9 @@ pub fun host_triple(): str {
     ""
 }
 
-// ── 跨世界字符串桥 ──────────────────────────────────────────────────
+// ── C 字符串转换 ────────────────────────────────────────────
 
-// 把 C 世界的 char* 读成 Frond str:strlen 定长 + memcpy(cbuf 写回)
-// + u8[] as str(UTF-8 校验保留)。零原生原语。
+// 复制终止符之前的字节。转换为 str 时会校验 UTF-8。
 pub fun read_cstr(lib: Lib, ptr: u64): Throw<str, FfiError> {
     val strlen_fn: ForeignFn<u64> = lib.lookup("strlen", "cstr")?
     val n = strlen_fn.call(ptr)?
@@ -69,10 +59,7 @@ pub fun read_cstr(lib: Lib, ptr: u64): Throw<str, FfiError> {
     Ok(buf as str)
 }
 
-// ── target 初始化(重复调用幂等)───────────────────────────────────
-// 注:曾展开显式符号名规避"迭代器元素 str 拼接经 lookup 判非 str"的
-// 疑似洞——已实证不成立(2026-09-04 handleprobe:迭代拼接名过 lookup+
-// call 全绿);保留展开写法仅为直白。
+// ── LLVM 目标初始化(重复调用幂等)───────────────────────────────────
 
 fun init_one(lib: Lib, name: str): Throw<void, FfiError> {
     val f: ForeignFn<void> = lib.lookup(name, "")?
@@ -80,8 +67,8 @@ fun init_one(lib: Lib, name: str): Throw<void, FfiError> {
     Ok(void)
 }
 
-pub fun init_host_target(lib: Lib): Throw<void, FfiError> {
-    if Info.arch() == "aarch64" {
+pub fun init_arch(lib: Lib, triple: str): Throw<void, FfiError> {
+    if Str.starts_with(triple, "aarch64-") {
         init_one(lib, "LLVMInitializeAArch64TargetInfo")?
         init_one(lib, "LLVMInitializeAArch64Target")?
         init_one(lib, "LLVMInitializeAArch64TargetMC")?
@@ -93,6 +80,33 @@ pub fun init_host_target(lib: Lib): Throw<void, FfiError> {
         init_one(lib, "LLVMInitializeX86AsmPrinter")?
     }
     Ok(void)
+}
+
+pub fun set_module_target(lib: Lib, module: u64, triple: str, data: u64): Throw<void, FfiError> {
+    val target: ForeignFn<void> = lib.lookup("LLVMSetTarget", "u64, cstr")?
+    val layout: ForeignFn<void> = lib.lookup("LLVMSetModuleDataLayout", "u64, u64")?
+    target.call(module, triple)?
+    layout.call(module, data)?
+    Ok(void)
+}
+
+fun dispose_message(lib: Lib, message: u64): void {
+    if message == 0 { return }
+    match lib.lookup("LLVMDisposeMessage", "u64") {
+        Ok(dispose) => { match dispose.call(message) { Ok(_) => {} Error(_) => {} } }
+        Error(_) => {}
+    }
+}
+
+pub fun host_cpu(lib: Lib, features: bool): Throw<str, FfiError> {
+    val name = if features { "LLVMGetHostCPUFeatures" } else { "LLVMGetHostCPUName" }
+    val get: ForeignFn<u64> = lib.lookup(name, "")?
+    val ptr = get.call()?
+    if ptr == 0 { throw FfiError(Other, name + " returned null") }
+    defer dispose_message(lib, ptr)
+    val crt = Lib.open(crt_lib_name())?
+    defer crt.close()
+    read_cstr(crt, ptr)
 }
 
 // ── Context / Module ───────────────────────────────────────────────
@@ -118,6 +132,7 @@ pub fun create_module(lib: Lib, name: str, ctx: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMModuleCreateWithNameInContext", "cstr, u64")?
     f.call(name, ctx)
 }
+
 
 pub fun dispose_module(lib: Lib, module: u64): void {
     match lib.lookup("LLVMDisposeModule", "u64") {
@@ -149,8 +164,7 @@ pub fun function_type(lib: Lib, ret: u64, params: u64[], is_vararg: bool): Throw
     f.call(ret, params, params.len() as u32, flag)
 }
 
-// 零参变体:params 位传 NULL(裸 u64 句柄位 0u64 = NULL,见文件头约定);
-// 空 u64[] 无法按 cbuf 编组(元素类型无从判定)。
+// 空数组无法推断 cbuf 的元素类型，因此零参数函数使用空指针和长度 0。
 pub fun function_type0(lib: Lib, ret: u64, is_vararg: bool): Throw<u64, FfiError> {
     val flag = if is_vararg { 1u32 } else { 0u32 }
     val f: ForeignFn<u64> = lib.lookup("LLVMFunctionType", "u64, u64, u32, u32")?
@@ -164,8 +178,7 @@ pub fun add_function(lib: Lib, module: u64, name: str, fn_type: u64): Throw<u64,
     f.call(module, name, fn_type)
 }
 
-// 在函数末尾追加基本块。func = LLVMValueRef(LLVMAddFunction 的返回),
-// 注意不是 module —— LLVMAppendBasicBlockInContext 收的是函数值引用。
+// 将基本块追加到函数。func 是 LLVMAddFunction 返回的函数值句柄。
 pub fun append_block(lib: Lib, ctx: u64, func: u64, name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMAppendBasicBlockInContext", "u64, u64, cstr")?
     f.call(ctx, func, name)
@@ -176,10 +189,27 @@ pub fun get_param(lib: Lib, func: u64, index: u32): Throw<u64, FfiError> {
     f.call(func, index)
 }
 
-// 返回 true 当且仅当模块通过 verifier(action=ReturnStatus,消息丢弃)。
+// 返回 verifier 状态，并释放 LLVM 分配的诊断文本。action=2 对应
+// LLVMReturnStatusAction，避免非法模块直接中止编译器进程。
 pub fun verify_module(lib: Lib, module: u64): Throw<bool, FfiError> {
     val f: ForeignFn<i32> = lib.lookup("LLVMVerifyModule", "u64, u32, cbuf")?
-    val rc = f.call(module, 0u32, 0u64)?
+    val message: u64[] = [0u64]
+    val rc = f.call(module, 2u32, message)?
+    if rc != 0 && message[0] != 0u64 {
+        var diagnostic = "LLVM module verification failed"
+        match Lib.open(crt_lib_name()) {
+            Error(_) => {}
+            Ok(crt) => {
+                match read_cstr(crt, message[0]) {
+                    Ok(text) => { diagnostic = text }
+                    Error(_) => {}
+                }
+                crt.close()
+            },
+        }
+        eprintln("LLVM verifier: {diagnostic}")
+    }
+    dispose_message(lib, message[0])
     Ok(rc == 0)
 }
 
@@ -190,15 +220,10 @@ pub fun print_module_ir(lib: Lib, module: u64): Throw<str, FfiError> {
     if ptr == 0u64 {
         throw FfiError(Other, "LLVMPrintModuleToString returned null")
     }
-    val free_msg: ForeignFn<void> = lib.lookup("LLVMDisposeMessage", "cstr")?
+    defer dispose_message(lib, ptr)
     val crt = Lib.open(crt_lib_name())?
-    val text = read_cstr(crt, ptr)?
-    match free_msg.call(ptr) {
-        Ok(_) => {}
-        Error(_) => {}
-    }
-    crt.close()
-    Ok(text)
+    defer crt.close()
+    read_cstr(crt, ptr)
 }
 
 // ── Builder ────────────────────────────────────────────────────────
@@ -257,7 +282,7 @@ pub fun build_ret_void(lib: Lib, builder: u64): Throw<void, FfiError> {
     f.call(builder)
 }
 
-// ── 标量类型族(Stage 2 Back 切片 0)──────────────────────────────
+// ── 标量类型族 ───────────────────────────────────────────────────
 
 // 位宽整型(1 = i1 bool,8/16/32/64/128)。
 pub fun int_type(lib: Lib, ctx: u64, bits: u32): Throw<u64, FfiError> {
@@ -308,11 +333,47 @@ pub fun const_real_str(lib: Lib, real_ty: u64, text: str): Throw<u64, FfiError> 
     Ok(v)
 }
 
-// ── 内存(栈槽)+ 其余算术/比较/转型(Stage 2 切片 0)─────────────
+// ── 内存、算术、比较和类型转换 ──────────────────────────────────
 
+// 固定大小的栈槽在每次函数调用时分配一次。后端在基本块末尾追加指令，
+// 切回原块后，初值计算和写入仍按源码控制流执行。
 pub fun build_alloca(lib: Lib, builder: u64, ty: u64, name: str): Throw<u64, FfiError> {
-    val f: ForeignFn<u64> = lib.lookup("LLVMBuildAlloca", "u64, u64, cstr")?
-    f.call(builder, ty, name)
+    val alloc: ForeignFn<u64> = lib.lookup("LLVMBuildAlloca", "u64, u64, cstr")?
+    val insert_block: ForeignFn<u64> = lib.lookup("LLVMGetInsertBlock", "u64")?
+    val parent: ForeignFn<u64> = lib.lookup("LLVMGetBasicBlockParent", "u64")?
+    val entry_block: ForeignFn<u64> = lib.lookup("LLVMGetEntryBasicBlock", "u64")?
+    val block = insert_block.call(builder)?
+    val entry = entry_block.call(parent.call(block)?)?
+    val first: ForeignFn<u64> = lib.lookup("LLVMGetFirstInstruction", "u64")?
+    if block == entry && first.call(entry)? == 0 {
+        return alloc.call(builder, ty, name)
+    }
+    val position: ForeignFn<void> = lib.lookup("LLVMPositionBuilder", "u64, u64, u64")?
+    position.call(builder, entry, first.call(entry)?)?
+    val slot = alloc.call(builder, ty, name)
+    position.call(builder, block, 0u64)?
+    slot
+}
+
+pub fun insert_block(lib: Lib, builder: u64): Throw<u64, FfiError> {
+    val current: ForeignFn<u64> = lib.lookup("LLVMGetInsertBlock", "u64")?
+    current.call(builder)
+}
+
+// 分支内部可能生成新的基本块，传入的前驱必须是实际发出跳转的块。
+pub fun phi_values(lib: Lib, builder: u64, ty: u64, name: str,
+    values: u64[], blocks: u64[], count: u32): Throw<u64, FfiError> {
+    if count == 1 { return Ok(values[0]) }
+    val create: ForeignFn<u64> = lib.lookup("LLVMBuildPhi", "u64, u64, cstr")?
+    val incoming: ForeignFn<void> = lib.lookup("LLVMAddIncoming", "u64, cbuf, cbuf, u32")?
+    val phi = create.call(builder, ty, name)?
+    incoming.call(phi, values, blocks, count)?
+    Ok(phi)
+}
+
+pub fun phi_pair(lib: Lib, builder: u64, ty: u64, name: str,
+    left: u64, left_block: u64, right: u64, right_block: u64): Throw<u64, FfiError> {
+    phi_values(lib, builder, ty, name, [left, right], [left_block, right_block], 2u32)
 }
 
 // opaque pointers:LLVMBuildLoad2 须显式给值类型。
@@ -321,9 +382,29 @@ pub fun build_load(lib: Lib, builder: u64, ty: u64, ptr: u64, name: str): Throw<
     f.call(builder, ty, ptr, name)
 }
 
+pub fun set_alignment(lib: Lib, instance: u64, bytes: u32): Throw<void, FfiError> {
+    val f: ForeignFn<void> = lib.lookup("LLVMSetAlignment", "u64, u32")?
+    f.call(instance, bytes)
+}
+
 pub fun build_store(lib: Lib, builder: u64, v: u64, ptr: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildStore", "u64, u64, u64")?
     f.call(builder, v, ptr)
+}
+
+pub fun build_memset(lib: Lib, builder: u64, dest: u64, byte_value: u64, bytes: u64): Throw<u64, FfiError> {
+    val f: ForeignFn<u64> = lib.lookup("LLVMBuildMemSet", "u64, u64, u64, u64, u32")?
+    f.call(builder, dest, byte_value, bytes, 1u32)
+}
+
+pub fun build_memcpy(lib: Lib, builder: u64, dest: u64, src: u64, bytes: u64): Throw<u64, FfiError> {
+    val f: ForeignFn<u64> = lib.lookup("LLVMBuildMemCpy", "u64, u64, u32, u64, u32, u64")?
+    f.call(builder, dest, 1u32, src, 1u32, bytes)
+}
+
+pub fun build_memmove(lib: Lib, builder: u64, dest: u64, src: u64, bytes: u64): Throw<u64, FfiError> {
+    val f: ForeignFn<u64> = lib.lookup("LLVMBuildMemMove", "u64, u64, u32, u64, u32, u64")?
+    f.call(builder, dest, 1u32, src, 1u32, bytes)
 }
 
 pub fun build_fadd(lib: Lib, builder: u64, lhs: u64, rhs: u64, name: str): Throw<u64, FfiError> {
@@ -406,16 +487,14 @@ pub fun build_fneg(lib: Lib, builder: u64, v: u64, name: str): Throw<u64, FfiErr
     f.call(builder, v, name)
 }
 
-// pred:LLVMIntPredicate 枚举值(EQ=32..SLE=41;Core.h)。⚠ LLVM 21 参数
-// 序 = (builder, pred, lhs, rhs, name)——谓词在第 2 位(与旧文献的
-// 第 4 位相反;传错位 = 小整数被当 Value* unwrap,段错误,实测)。
+// pred 使用 LLVMIntPredicate 枚举值。LLVM 21 的参数顺序为
+// (builder, pred, lhs, rhs, name)，谓词位于第二个参数。
 pub fun build_icmp(lib: Lib, builder: u64, lhs: u64, rhs: u64, pred: u32, name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildICmp", "u64, u32, u64, u64, cstr")?
     f.call(builder, pred, lhs, rhs, name)
 }
 
-// pred:LLVMRealPredicate 枚举值(OEQ=1..UNE=14;NaN 参与即假 = O 族,
-// 与引擎 IEEE754 比较语义一致)。参数序同上(谓词第 2 位)。
+// pred 使用 LLVMRealPredicate 枚举。选用有序谓词时，任一操作数为 NaN 则比较为假。
 pub fun build_fcmp(lib: Lib, builder: u64, lhs: u64, rhs: u64, pred: u32, name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildFCmp", "u64, u32, u64, u64, cstr")?
     f.call(builder, pred, lhs, rhs, name)
@@ -433,6 +512,11 @@ pub fun build_zext(lib: Lib, builder: u64, v: u64, dest_ty: u64, name: str): Thr
 
 pub fun build_trunc(lib: Lib, builder: u64, v: u64, dest_ty: u64, name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildTrunc", "u64, u64, u64, cstr")?
+    f.call(builder, v, dest_ty, name)
+}
+
+pub fun build_bitcast(lib: Lib, builder: u64, v: u64, dest_ty: u64, name: str): Throw<u64, FfiError> {
+    val f: ForeignFn<u64> = lib.lookup("LLVMBuildBitCast", "u64, u64, u64, cstr")?
     f.call(builder, v, dest_ty, name)
 }
 
@@ -466,13 +550,12 @@ pub fun build_fptoui(lib: Lib, builder: u64, v: u64, dest_ty: u64, name: str): T
     f.call(builder, v, dest_ty, name)
 }
 
-// ── PassBuilder(O2 IR 优化;mem2reg 吃掉 naive alloca)────────────
+// ── PassBuilder ───────────────────────────────────────────────────
 
-// LLVMRunPasses(module, passes, tm, options);成功 = 0。options **不可为
-// NULL**——21.1.8 实现直接 unwrap(Options) 解引用(实测段错误),必须
-// LLVMCreatePassBuilderOptions 真建对象,用毕 Dispose。
-// 失败消息走 LLVMGetErrorMessage(配 LLVMDisposeErrorMessage 释放,与
-// LLVMDisposeMessage 不同族)。
+// LLVMRunPasses returns zero on success and requires a non-null options
+// handle. Create the options with LLVMCreatePassBuilderOptions and dispose
+// it after the call. Error messages returned by LLVMGetErrorMessage must be
+// released with LLVMDisposeErrorMessage.
 pub fun run_passes(lib: Lib, module: u64, passes: str, tm: u64): Throw<void, FfiError> {
     val mk: ForeignFn<u64> = lib.lookup("LLVMCreatePassBuilderOptions", "")?
     val opts = mk.call()?
@@ -495,7 +578,7 @@ pub fun run_passes(lib: Lib, module: u64, passes: str, tm: u64): Throw<void, Ffi
             val crt = Lib.open(crt_lib_name())?
             msg = read_cstr(crt, mptr)?
             crt.close()
-            val free_msg: ForeignFn<void> = lib.lookup("LLVMDisposeErrorMessage", "cstr")?
+            val free_msg: ForeignFn<void> = lib.lookup("LLVMDisposeErrorMessage", "u64")?
             match free_msg.call(mptr) {
                 Ok(_) => {}
                 Error(_) => {}
@@ -506,7 +589,7 @@ pub fun run_passes(lib: Lib, module: u64, passes: str, tm: u64): Throw<void, Ffi
     Ok(void)
 }
 
-// ── 控制流 + 调用(Stage 2 切片 1)────────────────────────────────
+// ── 控制流和调用 ─────────────────────────────────────────────────
 
 pub fun void_type(lib: Lib, ctx: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMVoidTypeInContext", "u64")?
@@ -535,54 +618,47 @@ pub fun build_call2(lib: Lib, builder: u64, fn_ty: u64, fn_ref: u64, args: u64[]
     f.call(builder, fn_ty, fn_ref, args, args.len() as u32, name)
 }
 
-// 零参变体(空 u64[] 不能按 cbuf 编组,元素类型无从判定;NULL 合法)。
+// 没有实参时直接传空指针和长度 0，避免将空数组转换为 cbuf。
 pub fun build_call2_0(lib: Lib, builder: u64, fn_ty: u64, fn_ref: u64, name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildCall2", "u64, u64, u64, u64, u32, cstr")?
     f.call(builder, fn_ty, fn_ref, 0u64, 0u32, name)
 }
 
-// ── 聚合/全局(Stage 2 切片 2)────────────────────────────────────
-// 签名逐条对照仓库内 llvm-c/Core.h(LLVM 21 源码,行号注记)——谓词
-// 位次教训(附二雷 1)的落地纪律:不看旧文献,只看本地头文件。
+// ── 聚合值和全局变量 ────────────────────────────────────────────
+// FFI 签名以仓库内 LLVM 21 版本的 llvm-c/Core.h 为准。
 
-// opaque ptr(context-scoped;record/str/数组三形态的统一值表示)。
-// Core.h L1682:LLVMPointerTypeInContext(C, AddressSpace)。
+// 记录、字符串和数组都使用默认地址空间中的不透明指针。
 pub fun ptr_type(lib: Lib, ctx: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMPointerTypeInContext", "u64, u32")?
     f.call(ctx, 0u32)
 }
 
-// 字面 struct 类型(record 指针指向的布局)。Core.h L1493:
-// LLVMStructTypeInContext(C, ElementTypes, ElementCount, Packed)。
+// 记录的字段按目标平台的对齐规则布局，保留字段间的填充。
 pub fun struct_type(lib: Lib, ctx: u64, elem_types: u64[]): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMStructTypeInContext", "u64, cbuf, u32, u32")?
     f.call(ctx, elem_types, elem_types.len() as u32, 0u32)
 }
 
-// 零字段变体(空 record 的 {} 布局;空 u64[] 不能按 cbuf 编组,params 位
-// 传 NULL,同 function_type0 口径)。
+// 创建零字段结构体。LLVM C API 通过空指针和零长度接收空字段列表。
 pub fun struct_type0(lib: Lib, ctx: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMStructTypeInContext", "u64, u64, u32, u32")?
     f.call(ctx, 0u64, 0u32, 0u32)
 }
 
-// 定长数组类型。Core.h L1634:LLVMArrayType2(ElementType, uint64 Count)
-// (LLVMArrayType 的 u32 计数版已弃用)。
+// 数组长度使用 64 位整数，避免截断较大的元素数量。
 pub fun array_type2(lib: Lib, elem_ty: u64, count: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMArrayType2", "u64, u64")?
     f.call(elem_ty, count)
 }
 
-// 匿名 struct 常量(str 全局常量的 {i64, [N x i8]} 初始化;与具名
-// struct 类型结构同一即合法)。Core.h L2425。
+// 创建匿名结构体常量，用于初始化字符串全局变量的 {i64, [N x i8]} 布局。
 pub fun const_struct(lib: Lib, ctx: u64, vals: u64[]): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMConstStructInContext", "u64, cbuf, u32, u32")?
     f.call(ctx, vals, vals.len() as u32, 0u32)
 }
 
-// 字节常量 [N x i8]。Core.h L2378 ConstStringInContext2:size_t 显式
-// 长度(内嵌 NUL 安全);DontNullTerminate=1 不追加 NUL。空串由调用方
-// 走 const_null 兜底(空常量的 null 返回歧义)。
+// 创建长度显式的字节常量，支持内嵌 NUL 且不追加终止符。空串由调用方创建
+// 零初始化数组，以避免 LLVM 对空常量的空句柄返回值歧义。
 pub fun const_string2(lib: Lib, ctx: u64, s: str, byte_len: usize): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMConstStringInContext2", "u64, cstr, usize, u32")?
     val v = f.call(ctx, s, byte_len, 1u32)?
@@ -592,69 +668,70 @@ pub fun const_string2(lib: Lib, ctx: u64, s: str, byte_len: usize): Throw<u64, F
     Ok(v)
 }
 
-// 零Initializer(zeroinitializer/@frond_heap 零页;也作 ptr null 兜底)。
-// Core.h L2201。
+// 创建指定类型的零初始化常量。
 pub fun const_null(lib: Lib, ty: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMConstNull", "u64")?
     f.call(ty)
 }
 
-// 模块全局变量(返回值即 ptr 形句柄,可直接 load/store/传参)。
-// Core.h L2753:LLVMAddGlobal(M, Ty, Name)。
+// 返回全局变量的地址，可用于读写或传参。
 pub fun add_global(lib: Lib, module: u64, ty: u64, name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMAddGlobal", "u64, u64, cstr")?
     f.call(module, ty, name)
 }
 
-// Core.h L2769(LLVMSetInitializer, void API):初始值可以是常量,
-// 也可以是另一个全局变量句柄(@frond_heap_top = global ptr @frond_heap)。
+// 全局变量的初始值必须是常量，其他全局变量的地址也属于常量。
 pub fun set_initializer(lib: Lib, global: u64, v: u64): Throw<void, FfiError> {
     val f: ForeignFn<void> = lib.lookup("LLVMSetInitializer", "u64, u64")?
     f.call(global, v)
 }
 
-// Core.h L2775(LLVMSetGlobalConstant, void):str 字面量全局只读。
+// 字符串字面量对应的全局变量应标记为只读。
 pub fun set_global_constant(lib: Lib, global: u64, is_const: bool): Throw<void, FfiError> {
     val flag = if is_const { 1u32 } else { 0u32 }
     val f: ForeignFn<void> = lib.lookup("LLVMSetGlobalConstant", "u64, u32")?
     f.call(global, flag)
 }
 
-// Core.h L2631(LLVMSetLinkage, void):Private=9(枚举序:External=0
-// …Appending=7, Internal=8, Private=9),str 字面量私有防链接撞名。
+// LLVMPrivateLinkage 的枚举值为 9。私有符号只在模块内可见，避免链接时重名。
 pub fun set_linkage_private(lib: Lib, global: u64): Throw<void, FfiError> {
     val f: ForeignFn<void> = lib.lookup("LLVMSetLinkage", "u64, u32")?
     f.call(global, 9u32)
 }
 
-// 清指令名(切片 5):void 调用不得命名——带名 call 的 void 值过不了
-// verifier;空串 cstr 在引擎编组产出 NULL(Twine(nullptr) UB)。
-// LLVMSetValueName2(Val, 非空指针, 0)= StringRef(ptr,0) 安全清名。
+pub fun set_noinline(lib: Lib, ctx: u64, func: u64): Throw<void, FfiError> {
+    val lookup: ForeignFn<u32> = lib.lookup("LLVMGetEnumAttributeKindForName", "cstr, usize")?
+    val create: ForeignFn<u64> = lib.lookup("LLVMCreateEnumAttribute", "u64, u32, u64")?
+    val attach: ForeignFn<void> = lib.lookup("LLVMAddAttributeAtIndex", "u64, u32, u64")?
+    val kind = lookup.call("noinline", 8 as usize)?
+    val attr = create.call(ctx, kind, 0u64)?
+    // LLVMAttributeFunctionIndex 是 -1 的无符号表示，表示属性作用于整个函数。
+    attach.call(func, 4294967295u32, attr)
+}
+
+// 移除指令名称。void 调用不能带名称，否则 LLVM verifier 会拒绝模块。
+// 使用非空指针和长度 0 构造空 StringRef，避免传入空 cstr。
 pub fun clear_value_name(lib: Lib, v: u64): Throw<void, FfiError> {
     val f: ForeignFn<void> = lib.lookup("LLVMSetValueName2", "u64, cstr, u64")?
     f.call(v, "x", 0u64)
 }
 
-// 字段地址。Core.h L4716 StructGEP2:opaque pointers 须显式给 struct
-// 类型(builder, ty, ptr, idx, name)。
+// 不透明指针不包含字段布局，计算字段地址时必须显式提供结构体类型。
 pub fun build_struct_gep(lib: Lib, builder: u64, struct_ty: u64, ptr: u64, idx: u32,
     name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildStructGEP2", "u64, u64, u64, u32, cstr")?
     f.call(builder, struct_ty, ptr, idx, name)
 }
 
-// 逐索引元素地址(inbounds)。Core.h L4701 InBoundsGEP2:(builder, ty,
-// ptr, indices, count, name);indices 形如 [i64 0, i32 1, i64 i]
-// (struct 头弹性尾)。注意:i8 基型仅容单索引——字节步进须先把偏移
-// 加总成单索引(i8 无嵌套层可索引,双索引会被 LLVM 以
-// "Invalid indices for GEP pointer type" 拒绝)。
+// 按类型和索引计算元素地址。对于 i8 基类型，调用方须先合并字节偏移，
+// 因为该类型没有可供多级索引遍历的嵌套元素。
 pub fun build_inbounds_gep2(lib: Lib, builder: u64, ty: u64, ptr: u64, indices: u64[],
     name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildInBoundsGEP2", "u64, u64, u64, cbuf, u32, cstr")?
     f.call(builder, ty, ptr, indices, indices.len() as u32, name)
 }
 
-// Core.h L4758/4760:ptr ↔ 整型(bump arena 的 top 前沿整数算术)。
+// 根据条件选择两个已有值之一，无需创建分支基本块。
 pub fun build_select(lib: Lib, builder: u64, cond: u64, then_v: u64, else_v: u64, name: str): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMBuildSelect", "u64, u64, u64, u64, cstr")?
     f.call(builder, cond, then_v, else_v, name)
@@ -670,10 +747,9 @@ pub fun build_inttoptr(lib: Lib, builder: u64, v: u64, dest_ty: u64, name: str):
     f.call(builder, v, dest_ty, name)
 }
 
-// ── TargetData(聚合大小;Stage 2 切片 2)─────────────────────────
+// ── TargetData ───────────────────────────────────────────────────
 
-// TargetMachine.h:LLVMCreateTargetDataLayout(TM) — 从目标机导出
-// DataLayout(布局规则与 emit 的 .obj 一致)。
+// 从目标机获取数据布局，使内存分配和目标文件使用相同的布局规则。
 pub fun create_target_data_layout(lib: Lib, tm: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMCreateTargetDataLayout", "u64")?
     val td = f.call(tm)?
@@ -683,16 +759,19 @@ pub fun create_target_data_layout(lib: Lib, tm: u64): Throw<u64, FfiError> {
     Ok(td)
 }
 
-// Target.h L263:LLVMABISizeOfType(TD, Ty) — 含 padding 的分配尺寸
-// (frond_alloc 的大小参数;unsigned long long = u64)。
+// 返回目标平台上分配该类型所需的字节数，包含对齐填充。
 pub fun abi_size_of_type(lib: Lib, td: u64, ty: u64): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMABISizeOfType", "u64, u64")?
     f.call(td, ty)
 }
 
-// Target.h L294:LLVMOffsetOfElement(TD, StructTy, Element) — struct 字段
-// 字节偏移(数组块 {i64 len, elem...} 的元素基址 = 8;record 字段 GEP
-// 按位次已由 StructGEP2 覆盖,此查询用于 i8 步进 GEP 路径)。
+// 返回目标平台上该类型的 ABI 对齐字节数。
+pub fun abi_alignment_of_type(lib: Lib, td: u64, ty: u64): Throw<u32, FfiError> {
+    val f: ForeignFn<u32> = lib.lookup("LLVMABIAlignmentOfType", "u64, u64")?
+    f.call(td, ty)
+}
+
+// 按目标平台的布局计算字段相对结构体起始地址的字节偏移。
 pub fun offset_of_element(lib: Lib, td: u64, struct_ty: u64, element: u32): Throw<u64, FfiError> {
     val f: ForeignFn<u64> = lib.lookup("LLVMOffsetOfElement", "u64, u64, u32")?
     f.call(td, struct_ty, element)
@@ -706,6 +785,7 @@ pub fun get_target(lib: Lib, triple: str): Throw<u64, FfiError> {
     val err_buf: u64[] = [0u64]
     val rc = f.call(triple, target_buf, err_buf)?
     if rc != 0 || target_buf[0] == 0u64 {
+        dispose_message(lib, err_buf[0])
         throw FfiError(Other, "LLVMGetTargetFromTriple failed for " + triple)
     }
     Ok(target_buf[0])
@@ -726,6 +806,18 @@ pub fun create_target_machine(
     Ok(tm)
 }
 
+pub fun dispose_target_data(lib: Lib, td: u64): void {
+    match lib.lookup("LLVMDisposeTargetData", "u64") {
+        Ok(f) => {
+            match f.call(td) {
+                Ok(_) => {}
+                Error(_) => {}
+            }
+        },
+        Error(_) => {}
+    }
+}
+
 pub fun dispose_target_machine(lib: Lib, tm: u64): void {
     match lib.lookup("LLVMDisposeTargetMachine", "u64") {
         Ok(f) => {
@@ -742,8 +834,7 @@ pub fun dispose_target_machine(lib: Lib, tm: u64): void {
 pub fun emit_to_file(lib: Lib, tm: u64, module: u64, path: str, object_file: bool): Throw<void, FfiError> {
     val ft = if object_file { 1u32 } else { 0u32 }
     val f: ForeignFn<i32> = lib.lookup("LLVMTargetMachineEmitToFile", "u64, u64, cstr, u32, cbuf")?
-    // 错误消息出参必须给真缓冲:传 NULL 时 emit 失败(如输出目录不存在)
-    // 会直接段错误而不是返回错误——CI 全新 checkout 无 out/ 目录时踩中。
+    // LLVM 将错误消息写入调用方提供的缓冲区；传入空句柄会导致访问冲突。
     val err_buf: u64[] = [0u64]
     val rc = f.call(tm, module, path, ft, err_buf)?
     if rc != 0 {
@@ -752,7 +843,7 @@ pub fun emit_to_file(lib: Lib, tm: u64, module: u64, path: str, object_file: boo
             val crt = Lib.open(crt_lib_name())?
             msg = read_cstr(crt, err_buf[0])?
             crt.close()
-            match lib.lookup("LLVMDisposeMessage", "cstr") {
+            match lib.lookup("LLVMDisposeMessage", "u64") {
                 Ok(free_msg) => {
                     match free_msg.call(err_buf[0]) {
                         Ok(_) => {}
@@ -765,4 +856,77 @@ pub fun emit_to_file(lib: Lib, tm: u64, module: u64, path: str, object_file: boo
         throw FfiError(CallFailed, "LLVMTargetMachineEmitToFile failed for " + path + ": " + msg)
     }
     Ok(void)
+}
+
+// Metadata IDs and values belong to the current LLVM context.
+pub fun invariant_load_kind(lib: Lib, ctx: u64): Throw<u32, FfiError> {
+    val f: ForeignFn<u32> = lib.lookup("LLVMGetMDKindIDInContext", "u64, cstr, u32")?
+    f.call(ctx, "invariant.load", 14u32)
+}
+
+pub fun empty_metadata(lib: Lib, ctx: u64): Throw<u64, FfiError> {
+    val node: ForeignFn<u64> = lib.lookup("LLVMMDNodeInContext2", "u64, u64, usize")?
+    val wrap: ForeignFn<u64> = lib.lookup("LLVMMetadataAsValue", "u64, u64")?
+    val md = node.call(ctx, 0u64, 0 as usize)?
+    wrap.call(ctx, md)
+}
+
+pub fun set_metadata(lib: Lib, inst: u64, kind: u32, md: u64): Throw<void, FfiError> {
+    val f: ForeignFn<void> = lib.lookup("LLVMSetMetadata", "u64, u32, u64")?
+    f.call(inst, kind, md)
+}
+
+pub fun set_thread_local(lib: Lib, global: u64): Throw<void, FfiError> {
+    val f: ForeignFn<void> = lib.lookup("LLVMSetThreadLocal", "u64, u32")?
+    f.call(global, 1u32)
+}
+
+pub fun named_function(lib: Lib, module: u64, name: str): Throw<u64, FfiError> {
+    val f: ForeignFn<u64> = lib.lookup("LLVMGetNamedFunction", "u64, cstr")?
+    f.call(module, name)
+}
+
+pub fun global_type(lib: Lib, value: u64): Throw<u64, FfiError> {
+    val f: ForeignFn<u64> = lib.lookup("LLVMGlobalGetValueType", "u64")?
+    f.call(value)
+}
+
+pub fun set_ordering(lib: Lib, inst: u64, order: u32): Throw<void, FfiError> {
+    val f: ForeignFn<void> = lib.lookup("LLVMSetOrdering", "u64, u32")?
+    f.call(inst, order)
+}
+
+// Parallel increments only arbitrate ownership of individual tasks and
+// reference counts. Worker dispatch and completion provide publication.
+pub fun atomic_add(lib: Lib, b: u64, ptr: u64, n: u64): Throw<u64, FfiError> {
+    val f: ForeignFn<u64> = lib.lookup("LLVMBuildAtomicRMW", "u64, u32, u64, u64, u32, u32")?
+    f.call(b, 1u32, ptr, n, 2u32, 0u32)
+}
+
+pub fun compare_exchange(lib: Lib, b: u64, ptr: u64, old: u64, desired: u64): Throw<u64, FfiError> {
+    compare_exchange_ordered(lib, b, ptr, old, desired, 2u32, 2u32)
+}
+
+pub fun compare_exchange_ordered(lib: Lib, b: u64, ptr: u64, old: u64, desired: u64,
+    success_order: u32, failure_order: u32): Throw<u64, FfiError> {
+    val cas: ForeignFn<u64> = lib.lookup("LLVMBuildAtomicCmpXchg", "u64, u64, u64, u64, u32, u32, u32")?
+    val extract: ForeignFn<u64> = lib.lookup("LLVMBuildExtractValue", "u64, u64, u32, cstr")?
+    val pair = cas.call(b, ptr, old, desired, success_order, failure_order, 0u32)?
+    extract.call(b, pair, 0u32, "prior")
+}
+
+pub fun set_alloc_family(lib: Lib, ctx: u64, fnref: u64, family: str): Throw<void, FfiError> {
+    val create: ForeignFn<u64> = lib.lookup("LLVMCreateStringAttribute", "u64, cstr, u32, cstr, u32")?
+    val attach: ForeignFn<void> = lib.lookup("LLVMAddAttributeAtIndex", "u64, u32, u64")?
+    val attr = create.call(ctx, "alloc-family", 12u32, family, family.len() as u32)?
+    attach.call(fnref, 4294967295u32, attr)
+}
+
+pub fun add_attribute(lib: Lib, ctx: u64, fnref: u64, index: u32, name: str, value: u64): Throw<void, FfiError> {
+    val lookup: ForeignFn<u32> = lib.lookup("LLVMGetEnumAttributeKindForName", "cstr, usize")?
+    val create: ForeignFn<u64> = lib.lookup("LLVMCreateEnumAttribute", "u64, u32, u64")?
+    val attach: ForeignFn<void> = lib.lookup("LLVMAddAttributeAtIndex", "u64, u32, u64")?
+    val kind = lookup.call(name, name.len())?
+    if kind == 0 { throw FfiError(Other, "unknown LLVM attribute " + name) }
+    attach.call(fnref, index, create.call(ctx, kind, value)?)
 }

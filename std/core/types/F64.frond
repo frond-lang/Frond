@@ -9,6 +9,7 @@
 // overflows to infinity; underflow is not an error — it rounds to 0.0 or a
 // subnormal per IEEE 754.
 
+import std.core.error.ParseError
 pub val MAX: f64 = 0x1.fffffffffffffp+1023
 pub val MIN: f64 = 0x1p-1022
 pub val MIN_SUBNORMAL: f64 = 0x1p-1074

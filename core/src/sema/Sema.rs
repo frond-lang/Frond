@@ -734,6 +734,8 @@ pub struct SemaResult {
     /// Expression → type info (determines channel width); key = AST expression
     /// handle address.
     pub expr_types: FxHashMap<u64, ExprInfo>,
+    /// Entries that may acquire a concrete name after constraint solving.
+    pending_expr_names: FxHashSet<u64>,
     /// Compile-time errors.
     pub errors: Vec<SemaError>,
     /// Compile-time warnings (do not stop compilation).
@@ -811,6 +813,9 @@ pub struct SemaResult {
     /// recorded types (ModuleRef) then resolve to the EDITED symbols, not
     /// stale pre-edit bindings.
     pub module_envs: FxHashMap<String, EnvId>,
+    /// Only std declarations live here. Keying by definition scope keeps
+    /// user functions with the same spelling independent.
+    pub(crate) private_std_functions: FxHashMap<EnvId, FxHashSet<String>>,
     /// Coroutine metadata table.
     pub coroutine_metas: Vec<CoroutineMeta>,
     /// Constructor name → list of (type_def_index << 16 | ctor_index).
@@ -938,41 +943,12 @@ impl Default for SemaResult {
 }
 
 
-/// Generates the standard "table + index + put/get" trio of registration
-/// functions. `$put`/`$get` are the method names, `$field` is the table field
-/// name, `$index` is the index field name, `$ty` is the element type, and
-/// `$next_id` is the u16 allocator field (never recycles).
-macro_rules! define_table_registry {
-    ($put:ident, $get:ident, $field:ident, $index:ident, $ty:ty, $next_id:ident) => {
-        /// Insert an element and register its index; returns `false` on a duplicate
-        /// name. The u16 index is allocated from `$next_id` and never recycles.
-        pub fn $put(&mut self, def: $ty) -> bool {
-            if self.$index.contains_key(def.name.as_ref()) {
-                return false;
-            }
-            assert!(
-                self.$next_id < u16::MAX,
-                concat!(stringify!($field), " index overflow: too many entries"),
-            );
-            let idx = self.$next_id;
-            self.$next_id += 1;
-            self.$index.insert(def.name.to_string(), idx);
-            self.$field.insert(idx, def);
-            true
-        }
-        /// Look up an element by name.
-        pub fn $get(&self, name: &str) -> Option<&$ty> {
-            let idx = *self.$index.get(name)?;
-            self.$field.get(&idx)
-        }
-    };
-}
-
 impl SemaResult {
     pub fn new() -> Self {
         SemaResult {
             std_binding_origins: FxHashMap::default(),
             expr_types: FxHashMap::default(),
+            pending_expr_names: FxHashSet::default(),
             errors: Vec::new(),
             warnings: Vec::new(),
             has_error: false,
@@ -995,6 +971,7 @@ impl SemaResult {
             func_sig_owners: FxHashMap::default(),
             env: EnvArena::new(),
             module_envs: FxHashMap::default(),
+            private_std_functions: FxHashMap::default(),
             coroutine_metas: Vec::new(),
             ctor_def_index: FxHashMap::default(),
             import_aliases: FxHashMap::default(),
@@ -1029,7 +1006,20 @@ impl SemaResult {
 
     /// Record the type of an expression.
     pub fn put_expr(&mut self, expr_id: u64, info: ExprInfo) {
+        if info.type_name.is_none() {
+            self.pending_expr_names.insert(expr_id);
+        }
         self.expr_types.insert(expr_id, info);
+    }
+
+    pub(super) fn backfill_expr_names(&mut self, arena: &TypeArena) {
+        self.pending_expr_names.retain(|key| {
+            let Some(info) = self.expr_types.get_mut(key) else { return false };
+            if info.type_name.is_none() {
+                info.type_name = arena.type_name_concrete(arena.resolve(info.ty)).map(String::into_boxed_str);
+            }
+            info.type_name.is_none()
+        });
     }
 
     /// Record the capture list for a nested scope (lambda / defer / nested
@@ -1110,20 +1100,9 @@ impl SemaResult {
         // declaring the same bare type) or a same-module re-registration
         // (the populate pipeline runs twice per module — idempotent no-op).
         if let Some(existing_idx) = self.type_def_idx(def.name.as_ref()) {
-            let existing_module = self
-                .module_ownership
-                .type_def_indices
-                .iter()
-                .find_map(|(m, ids)| {
-                    if ids.contains(&existing_idx) {
-                        Some(m.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or("");
-            // Same-module re-registration: silent no-op.
-            if existing_module == module_name {
+            if self.module_ownership.type_def_indices.get(module_name)
+                .is_some_and(|indices| indices.contains(&existing_idx))
+            {
                 return false;
             }
             self.add_error(SemaError::new_with_path(
@@ -1141,6 +1120,18 @@ impl SemaResult {
         );
         let idx = self.next_type_def_id;
         self.next_type_def_id += 1;
+        for ctor in &def.constructors {
+            let mut seen = FxHashSet::default();
+            let mut reported = FxHashSet::default();
+            for name in ctor.field_names.iter().flatten() {
+                if !seen.insert(name.as_ref()) && reported.insert(name.as_ref()) {
+                    self.add_error(SemaError::new_with_path(
+                        &format!("duplicate field '{}' in constructor {}", name, ctor.name),
+                        module_name, 0, 0,
+                    ));
+                }
+            }
+        }
         self.populate_field_ids(&def, module_name);
         // Register all constructors (same-named constructors across different
         // types are appended to the multi-map entry).
@@ -1703,9 +1694,8 @@ impl SemaResult {
     }
 
     // ── Function signatures ──
-    // Module-qualified registry ("module\x00name") — hand-written, not the
-    // shared define_table_registry! macro. The legacy bare-name keying made
-    // same-named top-level functions in different modules collide:
+    // Module-qualified registry ("module\x00name"). Module ownership lets
+    // same-named top-level functions in different modules coexist:
     // put_func_sig silently dropped every sig after the first (first-wins),
     // and bare lookups then answered with the wrong module's flags/arity.
     // Registration keys by (module, name); the bare-name `get_func_sig`
@@ -1968,6 +1958,7 @@ impl SemaResult {
         if let Some(keys) = self.module_ownership.expr_type_keys.remove(module_name) {
             for k in &keys {
                 self.expr_types.remove(k);
+                self.pending_expr_names.remove(k);
                 self.resolved_types.remove(k);
                 self.field_accesses.remove(k);
                 self.method_dispatches.remove(k);
@@ -2177,6 +2168,13 @@ macro_rules! define_builtin_types {
                 }
             }
 
+            fn throw_result(value: TypeRepr) -> TypeRepr {
+                TypeRepr::Generic(
+                    "Throw".into(),
+                    vec![value, TypeRepr::Named("Error".into())].into_boxed_slice(),
+                )
+            }
+
             /// Register a synthetic `TypeDefInfo` for a single built-in type.
             fn register(
                 sema_result: &mut SemaResult,
@@ -2218,23 +2216,22 @@ define_builtin_types! {
             sig("is_ok", vec![TypeRepr::ThisType], Some(TypeRepr::Named("bool".into())), None),
         ],
         "Channel" : ["T"] = [
-            sig("send", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(TypeRepr::Named("void".into())), Some(IntrinsicKind::BinOp(282))),
+            sig("send", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(throw_result(TypeRepr::Named("void".into()))), Some(IntrinsicKind::BinOp(282))),
             sig("recv", vec![TypeRepr::ThisType], Some(TypeRepr::Named("T".into())), Some(IntrinsicKind::ChannelAwait)),
             sig("close", vec![TypeRepr::ThisType], Some(TypeRepr::Named("void".into())), Some(IntrinsicKind::UnOp(283))),
         ],
         "Atomic" : ["T"] = [
-            sig("swap", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(TypeRepr::Named("T".into())), Some(IntrinsicKind::BinOp(314))),
-            sig("compare_exchange", vec![TypeRepr::ThisType, TypeRepr::Named("T".into()), TypeRepr::Named("T".into())], Some(TypeRepr::Named("bool".into())), Some(IntrinsicKind::TriOp(315))),
+            sig("swap", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(throw_result(TypeRepr::Named("T".into()))), Some(IntrinsicKind::BinOp(314))),
+            sig("compare_exchange", vec![TypeRepr::ThisType, TypeRepr::Named("T".into()), TypeRepr::Named("T".into())], Some(throw_result(TypeRepr::Named("bool".into()))), Some(IntrinsicKind::TriOp(315))),
             sig("load", vec![TypeRepr::ThisType], Some(TypeRepr::Named("T".into())), Some(IntrinsicKind::UnOp(312))),
-            sig("store", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(TypeRepr::Named("void".into())), Some(IntrinsicKind::BinOp(313))),
+            sig("store", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(throw_result(TypeRepr::Named("void".into()))), Some(IntrinsicKind::BinOp(313))),
         ],
         "Async" : ["T"] = [
-            sig("status", vec![TypeRepr::ThisType], Some(TypeRepr::Named("str".into())), None),
             sig("await", vec![TypeRepr::ThisType], Some(TypeRepr::Named("T".into())), Some(IntrinsicKind::Await)),
             sig("cancel", vec![TypeRepr::ThisType], Some(TypeRepr::Named("void".into())), Some(IntrinsicKind::UnOp(42))),
         ],
         "Sender" : ["T"] = [
-            sig("send", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(TypeRepr::Named("void".into())), Some(IntrinsicKind::BinOp(282))),
+            sig("send", vec![TypeRepr::ThisType, TypeRepr::Named("T".into())], Some(throw_result(TypeRepr::Named("void".into()))), Some(IntrinsicKind::BinOp(282))),
             sig("close", vec![TypeRepr::ThisType], Some(TypeRepr::Named("void".into())), Some(IntrinsicKind::UnOp(283))),
         ],
         "Receiver" : ["T"] = [
@@ -3040,7 +3037,7 @@ fn expand_inherited_methods<'a>(
                 // another module). `src_type` is a canonical key — match the
                 // AST declaration by bare name (tail segment).
                 let find_decl = |mods: &[&'a crate::ast::Ast::Module<'a>]| -> Option<(&'a crate::ast::Ast::MethodDecl<'a>, &'a crate::ast::Ast::Module<'a>)> {
-                    mods.iter().find_map(|m| {
+                    mods.iter().filter(|m| m.name == src_module.as_ref()).find_map(|m| {
                         m.declarations.iter().find_map(|d| match &d.node {
                             crate::ast::Ast::Decl::TypeDecl { name: bn, methods, .. }
                                 if src_type.as_ref().rsplit('.').next() == Some(bn.as_ref()) =>
@@ -3110,7 +3107,7 @@ fn expand_inherited_methods<'a>(
 ///
 /// `std/io/Path.frond` → `std.io.Path`
 /// `stdlib/std/io/Path.frond` → `std.io.Path` (strips the stdlib/ prefix)
-/// `builtin/error/Err.frond` → `builtin.error.Err`
+/// `std/core/error/Err.frond` → `std.core.error.Err`
 /// Returns `None` if there is no `.frond` suffix or the path is empty.
 pub fn module_logical_path(name: &str) -> Option<String> {
     let path = name.strip_suffix(".frond")?;
@@ -3521,13 +3518,11 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
         let base_snapshot = sema_result.get_type_def(bname.as_ref()).map(|d| {
             (
                 d.kind,
-                d.constructors.len(),
                 d.type_params.to_vec(),
-                d.bases.to_vec(),
                 d.constructors.to_vec(),
             )
         });
-        let (base_kind, base_ctor_count, base_params, _base_own_bases, base_all_ctors) = match base_snapshot {
+        let (base_kind, base_params, base_all_ctors) = match base_snapshot {
             Some(x) => x,
             None => {
                 sema_result.add_error(SemaError::new_with_path(

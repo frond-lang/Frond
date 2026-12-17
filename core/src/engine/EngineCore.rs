@@ -39,6 +39,12 @@ pub struct Engine<S: LockStrategy> {
     pub arena: S::Mutex<ValueArena>,
     pub timer_runtime: S::Mutex<TimerRuntime>,
     pub async_join_runtime: S::Mutex<AsyncJoinRuntime>,
+    // Only the inbox crosses heaps. The owning engine maps ids to local
+    // waiters and can still distinguish local deadlocks from external waits.
+    pub(super) channel_inbox: Arc<crate::value::ChannelInbox>,
+    // A channel may have multiple local wrappers after a round trip. Keep
+    // one alive until the last local waiter leaves, regardless of alias.
+    pub(super) channel_watches: RefCell<HashMap<ChannelId, Arc<crate::value::ChannelValue>>>,
     /// Event-keyed waiter index: event → frames registered for it (registration
     /// order preserved within a bucket). The old Vec<(event, fid)> form scanned
     /// the WHOLE table on every event arrival / await-repoll cleanup / frame
@@ -57,13 +63,9 @@ pub struct Engine<S: LockStrategy> {
     /// lost forever (the fourth await-loop hang root).
     pub pending_events:
         S::Mutex<HashMap<FrameId, Vec<(crate::ir::Ir::RuntimeEvent, Value)>>>,
-    /// Defer-frame tracking: the set of all currently-active defer frames (distinguishes defer
-    /// frames from ordinary child frames in `process_frame`'s Completed/Failed branches).
-    pub defer_frames: S::Mutex<HashSet<FrameId>>,
-    /// Defer-waiter tracking: maps a frame that is suspended waiting for its defer frames to the
-    /// number of defer frames still pending. When the count reaches zero the frame is resumed.
-    pub defer_waiters: S::Mutex<HashMap<FrameId, u32>>,
-    pub result: S::Mutex<Option<Value>>,
+    /// The entry result stays rooted while remaining tasks run their defers.
+    /// An error means cancellation reached the thread entry point.
+    pub result: S::Mutex<Option<Result<Value, ()>>>,
     /// Frame pool: reclaims completed `Box<Frame>` for reuse, eliminating frequent Vec
     /// allocation/deallocation.
     pub frame_pool: S::Mutex<Vec<Box<crate::ir::Ir::Frame>>>,
@@ -82,16 +84,6 @@ pub struct Engine<S: LockStrategy> {
     // must be allowed to write this field when constructing `Engine { ... }`.
     pub(super) _strategy: std::marker::PhantomData<S>,
 }
-
-// Safety: Frame contains raw pointers (root_frame_ptr/parent_frame_ptr) and the
-// RefCell-wrapped fields are not thread-safe. Sound by construction since M3b:
-// both Single and Multi execute the graph on ONE thread (the caller's), so no
-// field is accessed from another thread while the engine runs. The impls keep
-// `EngineRef::Multi(Arc<Engine<Multi>>)` satisfying auto-trait bounds; moving a
-// RUNNING engine across threads (or the value layer's thread_local
-// GLOBAL_ARENA keying) remains unsupported.
-unsafe impl Send for Engine<Multi> {}
-unsafe impl Sync for Engine<Multi> {}
 
 /// L3'' classification: which function-level subgraphs may execute as
 /// same-frame callees (saved-context switch instead of a child-frame launch).
@@ -153,7 +145,7 @@ fn classify_same_frame_callees(graph: &mut DataFlowGraph) {
         if te.0 <= ts.0 {
             continue;
         }
-        let children = graph.subgraphs[t].nested_ranges.clone();
+        let children = &graph.subgraphs[t].nested_ranges;
         let mut ci = 0usize;
         let mut gid = ts.0;
         let mut bad = false;
@@ -251,31 +243,23 @@ fn materialize_record_shapes(graph: &mut DataFlowGraph) {
     if !graph.record_shapes.is_empty() {
         return;
     }
-    let n = graph.node_count();
-    let mut shapes: Vec<std::sync::Arc<crate::value::RecordShape>> = Vec::with_capacity(n);
+    let n = if graph.mem.is_some() { graph.record_lit_info_offsets.len() } else { graph.record_lit_infos.len() };
+    let mut shapes: Vec<Option<std::sync::Arc<crate::value::RecordShape>>> = Vec::with_capacity(n);
     for idx in 0..n {
         // .fndo-loaded graphs keep opt-metadata in packed mmap sections: the
         // `record_lit_infos` Vec is EMPTY there and only the accessor decodes
         // it. Reading the raw Vec silently produced blank shapes (constructor
         // names lost → match dispatch found no arm).
-        let shape = match graph.record_lit_info_at(idx) {
-            Some(info) => {
+        let shape = graph.record_lit_info_at(idx).map(|info| {
                 // Packing guard: tags must be arity-exact; any mismatch
                 // (literal-path sites without sema reprs, partial data)
                 // degrades the WHOLE shape to generic Value slots — packed
                 // storage with a short pack table would silently drop
                 // fields.
-                // Newtype literals carry ONE field but an empty name
-                // table — pack arity must follow the actual field count.
-                let arity = if info.field_names.is_empty()
-                    && matches!(
-                        info.kind,
-                        crate::ir::Ir::RecordLitKind::Newtype
-                    ) {
-                    1
-                } else {
-                    info.field_names.len()
-                };
+                // Constructors consume one input per stored field. Names can
+                // be absent (positional fields) or describe the declared type
+                // at a zero-input construction site.
+                let arity = graph.node(idx).input_count as usize;
                 let generic: Vec<u8>;
                 let tags: &[u8] = if info.field_tags.len() == arity {
                     &info.field_tags
@@ -292,6 +276,7 @@ fn materialize_record_shapes(graph: &mut DataFlowGraph) {
                     field_names: info
                         .field_names
                         .iter()
+                        .take(arity)
                         .map(|n| n.as_ref().map(|s| s.as_str().into()))
                         .collect(),
                     kind: match info.kind {
@@ -304,18 +289,7 @@ fn materialize_record_shapes(graph: &mut DataFlowGraph) {
                     value_region_bytes,
                     disc,
                 })
-            }
-            None => std::sync::Arc::new(crate::value::RecordShape {
-                type_name: "".into(),
-                constructor: "".into(),
-                field_names: Vec::new(),
-                kind: crate::value::ShapeKind::Record,
-                field_packs: Vec::new(),
-                pack_offsets: Vec::new(),
-                value_region_bytes: 0,
-                disc: 0,
-            }),
-        };
+        });
         shapes.push(shape);
     }
     graph.record_shapes = shapes;
@@ -330,51 +304,72 @@ fn materialize_pattern_discs(graph: &mut DataFlowGraph) {
     if !graph.pattern_disc_sets.is_empty() {
         return;
     }
-    let n = graph.node_count();
+    let n = graph.pattern_type_names.len().min(graph.pattern_ctor_names.len());
+    if n == 0 {
+        return;
+    }
     let mut sets: Vec<Box<[u32]>> = vec![Box::from([0u32; 0]); n];
-    // Reverse-inheritance closure: all types inheriting from `tn` (incl. tn).
-    let descendants = |tn: &str| -> Vec<String> {
-        let mut out: Vec<String> = vec![tn.to_string()];
-        let mut frontier: Vec<String> = vec![tn.to_string()];
-        while let Some(c) = frontier.pop() {
-            for (child, base) in &graph.inheritance_links {
-                if base.as_ref() == c.as_str() && !out.iter().any(|o| o.as_str() == child.as_ref()) {
-                    out.push(child.to_string());
-                    frontier.push(child.to_string());
-                }
-            }
-        }
-        out
-    };
+    // Index reverse inheritance once so each closure only visits reachable
+    // types and edges. Borrow names from the graph instead of cloning Strings
+    // for every pattern node.
+    let mut children: rustc_hash::FxHashMap<&str, Vec<&str>> =
+        rustc_hash::FxHashMap::default();
+    for (child, base) in &graph.inheritance_links {
+        children.entry(base.as_ref()).or_default().push(child.as_ref());
+    }
+    let mut first_pattern: rustc_hash::FxHashMap<(&str, &str), usize> =
+        rustc_hash::FxHashMap::default();
     for idx in 0..n {
         let Some(ctor) = graph.pattern_ctor_name(idx) else { continue };
         let Some(tn) = graph.pattern_type_name(idx) else { continue };
-        let mut set: Vec<u32> = descendants(tn)
-            .iter()
-            .map(|t| crate::value::ctor_disc(t, ctor.as_ref()))
-            .collect();
-        set.sort_unstable();
-        set.dedup();
+        if let Some(&previous) = first_pattern.get(&(tn, ctor)) {
+            sets[idx] = sets[previous].clone();
+            continue;
+        }
+        let mut set = vec![crate::value::ctor_disc(tn, ctor)];
+        if children.contains_key(tn) {
+            let mut visited = rustc_hash::FxHashSet::default();
+            visited.insert(tn);
+            let mut frontier = vec![tn];
+            while let Some(type_name) = frontier.pop() {
+                if let Some(direct) = children.get(type_name) {
+                    for &child in direct {
+                        if visited.insert(child) {
+                            set.push(crate::value::ctor_disc(child, ctor));
+                            frontier.push(child);
+                        }
+                    }
+                }
+            }
+            set.sort_unstable();
+            set.dedup();
+        }
         sets[idx] = set.into_boxed_slice();
+        first_pattern.insert((tn, ctor), idx);
     }
     graph.pattern_disc_sets = sets;
 }
 
 fn materialize_const_cache(graph: &mut DataFlowGraph) {
-    if !graph.const_cache.is_empty() {
+    let n = graph.node_count();
+    if graph.const_cache_indices.len() == n {
         return;
     }
-    let n = graph.node_count();
-    let mut cache = Vec::with_capacity(n);
+    let mut cache = Vec::with_capacity(graph.const_value_count());
+    let mut cache_indices = vec![u32::MAX; n];
     let pool = graph.string_pool_slice();
-    for idx in 0..n {
-        let v = match graph.const_value(idx) {
-            Some(cv) => alloc_const_value(cv, pool),
-            None => Value::VOID,
-        };
-        cache.push(v);
-    }
+    graph.for_each_const(|idx, cv| {
+        if idx >= n || cache_indices[idx] != u32::MAX {
+            return;
+        }
+        let cache_idx = u32::try_from(cache.len())
+            .expect("constant cache contains more than u32::MAX entries");
+        assert_ne!(cache_idx, u32::MAX, "constant cache index collides with sentinel");
+        cache_indices[idx] = cache_idx;
+        cache.push(alloc_const_value(cv, pool));
+    });
     graph.const_cache = cache;
+    graph.const_cache_indices = cache_indices;
 }
 
 /// E3 perf: precompute per-subgraph initial pending_inputs + ready-queue seeds for
@@ -426,20 +421,6 @@ fn precompute_sg_templates(graph: &mut DataFlowGraph) {
     }
     graph.sg_initial_pending = templates;
     graph.sg_initial_seed = seeds;
-}
-
-/// E4 perf: flat per-node downstream consumer count, replacing CSR offset arithmetic on every
-/// set_value / argument injection.
-fn materialize_downstream_counts(graph: &mut DataFlowGraph) {
-    if !graph.downstream_counts.is_empty() {
-        return;
-    }
-    let n = graph.node_count();
-    let mut counts = Vec::with_capacity(n);
-    for idx in 0..n {
-        counts.push(graph.downstream_slice(idx).len() as u16);
-    }
-    graph.downstream_counts = counts;
 }
 
 /// E5 perf: per-subgraph linearized execution plans. A plan is the topological order of the
@@ -503,19 +484,8 @@ fn compute_linear_plan(graph: &DataFlowGraph, s: usize) -> Option<Vec<NodeId>> {
             {
                 return false;
             }
-            // Control-signal-free own nodes (mirrors the runtime eligibility
-            // scan in Schedule.rs — keep the two in sync).
-            let nested_t: &[(u32, u32)] = graph.sg_nested_ranges(bsg.0 as usize);
-            let (cs, ce) = t.node_range;
-            for g in cs.0..ce.0 {
-                if nested_t.iter().any(|&(a, b)| g >= a && g < b) {
-                    continue;
-                }
-                if crate::ir::Ir::is_control_flow_compute_fn(
-                    graph.node(g as usize).compute_fn,
-                ) {
-                    return false;
-                }
+            if !graph.branch_control_free[bsg.0 as usize] {
+                return false;
             }
         }
         true
@@ -586,127 +556,58 @@ fn compute_linear_plan(graph: &DataFlowGraph, s: usize) -> Option<Vec<NodeId>> {
 }
 
 // =========================================================================
-// EngineRef — unified factory (picks a compile-time strategy based on the worker count)
+// EngineRef — one interpreter and scheduler per OS thread
 // =========================================================================
 
-/// Unified factory: picks a compile-time strategy based on the worker count.
+/// Both variants execute a local event loop on the thread that owns the heap.
 pub enum EngineRef {
     Single(Engine<Single>),
     Multi(Arc<Engine<Multi>>),
 }
 
 impl EngineRef {
-    /// Creates the engine, automatically deciding the worker count.
-    ///
-    /// Strategy: among the subgraphs reachable from `entry_subgraph`, if any has
-    /// `has_suspend = true` (i.e. contains an async/timer/channel suspension point), use multiple
-    /// workers (= `available_parallelism`); otherwise use a single thread.
-    /// Key point: the reachability analysis only considers subgraphs callable from the entry, so
-    /// "compiled-but-uncalled" stdlib async functions (such as open/read_file/sleep) are not
-    /// mistaken as async-requiring.
-    /// A purely synchronous program has no suspension points, so it takes the
-    /// `Single` variant; a program containing async takes `Multi`. Both
-    /// variants execute the same deterministic single-threaded event loop —
-    /// `Multi` is the async-capable marker, not a worker pool.
+    /// Choose the async-capable loop for reachable suspend points. The
+    /// lighter loop can also handle tasks reached via indirect calls.
     pub fn new(graph: DataFlowGraph) -> Self {
         let mut graph = graph;
-        // .fndo hot-path parity: loaded (mmap-backed) graphs unpack the
-        // packed Nodes section PER node() call; on interpreter hot loops
-        // that indirection cost 2-3x (loop_sum: ~290ms source vs ~670ms
-        // artifact). Artifacts are kilobytes — materialize the nodes Vec
-        // once, up front, so both paths hit the same Vec slice in node().
-        if graph.mem.is_some() && graph.nodes.is_empty() {
-            let n = graph.node_count();
-            let mut nodes = Vec::with_capacity(n);
-            for i in 0..n {
-                nodes.push(graph.node(i));
-            }
-            graph.nodes = nodes;
-        }
-        // Same treatment for the Inputs pool: inputs() does a mmap
-        // section lookup + transmute per call; one bulk copy into the
-        // pool removes the remaining per-node indirection.
-        if graph.mem.is_some() && graph.inputs_pool.data.is_empty() {
-            let total = graph
-                .nodes
-                .iter()
-                .map(|n| n.inputs_offset as usize + n.input_count as usize)
-                .max()
-                .unwrap_or(0);
-            let mut data = vec![NodeId(0); total];
-            for nd in graph.nodes.iter() {
-                let s = nd.inputs_offset as usize;
-                let src = graph.inputs(nd.inputs_offset, nd.input_count);
-                data[s..s + nd.input_count as usize].copy_from_slice(src);
-            }
-            graph.inputs_pool.data = data;
-        }
-        // Category B boolean tables: same story — bulk-fill the Vecs so
-        // the accessors stop reading the mmap bitmaps per call.
-        if graph.mem.is_some() {
-            let n = graph.nodes.len();
-            if graph.tail_call_flags.is_empty() {
-                let v: Vec<bool> = (0..n).map(|i| graph.tail_call_flag(i)).collect();
-                graph.tail_call_flags = v;
-            }
-            if graph.safe_op_flags.is_empty() {
-                let v: Vec<bool> = (0..n).map(|i| graph.safe_op_flag(i)).collect();
-                graph.safe_op_flags = v;
-            }
-            if graph.slice_inclusive.is_empty() {
-                let v: Vec<bool> = (0..n).map(|i| graph.slice_inclusive(i)).collect();
-                graph.slice_inclusive = v;
-            }
-        }
         materialize_record_shapes(&mut graph);
         materialize_pattern_discs(&mut graph);
         materialize_const_cache(&mut graph);
         precompute_sg_templates(&mut graph);
-        materialize_downstream_counts(&mut graph);
+        graph.branch_control_free = graph.subgraphs.iter().map(|sg| {
+            let (start, end) = sg.node_range;
+            let mut next = start.0;
+            // Nested ranges are sorted direct children. Their nodes execute
+            // under the child's own eligibility check.
+            for &(child_start, child_end) in &sg.nested_ranges {
+                if (next..child_start).any(|i| is_control_flow_compute_fn(graph.node(i as usize).compute_fn)) {
+                    return false;
+                }
+                next = child_end;
+            }
+            !(next..end.0).any(|i| is_control_flow_compute_fn(graph.node(i as usize).compute_fn))
+        }).collect();
         materialize_linear_plans(&mut graph);
         classify_same_frame_callees(&mut graph);
         // Scalar-chain programs for every subgraph (shared by the engine's
         // synchronous fast path).
+        let select_index = std::cell::OnceCell::new();
         graph.scalar_progs = (0..graph.subgraphs.len())
-            .map(|i| crate::pass::Scalarizer::build_scalar_prog(&graph, crate::ir::Ir::SubGraphId(i as u32)))
+            .map(|i| crate::pass::Scalarizer::build_scalar_prog(&graph, SubGraphId(i as u32), &select_index))
             .collect();
-        let mut cond_progs: Vec<Option<std::sync::Arc<crate::pass::Scalarizer::ScalarProg>>> =
-            (0..graph.subgraphs.len()).map(|_| None).collect();
-        for i in 0..graph.subgraphs.len() {
-            if let Some((c, body)) = crate::pass::Scalarizer::build_cond_with_body(
-                &graph,
-                crate::ir::Ir::SubGraphId(i as u32),
+        let mut cond_progs = vec![None; graph.subgraphs.len()];
+        let mut simd_maps = vec![None; graph.subgraphs.len()];
+        for (parent, body_id) in graph.loop_bodies().into_iter().enumerate() {
+            let Some(body_id) = body_id else { continue };
+            if let Some((cond, body)) = crate::pass::Scalarizer::build_cond_with_body(
+                &graph, SubGraphId(parent as u32), body_id, &select_index,
             ) {
-                // The joint build returns an EXPORT-AUGMENTED body program —
-                // overwrite the plain one so the tight loop and the plain
-                // path share the same (richer) program.
-                for (bi, b) in graph.subgraphs.iter().enumerate() {
-                    if b.loop_kind == crate::ir::Ir::LoopKind::LoopBody
-                        && b.loop_parent_sg == Some(crate::ir::Ir::SubGraphId(i as u32))
-                    {
-                        graph.scalar_progs[bi] = Some(body);
-                        break;
-                    }
-                }
-                cond_progs[i] = Some(c);
+                simd_maps[parent] = crate::pass::Scalarizer::analyze_simd_map(&body, &cond);
+                graph.scalar_progs[body_id.0 as usize] = Some(body);
+                cond_progs[parent] = Some(cond);
             }
         }
         graph.cond_progs = cond_progs;
-        let mut simd_maps: Vec<Option<std::sync::Arc<crate::pass::Scalarizer::SimdMapPlan>>> =
-            (0..graph.subgraphs.len()).map(|_| None).collect();
-        for wi in 0..graph.subgraphs.len() {
-            let (Some(cond), Some(bodyp)) = (
-                graph.cond_prog(wi),
-                graph.subgraphs.iter().position(|b| {
-                    b.loop_kind == crate::ir::Ir::LoopKind::LoopBody
-                        && b.loop_parent_sg == Some(crate::ir::Ir::SubGraphId(wi as u32))
-                })
-                .and_then(|bi| graph.scalar_prog(bi)),
-            ) else { continue };
-            if let Some(plan) = crate::pass::Scalarizer::analyze_simd_map(&bodyp, &cond) {
-                simd_maps[wi] = Some(plan);
-            }
-        }
         graph.simd_maps = simd_maps;
         let has_async = Self::entry_reaches_suspend(&graph);
         if has_async {
@@ -758,13 +659,16 @@ impl EngineRef {
 
     /// Runs the engine and returns the result value.
     pub fn run(self) -> Value {
-        let result = match self {
-            Self::Single(e) => e.run_single(),
-            Self::Multi(e) => Engine::<Multi>::run_multi(e),
-        };
-        // Teardown cycle sweep: releases any cyclic garbage still registered
-        // (roots empty — nothing runs after this).
-        let _ = crate::value::Registry::collect_cycles(&[]);
+        let result = self.run_with_args(None).unwrap_or(Value::VOID);
+        crate::value::Registry::collect_cycles(std::slice::from_ref(&result));
         result
+    }
+
+    // Workers snapshot their result before sweeping their local heap.
+    pub(super) fn run_with_args(self, args: Option<Vec<Value>>) -> Result<Value, ()> {
+        match self {
+            Self::Single(e) => e.run_single(args),
+            Self::Multi(e) => Engine::<Multi>::run_multi(e, args),
+        }
     }
 }

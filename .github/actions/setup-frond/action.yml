@@ -131,5 +131,9 @@ runs:
         cp "$lib" "$dest/lib/"
         cp "$root"/bin/lld* "$dest/bin/"
         cp -R "$root/linkview" "$dest/"
+        # Releases preceding the bundled libSystem.tbd use the runner's SDK.
+        if [ "$RUNNER_OS" = macOS ] && [ ! -f "$dest/linkview/libSystem.tbd" ]; then
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+        fi
         cp "$root/VERSION" "$dest/"
         rm -rf "$tmp"

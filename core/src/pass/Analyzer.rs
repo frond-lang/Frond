@@ -147,6 +147,8 @@ pub enum ReachableReason {
     TypeMethod,
     /// public visibility
     Public,
+    /// A function taken as a value can be called indirectly (including by a worker).
+    FunctionValue,
     // -- Reachability propagation results --
     /// Called by a reachable function
     CalledBy(FuncId),
@@ -161,7 +163,7 @@ impl ReachableReason {
     }
     /// Conservative entry: not eliminated during single-module analysis; may be downgraded by cross-module analysis.
     pub fn is_conservative(&self) -> bool {
-        matches!(self, Self::TraitMethod | Self::TypeMethod | Self::Public)
+        matches!(self, Self::TraitMethod | Self::TypeMethod | Self::Public | Self::FunctionValue)
     }
 }
 
@@ -1093,8 +1095,9 @@ fn collect_call_edges(
                     // Record call site ExprId -> callee function, for use by inline expansion
                     cg.call_sites.insert(expr_id, callee_id);
                 }
+            } else {
+                collect_call_edges(*callee, arena, caller, caller_name, module_name, sema, cg);
             }
-            collect_call_edges(*callee, arena, caller, caller_name, module_name, sema, cg);
             for a in args {
                 collect_call_edges(*a, arena, caller, caller_name, module_name, sema, cg);
             }
@@ -1221,14 +1224,20 @@ fn collect_call_edges(
             collect_call_edges(inner, arena, caller, caller_name, module_name, sema, cg);
         }
         Expr::InlineTrait(_) => {}
+        Expr::Ident(name) => {
+            // A value use has no direct call site. Keep its body and its
+            // dependencies without introducing a spurious recursion edge.
+            if let Some(&fid) = cg.name_to_func.get(*name) {
+                cg.entry_reasons.entry(fid).or_insert(ReachableReason::FunctionValue);
+            }
+        }
         Expr::IntLit { .. }
         | Expr::FloatLit { .. }
         | Expr::BoolLit(_)
         | Expr::CharLit(_)
         | Expr::StrLit(_)
         | Expr::NullLit
-        | Expr::VoidLit
-        | Expr::Ident(_) => {}
+        | Expr::VoidLit => {}
     }
 }
 
@@ -1818,56 +1827,10 @@ fn collect_all_allocs_stmt(stmt_id: StmtId, arena: &AstArena, escaping: &mut FxH
 
 /// Walks the direct child expressions of an expression.
 fn walk_children_expr<F: FnMut(ExprId)>(expr_id: ExprId, arena: &AstArena, mut f: F) {
-    let expr = &arena.expr(expr_id).node;
-    match expr {
-        Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::BoolLit(_)
-        | Expr::CharLit(_) | Expr::StrLit(_) | Expr::NullLit | Expr::VoidLit
-        | Expr::Ident(_) => {}
-        Expr::Unary { operand, .. } | Expr::As { expr: operand, .. } | Expr::RefOf(operand) | Expr::Deref(operand)
-        | Expr::NonNullAssert(operand) | Expr::Propagate(operand)
-        | Expr::Atomic(operand) | Expr::Lazy(operand) => f(*operand),
-        Expr::Binary { lhs, rhs, .. } => { f(*lhs); f(*rhs); }
-        Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => { f(*target); f(*value); }
-        Expr::Call { callee, args, .. } => { f(*callee); for a in args { f(*a); } }
-        Expr::MethodCall { recv, args, .. } | Expr::SafeMethodCall { recv, args, .. } => { f(*recv); for a in args { f(*a); } }
-        Expr::FieldAccess { recv, .. } | Expr::SafeAccess { recv, .. } => f(*recv),
-        Expr::Index { recv, index } => { f(*recv); f(*index); }
-        Expr::Slice { recv, start, end, .. } => { f(*recv); f(*start); f(*end); }
-        Expr::Elvis { lhs, rhs } => { f(*lhs); f(*rhs); }
-        Expr::ArrayLit { elements, fill } => {
-            for e in elements { f(*e); }
-            if let Some((v, c)) = fill { f(*v); f(*c); }
-        }
-        Expr::RecordLit(fields) => { for fd in fields { f(fd.value); } }
-        Expr::RecordExtend { base, updates } => { f(*base); for u in updates { f(u.value); } }
-        Expr::If { cond, then_branch, else_branch } => {
-            f(*cond); f(*then_branch); if let Some(e) = else_branch { f(*e); }
-        }
-        Expr::Block { trailing, .. } => {
-            if let Some(t) = trailing { f(*t); }
-        }
-        Expr::Match { scrutinee, arms } => {
-            f(*scrutinee);
-            for arm in arms {
-                if let Some(g) = arm.guard { f(g); }
-                f(arm.body);
-            }
-        }
-        Expr::StrInterp(parts) => {
-            for p in parts {
-                if let InterpolationPart::Expression(e) = p { f(*e); }
-            }
-        }
-        Expr::Select(arms) => {
-            for arm in arms {
-                match arm {
-                    SelectArm::Receive { channel_expr, body, .. } => { f(*channel_expr); f(*body); }
-                    SelectArm::Timeout { duration, body } => { f(*duration); f(*body); }
-                }
-            }
-        }
-        Expr::Lambda { .. } | Expr::InlineTrait(_) => {}
-    }
+    let std::ops::ControlFlow::Continue(()) = arena.expr(expr_id).node.try_for_each_expr(|child| {
+        f(child);
+        std::ops::ControlFlow::<!>::Continue(())
+    });
 }
 
 /// Walks statements embedded in an expression (only Block).
@@ -1879,19 +1842,10 @@ fn walk_children_stmts_of_expr<F: FnMut(StmtId)>(expr_id: ExprId, arena: &AstAre
 
 /// Walks the child expressions of a statement (recursing into expressions).
 fn walk_children_stmt<F: FnMut(ExprId)>(stmt_id: StmtId, arena: &AstArena, mut f: F) {
-    let stmt = &arena.stmt(stmt_id).node;
-    match stmt {
-        Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => f(*value),
-        Stmt::Assignment { target, value } | Stmt::CompoundAssignment { target, value, .. } => { f(*target); f(*value); }
-        Stmt::FieldAssignment { object, value, .. } => { f(*object); f(*value); }
-        Stmt::Expression { expr } => f(*expr),
-        Stmt::Return { value } => { if let Some(v) = value { f(*v); } }
-        Stmt::Defer { expr } | Stmt::Throw { expr } => f(*expr),
-        Stmt::For { iterable, body, .. } => { f(*iterable); f(*body); }
-        Stmt::While { condition, body } => { f(*condition); f(*body); }
-        Stmt::Loop { body } => f(*body),
-        Stmt::LocalDecl { .. } | Stmt::Break | Stmt::Continue => {}
-    }
+    let std::ops::ControlFlow::Continue(()) = arena.stmt(stmt_id).node.try_for_each_expr(|child| {
+        f(child);
+        std::ops::ControlFlow::<!>::Continue(())
+    });
 }
 
 // =========================================================================
@@ -3243,7 +3197,7 @@ pub fn memo_pass(
                 // NonTailRecToLoop only applies when: no defer + info valid + single call site (no overlapping subproblems).
                 // All other cases (defer / info invalid / 2+ call sites with overlapping subproblems) go to Memoize.
                 let info = extract_non_tail_rec_info(body_expr, arena, name, params.len());
-                let can_non_tail_loop = !has_defer(body_expr, arena)
+                let can_non_tail_loop = !BodyQuery::Defer.found_in(body_expr, arena)
                     && info.is_valid()
                     && info.call_sites.len() < 2;
                 if can_non_tail_loop {
@@ -3977,7 +3931,7 @@ pub fn inline_pass(
             }
         }
         // Functions containing nested functions (Lambda/LocalDecl) are not inlined
-        if has_nested_function(body, arena) {
+        if BodyQuery::NestedFunction.found_in(body, arena) {
             continue;
         }
         // W4c: bodies with early `return` / `?` ARE now inlinable — the Builder
@@ -3985,7 +3939,7 @@ pub fn inline_pass(
         // the call-site value instead of leaking into the caller frame). The
         // Builder re-detects them with the same helpers to pick the wrap path.
         // Functions containing defer statements are not inlined
-        if has_defer(body, arena) {
+        if BodyQuery::Defer.found_in(body, arena) {
             continue;
         }
         let size = count_expr_nodes(body, arena);
@@ -4003,164 +3957,49 @@ pub fn inline_pass(
     report
 }
 
-/// Detects whether an expression contains nested functions (Lambda or FunDecl within LocalDecl).
-/// Functions with nested functions should not be inlined: inlining would introduce new sub-graphs
-/// whose node ranges conflict with the outer sub-graph's node_range, causing prepare_frame to
-/// mistakenly mark nested nodes as never-ready.
-fn has_nested_function(expr_id: ExprId, arena: &AstArena) -> bool {
-    if matches!(arena.expr(expr_id).node, Expr::Lambda { .. }) {
-        return true;
-    }
-    let mut found = false;
-    walk_children_expr(expr_id, arena, |c| {
-        if !found {
-            found = has_nested_function(c, arena);
-        }
-    });
-    if !found {
-        walk_children_stmts_of_expr(expr_id, arena, |s| {
-            if !found {
-                found = has_nested_function_stmt(s, arena);
-            }
-        });
-    }
-    found
+#[derive(Clone, Copy, PartialEq)]
+enum BodyQuery {
+    NestedFunction,
+    Defer,
+    EarlyReturn,
 }
 
-fn has_nested_function_stmt(stmt_id: StmtId, arena: &AstArena) -> bool {
-    let stmt = &arena.stmt(stmt_id).node;
-    if let Stmt::LocalDecl { decl } = stmt {
-        if matches!(decl.as_ref(), crate::ast::Ast::Decl::FunDecl { .. }) {
+impl BodyQuery {
+    fn found_in(self, expr: ExprId, arena: &AstArena) -> bool {
+        use std::ops::ControlFlow;
+        let node = &arena.expr(expr).node;
+        if matches!((self, node),
+            (Self::NestedFunction, Expr::Lambda { .. }) | (Self::EarlyReturn, Expr::Propagate(_))
+        ) {
             return true;
         }
-    }
-    let mut found = false;
-    walk_children_stmt(stmt_id, arena, |e| {
-        if !found {
-            found = has_nested_function(e, arena);
-        }
-    });
-    found
-}
 
-/// Detects whether an expression contains the `?` propagation operator (Expr::Propagate).
-/// Functions with `?` should not be inlined: compute_propagate implements early return via
-/// ControlSignal::Return, which is function-scoped; inlining would incorrectly terminate the
-/// caller function.
-pub(crate) fn has_propagate(expr_id: ExprId, arena: &AstArena) -> bool {
-    if matches!(arena.expr(expr_id).node, Expr::Propagate(_)) {
-        return true;
-    }
-    let mut found = false;
-    walk_children_expr(expr_id, arena, |c| {
-        if !found {
-            found = has_propagate(c, arena);
-        }
-    });
-    if !found {
-        walk_children_stmts_of_expr(expr_id, arena, |s| {
-            if !found {
-                found = has_propagate_stmt(s, arena);
-            }
-        });
-    }
-    found
-}
-
-fn has_propagate_stmt(stmt_id: StmtId, arena: &AstArena) -> bool {
-    let stmt = &arena.stmt(stmt_id).node;
-    match stmt {
-        // defer body is compiled into a separate sub-graph; ? propagation does not affect the outer function
-        Stmt::Defer { .. } => false,
-        _ => {
-            let mut found = false;
-            walk_children_stmt(stmt_id, arena, |e| {
-                if !found {
-                    found = has_propagate(e, arena);
+        let visit = |child| {
+            if self.found_in(child, arena) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        };
+        if let Expr::Block { stmts, .. } = node {
+            for &stmt in stmts {
+                let stmt = &arena.stmt(stmt).node;
+                match stmt {
+                    Stmt::LocalDecl { decl } if self == Self::NestedFunction
+                        && matches!(decl.as_ref(), Decl::FunDecl { .. }) => return true,
+                    Stmt::Defer { .. } if self == Self::Defer => return true,
+                    // Deferred returns and propagation belong to the deferred body.
+                    Stmt::Defer { .. } if self == Self::EarlyReturn => continue,
+                    Stmt::Return { .. } if self == Self::EarlyReturn => return true,
+                    _ => {}
                 }
-            });
-            found
-        }
-    }
-}
-
-/// Detects whether an expression contains defer statements.
-/// Functions with defer cannot be inlined: defer registers into the function sub-graph's
-/// defer_table; after inlining the function frame is not created, so defer_table is never
-/// checked (Bug #47).
-/// Defer within lambda bodies is not counted (has_nested_function already excludes functions
-/// containing lambdas).
-fn has_defer(expr_id: ExprId, arena: &AstArena) -> bool {
-    let mut found = false;
-    walk_children_stmts_of_expr(expr_id, arena, |s| {
-        if !found {
-            found = has_defer_stmt(s, arena);
-        }
-    });
-    if !found {
-        walk_children_expr(expr_id, arena, |c| {
-            if !found {
-                found = has_defer(c, arena);
-            }
-        });
-    }
-    found
-}
-
-fn has_defer_stmt(stmt_id: StmtId, arena: &AstArena) -> bool {
-    let stmt = &arena.stmt(stmt_id).node;
-    match stmt {
-        Stmt::Defer { .. } => true,
-        // Defer within lambda bodies is not counted (lambdas have independent frames)
-        // has_nested_function already excludes functions containing lambdas
-        _ => {
-            let mut found = false;
-            walk_children_stmt(stmt_id, arena, |e| {
-                if !found {
-                    found = has_defer(e, arena);
+                if stmt.try_for_each_expr(visit).is_break() {
+                    return true;
                 }
-            });
-            found
-        }
-    }
-}
-
-/// Detects whether an expression contains return statements (function-scoped).
-/// Return within lambda bodies is not counted (scoped to the lambda).
-/// Return within defer bodies is not counted (defer body is compiled into a separate sub-graph).
-pub(crate) fn has_return(expr_id: ExprId, arena: &AstArena) -> bool {
-    let mut found = false;
-    walk_children_stmts_of_expr(expr_id, arena, |s| {
-        if !found {
-            found = has_return_stmt(s, arena);
-        }
-    });
-    if !found {
-        walk_children_expr(expr_id, arena, |c| {
-            if !found {
-                found = has_return(c, arena);
             }
-        });
+        }
+        node.try_for_each_expr(visit).is_break()
     }
-    found
 }
 
-fn has_return_stmt(stmt_id: StmtId, arena: &AstArena) -> bool {
-    let stmt = &arena.stmt(stmt_id).node;
-    match stmt {
-        Stmt::Return { .. } => true,
-        // defer body is compiled into a separate sub-graph; return does not affect the outer function
-        Stmt::Defer { .. } => false,
-        _ => {
-            let mut found = false;
-            walk_children_stmt(stmt_id, arena, |e| {
-                if !found {
-                    found = has_return(e, arena);
-                }
-            });
-            found
-        }
-    }
+pub(crate) fn has_early_return(body: ExprId, arena: &AstArena) -> bool {
+    BodyQuery::EarlyReturn.found_in(body, arena)
 }
 
 /// Recursively counts the number of AST nodes in an expression subtree.
@@ -4486,40 +4325,31 @@ pub fn analyze_loops(graph: &DataFlowGraph) -> LoopAnalysisReport {
     // W1: single derivation point (Bug #99 aliasing-read subtraction included).
     let pure_set = crate::ir::Ir::graph_pure_set(graph);
 
-    // Collect all loop sub-graphs (loop_kind != None and != LoopBody)
-    let loop_sgs: Vec<SubGraphId> = graph
+    let loop_ranges: Vec<(u32, u32)> = graph
         .subgraphs
         .iter()
-        .enumerate()
-        .filter(|(_, sg)| sg.loop_kind != LoopKind::None && sg.loop_kind != LoopKind::LoopBody)
-        .map(|(i, _)| SubGraphId(i as u32))
+        .filter(|sg| sg.loop_kind != LoopKind::None)
+        .map(|sg| (sg.node_range.0 .0, sg.node_range.1 .0))
         .collect();
 
-    for loop_sg_id in &loop_sgs {
-        let loop_sg = &graph.subgraphs[loop_sg_id.0 as usize];
-
-        // Find the corresponding body_sg (loop_kind == LoopBody and loop_parent_sg == loop_sg_id)
-        let body_sg_id = graph
-            .subgraphs
-            .iter()
-            .enumerate()
-            .find(|(_, sg)| {
-                sg.loop_kind == LoopKind::LoopBody && sg.loop_parent_sg == Some(*loop_sg_id)
-            })
-            .map(|(i, _)| SubGraphId(i as u32));
-
-        let Some(body_sg_id) = body_sg_id else { continue };
+    for (parent, body) in graph.loop_bodies().into_iter().enumerate() {
+        let Some(body_sg_id) = body else { continue };
+        let loop_sg_id = SubGraphId(parent as u32);
+        let loop_sg = &graph.subgraphs[parent];
+        if matches!(loop_sg.loop_kind, LoopKind::None | LoopKind::LoopBody) {
+            continue;
+        }
 
         // ── Invariant identification ──
-        let invariants = find_invariants(graph, *loop_sg_id, body_sg_id, &pure_set);
+        let invariants = find_invariants(graph, loop_sg_id, body_sg_id, &pure_set, &loop_ranges);
         if !invariants.is_empty() {
             report.invariants.insert(body_sg_id, invariants);
         }
 
         // ── Loop unrolling analysis (For loops only) ──
         if loop_sg.loop_kind == LoopKind::For {
-            if let Some(unroll_info) = analyze_unroll(graph, *loop_sg_id, body_sg_id) {
-                report.unrollable.insert(*loop_sg_id, unroll_info);
+            if let Some(unroll_info) = analyze_unroll(graph, loop_sg_id, body_sg_id) {
+                report.unrollable.insert(loop_sg_id, unroll_info);
             }
         }
     }
@@ -4533,6 +4363,7 @@ fn find_invariants(
     loop_sg_id: SubGraphId,
     body_sg_id: SubGraphId,
     pure_set: &FxHashSet<ComputeFnId>,
+    loop_ranges: &[(u32, u32)],
 ) -> Vec<NodeId> {
     let loop_sg = &graph.subgraphs[loop_sg_id.0 as usize];
     let body_sg = &graph.subgraphs[body_sg_id.0 as usize];
@@ -4547,21 +4378,6 @@ fn find_invariants(
         loop_deps.insert(n);
     }
 
-    // Modified set within body_sg (WriteBack machinery deleted B/C 2026-08-22 —
-    // cell stores go through the engine-level Cell, not node metadata).
-    let modified: FxHashSet<NodeId> = FxHashSet::default();
-
-    // Pre-compute all loop sub-graph ranges (loop_kind != None) to determine whether a node is at function level.
-    // The hoist target is the function-level sub-graph; only nodes whose inputs are all at function level
-    // (not inside any loop sub-graph) or already identified as invariants can be safely hoisted — nodes
-    // depending on loop variables will not be hoisted, because after hoisting to function level their
-    // values would no longer change with the loop.
-    let loop_ranges: Vec<(u32, u32)> = graph
-        .subgraphs
-        .iter()
-        .filter(|sg| sg.loop_kind != LoopKind::None)
-        .map(|sg| (sg.node_range.0 .0, sg.node_range.1 .0))
-        .collect();
     let is_func_level = |nid: NodeId| -> bool {
         !loop_ranges.iter().any(|&(s, e)| nid.0 >= s && nid.0 < e)
     };
@@ -4595,7 +4411,7 @@ fn find_invariants(
             let inputs = graph.inputs_pool.get(node.inputs_offset, node.input_count);
             let mut all_invariant = true;
             for &input in inputs {
-                if loop_deps.contains(&input) || modified.contains(&input) {
+                if loop_deps.contains(&input) {
                     all_invariant = false;
                     break;
                 }

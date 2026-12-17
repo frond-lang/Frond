@@ -1,0 +1,69 @@
+import types.Arena.{TypeArena, foreign_fn_ret, fresh_type_var, make, make_adt, make_foreign_fn, make_throw, resolve}
+import types.Ty.{Ty}
+import sema.Semares.{SemaRes}
+import sema.Ictx.{ICtx}
+import sema.inference.Unify.{unify_or_constrain}
+
+// reflect 自动实现方法返回类型(空参方法须 arg_count==0;field_name 一参)。
+pub fun reflect_method_return_type(a: TypeArena, method: str, arg_count: i64, recv_ty: u32): u32? {
+    match method {
+        "repr" => { if arg_count == 0 { make(a, TStr) } else { null } }
+        "type_name" => { if arg_count == 0 { make(a, TStr) } else { null } }
+        "kind" => { if arg_count == 0 { make(a, TStr) } else { null } }
+        "constructor" => { if arg_count == 0 { make(a, TStr) } else { null } }
+        "size" => { if arg_count == 0 { make(a, TU32) } else { null } }
+        "alignment" => { if arg_count == 0 { make(a, TU32) } else { null } }
+        "field_count" => { if arg_count == 0 { make(a, TU16) } else { null } }
+        "clone" => { if arg_count == 0 { resolve(a, recv_ty) } else { null } }
+        "field_name" => { if arg_count == 1 { make(a, TStr) } else { null } }
+        _ => { null }
+    }
+}
+
+pub fun ffi_error_ty(a: TypeArena): u32 {
+    make_adt(a, "FfiError", [])
+}
+
+// Lib/ForeignFn 内建方法返回类型(lookup 的 R 为新 var,由下游求解)。
+pub fun lib_method_return_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ct: Ty, recv_h: u32,
+    method: str, arg_count: i64, expected: u32?): u32? {
+    match recv_ct {
+        TLib => {
+            if method == "lookup" && arg_count == 2 {
+                val r = fresh_type_var(a)
+                val ff = make_foreign_fn(a, r)
+                val err = ffi_error_ty(a)
+                val ret = make_throw(a, ff, err)
+                match expected {
+                    null => {}
+                    exp => { unify_or_constrain(ctx, a, ret, exp) }
+                }
+                ret
+            } else {
+                if method == "has_symbol" && arg_count == 1 {
+                    make(a, TBool)
+                } else {
+                    if method == "address_of" && arg_count == 1 {
+                        make(a, TU64)
+                    } else {
+                        if method == "close" && arg_count == 0 {
+                            make(a, TVoid)
+                        } else {
+                            null
+                        }
+                    }
+                }
+            }
+        },
+        TForeignFn(_) => {
+            if method == "call" {
+                val ret = foreign_fn_ret(a, recv_h)
+                val err = ffi_error_ty(a)
+                make_throw(a, ret, err)
+            } else {
+                null
+            }
+        },
+        _ => { null },
+    }
+}

@@ -15,7 +15,7 @@ use crate::ir::Ir::*;
 use crate::value::{Value, ValueArena};
 use std::cell::{RefCell, RefMut};
 use std::ops::DerefMut;
-use parking_lot::{Condvar, Mutex as ParkingMutex};
+use parking_lot::Mutex as ParkingMutex;
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -98,11 +98,11 @@ impl Engine<Single> {
             arena: RefCell::new(ValueArena::new()),
             timer_runtime: RefCell::new(TimerRuntime::new()),
             async_join_runtime: RefCell::new(AsyncJoinRuntime::new()),
+            channel_inbox: Arc::default(),
+            channel_watches: RefCell::default(),
             event_waiters: RefCell::new(std::collections::HashMap::new()),
             pending_completions: RefCell::new(HashMap::new()),
             pending_events: RefCell::new(HashMap::new()),
-            defer_frames: RefCell::new(HashSet::new()),
-            defer_waiters: RefCell::new(HashMap::new()),
             result: RefCell::new(None),
             frame_pool: RefCell::new(Vec::new()),
             ready_frames: Some(RefCell::new(std::collections::VecDeque::new())),
@@ -114,19 +114,15 @@ impl Engine<Single> {
     /// Single-threaded event loop (replaces run_event_loop + run_entry).
     ///
     /// Idle policy (queue empty + pending events present):
-    /// - With a pending timer: park until the nearest deadline (Condvar.wait_for).
-    /// - Without a pending timer but with event_waiters: yield_now (waiting on channel/async events).
+    /// - Park for a shared channel notification or the next timer, whichever comes first.
+    /// - Yield while local async work is pending.
     /// - Without pending work and without waiters: panic (deadlock detection).
-    pub(super) fn run_single(&self) -> Value {
+    pub(super) fn run_single(&self, args: Option<Vec<Value>>) -> Result<Value, ()> {
         let entry_sg = self.graph.entry_subgraph.expect("no entry subgraph");
-        let fid = self.init_entry_frame(entry_sg);
+        let fid = self.init_entry_frame(entry_sg, args);
         let rq = self.ready_frames.as_ref().unwrap();
         rq.borrow_mut().push_back(fid);
 
-        // Condvar used for single-threaded parking (no external wake-up needed; used only for
-        // precise wait_for timing).
-        let park_mutex = ParkingMutex::new(());
-        let park_cv = Condvar::new();
 
         // Progress-based livelock watchdog: only iterations that find the queue empty
         // (park / yield / timer waits) count toward the guard — every processed frame
@@ -138,6 +134,7 @@ impl Engine<Single> {
         let mut idle_spins: u64 = 0;
         loop {
             let queue = QueueHandle::Single(rq);
+            self.check_channels(&queue);
             // Pop first (the RefMut is released at the end of the statement), then handle the
             // empty-queue logic.
             let fid = rq.borrow_mut().pop_front();
@@ -153,7 +150,7 @@ impl Engine<Single> {
                     }
                     // Queue empty: check timers (check_timers -> on_event_arrived -> push needs borrow_mut).
                     self.check_timers(&queue);
-                    if let Some(result) = self.result.lock().take() {
+                    if let Some(result) = self.finished_result(&queue) {
                         return result;
                     }
                     // Still no ready frame: decide the park policy.
@@ -165,16 +162,9 @@ impl Engine<Single> {
                                 "event loop exhausted: no ready frames and no pending events"
                             );
                         }
-                        if let Some(deadline) = next_deadline {
-                            // Pending timer present: park until the deadline (precise wait, no busy polling).
-                            let now = std::time::Instant::now();
-                            let wait_dur = deadline.saturating_duration_since(now);
-                            if !wait_dur.is_zero() {
-                                let mut guard = park_mutex.lock();
-                                park_cv.wait_for(&mut guard, wait_dur);
-                            }
+                        if next_deadline.is_some() || self.has_external_channel_wait() {
+                            self.channel_inbox.wait(next_deadline);
                         } else {
-                            // No timer but event_waiters present: yield waiting for channel/async/subgraph events.
                             std::thread::yield_now();
                         }
                     }
@@ -183,7 +173,7 @@ impl Engine<Single> {
             };
             self.process_frame(fid, &queue);
             idle_spins = 0;
-            if let Some(result) = self.result.lock().take() {
+            if let Some(result) = self.finished_result(&queue) {
                 return result;
             }
         }
@@ -209,11 +199,11 @@ impl Engine<Multi> {
             arena: RefCell::new(ValueArena::new()),
             timer_runtime: RefCell::new(TimerRuntime::new()),
             async_join_runtime: RefCell::new(AsyncJoinRuntime::new()),
+            channel_inbox: Arc::default(),
+            channel_watches: RefCell::default(),
             event_waiters: RefCell::new(std::collections::HashMap::new()),
             pending_completions: RefCell::new(HashMap::new()),
             pending_events: RefCell::new(HashMap::new()),
-            defer_frames: RefCell::new(HashSet::new()),
-            defer_waiters: RefCell::new(HashMap::new()),
             result: RefCell::new(None),
             frame_pool: RefCell::new(Vec::new()),
             ready_frames: Some(RefCell::new(std::collections::VecDeque::new())),
@@ -223,8 +213,8 @@ impl Engine<Multi> {
     }
 
     /// Async-capable entry point: the deterministic event loop, on this thread.
-    pub(super) fn run_multi(self: Arc<Self>) -> Value {
-        self.run_event_loop_multi()
+    pub(super) fn run_multi(self: Arc<Self>, args: Option<Vec<Value>>) -> Result<Value, ()> {
+        self.run_event_loop_multi(args)
     }
 }
 
@@ -240,13 +230,12 @@ impl Engine<Multi> {
     /// holds by construction (no cross-worker access to heap objects, cells,
     /// frame chains, or the GLOBAL_ARENA). Idle policy mirrors the proven
     /// safety nets: timer poll, stranded-frame rescue sweep (BOTH stash
-    /// tables), AsyncJoin reconciler, and a provably-permanent-wait exit
-    /// with a full state dump (a Frond event source is always a frame or a
-    /// timer; when neither can run and nothing is deliverable, waiting is
-    /// mathematically permanent).
-    fn run_event_loop_multi(self: Arc<Self>) -> Value {
+    /// tables) and a provably-permanent-wait exit
+    /// with a full state dump when there is no timer or shared channel
+    /// that could resume a blocked frame.
+    fn run_event_loop_multi(self: Arc<Self>, args: Option<Vec<Value>>) -> Result<Value, ()> {
         let entry_sg = self.graph.entry_subgraph.expect("no entry subgraph");
-        let fid = self.init_entry_frame(entry_sg);
+        let fid = self.init_entry_frame(entry_sg, args);
         let rq = self.ready_frames.as_ref().unwrap();
         let dedup = self.queued_dedup.as_ref().unwrap();
         {
@@ -256,11 +245,10 @@ impl Engine<Multi> {
             }
         }
 
-        let park_mutex = ParkingMutex::new(());
-        let park_cv = Condvar::new();
         let mut idle_spins: u64 = 0;
         loop {
             let queue = QueueHandle::EventLoop { queue: &rq, dedup };
+            self.check_channels(&queue);
             let fid = {
                 let mut set = dedup.lock();
                 let f = rq.borrow_mut().pop_front();
@@ -280,7 +268,7 @@ impl Engine<Multi> {
                         );
                     }
                     self.check_timers(&queue);
-                    if let Some(result) = self.result.lock().take() {
+                    if let Some(result) = self.finished_result(&queue) {
                         return result;
                     }
                     if rq.borrow().is_empty() {
@@ -288,34 +276,24 @@ impl Engine<Multi> {
                             self.rescue_stranded_frames_multi(&rq, dedup);
                         }
                         let next_deadline = self.timer_runtime.lock().next_deadline();
-                        if next_deadline.is_none() && !self.reconcile_stale_joins_multi(&queue) {
-                            // Provably permanent: every waiter's source is a
-                            // frame (none runnable — the sweep found nothing)
-                            // or a timer (none pending).
-                            // Dump and exit loudly.
+                        if !rq.borrow().is_empty() {
+                            continue;
+                        }
+                        if next_deadline.is_none() && !self.has_external_channel_wait() {
                             self.dump_deadlock_state_multi();
                             panic!(
                                 "event loop: provably permanent wait (no runnable frames, \
                                  no timers, undeliverable waiters)"
                             );
                         }
-                        if let Some(deadline) = next_deadline {
-                            let wait_dur =
-                                deadline.saturating_duration_since(std::time::Instant::now());
-                            if !wait_dur.is_zero() {
-                                let mut guard = park_mutex.lock();
-                                park_cv.wait_for(&mut guard, wait_dur);
-                            }
-                        } else {
-                            std::thread::yield_now();
-                        }
+                        self.channel_inbox.wait(next_deadline);
                     }
                     continue;
                 }
             };
             self.process_frame(fid, &queue);
             idle_spins = 0;
-            if let Some(result) = self.result.lock().take() {
+            if let Some(result) = self.finished_result(&queue) {
                 return result;
             }
         }
@@ -339,17 +317,13 @@ impl Engine<Multi> {
                 let pc = self.pending_completions.lock();
                 stashed.extend(pc.keys().copied());
             }
-            let defer_waiters: HashSet<FrameId> = {
-                let dw = self.defer_waiters.lock();
-                dw.keys().copied().collect()
-            };
             let frames = self.frames.lock();
             for (fid, f) in frames.iter() {
                 if f.state == FrameState::Ready {
                     rescued.push(*fid);
                 } else if f.state == FrameState::Suspended
                     && stashed.contains(fid)
-                    && !defer_waiters.contains(fid)
+                    && !matches!(f.suspend_state, SuspendState::WaitingDefer { .. })
                 {
                     rescued.push(*fid);
                 }
@@ -364,37 +338,6 @@ impl Engine<Multi> {
                 }
             }
         }
-    }
-
-    /// Re-deliver AsyncJoin results that are stored but whose delivery was
-    /// lost. Returns true when something was delivered (progress possible).
-    fn reconcile_stale_joins_multi(&self, queue: &QueueHandle<'_>) -> bool {
-        let stale: Vec<(crate::ir::Ir::AsyncHandleId, Value)> = {
-            let ew = self.event_waiters.lock();
-            let mut out = Vec::new();
-            for (evt, waiters) in ew.iter() {
-                if waiters.is_empty() {
-                    continue;
-                }
-                if let RuntimeEvent::AsyncJoin(id) = evt {
-                    if let Some(v) = self.async_join_runtime.lock().try_get_result(*id) {
-                        out.push((*id, v));
-                    }
-                }
-            }
-            out
-        };
-        let mut delivered = false;
-        for (id, v) in stale {
-            let woken = self.on_event_arrived(RuntimeEvent::AsyncJoin(id), v.clone(), queue);
-            if woken > 0 {
-                self.async_join_runtime.lock().remove_entry(id);
-                delivered = true;
-            } else {
-                self.async_join_runtime.lock().set_result(id, v);
-            }
-        }
-        delivered
     }
 
     /// Full engine state dump at the provable-deadlock exit (post-mortem for

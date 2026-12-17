@@ -1,0 +1,18 @@
+// Target-only declarations. The native backend verifies the ABI before lowering.
+fun raw_os_malloc(bytes: u64): u64 { 0u64 }
+fun raw_os_calloc(count: u64, bytes: u64): u64 { 0u64 }
+fun raw_os_free(ptr: u64): void {}
+fun raw_load8(ptr: u64): u8 { 0u8 }
+fun raw_load32(ptr: u64): u32 { 0u32 }
+fun raw_load(ptr: u64): u64 { 0u64 }
+fun raw_store8(ptr: u64, value: u8): void {}
+fun raw_store32(ptr: u64, value: u32): void {}
+fun raw_store(ptr: u64, value: u64): void {}
+fun raw_copy(dst: u64, src: u64, bytes: u64): void {}
+fun raw_fill(dst: u64, value: u8, bytes: u64): void {}
+fun raw_trap(): void {}
+fun raw_gc_context(): u64 { 0u64 }
+fun raw_gc_context_set(context: u64): void {}
+
+fun raw_os_exit(code: i32): void {}
+fun raw_os___instant_now_ns(): i64 { 0i64 }

@@ -1,0 +1,273 @@
+import backend.Llvm
+import backend.runtime.Tracing.{gc_array, gc_record, tracing}
+import backend.runtime.Regions.{uses_regions}
+import sema.Semares
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.Target.{current_module, target_data}
+import backend.layout.Scalar.{is_agg_kind, llty_for, opaque_ptr, tmp}
+import backend.layout.Types.{agg_kind, llty_for_h}
+import backend.runtime.Console.{emit_rt_write}
+import backend.runtime.Externals.{external_fn, runtime_fn}
+import backend.runtime.Trap
+import std.ffi.FfiError
+
+// ── Runtime allocation ───────────────────────────────────────────
+// frond_alloc wraps malloc and traps on OOM. Only private temporaries
+// with a known last use can be released before the program exits.
+var private_fn: u64 = 0
+var arena_fn: u64 = 0
+var arena_ft: u64 = 0
+var box_alloc_fn: u64 = 0
+var record_alloc_fn: u64 = 0
+
+// The collector and region allocator share the application's LLVM module.
+// A language allocation here would re-enter that very allocator. The next
+// entry gets a fresh set of handles in emit_arena and emit_record_allocator.
+pub fun end_language_allocations(): void {
+    arena_fn = 0
+    record_alloc_fn = 0
+    box_alloc_fn = 0
+}
+
+fun require_allocator(): Throw<void, FfiError> {
+    if arena_fn == 0 {
+        throw FfiError(Other, "implicit heap allocation in the private runtime, use raw storage")
+    }
+    Ok(void)
+}
+
+pub fun emit_arena(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>, a: TypeArena): Throw<void, FfiError> {
+    // Define frond_alloc with a malloc call and trap if the allocator returns null.
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    arena_ft = Llvm.function_type(lib, ptrty, [i64ty], false)?
+    arena_fn = Llvm.add_function(lib, module, "frond_alloc", arena_ft)?
+    Trap.initialize(lib, ctx, module)?
+    val malloc_ft = Llvm.function_type(lib, ptrty, [i64ty], false)?
+    val malloc_fn = external_fn(lib, module, cache, "malloc", malloc_ft)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val blk = Llvm.append_block(lib, ctx, arena_fn, "entry")?
+    Llvm.position_builder_at_end(lib, builder, blk)?
+    val size = Llvm.get_param(lib, arena_fn, 0u32)?
+    val p = Llvm.build_call2(lib, builder, malloc_ft, malloc_fn, [size], "mp")?
+    val nullv = Llvm.const_null(lib, ptrty)?
+    val isnull = Llvm.build_icmp(lib, builder, p, nullv, 32u32, "oom")?
+    val ok_blk = Llvm.append_block(lib, ctx, arena_fn, "ok")?
+    val oom_blk = Llvm.append_block(lib, ctx, arena_fn, "oom")?
+    Llvm.build_cond_br(lib, builder, isnull, oom_blk, ok_blk)?
+    Llvm.position_builder_at_end(lib, builder, oom_blk)?
+    emit_trap(lib, builder)?
+    Llvm.build_unreachable(lib, builder)?
+    Llvm.position_builder_at_end(lib, builder, ok_blk)?
+    Llvm.build_ret(lib, builder, p)?
+    Llvm.dispose_builder(lib, builder)
+    private_fn = arena_fn
+    if uses_regions() {
+        arena_fn = runtime_fn(lib, module, "__frond_mem_alloc", arena_ft)?
+    } else if tracing() {
+        arena_fn = runtime_fn(lib, module, "__frond_gc_bytes", arena_ft)?
+    }
+    // ── rt 写原语(__stdout/__stderr_write_raw;C ABI =
+    // (data ptr, len) → i32,0 成功/-1 失败;CRT fwrite 承载,控制台
+    // ANSI 渲染为 v0 已知近似,管道/重定向精确)。 ──
+    emit_rt_write(lib, ctx, module, cache, a, "__stdout_write_raw", "stdout")?
+    emit_rt_write(lib, ctx, module, cache, a, "__stderr_write_raw", "stderr")?
+    Ok(void)
+}
+
+// Small process-lifetime objects share this pool. Each thread
+// owns its cursor. Full pages stay live because references can escape to
+// any other object. Buffers passed to free() always use frond_alloc.
+pub fun emit_record_allocator(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>): Throw<void, FfiError> {
+    if uses_regions() || tracing() {
+        record_alloc_fn = arena_fn
+        box_alloc_fn = arena_fn
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val size_ty = llty_for(lib, ctx, cache, TI64)?
+    val byte_ty = llty_for(lib, ctx, cache, TI8)?
+    val cursor = Llvm.add_global(lib, module, ptrty, "record.cursor")?
+    val space = Llvm.add_global(lib, module, size_ty, "record.space")?
+    Llvm.set_initializer(lib, cursor, Llvm.const_null(lib, ptrty)?)?
+    Llvm.set_initializer(lib, space, Llvm.const_null(lib, size_ty)?)?
+    Llvm.set_linkage_private(lib, cursor)?
+    Llvm.set_linkage_private(lib, space)?
+    Llvm.set_thread_local(lib, cursor)?
+    Llvm.set_thread_local(lib, space)?
+    val page_size = Llvm.const_int(lib, size_ty, 65536u64, false)?
+    val alloc = Llvm.add_function(lib, module, "frond_alloc_record", arena_ft)?
+    record_alloc_fn = alloc
+    Llvm.set_linkage_private(lib, alloc)?
+    val size = Llvm.get_param(lib, alloc, 0u32)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, alloc, "entry")?
+    val refill = Llvm.append_block(lib, ctx, alloc, "refill")?
+    val reserve = Llvm.append_block(lib, ctx, alloc, "reserve")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val current = Llvm.build_load(lib, b, ptrty, cursor, "current")?
+    val left = Llvm.build_load(lib, b, size_ty, space, "left")?
+    val fits = Llvm.build_icmp(lib, b, left, size, 35u32, "fits")?
+    Llvm.build_cond_br(lib, b, fits, reserve, refill)?
+    Llvm.position_builder_at_end(lib, b, refill)?
+    val page = Llvm.build_call2(lib, b, arena_ft, arena_fn, [page_size], "page")?
+    Llvm.build_br(lib, b, reserve)?
+    Llvm.position_builder_at_end(lib, b, reserve)?
+    val start = Llvm.phi_pair(lib, b, ptrty, "start", current, entry, page, refill)?
+    val available = Llvm.phi_pair(lib, b, size_ty, "available", left, entry, page_size, refill)?
+    val next = Llvm.build_inbounds_gep2(lib, b, byte_ty, start, [size], "next")?
+    Llvm.build_store(lib, b, next, cursor)?
+    Llvm.build_store(lib, b, Llvm.build_sub(lib, b, available, size, "remaining")?, space)?
+    Llvm.build_ret(lib, b, start)?
+    // Keep the many result and array literal sites compact without
+    // preventing LLVM from inlining hot record constructors.
+    val boxed = Llvm.add_function(lib, module, "frond_alloc_box", arena_ft)?
+    box_alloc_fn = boxed
+    Llvm.set_linkage_private(lib, boxed)?
+    Llvm.set_noinline(lib, ctx, boxed)?
+    Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, boxed, "entry")?)?
+    val bytes = Llvm.get_param(lib, boxed, 0u32)?
+    val out = Llvm.build_call2(lib, b, arena_ft, alloc, [bytes], "box")?
+    Llvm.build_ret(lib, b, out)?
+    Llvm.dispose_builder(lib, b)
+    Ok(void)
+}
+
+// Slice strings do not escape into the set of individually freed buffers.
+// Round small allocations up for the next aligned record on the same page.
+pub fun alloc_text_slice(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, total: u64): Throw<u64, FfiError> {
+    require_allocator()?
+    if uses_regions() || tracing() { return call_alloc_dyn(lib, builder, cache, total) }
+    val helper = match cache.get("rt:text_slice_alloc") {
+        null => {
+            val func = Llvm.add_function(lib, current_module(), "frond_alloc_text_slice", arena_ft)?
+            Llvm.set_linkage_private(lib, func)?
+            val b = Llvm.create_builder(lib, ctx)?
+            val size = llty_for(lib, ctx, cache, TI64)?
+            val amount = Llvm.get_param(lib, func, 0u32)?
+            val entry = Llvm.append_block(lib, ctx, func, "entry")?
+            val small = Llvm.append_block(lib, ctx, func, "small")?
+            val large = Llvm.append_block(lib, ctx, func, "large")?
+            Llvm.position_builder_at_end(lib, b, entry)?
+            val fits = Llvm.build_icmp(lib, b, amount, Llvm.const_int(lib, size, 1024u64, false)?, 37u32, "small")?
+            Llvm.build_cond_br(lib, b, fits, small, large)?
+            Llvm.position_builder_at_end(lib, b, small)?
+            val top = Llvm.build_add(lib, b, amount, Llvm.const_int(lib, size, 15u64, false)?, "top")?
+            val stride = Llvm.build_and(lib, b, top, Llvm.const_int(lib, size, 0xfffffffffffffff0u64, false)?, "aligned")?
+            Llvm.build_ret(lib, b, Llvm.build_call2(lib, b, arena_ft, record_alloc_fn, [stride], "from.page")?)?
+            Llvm.position_builder_at_end(lib, b, large)?
+            Llvm.build_ret(lib, b, call_alloc_dyn(lib, b, cache, amount)?)?
+            Llvm.dispose_builder(lib, b)
+            cache.set("rt:text_slice_alloc", func)
+            func
+        },
+        h => h ?? 0
+    }
+    Llvm.build_call2(lib, builder, arena_ft, helper, [total], "slice.text")
+}
+
+pub fun alloc_small(lib: Lib, ctx: u64, cache: Map<str, u64>, builder: u64,
+    size: u64, out_of_line: bool): Throw<u64, FfiError> {
+    require_allocator()?
+    if size > 1024u64 { return call_alloc(lib, ctx, cache, builder, size) }
+    val allocator = if out_of_line { box_alloc_fn } else { record_alloc_fn }
+    // Align every cursor, including after empty records with distinct identity.
+    val stride = if size == 0u64 { 16u64 } else { ((size + 15u64) / 16u64) * 16u64 }
+    val sz = Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, stride, false)?
+    Llvm.build_call2(lib, builder, arena_ft, allocator, [sz], tmp())
+}
+
+pub fun alloc_record(lib: Lib, ctx: u64, cache: Map<str, u64>, b: u64,
+    lt: u64, size: u64, boxed: bool): Throw<u64, FfiError> {
+    if tracing() { return gc_record(lib, ctx, b, cache, lt, size, boxed) }
+    alloc_small(lib, ctx, cache, b, size, boxed)
+}
+
+pub fun alloc_variant(lib: Lib, ctx: u64, cache: Map<str, u64>, b: u64,
+    lt: u64, size: u64): Throw<u64, FfiError> {
+    if tracing() { return gc_record(lib, ctx, b, cache, lt, size, true) }
+    call_alloc(lib, ctx, cache, b, size)
+}
+
+pub fun alloc_array(lib: Lib, b: u64, cache: Map<str, u64>, size: u64, refs: bool): Throw<u64, FfiError> {
+    if tracing() { return gc_array(lib, b, size, refs) }
+    call_alloc_dyn(lib, b, cache, size)
+}
+
+// 以编译期常量大小分配内存；对齐由底层 malloc 提供。
+pub fun call_alloc(lib: Lib, ctx: u64, cache: Map<str, u64>, builder: u64, size: u64): Throw<u64, FfiError> {
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val sz = Llvm.const_int(lib, i64ty, size, false)?
+    call_alloc_dyn(lib, builder, cache, sz)
+}
+
+// 以运行期大小分配内存；对齐由底层 malloc 提供。
+pub fun call_alloc_dyn(lib: Lib, builder: u64, cache: Map<str, u64>, size_v: u64): Throw<u64, FfiError> {
+    require_allocator()?
+    Llvm.build_call2(lib, builder, arena_ft, arena_fn, [size_v], tmp())
+}
+
+// Limit the full allocation to PTRDIFF_MAX, including its header. With
+// both input lengths already bounded, their unsigned sum cannot wrap.
+pub fun check_count(lib: Lib, ctx: u64, cache: Map<str, u64>, b: u64, f: u64,
+    count: u64, width: u64, header: u64): Throw<void, FfiError> {
+    val limit = (0x7fffffffffffffffu64 - header) / width
+    val max_count = Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, limit, false)?
+    val fits = Llvm.build_icmp(lib, b, count, max_count, 37u32, "size.fits")?
+    val ok = Llvm.append_block(lib, ctx, f, "size.ok")?
+    val bad = Llvm.append_block(lib, ctx, f, "size.overflow")?
+    Llvm.build_cond_br(lib, b, fits, ok, bad)?
+    Llvm.position_builder_at_end(lib, b, bad)?
+    emit_trap(lib, b)?
+    Llvm.build_unreachable(lib, b)?
+    Llvm.position_builder_at_end(lib, b, ok)
+}
+
+// Validate a raw array range before forming a pointer. Check by subtraction
+// so a wrapped start + count cannot accidentally pass the check.
+pub fun check_range(lib: Lib, ctx: u64, b: u64, f: u64, len: u64, start: u64, count: u64): Throw<void, FfiError> {
+    val inside = Llvm.build_icmp(lib, b, start, len, 37u32, "range.inside")?
+    val left = Llvm.build_sub(lib, b, len, start, "range.remaining")?
+    val fits = Llvm.build_icmp(lib, b, count, left, 37u32, "range.fits")?
+    val ok = Llvm.append_block(lib, ctx, f, "range.ok")?
+    val bad = Llvm.append_block(lib, ctx, f, "range.invalid")?
+    Llvm.build_cond_br(lib, b, Llvm.build_and(lib, b, inside, fits, "range.valid")?, ok, bad)?
+    Llvm.position_builder_at_end(lib, b, bad)?
+    emit_trap(lib, b)?
+    Llvm.build_unreachable(lib, b)?
+    Llvm.position_builder_at_end(lib, b, ok)
+}
+
+// 值形态字节宽:聚合 = ptr(8);标量 = ABI size(TargetData)。
+pub fun agg_size(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    h: u32): Throw<u64, FfiError> {
+    if is_agg_kind(agg_kind(a, s, h)) {
+        return Ok(8u64)
+    }
+    val lt = llty_for_h(lib, ctx, cache, a, s, h)?
+    Llvm.abi_size_of_type(lib, target_data(), lt)
+}
+
+// A raw buffer never becomes a language value. Its release must match
+// the allocator even when the current language heap is a region.
+pub fun alloc_buffer(lib: Lib, builder: u64, size: u64): Throw<u64, FfiError> {
+    Llvm.build_call2(lib, builder, arena_ft, private_fn, [size], "buffer")
+}
+
+pub fun release_owned(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, buf: u64): Throw<void, FfiError> {
+    if uses_regions() || tracing() { return Ok(void) }
+    release_buffer(lib, ctx, b, cache, buf)
+}
+
+pub fun release_buffer(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, buf: u64): Throw<void, FfiError> {
+    val ft = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [opaque_ptr(lib, ctx, cache)?], false)?
+    val release = external_fn(lib, current_module(), cache, "free", ft)?
+    Llvm.clear_value_name(lib, Llvm.build_call2(lib, b, ft, release, [buf], "free_buf")?)
+}
+
+// 调用方负责在 trap 后结束当前基本块。
+pub fun emit_trap(lib: Lib, builder: u64): Throw<void, FfiError> {
+    Trap.emit_trap(lib, builder)
+}

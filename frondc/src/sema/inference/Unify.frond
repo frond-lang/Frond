@@ -1,0 +1,458 @@
+import std.collections.Map
+import types.Arena.{TypeArena, adt_parts, async_value, display, fresh_type_var, lazy_value, nullable_inner, resolve, thr_parts, trait_parts}
+import sema.Data
+import sema.Semares.{SemaRes, get_trait_def, get_type_def}
+import sema.Ictx.{ICtx}
+import sema.Relate.{ty_is_numeric, type_contains_typevar}
+import sema.inference.Diagnostics.{add_error_at}
+import sema.inference.Solver.{solver_add_equality, solver_record_candidate, unify_ok}
+
+// ─── Unify:统一/放宽/传播检查 ─────────────────────────────────────
+
+// 立即尝试统一类型；未能决定的等式约束保留到定点迭代中重试。
+// 仅一侧为 Lazy 时，先展开该侧再统一类型。
+// 实例化模式跳过 HM 约束。
+pub fun unify_or_constrain(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): void {
+    if ctx.inst != null {
+        return
+    }
+    val ra = resolve(a, t1)
+    val rb = resolve(a, t2)
+    var a_is_lazy = false
+    var b_is_lazy = false
+    match Arena.get(a, ra) {
+        TLazy(_) => { a_is_lazy = true }
+        _ => {},
+    }
+    match Arena.get(a, rb) {
+        TLazy(_) => { b_is_lazy = true }
+        _ => {},
+    }
+    if a_is_lazy && !b_is_lazy {
+        unify_or_constrain(ctx, a, lazy_value(a, ra), t2)
+        return
+    }
+    if b_is_lazy && !a_is_lazy {
+        unify_or_constrain(ctx, a, t1, lazy_value(a, rb))
+        return
+    }
+    solver_record_candidate(ctx, a, t1, t2)
+    if !unify_ok(a, t1, t2) {
+        solver_add_equality(ctx, t1, t2)
+    }
+}
+
+// 解包泄漏检测:值带 Nullable/Throw 包装而目标不带 → 泄漏种类。
+pub fun unwrap_leak_kind(a: TypeArena, target: u32, value: u32): str? {
+    val rt = resolve(a, target)
+    val rv = resolve(a, value)
+    val ct = Arena.get(a, rt)
+    val cv = Arena.get(a, rv)
+    match ct {
+        TNullable(_) => { null }
+        TTypeVar(_) => { null }
+        _ => {
+            match cv {
+                TTypeVar(_) => { null }
+                TNullable(_) => { "nullable" }
+                _ => {
+                    match ct {
+                        TThrow(_) => { null }
+                        _ => {
+                            match cv {
+                                TThrow(_) => { "throw" }
+                                _ => { null }
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// 判断实参能否通过继承关系满足形参的类型要求。
+pub type SSub = | SSNo | SSYes | SSMsg(str)
+
+fun inheritance_substitutable(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, arg: u32): SSub {
+    val rp = resolve(a, param)
+    val ra = resolve(a, arg)
+    var pname = ""
+    match Arena.get(a, rp) {
+        TAdt(_) => { pname = adt_parts(a, rp).a }
+        _ => { return SSNo }
+    }
+    var aname = ""
+    match Arena.get(a, ra) {
+        TAdt(_) => { aname = adt_parts(a, ra).a }
+        _ => { return SSNo }
+    }
+    if pname == aname {
+        return SSNo
+    }
+    // 逐层沿第一个基类向上查找，每层都检查所有直接基类。
+    var ok = false
+    var late = false
+    var current: str? = aname
+    var hops: i64 = 0
+    while current != null && hops <= s.type_defs.len() as i64 {
+        val cn = current ?? ""
+        val def = get_type_def(s, cn)
+        if def == null {
+            return SSNo
+        }
+        val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+        var next: str? = null
+        var i: usize = 0
+        while i < target.bases.len() {
+            val b = target.bases[i]
+            if b == pname {
+                if i == 0 && !late {
+                    ok = true
+                } else {
+                    late = true
+                    ok = false
+                }
+            }
+            if i == 0 {
+                next = if true { b } else { null }
+            }
+            i = i + 1
+        }
+        if ok || late {
+            break
+        }
+        current = next
+        hops = hops + 1
+    }
+    if ok || late {
+        return SSYes
+    }
+    SSNo
+}
+
+// 调用点实参检查:硬具体对失配即报;数值/错误接口豁免;解包泄漏守卫;
+// nullable/throw 结构提升;继承/trait 见证替换。
+pub fun unify_call_arg(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, arg: u32,
+    line: i64, column: i64, arg_is_null_lit: bool): void {
+    val rp = resolve(a, param)
+    val ra = resolve(a, arg)
+    val concrete_pair = !type_contains_typevar(a, rp) && !type_contains_typevar(a, ra)
+    val hard_fail = !unify_ok(a, rp, ra)
+    val both_numeric = ty_is_numeric(Arena.get(a, rp)) && ty_is_numeric(Arena.get(a, ra))
+    // Error 接口协变豁免(param Adt 名 "Error")。
+    var param_is_error_iface = false
+    match Arena.get(a, rp) {
+        TAdt(_) => {
+            if adt_parts(a, rp).a == "Error" {
+                param_is_error_iface = true
+            }
+        },
+        _ => {},
+    }
+    if concrete_pair && !both_numeric && !param_is_error_iface && hard_fail {
+        match unwrap_leak_kind(a, param, arg) {
+            null => {}
+            kind => {
+                if !arg_is_null_lit {
+                    add_error_at(s,
+                        "argument type incompatible: cannot pass a {kind} value where '{display(a, rp)}' is expected — unwrap explicitly ('?? default', '!', '?', or an '!= null' narrowed branch)",
+                        line, column)
+                    return
+                }
+            },
+        }
+        var widened = false
+        match try_widen_unify(ctx, a, param, arg) {
+            TWOk(_) => { widened = true }
+            TWErr(_) => { widened = false }
+        }
+        if !widened {
+            match inheritance_substitutable(ctx, a, s, param, arg) {
+                SSYes => { return }
+                SSMsg(m) => {
+                    add_error_at(s, m, line, column)
+                    return
+                }
+                SSNo => {},
+            }
+        }
+        if !widened {
+            // trait 形参替换:具体类型有该 trait(或其子 trait)见证 → 通过。
+            var tname: str? = null
+            match Arena.get(a, rp) {
+                TTrait(_) => { tname = if true { trait_parts(a, rp).a } else { null } }
+                TAdt(_) => {
+                    val n = adt_parts(a, rp).a
+                    if get_trait_def(s, n) != null {
+                        tname = if true { n } else { null }
+                    }
+                },
+                _ => {},
+            }
+            match tname {
+                null => {}
+                tn => {
+                    match Arena.get(a, ra) {
+                        TAdt(_) => {
+                            val aname = adt_parts(a, ra).a
+                            var has_witness = false
+                            var wi: usize = 0
+                            while wi < s.witness_entries.len() && !has_witness {
+                                val e = s.witness_entries.get(wi) ?? WEnt("", 0, Map.empty<str, i64>(), "")
+                                if e.trait_name == tn {
+                                    if e.type_name == aname {
+                                        has_witness = true
+                                    }
+                                }
+                                wi = wi + 1
+                            }
+                            if has_witness {
+                                return
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+        if !widened {
+            add_error_at(s,
+                "argument type mismatch: cannot pass '{display(a, ra)}' where '{display(a, rp)}' is expected",
+                line, column)
+            return
+        }
+    }
+    unify_or_constrain(ctx, a, param, arg)
+}
+
+// 声明返回类型 × 体推断类型统一(nullable/throw 放宽;async 展开;
+// 解包泄漏守卫)。Ok=true。
+pub fun unify_return_type(ctx: ICtx, a: TypeArena, s: SemaRes, declared: u32, inferred: u32,
+    line: i64, column: i64): bool {
+    val r_declared = resolve(a, declared)
+    val r_inferred = resolve(a, inferred)
+    val declared_ty = Arena.get(a, r_declared)
+    val inferred_ty = Arena.get(a, r_inferred)
+    // Async 双侧 → 内型递归;声明 Async + 体裸值 → 内型 vs 体。
+    match declared_ty {
+        TAsync(_) => {
+            val da = async_value(a, r_declared)
+            match inferred_ty {
+                TAsync(_) => {
+                    return unify_return_type(ctx, a, s, da, async_value(a, r_inferred), line, column)
+                }
+                _ => {
+                    return unify_return_type(ctx, a, s, da, r_inferred, line, column)
+                },
+            }
+        },
+        _ => {},
+    }
+    match declared_ty {
+        TNullable(_) => {
+            match inferred_ty {
+                TNullable(_) => { unify_ok(a, declared, inferred) }
+                TVoid => { true }
+                _ => {
+                    val inner = nullable_inner(a, r_declared)
+                    match try_widen_unify(ctx, a, inner, r_inferred) {
+                        TWOk(_) => { true }
+                        TWErr(_) => { unify_ok(a, inner, r_inferred) }
+                    }
+                },
+            }
+        },
+        TThrow(_) => {
+            match inferred_ty {
+                TThrow(_) => {
+                    match try_widen_unify(ctx, a, declared, inferred) {
+                        TWOk(_) => { true }
+                        TWErr(_) => { unify_ok(a, declared, inferred) }
+                    }
+                }
+                TVoid => { true }
+                _ => {
+                    val p = thr_parts(a, r_declared)
+                    match try_widen_unify(ctx, a, p.a, r_inferred) {
+                        TWOk(_) => { true }
+                        TWErr(_) => { unify_ok(a, p.a, r_inferred) }
+                    }
+                },
+            }
+        },
+        _ => {
+            // 解包泄漏守卫(void 载荷 Throw 例外)。
+            match unwrap_leak_kind(a, r_declared, r_inferred) {
+                null => {}
+                kind => {
+                    var void_payload = false
+                    if kind == "throw" {
+                        val p = thr_parts(a, r_inferred)
+                        match Arena.get(a, resolve(a, p.a)) {
+                            TVoid => { void_payload = true }
+                            _ => {},
+                        }
+                    }
+                    if !void_payload {
+                        add_error_at(s,
+                            "return type mismatch: body evaluates to a {kind} value ('{display(a, r_inferred)}') but the declared return type is '{display(a, r_declared)}' — unwrap explicitly ('?? default', '!', '?', or an '!= null' narrowed branch)",
+                            line, column)
+                        return false
+                    }
+                },
+            }
+            match try_widen_unify(ctx, a, r_declared, r_inferred) {
+                TWOk(_) => { true }
+                TWErr(_) => { unify_ok(a, declared, inferred) }
+            }
+        },
+    }
+}
+
+// 合一时允许展开异步类型，并处理可空类型和错误类型的包装关系。
+// 数值类型仍须严格匹配。
+pub type TW = | TWOk(u32) | TWErr(str)
+
+pub fun try_widen_unify(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): TW {
+    val r1 = resolve(a, t1)
+    val r2 = resolve(a, t2)
+    match Arena.get(a, r1) {
+        TNever => { return TWOk(r2) }
+        _ => {},
+    }
+    match Arena.get(a, r2) {
+        TNever => { return TWOk(r1) }
+        _ => {},
+    }
+    if unify_ok(a, r1, r2) {
+        return TWOk(r1)
+    }
+    val c1 = Arena.get(a, r1)
+    val c2 = Arena.get(a, r2)
+    match c1 {
+        TAsync(_) => {
+            return try_widen_unify(ctx, a, async_value(a, r1), r2)
+        },
+        _ => {},
+    }
+    match c2 {
+        TAsync(_) => {
+            return try_widen_unify(ctx, a, r1, async_value(a, r2))
+        },
+        _ => {},
+    }
+    match c1 {
+        TNullable(_) => {
+            match c2 {
+                TNullable(_) => {
+                    val i1 = resolve(a, nullable_inner(a, r1))
+                    val i2 = resolve(a, nullable_inner(a, r2))
+                    if unify_ok(a, i1, i2) {
+                        return TWOk(r1)
+                    }
+                    return TWErr("type mismatch")
+                },
+                TVoid => { return TWOk(r1) },
+                _ => {
+                    if unify_ok(a, nullable_inner(a, r1), r2) {
+                        return TWOk(r1)
+                    }
+                    return TWErr("type mismatch")
+                },
+            }
+        },
+        TThrow(_) => {
+            match c2 {
+                TThrow(_) => {
+                    val p1 = thr_parts(a, r1)
+                    val p2 = thr_parts(a, r2)
+                    if !unify_ok(a, p1.b, p2.b) {
+                        return TWErr("type mismatch")
+                    }
+                    if unify_ok(a, p1.a, p2.a) {
+                        return TWOk(r1)
+                    }
+                    match try_widen_unify(ctx, a, p1.a, p2.a) {
+                        TWOk(_) => { return TWOk(r1) }
+                        TWErr(_) => { return TWErr("type mismatch") }
+                    }
+                },
+                TVoid => { return TWOk(r1) },
+                _ => {
+                    if unify_ok(a, thr_parts(a, r1).a, r2) {
+                        return TWOk(r1)
+                    }
+                    return TWErr("type mismatch")
+                },
+            }
+        },
+        TVoid => {
+            match c2 {
+                TNullable(_) => { return TWOk(r2) }
+                TThrow(_) => { return TWOk(r2) }
+                _ => { return TWErr("type mismatch") }
+            }
+        },
+        _ => {
+            match c2 {
+                TNullable(_) => {
+                    if unify_ok(a, r1, nullable_inner(a, r2)) {
+                        return TWOk(r2)
+                    }
+                    return TWErr("type mismatch")
+                },
+                TThrow(_) => {
+                    if unify_ok(a, r1, thr_parts(a, r2).a) {
+                        return TWOk(r2)
+                    }
+                    return TWErr("type mismatch")
+                },
+                _ => { return TWErr("type mismatch") }
+            }
+        },
+    }
+}
+
+// `?` 传播符合法性:nullable 展开;throw 展开值型 + 错型与外层返回
+// 统一;TypeVar 挂起;其余报错。
+pub fun check_propagate(ctx: ICtx, a: TypeArena, s: SemaRes, resolved_inner: u32, inner_ty: u32,
+    expected_return: u32?, line: i64, column: i64): u32 {
+    match Arena.get(a, resolved_inner) {
+        TNullable(_) => { nullable_inner(a, resolved_inner) }
+        TThrow(_) => {
+            val p = thr_parts(a, resolved_inner)
+            match expected_return {
+                null => {}
+                er => {
+                    val er_resolved = resolve(a, er ?? 0)
+                    var outer_resolved = er_resolved
+                    match Arena.get(a, er_resolved) {
+                        TAsync(_) => {
+                            outer_resolved = resolve(a, async_value(a, er_resolved))
+                        },
+                        _ => {},
+                    }
+                    match Arena.get(a, outer_resolved) {
+                        TThrow(_) => {
+                            unify_or_constrain(ctx, a, p.b, thr_parts(a, outer_resolved).b)
+                        },
+                        _ => {},
+                    }
+                },
+            }
+            p.a
+        }
+        TTypeVar(_) => { fresh_type_var(a) }
+        _ => {
+            add_error_at(s,
+                "propagation operator '?' cannot be used on a non-nullable, non-throw expression",
+                line, column)
+            inner_ty
+        },
+    }
+}
+
+pub fun check_throw_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, thrown_ty: u32, line: i64, column: i64): void {
+// throw 语句不在局部类型推断中添加等式约束。
+}

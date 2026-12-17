@@ -200,17 +200,11 @@ impl<'a> IrBuilder<'a> {
             }
             if let Some(node) = self.lookup_var(ident) {
                 if !captured.iter().any(|(n, _)| n.as_str() == ident) {
-                    // If the variable has already been captured by an outer lambda, use the outer
-                    // original node.
-                    // This ensures the WriteBack target points to the outermost defining node (root
-                    // frame), not an intermediate lambda's upvalue parameter node (an
-                    // intermediate-frame copy).
-                    let outer_node = self.captured_scopes.iter().rev()
-                        .find_map(|scope| scope.iter()
-                            .find(|(n, _)| n.as_str() == ident)
-                            .map(|(_, node)| *node))
-                            .unwrap_or(node);
-                    captured.push((ident.to_string(), outer_node));
+                    // Capture the nearest binding. It may be an enclosing
+                    // closure's upvalue on another thread, where the original
+                    // defining frame is absent. Mutable bindings already
+                    // carry their shared cell through each capture level.
+                    captured.push((ident.to_string(), node));
                 }
             }
         }

@@ -1,10 +1,11 @@
-// Envs.frond — 类型环境竞技场(1E):Rust Sema.rs EnvArena 的镜像。
-// 节点只增不删;EnvId = u32。绑定表为 str 键(第一获胜定义语义与 Rust 一致)。
+// 类型环境由递增分配的句柄索引。每个节点保存局部绑定和可选父环境。
+// 同一环境中的同名绑定只接受首次定义。
 
 import std.collections.List
 import std.collections.Map
 
-pub type ENode = ENode(pub bindings: Map<str, u32>, pub parent: u32?)
+// 空作用域仅保存父环境，首次定义名称时才分配绑定表。
+pub type ENode = ENode(pub bindings: Map<str, u32>?, pub parent: u32?)
 
 pub type EnvA = EnvA(pub envs: List<ENode>, pub root_id: u32?)
 
@@ -17,7 +18,7 @@ pub fun root(e: EnvA): u32 {
     match e.root_id {
         null => {
             val id = e.envs.len() as u32
-            e.envs.push(ENode(Map.empty<str, u32>(), null))
+            e.envs.push(ENode(null, null))
             e.root_id = id
             id
         },
@@ -28,36 +29,54 @@ pub fun root(e: EnvA): u32 {
 // 创建 parent 的子环境。
 pub fun child(e: EnvA, parent: u32): u32 {
     val id = e.envs.len() as u32
-    e.envs.push(ENode(Map.empty<str, u32>(), parent))
+    e.envs.push(ENode(null, parent))
     id
 }
 
-fun node_of(e: EnvA, env: u32): ENode {
-    e.envs.get(env as usize) ?? ENode(Map.empty<str, u32>(), null)
+pub fun node_of(e: EnvA, env: u32): ENode {
+    e.envs.get(env as usize) ?? ENode(null, null)
 }
 
-// 定义绑定;同名已存在时返回 false(第一获胜)。
+fun writable_bindings(node: ENode): Map<str, u32> {
+    match node.bindings {
+        null => {
+            val bindings = Map.empty<str, u32>()
+            node.bindings = bindings
+            bindings
+        }
+        bindings => { bindings }
+    }
+}
+
+pub fun node_binding(node: ENode, name: str): u32? {
+    match node.bindings {
+        null => { null }
+        bindings => { bindings.get(name) }
+    }
+}
+
+// 定义局部绑定。名称已存在时返回 false。
 pub fun define(e: EnvA, env: u32, name: str, ty: u32): bool {
-    val node = node_of(e, env)
-    if node.bindings.has(name) {
+    val bindings = writable_bindings(node_of(e, env))
+    if bindings.has(name) {
         return false
     }
-    node.bindings.set(name, ty)
+    bindings.set(name, ty)
     true
 }
 
 // 强制定义(覆盖同名;构造器注册压制模块别名用)。
 pub fun redefine(e: EnvA, env: u32, name: str, ty: u32): void {
-    node_of(e, env).bindings.set(name, ty)
+    writable_bindings(node_of(e, env)).set(name, ty)
 }
 
 // 从 env 沿父链查找。
 pub fun lookup(e: EnvA, env: u32, name: str): u32? {
     var cur = env
     var guard: i64 = 0
-    while guard < 1000000 {
+    while guard <= e.envs.len() as i64 {
         val node = node_of(e, cur)
-        match node.bindings.get(name) {
+        match node_binding(node, name) {
             null => {}
             ty => { return ty }
         }
@@ -70,21 +89,31 @@ pub fun lookup(e: EnvA, env: u32, name: str): u32? {
     null
 }
 
-// 只查本层(模块限定访问:防 std.io.File.println 落到全局 println)。
-pub fun lookup_local(e: EnvA, env: u32, name: str): u32? {
-    node_of(e, env).bindings.get(name)
+// 返回首次命中的作用域，供推断区分局部值与多态类型方案。
+pub fun binding_scope(e: EnvA, env: u32, name: str): u32? {
+    var cur = env
+    loop {
+        val node = node_of(e, cur)
+        if node_binding(node, name) != null { return cur }
+        match node.parent {
+            null => { return null }
+            parent => { cur = parent }
+        }
+    }
 }
 
-// 沿父链查找,仅当命中落在 ROOT 层(std 预declare/全局层)才返回;
-// 更深层命中(局部变量/本模块定义/选择性导入条目)是刻意绑定,静默
-// 胜出,返回 null。裸名自由函数多主零静默检查用(S2c,引擎
-// Env::lookup_at_root 同步)。
+// 只查本层(模块限定访问:防 std.io.File.println 落到全局 println)。
+pub fun lookup_local(e: EnvA, env: u32, name: str): u32? {
+    node_binding(node_of(e, env), name)
+}
+
+// 沿父链查找 root 环境中的绑定。更内层的局部定义和显式导入不参与此查询。
 pub fun lookup_at_root(e: EnvA, env: u32, name: str): u32? {
     var cur = env
     var guard: i64 = 0
-    while guard < 1000000 {
+    while guard <= e.envs.len() as i64 {
         val node = node_of(e, cur)
-        match node.bindings.get(name) {
+        match node_binding(node, name) {
             null => {}
             ty => {
                 match node.parent {
@@ -106,7 +135,10 @@ pub fun lookup_at_root(e: EnvA, env: u32, name: str): u32? {
 pub fun snapshot_names(e: EnvA, env: u32): List<str> {
     val out = List.empty<str>()
     val node = node_of(e, env)
-    val keys = node.bindings.keys()
+    val keys = match node.bindings {
+        null => { return out }
+        bindings => { bindings.keys() }
+    }
     var i: usize = 0
     while i < keys.len() {
         out.push(keys[i])

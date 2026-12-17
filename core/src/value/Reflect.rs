@@ -78,11 +78,12 @@ pub fn format_value(v: &Value, depth: u32) -> String {
     match v {
         Value::Null => "null".to_string(),
         Value::Void => "void".to_string(),
-        Value::Scalar(sv, tag) => {
+        Value::Scalar(sv) => {
+            let tag = sv.tag();
             // Scalar formatting: read directly from ScalarValue, without going through ValueArena
             unsafe {
                 match tag {
-                    super::ValueTag::Bool => (if sv.bool_val { "true" } else { "false" }).to_string(),
+                    super::ValueTag::Bool => (if sv.u8_val != 0 { "true" } else { "false" }).to_string(),
                     super::ValueTag::Char => {
                         let c = sv.char_val;
                         // Code point → Unicode scalar value → char (covers all valid code points, including non-ASCII)
@@ -220,8 +221,8 @@ pub fn reflect_layout_alignment(v: &Value) -> u32 {
 fn value_size(v: &Value) -> u32 {
     match v {
         Value::Null | Value::Void => 0,
-        Value::Scalar(_, tag) => {
-            match tag {
+        Value::Scalar(sv) => {
+            match sv.tag() {
                 super::ValueTag::Bool => 1,
                 super::ValueTag::Char => 4,
                 super::ValueTag::I8 | super::ValueTag::U8 => 1,
@@ -247,8 +248,8 @@ fn value_size(v: &Value) -> u32 {
 fn value_alignment(v: &Value) -> u32 {
     match v {
         Value::Null | Value::Void => 1,
-        Value::Scalar(_, tag) => {
-            match tag {
+        Value::Scalar(sv) => {
+            match sv.tag() {
                 super::ValueTag::Bool => 1,
                 super::ValueTag::Char => 4,
                 super::ValueTag::I8 | super::ValueTag::U8 => 1,

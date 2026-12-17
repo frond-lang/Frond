@@ -36,11 +36,8 @@ pub fn read_source(path: &str) -> String {
 /// Returns the compiled `DataFlowGraph` (optimized). When `debug` is true, prints per-stage summaries.
 /// Any stage failure (type errors, IR errors, no entry point) is printed and exits with exit(1).
 pub fn compile_graph(entry_path: &str, opt_level: crate::pass::Optimizer::OptLevel, debug: bool) -> crate::ir::Ir::DataFlowGraph {
-    // Stability policy: the optimizer already contains its own per-round
-    // snapshot rollback (see Optimizer::optimize_with_analysis); this net
-    // catches panics from ANY other compile stage (parser/sema/analyzer/builder
-    // internals) and converts them into a clean internal-error exit instead of
-    // crashing the host process (CLI, LSP, embedded compiler).
+    // This catches panics from compile stages (including optimizer invariants)
+    // and converts them into a clean internal-error exit for CLI callers.
     let args = (entry_path, opt_level, debug);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let (entry_path, opt_level, debug) = args;
@@ -172,6 +169,16 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
             .build()
     };
 
+    // IR owns the names, constants, and metadata needed at runtime. Release
+    // the parsed source trees and semantic tables before optimization so the
+    // compiler does not keep both representations resident together.
+    drop(loader);
+    drop(entry_module);
+    drop(arena);
+    drop(source);
+    drop(type_arena);
+    drop(sema_result);
+
     // Check for IR compilation errors (unimplemented feature fallbacks, missing functions, etc.).
     if !graph.ir_errors.is_empty() {
         for err in &graph.ir_errors {
@@ -192,8 +199,8 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
     }
 
     // Loop analysis (after IR): identify invariants + unrollable loops, populating analysis_report.loop_analysis.
-    analysis_report.loop_analysis = crate::pass::Analyzer::analyze_loops(&graph);
     if debug {
+        analysis_report.loop_analysis = crate::pass::Analyzer::analyze_loops(&graph);
         eprintln!("  LoopAnalysis: invariants={} unrollable={}",
             analysis_report.loop_analysis.invariants.len(),
             analysis_report.loop_analysis.unrollable.len());
@@ -204,7 +211,8 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
 
     // Post-IR optimization: LICM/Unroll/Inline + ConstFold/CSE/CopyProp/DCE fixed-point iteration.
     // Driven by opt_level: O0 skips, O1 fixed-point only, O2 full, O3 full + wider stall window.
-    crate::pass::Optimizer::optimize_with_analysis(&mut graph, Some(&analysis_report), opt_level);
+    crate::pass::Optimizer::optimize_compiled_graph(&mut graph, debug.then_some(&analysis_report.loop_analysis), opt_level);
+    drop(analysis_report);
 
     // W5: optimization compaction (rebuild) invalidates the build-time
     // condition-tree reset plans — recompute them on the final graph so the

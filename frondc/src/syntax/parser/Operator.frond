@@ -1,0 +1,52 @@
+import syntax.Ast
+import syntax.Lex
+
+// ── 运算符优先级 ────────────────────────────────────────────────
+
+val ELVIS_PREC: i64 = 1
+val OR_PREC: i64 = 2
+val AND_PREC: i64 = 3
+val BIT_OR_PREC: i64 = 4
+val BIT_XOR_PREC: i64 = 5
+val BIT_AND_PREC: i64 = 6
+val EQUALITY_PREC: i64 = 7
+val COMPARISON_PREC: i64 = 8
+val RANGE_PREC: i64 = 9
+val SHIFT_PREC: i64 = 10
+val ADDITION_PREC: i64 = 11
+val MULTIPLICATION_PREC: i64 = 12
+
+pub fun min_precedence(): i64 { ELVIS_PREC }
+pub fun slice_precedence(): i64 { ADDITION_PREC }
+
+pub type OpMap = OpMap(pub op: BOp, pub prec: i64, pub deref_check: bool, pub right_assoc: bool)
+
+pub fun lookup_binary_op(k: TokKind): OpMap? {
+    match k {
+        QuestionQuestion => OpMap(Ast.ElvisOp, ELVIS_PREC, false, true)
+        PipePipe => OpMap(Ast.Or, OR_PREC, false, false)
+        AmpAmp => OpMap(Ast.And, AND_PREC, false, false)
+        Pipe => OpMap(Ast.BitOr, BIT_OR_PREC, false, false)
+        Caret => OpMap(Ast.BitXor, BIT_XOR_PREC, false, false)
+        Ampersand => OpMap(Ast.BitAnd, BIT_AND_PREC, false, false)
+        LtLt => OpMap(Ast.Shl, SHIFT_PREC, false, false)
+        GtGt => OpMap(Ast.Shr, SHIFT_PREC, false, false)
+        EqEq => OpMap(Ast.Eq, EQUALITY_PREC, false, false)
+        BangEq => OpMap(Ast.Neq, EQUALITY_PREC, false, false)
+        RefEq() => OpMap(Ast.RefEq, EQUALITY_PREC, false, false)
+        RefNeq() => OpMap(Ast.RefNeq, EQUALITY_PREC, false, false)
+        Lt() => OpMap(Ast.Lt, COMPARISON_PREC, false, false)
+        Gt() => OpMap(Ast.Gt, COMPARISON_PREC, false, false)
+        LtEq() => OpMap(Ast.LtEq, COMPARISON_PREC, false, false)
+        GtEq() => OpMap(Ast.GtEq, COMPARISON_PREC, false, false)
+        DotDot => OpMap(Ast.Range, RANGE_PREC, false, false)
+        DotDotEq => OpMap(Ast.RangeIncl, RANGE_PREC, false, false)
+        Plus => OpMap(Ast.Add, ADDITION_PREC, false, false)
+        PlusPlus => OpMap(Ast.ConcatList, ADDITION_PREC, false, false)
+        Minus => OpMap(Ast.Sub, ADDITION_PREC, false, false)
+        Star => OpMap(Ast.Mul, MULTIPLICATION_PREC, true, false)
+        Slash => OpMap(Ast.Div, MULTIPLICATION_PREC, false, false)
+        Percent => OpMap(Ast.Mod, MULTIPLICATION_PREC, false, false)
+        _ => null
+    }
+}

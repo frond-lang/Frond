@@ -6,6 +6,7 @@
 // values above u16 MAX — the same overflow-to-error contract as the float
 // family (F*.parse), never a silent wrap.
 
+import std.core.error.ParseError
 pub val MAX: u16 = 65535
 
 pub fun parse(s: str): Throw<u16, ParseError> {

@@ -8,6 +8,7 @@
 // usize MAX — the same overflow-to-error contract as the float family
 // (F*.parse), never a silent wrap.
 
+import std.core.error.ParseError
 pub val MAX: usize = __os_usize_max()
 
 pub fun parse(s: str): Throw<usize, ParseError> {

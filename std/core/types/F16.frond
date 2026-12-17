@@ -8,6 +8,7 @@
 // binary16 (including values that round up to infinity); underflow rounds
 // to 0.0 or a subnormal per IEEE 754.
 
+import std.core.error.ParseError
 pub val MAX: f16 = 0x1.ffcp+15f16
 pub val MIN: f16 = 0x1p-14f16
 pub val MIN_SUBNORMAL: f16 = 0x1p-24f16

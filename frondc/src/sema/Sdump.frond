@@ -1,12 +1,10 @@
-// Sdump.frond — sema-dump v1 render(1E):Rust cli/Dump.rs render 的镜像。
-// 全节确定性排序(名字字节序);地址键表只进 stats(推断切片前为 0)。
+// 生成稳定的语义报告。各节按名称排序，表达式类型按模块和 AST 编号统计。
 
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import types.Arena.{display}
 
-import module.Loader
 import sema.Data.{ik_debug, tdk_debug}
 import sema.Semares.{trait_def_idx, type_def_idx}
 import sema.Modenv.{str_bytes_lt, str_list_sort}
@@ -296,8 +294,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
     outl.push("! witness {wits.len()}\n")
     i = 0
     while i < wits.len() {
-        // slots 明细(键字节序,name=#N):1 号案根修(延迟方法分派 +
-        // Elvis pending 绑定 + this 参统一)后恢复直接形态。
+        // 按方法名排序输出槽位，并以 #N 表示对应的类型编号。
         val w = wits.get(i) ?? WEnt("", 0, Map.empty<str, i64>(), "")
         val slot_keys = List.empty<str>()
         val mk = w.method_slots.keys()
@@ -355,7 +352,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // ── stats(地址键表:仅 size;七计数全真实)──
+    // 同一源表达式在不同泛型实例中分别计入 mono_local。
     outl.push("! stats\n")
     var mono_local: i64 = 0
     var xi: usize = 0
@@ -363,8 +360,8 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         mono_local = mono_local + (s.monomorph_instances.get(xi) ?? Mono(0, "", "", [], 0, false, 0)).local_count
         xi = xi + 1
     }
-    outl.push("expr_types={s.expr_types.keys().len()} resolved_types={s.resolved_types.keys().len()} call_instantiations={s.call_instantiations.keys().len()} field_accesses=0 method_dispatches={s.method_dispatches.keys().len()} mono_local_expr_types={mono_local} coroutines=0\n")
-    module.Loader.str_join(outl.as_array(), "")
+    outl.push("expr_types={s.expr_type_count} resolved_types={s.resolved_expr_count} call_instantiations={s.call_instantiations.len()} field_accesses=0 method_dispatches={s.method_dispatches.len()} mono_local_expr_types={mono_local} coroutines=0\n")
+    Str.join(outl.as_array(), "")
 }
 
 // (type_name, trait_name, method_idx) 三键排序。

@@ -8,6 +8,7 @@
 
 import std.core.hash
 import std.core.mem
+import std.collections.HashIterator
 
 // Row append: scalar element rows (IntSet's i64 rows, any scalar K) grow
 // through the C path — fill + Mem.copy (memcpy), the same seam as List.push;
@@ -59,22 +60,34 @@ type Set<K> = Set(buckets: K[][], count: usize) {
     pub fun &remove(key: K): bool {
         val slot = (hash_of(key) & ((buckets.len() - 1) as u64)) as usize
         val row = buckets[slot]
-        var kept: K[] = []
-        var found = false
+        // Locate first, then allocate the exact result size. Repeated array
+        // concatenation would copy the bucket prefix on every collision.
+        var removed = row.len()
         var i = 0 as usize
-        while i < row.len() {
+        while i < row.len() && removed == row.len() {
             if row[i] == key {
-                found = true
-            } else {
-                kept = kept ++ [row[i]]
+                removed = i
             }
             i = i + 1
         }
-        if found {
-            buckets[slot] = kept
-            count = count - 1
+        if removed == row.len() { return false }
+        val kept_len = row.len() - 1
+        var kept: K[] = []
+        if kept_len > 0 {
+            kept = [row[0], ..kept_len]
+            var out: usize = 0
+            i = 0
+            while i < row.len() {
+                if i != removed {
+                    kept[out] = row[i]
+                    out = out + 1
+                }
+                i = i + 1
+            }
         }
-        found
+        buckets[slot] = kept
+        count = count - 1
+        true
     }
 
     pub fun items(): K[] {

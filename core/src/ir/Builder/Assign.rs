@@ -78,6 +78,31 @@ impl<'a> IrBuilder<'a> {
                 match self.lookup_global_var(name) {
                     Some(slot) => self.compile_global_load(slot),
                     None => {
+                        // A named function used as a value (e.g. Thread.spawn(work))
+                        // uses the same callable representation as a capture-free
+                        // lambda. Respect lexical shadowing and module resolution.
+                        if self.expr_type_handle(expr_id).is_some_and(|ty| {
+                            matches!(self.type_arena.get(ty), crate::types::Type::Fn(_))
+                        }) {
+                            match self.resolve_func("function_value", name, None, None) {
+                                Some(Ok(subgraph_id)) => {
+                                    let arity = self.graph.subgraphs[subgraph_id.0 as usize].param_count;
+                                    let inputs_offset = self.graph.inputs_pool.push(&[]);
+                                    let node = self.graph.add_node(Node {
+                                        kind: NodeKind::BinOp,
+                                        input_count: 0,
+                                        inputs_offset,
+                                        compute_fn: CF_CLOSURE_CONSTRUCT,
+                                    });
+                                    self.graph.set_closure_info(node, ClosureInfo {
+                                        subgraph_id, arity, self_upvalue_idx: -1,
+                                    });
+                                    return node;
+                                }
+                                Some(Err(diag)) => self.errors.push(diag),
+                                None => {}
+                            }
+                        }
                         // Nullary ADT / type constructor detection: when an Ident is neither a
                         // local nor a global variable, check whether it is a nullary constructor
                         // (e.g. `Lt`/`Leaf`/`Red`) and compile it as a nullary construct node.

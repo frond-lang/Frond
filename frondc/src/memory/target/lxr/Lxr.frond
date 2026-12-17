@@ -1,0 +1,461 @@
+import builtin.address.Raw.{raw_load, raw_os_free, raw_store, raw_trap}
+import memory.target.Resources.{holders, pin_holders, release_holders}
+import memory.target.heap.Immix.{account, allocated, allocators, blocks, changed_blocks, committed, copy_limit, data_of, empty_blocks, empty_count, extent, index_table, large, mature, occupied, owner, partial_blocks, previous_roots, promoted, publish_blocks, sweep_touched, touched_blocks, trim_empty_blocks}
+import memory.target.lxr.Parallel.{free_parallel, increments, parallel_allowed, parallel_increment}
+import memory.target.lxr.Trace.{begin_trace, copy_object, decrements, doomed, edge, edges, evacuation_ready, finish_evacuation, incoming, moved, next_object, next_offset, remember, shade, sweep_cursor_block, sweep_cursor_offset, sweep_pending, sweep_retire_count, sweep_retire_index, sweep_retire_obj, sweep_snapshot, sweep_snapshot_step, sweep_stage, target_bytes, targets, trace_queue, trace_slice, tracing_now}
+import memory.target.lxr.Work.{clear_log, first_length, last_owner, log_capacity, log_count, log_write, logged, prefix_length, prefix_owner, prefix_start, updates, updates_data, wrap_start}
+import memory.target.lxr.Worker.{close_worker_signal, join_worker, start_worker, worker_leave_heap, worker_register_heap}
+import std.core.atomics.internal.Word.{load_acquire, store_release}
+import std.core.mem.internal.Storage.{zeroed}
+import std.core.mem.internal.WordBuffer.{buffer_clear, buffer_free, buffer_get, buffer_len, buffer_new, buffer_pop, buffer_push, buffer_trim}
+
+// One mutator owns allocation, roots and field logging. A collector worker
+// owns lazy decrements and the interrupted SATB frontier between RC pauses.
+var roots: u64 = 0
+var current_roots: u64 = 0
+var worker: u64 = 0
+var worker_signal: u64 = 0
+var worker_batches: u64 = 0
+var decrement_pending: u64 = 0
+var decrement_block: u64 = 0
+var decrement_retire_obj: u64 = 0
+var decrement_retire_index: u64 = 0
+var decrement_retire_count: u64 = 0
+var background_trace_remaining: u64 = 0
+var epochs: u64 = 0
+var since_trace: u64 = 0
+var survival: u64 = 0
+var predicted_live: u64 = 0
+var trigger: u64 = 0
+var high_water: u64 = 0
+var trace_due: bool = false
+val log_flush_threshold: u64 = 16384
+
+fun initialize_heap(): void {
+    allocators = zeroed(96)
+    index_table = zeroed(32768)
+    updates = buffer_new()
+    updates_data = raw_load(updates)
+    increments = buffer_new()
+    decrements = buffer_new()
+    previous_roots = buffer_new()
+    current_roots = buffer_new()
+    trace_queue = buffer_new()
+    incoming = buffer_new()
+    targets = buffer_new()
+    doomed = buffer_new()
+    moved = buffer_new()
+    // Start with eight blocks. Grow only when we have evidence that the
+    // application keeps more than a few blocks alive between collections.
+    trigger = 262144
+    high_water = 8388608
+    survival = 128
+    worker_register_heap()
+}
+
+fun rt_frond_gc_push(frame: u64, indirect: u64, count: u64): void {
+    raw_store(frame, roots)
+    raw_store(frame + 8, indirect)
+    raw_store(frame + 16, count)
+    // Fibers can finish in any order. Keep a backlink after the root slots.
+    raw_store(frame + 24 + count * 8, 0)
+    if roots != 0 { raw_store(roots + 24 + raw_load(roots + 16) * 8, frame) }
+    roots = frame
+}
+
+fun rt_frond_gc_pop(frame: u64): void {
+    val prev = raw_load(frame + 24 + raw_load(frame + 16) * 8)
+    val next = raw_load(frame)
+    if prev == 0 { roots = next } else { raw_store(prev, next) }
+    if next != 0 { raw_store(next + 24 + raw_load(next + 16) * 8, prev) }
+}
+
+// Young objects are implicitly dead. Their final outgoing fields are read
+// only if reached. A mature field contributes one original and one final value.
+fun rt_frond_gc_write(base: u64, slot: u64, value: u64): void {
+    // A logged owner remains mature until the next rendezvous.
+    if (base == last_owner && base != 0) || mature(owner(base), base) { log_write(base, slot) }
+    store_release(slot, value)
+}
+
+fun snapshot_roots(): void {
+    var frame = roots
+    while frame != 0 {
+        val indirect = raw_load(frame + 8)
+        val count = raw_load(frame + 16)
+        var i = 0u64
+        while i < count {
+            val slot = raw_load(frame + 24 + i * 8)
+            val obj = if i < indirect { raw_load(slot) } else { slot }
+            if owner(obj) != 0 {
+                // Never move an object with an SSA or derived address in flight.
+                val state = raw_load(obj - 8)
+                if (state & 8) == 0 {
+                    raw_store(obj - 8, state | 8)
+                    buffer_push(current_roots, obj)
+                }
+            }
+            i = i + 1
+        }
+        frame = raw_load(frame)
+    }
+}
+
+fun clear_pins(q: u64): void {
+    var i = 0u64
+    while i < buffer_len(q) {
+        val obj = buffer_get(q, i)
+        raw_store(obj - 8, raw_load(obj - 8) & 0xfffffffffffffff7u64)
+        i = i + 1
+    }
+}
+
+fun increment(value: u64): u64 {
+    var obj = value
+    var block = owner(obj)
+    if block == 0 { return value }
+    if raw_load(obj - 8) == 0 {
+        obj = raw_load(obj - 16)
+        block = owner(obj)
+    }
+    val state = raw_load(obj - 8)
+    val rc = state & 3
+    if rc == 3 { return obj }
+    if rc == 0 {
+        if raw_load(block + 64) != 0 && !large(block) && copy_limit != 0 {
+            obj = copy_object(block, obj, true)
+            block = owner(obj)
+        }
+        account(block, obj, true)
+        promoted = promoted + extent(obj)
+        if raw_load(obj - 16) != 0 { buffer_push(increments, obj) }
+    }
+    raw_store(obj - 8, state + 1)
+    // A survivor born after the snapshot is black. Its outgoing edges are
+    // processed by the increment queue and need no second traversal.
+    if tracing_now && rc == 0 { raw_store(obj - 8, (state + 1) | 4) }
+    obj
+}
+
+fun increment_slot(source: u64, slot: u64): void {
+    val old = raw_load(slot)
+    val obj = increment(old)
+    if obj != old { raw_store(slot, obj) }
+    if tracing_now { shade(obj) }
+    if target_bytes != 0 { remember(source, slot, obj) }
+}
+
+fun defer_original(original: u64): void {
+    if original == 0 { return }
+    if tracing_now { shade(original) }
+    buffer_push(decrements, original)
+}
+
+fun process_run(start: u64, offset: u64, end: u64, bulk: bool, handoff: bool): void {
+    if bulk && handoff { return }
+    var i = offset
+    while i < end {
+        if !handoff { defer_original(buffer_get(updates, i)) }
+        if !bulk { increment_slot(prefix_owner, start + (i - offset) * 8) }
+        i = i + 1
+    }
+}
+
+fun process_increments(): void {
+    var i = 0u64
+    while i < buffer_len(current_roots) {
+        increment(buffer_get(current_roots, i))
+        i = i + 1
+    }
+    val bulk_updates = log_count >= 16384 && parallel_increment(0, log_count)
+    val contiguous = prefix_length()
+    if contiguous != 0 {
+        val first = first_length()
+        // A dense log already has the exact layout of a decrement queue.
+        // During SATB the original references must first be shaded.
+        val handoff = contiguous == log_count && !tracing_now && buffer_len(decrements) == 0
+        process_run(prefix_start, 0, first, bulk_updates, handoff)
+        process_run(wrap_start, first, contiguous, bulk_updates, handoff)
+        if handoff {
+            val empty = decrements
+            decrements = updates
+            updates = empty
+        }
+    }
+    i = contiguous
+    while i < buffer_len(updates) {
+        defer_original(buffer_get(updates, i + 2))
+        if !bulk_updates { increment_slot(buffer_get(updates, i), buffer_get(updates, i + 1)) }
+        i = i + 3
+    }
+    clear_log()
+    while buffer_len(increments) != 0 {
+        val obj = buffer_pop(increments)
+        val n = edges(obj)
+        if n >= 16384 && parallel_increment(obj, n) { continue }
+        i = 0
+        while i < n {
+            increment_slot(obj, edge(obj, i))
+            i = i + 1
+        }
+    }
+    val old = previous_roots
+    buffer_trim(increments, 65536)
+    previous_roots = current_roots
+    current_roots = old
+    while buffer_len(current_roots) != 0 { buffer_push(decrements, buffer_pop(current_roots)) }
+}
+
+// RC deletion during a trace must visit outgoing edges before the slot can
+// be reused, even if the object is marked but has an unprocessed continuation.
+fun drain_decrements_step(limit: u64): bool {
+    // A chain of single-edge records can be retired in place. Keep one
+    // pending child and reuse the previous block only inside its data range.
+    var done = 0u64
+    while (decrement_retire_obj != 0 || decrement_pending != 0 || buffer_len(decrements) != 0) && done < limit {
+        if decrement_retire_obj != 0 {
+            if decrement_retire_index < decrement_retire_count {
+                val child = load_acquire(edge(decrement_retire_obj, decrement_retire_index))
+                if child != 0 {
+                    if tracing_now { shade(child) }
+                    buffer_push(decrements, child)
+                }
+                decrement_retire_index = decrement_retire_index + 1
+            } else {
+                decrement_retire_obj = 0
+                decrement_retire_index = 0
+                decrement_retire_count = 0
+            }
+            done = done + 1
+            continue
+        }
+        val obj = if decrement_pending != 0 { decrement_pending } else { buffer_pop(decrements) }
+        decrement_pending = 0
+        done = done + 1
+        // A transferred log may include slots that were originally null.
+        if obj == 0 { continue }
+        if decrement_block == 0 || obj - data_of(decrement_block) - 16 >= 32768 || (obj & 15) != 0 || large(decrement_block) {
+            decrement_block = owner(obj)
+        }
+        if !mature(decrement_block, obj) { continue }
+        val state = raw_load(obj - 8)
+        val rc = state & 3
+        if rc == 3 { continue }
+        if rc == 0 { raw_trap() }
+        raw_store(obj - 8, state - 1)
+        if rc == 1 {
+            if tracing_now { raw_store(obj - 8, (state - 1) | 4) }
+            account(decrement_block, obj, false)
+            val descriptor = raw_load(obj - 16)
+            if descriptor != 0 {
+                if raw_load(descriptor) == 1 {
+                    decrement_pending = load_acquire(obj + raw_load(descriptor + 8))
+                    if tracing_now && decrement_pending != 0 { shade(decrement_pending) }
+                } else {
+                    decrement_retire_obj = obj
+                    decrement_retire_index = 0
+                    decrement_retire_count = edges(obj)
+                }
+            }
+        }
+    }
+    val empty = decrement_retire_obj == 0 && decrement_pending == 0 && buffer_len(decrements) == 0
+    if empty { decrement_block = 0 }
+    empty
+}
+
+fun drain_decrements(): void {
+    while !drain_decrements_step(4096) {}
+}
+
+fun run_batch_step(): bool {
+    if !drain_decrements_step(256) { return false }
+    if sweep_pending && !sweep_snapshot_step(128) { return false }
+    if tracing_now && buffer_len(trace_queue) != 0 && background_trace_remaining != 0 {
+        trace_slice(16384)
+        background_trace_remaining = if background_trace_remaining > 16384 {
+            background_trace_remaining - 16384
+        } else { 0u64 }
+    }
+    val done = decrement_retire_obj == 0 && decrement_pending == 0 && buffer_len(decrements) == 0 &&
+        !sweep_pending && (!tracing_now || buffer_len(trace_queue) == 0 || background_trace_remaining == 0)
+    if done { buffer_trim(decrements, 65536) }
+    done
+}
+
+fun run_batch(): void {
+    while !run_batch_step() {}
+}
+
+fun rendezvous(): void {
+    if worker != 0 {
+        join_worker(worker)
+        worker = 0
+    }
+}
+
+fun predict(old: u64, sample: u64): u64 {
+    if sample > old { old + ((sample - old) * 3 + 3) / 4 }
+    else { old - (old - sample) / 4 }
+}
+
+fun adjust_budget(completed: bool): void {
+    if allocated != 0 { survival = predict(survival, promoted * 1024 / allocated) }
+    val budget = 268435456u64 / (survival + 1)
+    val cap = if occupied < 65536 { 262144u64 }
+        else if occupied < 524288 { 1048576u64 } else { 4194304u64 }
+    trigger = if budget < 262144 { 262144u64 } else if budget > cap { cap } else { budget }
+    if completed {
+        predicted_live = predict(predicted_live, occupied)
+        high_water = occupied + occupied / 2 + 8388608
+        since_trace = 0
+    } else { since_trace = since_trace + 1 }
+    val waste = committed > predicted_live + 2097152 && committed > predicted_live + predicted_live / 4
+    trace_due = since_trace >= 32 || (since_trace >= 2 && (waste || committed + 65536 >= high_water))
+    allocated = 0
+    promoted = 0
+}
+
+// A foreign call may have changed edges without a barrier. In this mode
+// rebuild from current roots at each collection and disable all movement.
+fun reset_counts(): void {
+    var block = blocks
+    while block != 0 {
+        var obj = next_object(block, 0)
+        while obj != 0 {
+            val next = next_offset(block, obj)
+            raw_store(obj - 8, extent(obj))
+            account(block, obj, false)
+            obj = next_object(block, next)
+        }
+        block = raw_load(block)
+    }
+    buffer_clear(previous_roots)
+    clear_log()
+}
+
+fun collect(mode: u64): void {
+    rendezvous()
+    publish_blocks()
+    val force = (mode & 1) != 0
+    val compact = (mode & 2) != 0
+    val foreign = (mode & 4) != 0
+    val sync = force || foreign || (mode & 8) != 0
+    parallel_allowed = !sync && !tracing_now && target_bytes == 0
+    epochs = epochs + 1
+    copy_limit = if foreign { 0u64 } else if compact { 1048576u64 } else { 131072u64 }
+    if foreign { reset_counts() }
+    // Pins are unique within each snapshot. Resource holders get their
+    // permanent pin after root enumeration so they can themselves be roots.
+    var h = holders
+    while h != 0 {
+        val obj = raw_load(h + 16)
+        raw_store(obj - 8, raw_load(obj - 8) & 0xfffffffffffffff7u64)
+        h = raw_load(h)
+    }
+    snapshot_roots()
+    pin_holders()
+    process_increments()
+    var completed = evacuation_ready
+    finish_evacuation()
+    if sync && !tracing_now { drain_decrements() }
+    if !foreign && !tracing_now && (force || compact || (trace_due && !completed)) {
+        begin_trace(true)
+    }
+    if tracing_now && (sync || buffer_len(trace_queue) == 0) {
+        drain_decrements()
+        if sync { trace_slice(0x7fffffffffffffffu64) }
+        if buffer_len(trace_queue) == 0 {
+            tracing_now = false
+            sweep_pending = true
+            if sync {
+                sweep_snapshot()
+                finish_evacuation()
+                completed = true
+            }
+        }
+    }
+    if sync || (occupied < 4096 && buffer_len(decrements) < 32) { drain_decrements() }
+    clear_pins(previous_roots)
+    release_holders(false)
+    sweep_touched()
+    if (completed || foreign) && occupied == 0 { trim_empty_blocks() }
+    adjust_budget(completed || foreign)
+    if decrement_pending != 0 || decrement_retire_obj != 0 || buffer_len(decrements) != 0 || tracing_now || sweep_pending {
+        background_trace_remaining = 262144
+        if !sync {
+            worker = start_worker(1, worker_signal)
+            if worker != 0 { worker_signal = raw_load(worker + 32) }
+        }
+        if worker == 0 { run_batch() } else { worker_batches = worker_batches + 1 }
+    }
+}
+
+fun rt_frond_gc_poll(mode: u64): void {
+    if (mode & 16) != 0 || allocators == 0 { return }
+    if (mode & 1) != 0 || allocated >= trigger || log_count >= log_flush_threshold { collect(mode) }
+}
+
+fun rt_frond_gc_shutdown(): void {
+    rendezvous()
+    if allocators == 0 { return }
+    close_worker_signal(worker_signal)
+    worker_signal = 0
+    free_parallel()
+    release_holders(true)
+    publish_blocks()
+    while blocks != 0 {
+        val block = blocks
+        blocks = raw_load(block)
+        raw_os_free(block)
+    }
+    while empty_blocks != 0 {
+        val block = empty_blocks
+        empty_blocks = raw_load(block)
+        raw_os_free(block)
+    }
+    raw_os_free(allocators)
+    raw_os_free(index_table)
+    clear_log()
+    raw_os_free(logged)
+    buffer_free(updates)
+    buffer_free(increments)
+    buffer_free(decrements)
+    buffer_free(previous_roots)
+    buffer_free(current_roots)
+    buffer_free(trace_queue)
+    buffer_free(incoming)
+    buffer_free(targets)
+    buffer_free(doomed)
+    buffer_free(moved)
+    allocators = 0
+    index_table = 0
+    last_owner = 0
+    logged = 0
+    log_capacity = 0
+    log_count = 0
+    partial_blocks = 0
+    touched_blocks = 0
+    changed_blocks = 0
+    empty_count = 0
+    committed = 0
+    occupied = 0
+    allocated = 0
+    since_trace = 0
+    predicted_live = 0
+    target_bytes = 0
+    trace_due = false
+    tracing_now = false
+    sweep_pending = false
+    evacuation_ready = false
+    decrement_pending = 0
+    decrement_block = 0
+    sweep_cursor_block = 0
+    sweep_cursor_offset = 0
+    sweep_stage = 0
+    sweep_retire_obj = 0
+    sweep_retire_index = 0
+    sweep_retire_count = 0
+    background_trace_remaining = 0
+    worker_leave_heap()
+}

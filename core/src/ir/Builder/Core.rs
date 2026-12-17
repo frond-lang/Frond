@@ -651,9 +651,14 @@ impl<'a> IrBuilder<'a> {
         self.sema.get_captures(key)
     }
 
-    /// Check whether a name is a global variable and return its slot index.
+    /// Initialization and every access must select the same module's slot.
+    /// The bare alias may belong to a different module with the same name.
     pub(super) fn lookup_global_var(&self, name: &str) -> Option<u32> {
-        self.global_var_slots.get(name).copied()
+        let fallback = self.global_var_slots.get(name).copied()?;
+        let Some(module) = crate::sema::Sema::module_logical_path(self.current_module().name) else {
+            return Some(fallback);
+        };
+        self.global_var_slots.get(&format!("{module}.{name}")).copied().or(Some(fallback))
     }
 
     /// Compile a global-variable load node (`compute_global_load`, idx 270).
@@ -1219,7 +1224,7 @@ impl<'a> IrBuilder<'a> {
                 })
             }
 
-            // Elvis: `lhs ?: rhs` -> `compute_elvis` (idx 265).
+            // Elvis: `lhs ?? rhs` -> `compute_elvis` (idx 265).
             crate::ast::Ast::Expr::Elvis { lhs, rhs } => {
                 let lhs_node = self.compile_subexpr(*lhs);
                 let rhs_node = self.compile_subexpr(*rhs);
@@ -1469,7 +1474,7 @@ impl<'a> IrBuilder<'a> {
     /// ambiguous key, `None` when nothing matched.
     pub(super) fn resolve_func(
         &self,
-        site: &str,
+        _site: &str,
         name: &str,
         inst_mangled: Option<&str>,
         recv: Option<&str>,
@@ -1484,7 +1489,6 @@ impl<'a> IrBuilder<'a> {
         // 1. generic instance (the sema-chosen monomorphization)
         if let Some(m) = inst_mangled {
             if let Some(&sg) = self.func_subgraphs.get(m) {
-                self.log_call_bind(site, name, recv, m, sg);
                 return Some(Ok(sg));
             }
         }
@@ -1511,7 +1515,6 @@ impl<'a> IrBuilder<'a> {
                 if let Some(diag) = self.conflict_diag(&key) {
                     return Some(Err(diag));
                 }
-                self.log_call_bind(site, name, recv, &key, sg);
                 return Some(Ok(sg));
             }
         }
@@ -1519,7 +1522,6 @@ impl<'a> IrBuilder<'a> {
         if let Some(ref mp) = cur_path {
             let key = format!("{}.{}", mp, name);
             if let Some(&sg) = self.func_subgraphs.get(key.as_str()) {
-                self.log_call_bind(site, name, recv, &key, sg);
                 return Some(Ok(sg));
             }
         }
@@ -1531,7 +1533,6 @@ impl<'a> IrBuilder<'a> {
                     if let Some(diag) = self.conflict_diag(&key) {
                         return Some(Err(diag));
                     }
-                    self.log_call_bind(site, name, recv, &key, sg);
                     return Some(Ok(sg));
                 }
             }
@@ -1541,7 +1542,6 @@ impl<'a> IrBuilder<'a> {
             if let Some(diag) = self.conflict_diag(name) {
                 return Some(Err(diag));
             }
-            self.log_call_bind(site, name, recv, name, sg);
             return Some(Ok(sg));
         }
         // 5b. Global unique-name index (std included): the sema layer
@@ -1554,7 +1554,6 @@ impl<'a> IrBuilder<'a> {
             if let Some(diag) = self.conflict_diag(name) {
                 return Some(Err(diag));
             }
-            self.log_call_bind(site, name, recv, name, sg);
             return Some(Ok(sg));
         }
         None
@@ -1597,12 +1596,6 @@ impl<'a> IrBuilder<'a> {
                 }
             }
         }
-    }
-
-    /// Provenance for every resolution: which site asked, which key won, and
-    /// which sg it bound — "who did I actually call" in one glance
-    /// (module-name diagnostic, removed 2026-09-03).
-    pub(super) fn log_call_bind(&self, site: &str, name: &str, recv: Option<&str>, key: &str, sg: SubGraphId) {
     }
 
     /// @internal access enforcement. Functions marked `@internal` are stdlib
@@ -1700,7 +1693,8 @@ impl<'a> IrBuilder<'a> {
                         .as_deref()
                         .map(|mp| mp.starts_with("std."))
                         .unwrap_or(false);
-                    if !is_std {
+                    if !is_std || (crate::module::StdlibEmbed::is_default(m.name)
+                        && attributes.iter().any(|a| a.name == "export")) {
                         if let Some(&prev_sg) = self.func_subgraphs.get(&**name) {
                             if prev_sg != sg_id {
                                 self.record_key_conflict(name, sg_id, prev_sg);
@@ -2055,7 +2049,7 @@ impl<'a> IrBuilder<'a> {
                 if let crate::ast::Ast::Decl::TypeDecl { name, def, base_types, .. } = &d.node {
                     let canonical: String = self.sema.resolve_type_key_in(m.name, name);
                     // One bind closure: module scope + base-layer policy.
-                    let mut bind = |b: &mut Self, key: &str, info: TypeFieldInfo| {
+                    let bind = |b: &mut Self, key: &str, info: TypeFieldInfo| {
                         if is_user_module {
                             b.bind_module_type_fields(m.name, key, info.clone());
                             b.bind_type_fields_base_first_wins(key, info.clone());

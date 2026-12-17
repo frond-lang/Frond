@@ -1,37 +1,17 @@
-// StdPaths.frond — stdlib 有序清单(1C 自动生成,勿手改)。
-//
-// 顺序承重:Rust 侧 Loader.rs 的兄弟符号回退(第 5b 步)按 BUILTIN_FILES
-// → STD_FILES 的声明序迭代,先命中者胜;本清单必须与 StdlibEmbed.rs 同序。
-// 再生成:python tests/scripts/gen_std_paths.py(增删 std 文件后必跑)。
+// 由 tests/scripts/gen_std_paths.py 根据 StdlibEmbed.rs 和 std/prelude/modules.frond 自动生成。
+// 已加载的模块中找不到导入的符号时，加载器先查内建清单，再查标准库清单。
+// 如果多个候选模块导出同名符号，则采用清单中最先匹配的模块。
 
 pub fun builtin_paths(): str[] {
     [
     "builtin/io/Raw.frond",
     "builtin/net/Raw.frond",
     "builtin/time/Raw.frond",
-    "builtin/error/pack.frond",
-    "builtin/error/Err.frond",
-    "builtin/error/Error.frond",
-    "builtin/error/IOError.frond",
-    "builtin/error/TimeError.frond",
-    "builtin/error/OsError.frond",
-    "builtin/error/FfiError.frond",
-    "builtin/error/JsonError.frond",
-    "builtin/error/FmtError.frond",
-    "builtin/error/ParseError.frond",
-    "builtin/reflect/pack.frond",
-    "builtin/reflect/Raw.frond",
-    "builtin/reflect/Reflect.frond",
     "builtin/io/pack.frond",
-    "builtin/io/Reader.frond",
-    "builtin/io/Writer.frond",
-    "builtin/io/Console.frond",
     "builtin/net/pack.frond",
     "builtin/time/pack.frond",
     "builtin/str/pack.frond",
     "builtin/str/Raw.frond",
-    "builtin/iter/pack.frond",
-    "builtin/iter/Iterator.frond",
     "builtin/os/pack.frond",
     "builtin/os/Raw.frond",
     "builtin/rand/pack.frond",
@@ -39,29 +19,70 @@ pub fun builtin_paths(): str[] {
     "builtin/crypto/Raw.frond",
     "builtin/mem/pack.frond",
     "builtin/mem/Raw.frond",
-    "builtin/sort/pack.frond",
-    "builtin/sort/Raw.frond",
     "builtin/encoding/pack.frond",
-    "builtin/encoding/Raw.frond",
-    "builtin/sort/Sort.frond"
+    "builtin/encoding/Raw.frond"
     ]
+}
+
+pub fun prelude_paths(): str[] {
+    [
+    "std/core/error/Err.frond",
+    "std/core/error/Error.frond",
+    "std/core/iter/Iterator.frond"
+    ]
+}
+
+pub fun default_paths(): str[] { builtin_paths() ++ prelude_paths() }
+
+pub fun is_primitive_module(path: str): bool {
+    path == "builtin/io/Raw.frond" ||
+    path == "builtin/net/Raw.frond" ||
+    path == "builtin/time/Raw.frond" ||
+    path == "builtin/str/Raw.frond" ||
+    path == "builtin/os/Raw.frond" ||
+    path == "builtin/rand/Raw.frond" ||
+    path == "builtin/crypto/Raw.frond" ||
+    path == "builtin/mem/Raw.frond" ||
+    path == "builtin/encoding/Raw.frond"
+}
+
+pub fun is_prelude_module(path: str): bool {
+    path == "std/core/error/Err.frond" ||
+    path == "std/core/error/Error.frond" ||
+    path == "std/core/iter/Iterator.frond"
 }
 
 pub fun std_paths(): str[] {
     [
+    "std/core/error/pack.frond",
+    "std/core/error/ParseError.frond",
+    "std/core/iter/pack.frond",
+    "std/core/reflect/pack.frond",
+    "std/core/reflect/Reflect.frond",
+    "std/core/sort/pack.frond",
+    "std/core/sort/Sort.frond",
+    "std/ffi/pack.frond",
+    "std/ffi/FfiError.frond",
     "std/os/pack.frond",
+    "std/os/OsError.frond",
     "std/os/Env.frond",
     "std/os/Tty.frond",
     "std/os/Proc.frond",
     "std/os/Info.frond",
     "std/os/Os.frond",
+    "std/os/Thread.frond",
     "std/io/pack.frond",
+    "std/io/IOError.frond",
+    "std/io/Reader.frond",
+    "std/io/Writer.frond",
+    "std/io/Console.frond",
     "std/io/Path.frond",
     "std/io/File.frond",
     "std/io/Buffered.frond",
     "std/io/Dir.frond",
     "std/io/Fs.frond",
     "std/time/pack.frond",
+    "std/time/TimeError.frond",
     "std/time/Duration.frond",
     "std/time/Instant.frond",
     "std/time/SystemTime.frond",
@@ -99,7 +120,10 @@ pub fun std_paths(): str[] {
     "std/core/types/U128.frond",
     "std/core/types/Usize.frond",
     "std/core/types/Isize.frond",
+    "std/core/str/pack.frond",
+    "std/core/str/StringBuilder.frond",
     "std/core/fmt/pack.frond",
+    "std/core/fmt/FmtError.frond",
     "std/core/fmt/Fmt.frond",
     "std/core/hash/pack.frond",
     "std/core/hash/Hash.frond",
@@ -119,14 +143,17 @@ pub fun std_paths(): str[] {
     "std/tls/pack.frond",
     "std/tls/Tls13.frond",
     "std/core/mem/pack.frond",
+    "std/core/mem/Layout.frond",
     "std/core/mem/Mem.frond",
     "std/rand/pack.frond",
     "std/rand/Rand.frond",
     "std/json/pack.frond",
+    "std/json/JsonError.frond",
     "std/json/Json.frond",
     "std/json/Parse.frond",
     "std/json/Format.frond",
     "std/collections/pack.frond",
+    "std/collections/HashIterator.frond",
     "std/collections/List.frond",
     "std/collections/ArrayList.frond",
     "std/collections/LinkedList.frond",

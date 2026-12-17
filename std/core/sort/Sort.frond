@@ -1,0 +1,169 @@
+// Sort.frond — array sorting + sorted-array search (part of std/core/sort)
+//
+// Public surface is the METHOD form: `arr.sort()`, `arr.sort_by(cmp)`,
+// `arr.is_sorted()`, `arr.lower_bound(v)`, `arr.upper_bound(v)` — recv.method
+// sugar over these free functions, same as `arr.iter()`.
+//
+// Semantics: in-place, UNSTABLE, ascending. `sort`/`is_sorted`/`lower_bound`/
+// `upper_bound` require ordered elements (scalars, str) exactly like
+// Mem.compare. `sort_by` takes a three-way comparator (negative when the
+// first argument sorts before the second, 0 when equal, positive when after)
+// and works for any element type. Binary128 uses the same total order as
+// Mem.compare, including signed zero and NaN payloads.
+
+import std.core.reflect.Reflect
+fun __sort_before<T>(x: T, y: T): bool {
+    if x.type_name() == "f128" {
+        return __mem_compare_f128([x as f128], [y as f128]) < 0
+    }
+    x < y
+}
+
+// Sift `a[root..end)` down within a max-heap (ordered via < / >).
+fun __sort_sift_lt<T>(a: T[], root: usize, end: usize): void {
+    var r = root
+    var going = true
+    while going {
+        var child = 2 * r + 1
+        if child >= end {
+            going = false
+        } else {
+            if child + 1 < end && __sort_before(a[child], a[child + 1]) {
+                child = child + 1
+            }
+            if __sort_before(a[r], a[child]) {
+                val t = a[r]
+                a[r] = a[child]
+                a[child] = t
+                r = child
+            } else {
+                going = false
+            }
+        }
+    }
+}
+
+// In-place heapsort for ordered elements (pure-Frond path).
+fun __sort_heap_lt<T>(a: T[]): void {
+    val n = a.len()
+    if n < 2 { return }
+    var s = n / 2
+    while s > 0 {
+        s = s - 1
+        __sort_sift_lt(a, s, n)
+    }
+    var e = n - 1
+    while e > 0 {
+        val t = a[0]
+        a[0] = a[e]
+        a[e] = t
+        __sort_sift_lt(a, 0, e)
+        e = e - 1
+    }
+}
+
+// Sift within a max-heap ordered by a three-way comparator.
+fun __sort_sift_by<T>(a: T[], cmp: (T, T) -> i32, root: usize, end: usize): void {
+    var r = root
+    var going = true
+    while going {
+        var child = 2 * r + 1
+        if child >= end {
+            going = false
+        } else {
+            if child + 1 < end && cmp(a[child + 1], a[child]) > 0 {
+                child = child + 1
+            }
+            if cmp(a[child], a[r]) > 0 {
+                val t = a[r]
+                a[r] = a[child]
+                a[child] = t
+                r = child
+            } else {
+                going = false
+            }
+        }
+    }
+}
+
+// In-place heapsort by comparator (pure Frond — the comparator is a Frond
+// closure and cannot cross the FFI boundary).
+fun __sort_heap_by<T>(a: T[], cmp: (T, T) -> i32): void {
+    val n = a.len()
+    if n < 2 { return }
+    var s = n / 2
+    while s > 0 {
+        s = s - 1
+        __sort_sift_by(a, cmp, s, n)
+    }
+    var e = n - 1
+    while e > 0 {
+        val t = a[0]
+        a[0] = a[e]
+        a[e] = t
+        __sort_sift_by(a, cmp, 0, e)
+        e = e - 1
+    }
+}
+
+// The native compiler specializes comparison and element access for T.
+@export
+pub fun sort<T>(a: T[]): void {
+    __sort_heap_lt(a)
+}
+
+// Sorts the array in place by a three-way comparator (negative = first sorts
+// before second, 0 = equal, positive = after). Works for any element type.
+@export
+pub fun sort_by<T>(a: T[], cmp: (T, T) -> i32): void {
+    __sort_heap_by(a, cmp)
+}
+
+// Whether the array is in nondecreasing order.
+@export
+pub fun is_sorted<T>(a: T[]): bool {
+    var i = 1 as usize
+    while i < a.len() {
+        if __sort_before(a[i], a[i - 1]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// First index at which v could be inserted without breaking order: the count
+// of elements strictly less than v (classic lower_bound / bisect_left).
+// Requires a sorted array.
+@export
+pub fun lower_bound<T>(a: T[], v: T): usize {
+    var lo = 0 as usize
+    var hi = a.len()
+    while lo < hi {
+        val mid = (lo + hi) / 2
+        if __sort_before(a[mid], v) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// First index at which v could be inserted after equal runs: the count of
+// elements less than OR equal to v (classic upper_bound / bisect_right).
+// Requires a sorted array.
+@export
+pub fun upper_bound<T>(a: T[], v: T): usize {
+    var lo = 0 as usize
+    var hi = a.len()
+    while lo < hi {
+        val mid = (lo + hi) / 2
+        if !__sort_before(v, a[mid]) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

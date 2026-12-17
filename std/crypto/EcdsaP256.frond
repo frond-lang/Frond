@@ -9,6 +9,7 @@
 // verify() returns true only on a fully valid signature; malformed
 // sizes throw.
 
+import std.io.IOError
 fun bad_input(msg: str): IOError {
     IOError(InvalidInput, "ecdsa-p256: " + msg, 0, null)
 }

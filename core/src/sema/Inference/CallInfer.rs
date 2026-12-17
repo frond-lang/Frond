@@ -820,6 +820,11 @@ impl<'a> InferContext<'a> {
                     // Own the path up front: the module_func_call_targets
                     // insert below outlives the mutable calls (instantiate/
                     // infer) that end the arena borrow.
+                    if self.private_std_function(module_env, method) {
+                        let sp = ast.expr(expr).span;
+                        self.private_function_error(method, sp.line, sp.column);
+                        return self.arena.make(Type::Void);
+                    }
                     let mod_path_owned: Box<str> = mod_path.into();
                     let found = self.sema_result.env.lookup_local(module_env, method);
                     // Directory-module semantics: when lookup_local misses in the current module env,
@@ -1927,7 +1932,7 @@ impl<'a> InferContext<'a> {
             let type_id = self.sema_result.type_def_idx(name.as_str())
                 .map(|idx| dynamic_type_id(idx));
             if let Some(tid) = type_id {
-                for entry in self.witness_table.entries() {
+                for entry in self.sema_result.witness_table.entries() {
                     if entry.type_id != tid {
                         continue;
                     }
@@ -2055,6 +2060,34 @@ impl<'a> InferContext<'a> {
         Some(self.type_repr_to_handle(&repr))
     }
 
+    // Resolve composite field types against the receiver, even when the
+    // receiver is itself an expression (for example, cells[i].value).
+    pub(super) fn receiver_field_type(
+        &mut self,
+        receiver: TypeHandle,
+        repr: &TypeRepr,
+        params: &[Box<str>],
+    ) -> TypeHandle {
+        if params.is_empty() {
+            return self.type_repr_to_handle(repr);
+        }
+        let args = match self.arena.get(receiver) {
+            Type::Adt(_) => self.arena.adt_parts(receiver).1,
+            Type::Generic(_) => self.arena.generic_parts(receiver).1,
+            _ => return self.type_repr_to_handle(repr),
+        };
+        if args.len() != params.len() {
+            return self.type_repr_to_handle(repr);
+        }
+        self.type_binding_stack.push();
+        for (param, &arg) in params.iter().zip(args.iter()) {
+            self.type_binding_stack.insert_top(param, arg);
+        }
+        let ty = self.type_repr_to_handle(repr);
+        self.pop_type_bindings();
+        ty
+    }
+
     /// Looks up the field type for an object type.
     /// line/column are used to locate errors when the field does not exist (passed in by the caller from the AST span).
     pub(super) fn lookup_field_type(&mut self, recv_ty: TypeHandle, field: &str, line: u32, column: u32) -> TypeHandle {
@@ -2076,6 +2109,10 @@ impl<'a> InferContext<'a> {
         // On miss, report an error; no string concatenation or prefix check is needed.
         if let Type::ModuleRef(_) = self.arena.get(resolved) {
             let (path, module_env) = self.arena.module_ref_parts(resolved);
+            if self.private_std_function(module_env, field) {
+                self.private_function_error(field, line, column);
+                return self.arena.make(Type::Unknown);
+            }
             if let Some(sym_ty) = self.sema_result.env.lookup_local(module_env, field) {
                 return sym_ty;
             }
@@ -2110,7 +2147,8 @@ impl<'a> InferContext<'a> {
                         .find(|c| c.field_names.iter().any(|fname| fname.as_deref() == Some(field)))
                         .and_then(|ctor| ctor.field_type_reprs.get(idx).cloned())
                     {
-                        return self.type_repr_to_handle(&repr);
+                        let params = def.type_params.clone();
+                        return self.receiver_field_type(resolved, &repr, &params);
                     }
                     return self.arena.fresh_type_var();
                 }

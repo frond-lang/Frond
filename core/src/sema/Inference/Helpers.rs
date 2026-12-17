@@ -247,7 +247,7 @@ impl<'a> InferContext<'a> {
     }
 
     /// The `FfiError` type as seen from the Lib builtin methods. Declared in
-    /// `builtin/error/FfiError.frond`; resolved by name here (Adt unify is
+    /// `std/ffi/FfiError.frond`; resolved by name here (Adt unify is
     /// name-based, so this handle interops with the declared one).
     pub(super) fn ffi_error_ty(&mut self) -> TypeHandle {
         self.arena.make_adt("FfiError".into(), Box::new([]))
@@ -410,77 +410,204 @@ pub(super) fn numeric_builtin_names() -> Vec<(&'static str, Type)> {
 
 // ── Missing return value check (Bug: non-void function with no tail expression) ──
 
-/// A `return value` or `throw` anywhere in the function body (outside nested
-/// lambdas/defer bodies) means the body may exit with a value. An unconditional
-/// `loop { ... }` that contains no `break` never exits normally (diverging),
-/// which also satisfies "the function cannot fall off the end".
-fn body_stmt_has_exit(ast: &AstArena<'_>, stmt: StmtId) -> bool {
-    match &ast.stmt(stmt).node {
-        Stmt::Return { value } => value.is_some(),
-        Stmt::Throw { .. } => true,
-        // A nested function's returns belong to it, not the enclosing function.
-        Stmt::LocalDecl { .. } => false,
-        Stmt::Defer { .. } => false,
-        Stmt::Loop { body } => {
-            body_expr_has_exit(ast, *body) || !stmt_tree_has_break(ast, *body)
+/// Reachable ways to leave a loop-body expression. Return, throw and continue
+/// have neither outcome. A nested loop consumes its own breaks.
+#[derive(Clone, Copy, Default)]
+struct LoopFlow {
+    next: bool,
+    breaks: bool,
+}
+
+impl LoopFlow {
+    const NEXT: Self = Self {
+        next: true,
+        breaks: false,
+    };
+
+    fn either(self, other: Self) -> Self {
+        Self {
+            next: self.next || other.next,
+            breaks: self.breaks || other.breaks,
         }
-        Stmt::For { body, .. } | Stmt::While { body, .. } => body_expr_has_exit(ast, *body),
-        Stmt::Expression { expr } => body_expr_has_exit(ast, *expr),
-        _ => false,
+    }
+
+    fn then(self, f: impl FnOnce() -> Self) -> Self {
+        if !self.next {
+            return self;
+        }
+        let mut next = f();
+        next.breaks |= self.breaks;
+        next
     }
 }
 
-fn body_expr_has_exit(ast: &AstArena<'_>, expr: ExprId) -> bool {
-    match &ast.expr(expr).node {
-        // Stop at lambda boundaries: their returns/throws are their own.
-        Expr::Lambda { .. } => false,
-        Expr::Block { stmts, trailing } => {
-            stmts.iter().any(|s| body_stmt_has_exit(ast, *s))
-                || trailing.map(|t| body_expr_has_exit(ast, t)).unwrap_or(false)
+fn stmt_flow(ast: &AstArena<'_>, stmt: StmtId) -> LoopFlow {
+    let node = &ast.stmt(stmt).node;
+    match node {
+        Stmt::Break => LoopFlow {
+            next: false,
+            breaks: true,
+        },
+        Stmt::Continue => LoopFlow::default(),
+        Stmt::Loop { body } => LoopFlow {
+            next: expr_flow(ast, *body).breaks,
+            breaks: false,
+        },
+        Stmt::For { iterable, .. } => expr_flow(ast, *iterable),
+        Stmt::While { condition, body }
+            if matches!(ast.expr(*condition).node, Expr::BoolLit(true)) =>
+        {
+            LoopFlow {
+                next: loop_can_break(ast, *body),
+                breaks: false,
+            }
         }
-        Expr::If { then_branch, else_branch, .. } => {
-            body_expr_has_exit(ast, *then_branch)
-                || else_branch.map(|e| body_expr_has_exit(ast, e)).unwrap_or(false)
+        Stmt::While { condition, .. } => expr_flow(ast, *condition),
+        Stmt::LocalDecl { .. } | Stmt::Defer { .. } => LoopFlow::NEXT,
+        _ => {
+            let mut flow = LoopFlow::NEXT;
+            let _ = node.try_for_each_expr(|child| advance_flow(&mut flow, ast, child));
+            if matches!(node, Stmt::Return { .. } | Stmt::Throw { .. }) {
+                flow.next = false;
+            }
+            flow
         }
-        Expr::Match { arms, .. } => arms.iter()
-            .any(|arm| body_expr_has_exit(ast, arm.body)),
-        _ => false,
     }
 }
 
-fn stmt_tree_has_break(ast: &AstArena<'_>, expr: ExprId) -> bool {
-    match &ast.expr(expr).node {
-        Expr::Lambda { .. } => false,
-        Expr::Block { stmts, trailing } => {
-            stmts.iter().any(|s| match &ast.stmt(*s).node {
-                Stmt::Break => true,
-                Stmt::Expression { expr } => stmt_tree_has_break(ast, *expr),
-                Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Loop { body } =>
-                    stmt_tree_has_break(ast, *body),
-                _ => false,
-            }) || trailing.map(|t| stmt_tree_has_break(ast, t)).unwrap_or(false)
-        }
-        Expr::If { then_branch, else_branch, .. } => {
-            stmt_tree_has_break(ast, *then_branch)
-                || else_branch.map(|e| stmt_tree_has_break(ast, e)).unwrap_or(false)
-        }
-        Expr::Match { arms, .. } => arms.iter()
-            .any(|arm| stmt_tree_has_break(ast, arm.body)),
-        _ => false,
+fn advance_flow(
+    flow: &mut LoopFlow,
+    ast: &AstArena<'_>,
+    child: ExprId,
+) -> std::ops::ControlFlow<()> {
+    *flow = flow.then(|| expr_flow(ast, child));
+    if flow.next {
+        std::ops::ControlFlow::Continue(())
+    } else {
+        std::ops::ControlFlow::Break(())
     }
+}
+
+fn expr_flow(ast: &AstArena<'_>, expr: ExprId) -> LoopFlow {
+    let node = &ast.expr(expr).node;
+    match node {
+        Expr::Block { stmts, trailing } => {
+            let mut flow = LoopFlow::NEXT;
+            for &stmt in stmts {
+                flow = flow.then(|| stmt_flow(ast, stmt));
+                if !flow.next {
+                    return flow;
+                }
+            }
+            flow.then(|| trailing.map_or(LoopFlow::NEXT, |tail| expr_flow(ast, tail)))
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => expr_flow(ast, *cond).then(|| {
+            let otherwise = || else_branch.map_or(LoopFlow::NEXT, |e| expr_flow(ast, e));
+            match ast.expr(*cond).node {
+                Expr::BoolLit(true) => expr_flow(ast, *then_branch),
+                Expr::BoolLit(false) => otherwise(),
+                _ => expr_flow(ast, *then_branch).either(otherwise()),
+            }
+        }),
+        Expr::Match { scrutinee, arms } => expr_flow(ast, *scrutinee).then(|| {
+            arms.iter().fold(LoopFlow::default(), |flow, arm| {
+                let guard = arm.guard.map_or(LoopFlow::NEXT, |g| expr_flow(ast, g));
+                flow.either(guard.then(|| expr_flow(ast, arm.body)))
+            })
+        }),
+        Expr::Select(arms) => arms.iter().fold(LoopFlow::default(), |flow, arm| {
+            use crate::ast::Ast::SelectArm;
+            let (source, body) = match arm {
+                SelectArm::Receive {
+                    channel_expr, body, ..
+                } => (channel_expr, body),
+                SelectArm::Timeout { duration, body } => (duration, body),
+            };
+            flow.either(expr_flow(ast, *source).then(|| expr_flow(ast, *body)))
+        }),
+        Expr::Binary {
+            op: BinaryOp::And | BinaryOp::Or | BinaryOp::Elvis,
+            lhs,
+            rhs,
+        }
+        | Expr::Elvis { lhs, rhs } => {
+            expr_flow(ast, *lhs).then(|| LoopFlow::NEXT.either(expr_flow(ast, *rhs)))
+        }
+        Expr::SafeMethodCall { recv, args, .. } => expr_flow(ast, *recv).then(|| {
+            let mut flow = LoopFlow::NEXT;
+            for &arg in args {
+                flow = flow.then(|| expr_flow(ast, arg));
+            }
+            LoopFlow::NEXT.either(flow)
+        }),
+        Expr::Lazy(_) => LoopFlow::NEXT,
+        _ => {
+            let mut flow = LoopFlow::NEXT;
+            let _ = node.try_for_each_expr(|child| advance_flow(&mut flow, ast, child));
+            flow
+        }
+    }
+}
+
+pub(super) fn loop_can_break(ast: &AstArena<'_>, body: ExprId) -> bool {
+    expr_flow(ast, body).breaks
 }
 
 impl<'a> InferContext<'a> {
-    /// Rejects a function/lambda whose declared return type is non-void but whose
-    /// body is a block with no trailing expression and no `return value`/`throw`
-    /// statement. Such a body previously compiled silently and returned garbage
-    /// at runtime (e.g. an i32 function returning `2.71875f16`, or a str function
-    /// leaking `Ok(void)`).
+    /// A branch join can have a value type even when another arm falls through
+    /// without a value. Inspect only the expressions in return position.
+    fn tail_missing_value(&self, ast: &AstArena<'_>, expr: ExprId) -> bool {
+        let key = module_expr_key(&self.current_module_name, expr.0 as u64);
+        let info = self
+            .instantiation_ctx
+            .as_ref()
+            .and_then(|ctx| {
+                ctx.local_expr_types
+                    .get(&module_expr_key(&ctx.module_name, expr.0 as u64))
+            })
+            .or_else(|| self.sema_result.get_expr(key));
+        let ty = info.map(|info| self.arena.get(self.arena.resolve(info.ty)));
+        if matches!(ty, Some(Type::Never)) {
+            return false;
+        }
+        match &ast.expr(expr).node {
+            Expr::Block { trailing, .. } => {
+                trailing.is_none_or(|tail| self.tail_missing_value(ast, tail))
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let otherwise = || else_branch.is_none_or(|e| self.tail_missing_value(ast, e));
+                match ast.expr(*cond).node {
+                    Expr::BoolLit(true) => self.tail_missing_value(ast, *then_branch),
+                    Expr::BoolLit(false) => otherwise(),
+                    _ => self.tail_missing_value(ast, *then_branch) || otherwise(),
+                }
+            }
+            Expr::Match { arms, .. } => arms
+                .iter()
+                .any(|arm| self.tail_missing_value(ast, arm.body)),
+            Expr::Select(arms) => arms.iter().any(|arm| {
+                use crate::ast::Ast::SelectArm;
+                let (SelectArm::Receive { body, .. } | SelectArm::Timeout { body, .. }) = arm;
+                self.tail_missing_value(ast, *body)
+            }),
+            _ => false,
+        }
+    }
+
     pub(super) fn check_missing_return_value(
         &mut self,
         what: &str,
         ret_ty: TypeHandle,
         body: ExprId,
+        body_ty: TypeHandle,
         ast: &AstArena<'_>,
         line: u32,
         column: u32,
@@ -495,21 +622,15 @@ impl<'a> InferContext<'a> {
                 _ => break,
             }
         }
-        let (stmts, trailing) = match &ast.expr(body).node {
-            Expr::Block { stmts, trailing } => (stmts, trailing),
-            // A non-block body expression is itself the return value.
-            _ => return,
-        };
-        if trailing.is_some() {
-            return;
-        }
-        if stmts.iter().any(|s| body_stmt_has_exit(ast, *s)) {
+        if matches!(self.arena.get(self.arena.resolve(body_ty)), Type::Never)
+            || !self.tail_missing_value(ast, body)
+        {
             return;
         }
         let ret_str = format!("{}", self.arena.display(ret_ty));
         self.add_error_at(
             &format!(
-                "missing return value: {what} declares return type '{ret_str}' but its body has no trailing expression and no 'return'/'throw' statement"
+                "missing return value: {what} declares return type '{ret_str}' but a path reaches the end of its body without a value"
             ),
             line,
             column,

@@ -1,0 +1,16 @@
+import sema.Data
+import sema.Semares.{SemaRes, add_warning}
+
+// 将推断诊断写入当前模块的语义结果。
+pub fun report_error(s: SemaRes, msg: str): void {
+    Semares.add_error(s, new_err(msg, 0, 0))
+}
+
+pub fun add_error_at(s: SemaRes, msg: str, line: i64, column: i64): void {
+    Semares.add_error(s, new_err(msg, line, column))
+}
+
+
+pub fun add_warning_at(s: SemaRes, msg: str, line: i64, column: i64): void {
+    add_warning(s, new_err(msg, line, column))
+}

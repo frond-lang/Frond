@@ -43,9 +43,8 @@ pub enum Commands {
     Debug {
         /// Entry file (defaults to the manifest; `-` means stdin).
         file: Option<String>,
-        /// Diagnostic stage: tokens (lex only), ast (print AST after parsing),
-        /// check (type check only), emit-c (extract C code),
-        /// full (default: full pipeline + execution statistics).
+        /// Diagnostic stage: tokens, ast, check, sema, load, ty-ops, emit-c,
+        /// or full (default: full pipeline + execution statistics).
         #[arg(long)]
         stage: Option<DebugStage>,
     },

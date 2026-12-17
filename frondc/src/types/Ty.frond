@@ -1,27 +1,20 @@
-// Ty.frond — 类型系统核心 ADT(Stage 1 / 1D):Rust core/src/types/Ty.rs
-// + Tag.rs 的忠实镜像。
-//
-// 差分口径:`frond debug --stage ty-ops` vs frondc `tyops`(逐字节)。
-// 表示映射:TypeHandle/DetailId/EnvId = u32;Type 变体加 T 前缀
-// (避开 Frond 内建类型名);Option<u64> 尺寸用 i64?。
-//
-// 未移植(1E 后期再议):TypeFamily 完整分类(1E sema 才消费)、
-// bit_width/type_id 族(IR/reflect 域)、Timer detail(Rust 侧为占位)。
+// 语义类型、结构详情和 kind 的定义及其名称映射。
+// 句柄和详情编号使用 u32，类型变体使用 T 前缀以避开语言内建类型名。
+// LLVM 表示分类由后端根据类型定义和目标布局计算。
 
 import std.collections.List
 
-// ─── 句柄与基础结构(Tag.rs)────────────────────────────────────────
-// TypeHandle/DetailId/EnvId 均为 u32 索引(裸用,不另建包装)。
+// ─── 字段与方法签名 ──────────────────────────────────────────
 
-// 记录字段:name 为 null 表示位置字段。
+// 字段名为 null 时，按位置访问该字段。
 pub type FT = FT(pub name: str?, pub ty: u32)
 
-// trait 方法签名(flat)。
+// trait 方法签名保留参数数量、返回类型以及异步和默认实现标记。
 pub type TMS = TMS(pub name: str, pub param_count: i64, pub return_type: u32,
     pub is_async: bool, pub has_body: bool)
 
-// ─── 类型枚举(Ty.rs)───────────────────────────────────────────────
-// DetailId 承载变体 = u32;TypeVar 变体的载荷是 tvars 表索引。
+// ─── 类型枚举 ────────────────────────────────────────────────
+// 复合类型的 u32 索引指向对应的详情表，TTypeVar 的索引指向 tvars 表。
 pub type Ty =
     | TBool | TChar
     | TI8 | TI16 | TI32 | TI64 | TI128
@@ -83,7 +76,7 @@ pub type SemKind =
     | SKArrow(SemKind, SemKind)
     | SKVar(u32)
 
-// Rust Debug 输出形态(差分契约:resolve={:?})。
+// 保持 resolve 操作的类型 kind 调试表示稳定。
 pub fun kind_debug(k: SemKind): str {
     match k {
         SKStar => "Star"
@@ -128,9 +121,8 @@ pub fun unify_err_str(e: UnifyErr): str {
     }
 }
 
-// ─── 静态名字表(Ty.rs name / source_name / from_type_name)─────────────────────
-// ty_name = 构造子类别标签(统一小写 snake_case):供分类/诊断兜底/身份哈希;
-// 禁止与用户书写名比较、禁止当源码拼写显示——两者都走 ty_source_name。
+// ─── 类型名称 ────────────────────────────────────────────────
+// ty_name 返回类型分类标签，供诊断和哈希使用。比较或显示源码中的类型名时使用 ty_source_name。
 
 pub fun ty_name(t: Ty): str {
     match t {
@@ -183,7 +175,7 @@ pub fun ty_name(t: Ty): str {
 
 // 源码拼写:用户代码里怎么写。内置泛型与 Lib 保持 PascalCase(Channel/ForeignFn/…),
 // TypeVar 是 `_` 占位符,其余委托 ty_name(标量本就与源码一致)。
-// 供 display 与对用户名的匹配使用(镜像 Ty.rs source_name)。
+// 返回源码中使用的类型名称拼写。
 pub fun ty_source_name(t: Ty): str {
     match t {
         TLib => "Lib"

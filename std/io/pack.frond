@@ -7,3 +7,6 @@ pub pack Buffered
 pub pack Dir
 pub pack Fs
 pub pack Console
+pub pack IOError
+pub pack Reader
+pub pack Writer

@@ -622,7 +622,7 @@ impl<'a> InferContext<'a> {
                                 let canonical = self.sema_result.resolve_type_key(tn);
                                 self.sema_result.type_def_idx(&canonical)
                             })
-                            .map(|idx| self.witness_table.implements("Err", dynamic_type_id(idx)))
+                            .map(|idx| self.sema_result.witness_table.implements("Err", dynamic_type_id(idx)))
                             .unwrap_or(false);
                         let widened = if implements_err {
                             // scrutinee is an error type → Throw<fresh_val, scrutinee>.
@@ -673,11 +673,22 @@ impl<'a> InferContext<'a> {
                         if let Some((ctor_name, bound_vars)) =
                             extract_constructor_pattern(&ast.pattern(arm.pattern).node, ast)
                         {
-                            // Constructor match: the scrutinee is narrowed to this constructor's type.
-                            let narrowed_ty = self.arena.make_adt(
-                                ctor_name.into(),
-                                Box::new([]),
-                            );
+                            // Matching a variant preserves its enclosing ADT and type arguments.
+                            // Interface patterns can still narrow to a concrete implementing type.
+                            let variant = ctor_name.rsplit('.').next().unwrap_or(ctor_name);
+                            let owner = match self.arena.get(arm_pattern_ty) {
+                                Type::Adt(_) => Some(self.arena.adt_parts(arm_pattern_ty).0),
+                                Type::Generic(_) => Some(self.arena.generic_parts(arm_pattern_ty).0),
+                                _ => None,
+                            };
+                            let is_own_variant = owner
+                                .and_then(|name| self.sema_result.get_type_def(name))
+                                .is_some_and(|td| td.constructors.iter().any(|c| c.name.as_ref() == variant));
+                            let narrowed_ty = if is_own_variant {
+                                arm_pattern_ty
+                            } else {
+                                self.arena.make_adt(ctor_name.into(), Box::new([]))
+                            };
                             self.flow_ctx.add_fact(FlowFact {
                                 path: path.clone().into(),
                                 narrowed_ty,
@@ -711,7 +722,9 @@ impl<'a> InferContext<'a> {
                 // Constrain the match result against the outer expected type, so that when the match is the RHS of a let,
                 // pending TypeVars in the result type can be solved in reverse.
                 if let Some(exp) = expected {
-                    self.unify_or_constrain(result_ty, exp);
+                    if !matches!(self.arena.get(self.arena.resolve(result_ty)), Type::Never) {
+                        self.unify_or_constrain(result_ty, exp);
+                    }
                 }
 
                 // ── Exhaustiveness check ──

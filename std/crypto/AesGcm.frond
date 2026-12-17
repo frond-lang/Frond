@@ -6,6 +6,7 @@
 // bytes. open() verifies the tag in constant time and throws on mismatch.
 
 // seal result: ciphertext + authentication tag.
+import std.io.IOError
 pub type Sealed = Sealed(pub ct: u8[], pub tag: u8[])
 
 fun gcm_io_err(stage: str): IOError {

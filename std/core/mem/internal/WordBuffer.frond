@@ -1,0 +1,53 @@
+import builtin.address.Raw.{raw_copy, raw_load, raw_os_free, raw_store, raw_trap}
+import std.core.mem.internal.Storage.{reserve, zeroed}
+
+// Unmanaged vectors. The handle is stable when storage grows. Each queue has
+// a single owner between hand-offs and may be drained without recursive calls.
+fun buffer_new(): u64 { zeroed(24) }
+fun buffer_len(q: u64): u64 { raw_load(q + 8) }
+fun buffer_clear(q: u64): void { raw_store(q + 8, 0) }
+
+// Drop exceptional high-water buffers once the owning phase is finished.
+// Normal repeated batches keep their capacity and never reallocate.
+fun buffer_trim(q: u64, limit: u64): void {
+    if buffer_len(q) == 0 && raw_load(q + 16) > limit {
+        raw_os_free(raw_load(q))
+        raw_store(q, 0)
+        raw_store(q + 16, 0)
+    }
+}
+fun buffer_get(q: u64, i: u64): u64 { raw_load(raw_load(q) + i * 8) }
+fun buffer_put(q: u64, i: u64, v: u64): void { raw_store(raw_load(q) + i * 8, v) }
+
+// Return a writable span for count words. It remains valid until the next
+// growth, trim or destruction. The owner initializes it before publication.
+fun buffer_append(q: u64, count: u64): u64 {
+    val n = buffer_len(q)
+    if count > 0xfffffffffffffffu64 - n { raw_trap() }
+    val end = n + count
+    val capacity = raw_load(q + 16)
+    if end > capacity {
+        var cap = if capacity == 0 { 64u64 } else { capacity * 2 }
+        if cap < end || cap > 0xfffffffffffffffu64 { cap = end }
+        val data = reserve(cap * 8)
+        if n != 0 { raw_copy(data, raw_load(q), n * 8) }
+        raw_os_free(raw_load(q))
+        raw_store(q, data)
+        raw_store(q + 16, cap)
+    }
+    raw_store(q + 8, end)
+    raw_load(q) + n * 8
+}
+
+fun buffer_push(q: u64, v: u64): void { raw_store(buffer_append(q, 1), v) }
+
+fun buffer_pop(q: u64): u64 {
+    val last = buffer_len(q) - 1
+    raw_store(q + 8, last)
+    buffer_get(q, last)
+}
+
+fun buffer_free(q: u64): void {
+    raw_os_free(raw_load(q))
+    raw_os_free(q)
+}

@@ -1,0 +1,400 @@
+// Channels and atomics start with local, rooted values. The first transfer
+// promotes every reachable cell as one transaction. Shared entries own
+// independent snapshots and no longer refer to the original heap.
+import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
+import builtin.atomics.Raw.{raw_fetch_add}
+import memory.target.concurrent.Events.{generation, lock_graph, notify_channels, unlock_graph}
+import memory.target.concurrent.Tasks.{dispatch, idle, rt_frond_task_expired, rt_frond_task_cancelled, suspend_task, tls_active}
+import memory.target.concurrent.Transfer.{copy_graph, free_packet, thaw, transfer_kind}
+import memory.target.lxr.Lxr.{rt_frond_gc_pop, rt_frond_gc_push}
+import memory.target.heap.Immix.{owner, publish_blocks}
+import memory.target.lxr.Trace.{edge, edges}
+import std.core.mem.internal.WordBuffer.{buffer_free, buffer_get, buffer_len, buffer_new, buffer_pop, buffer_push, buffer_put}
+import memory.target.Resources.{watch}
+import std.core.mem.internal.Storage.{zeroed}
+import std.os.internal.thread.Platform.{yield_thread}
+
+// Control: refs, shared, closed, capacity, count, first, last, DFS mark,
+// transaction link. Entry: next, snapshot, pending snapshot, root frame.
+var tls_staged: u64 = 0
+var tls_transfer_error: u64 = 0
+
+fun last_transfer_error(): u64 { tls_transfer_error }
+
+fun retain_shared(control: u64): void { raw_fetch_add(control, 1) }
+
+fun release_entry(control: u64, entry: u64): void {
+    if raw_load(control + 8) == 0 { rt_frond_gc_pop(entry + 24) }
+    else { free_packet(raw_load(entry + 8)) }
+    raw_os_free(entry)
+}
+
+fun drop_shared(control: u64): void {
+    if raw_fetch_add(control, 0xffffffffffffffffu64) != 1 { return }
+    var entry = raw_load(control + 40)
+    while entry != 0 {
+        val next = raw_load(entry)
+        release_entry(control, entry)
+        entry = next
+    }
+    raw_os_free(control)
+}
+
+// Explicit DFS frames keep cycle validation independent of Frond and native
+// call stack depth. Each frame stores [packet node, active control, next entry].
+fun visit_packet(packet: u64, dest: u64): bool {
+    val stack = buffer_new()
+    buffer_push(stack, packet)
+    buffer_push(stack, 0)
+    buffer_push(stack, 0)
+    var valid = true
+    while buffer_len(stack) != 0 && valid {
+        val top = buffer_len(stack) - 3
+        val entry = buffer_get(stack, top + 2)
+        if entry != 0 {
+            val control = buffer_get(stack, top + 1)
+            buffer_put(stack, top + 2, raw_load(entry))
+            var nested = raw_load(entry + 8)
+            if raw_load(control + 8) == 0 {
+                nested = copy_graph(raw_load(entry + 48))
+                raw_store(entry + 16, nested)
+            }
+            if nested == 0 {
+                tls_transfer_error = 1
+                valid = false
+            } else {
+                buffer_push(stack, nested)
+                buffer_push(stack, 0)
+                buffer_push(stack, 0)
+            }
+        } else {
+            val control = buffer_get(stack, top + 1)
+            if control != 0 {
+                raw_store(control + 56, 2)
+                buffer_put(stack, top + 1, 0)
+            } else {
+                val node = buffer_get(stack, top)
+                if node == 0 {
+                    buffer_pop(stack)
+                    buffer_pop(stack)
+                    buffer_pop(stack)
+                } else {
+                    buffer_put(stack, top, raw_load(node))
+                    if transfer_kind(node + 64) == 3 {
+                        val target = raw_load(node + 64)
+                        val state = raw_load(target + 56)
+                        if target == dest || state == 1 {
+                            tls_transfer_error = 2
+                            valid = false
+                        } else if state == 0 {
+                            raw_store(target + 56, 1)
+                            raw_store(target + 64, tls_staged)
+                            tls_staged = target
+                            buffer_put(stack, top + 1, target)
+                            buffer_put(stack, top + 2, raw_load(target + 40))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    buffer_free(stack)
+    valid
+}
+
+fun finish_publication(commit: bool): void {
+    while tls_staged != 0 {
+        val control = tls_staged
+        tls_staged = raw_load(control + 64)
+        raw_store(control + 56, 0)
+        if raw_load(control + 8) == 0 {
+            var entry = raw_load(control + 40)
+            while entry != 0 {
+                val snapshot = raw_load(entry + 16)
+                if commit {
+                    rt_frond_gc_pop(entry + 24)
+                    raw_store(entry + 48, 0)
+                    raw_store(entry + 8, snapshot)
+                } else { free_packet(snapshot) }
+                raw_store(entry + 16, 0)
+                entry = raw_load(entry)
+            }
+            if commit { raw_store(control + 8, 1) }
+        }
+    }
+}
+
+fun publish(value: u64, dest: u64): u64 {
+    tls_transfer_error = 0
+    val packet = copy_graph(value)
+    if packet == 0 {
+        tls_transfer_error = 1
+        return 0u64
+    }
+    val valid = visit_packet(packet, dest)
+    finish_publication(valid)
+    if !valid {
+        free_packet(packet)
+        return 0u64
+    }
+    packet
+}
+
+fun freeze(value: u64): u64 {
+    lock_graph()
+    val packet = publish(value, 0)
+    unlock_graph()
+    packet
+}
+
+// Keep a pointer set for object and control blocks while checking a local
+// write. Buckets chain, so the number of visited nodes is not capped by the
+// table size.
+fun cycle_seen(table: u64, key: u64): bool {
+    val bucket = table + (((key >> 4) ^ (key >> 13)) & 255) * 8
+    var node = raw_load(bucket)
+    while node != 0 {
+        if raw_load(node) == key { return true }
+        node = raw_load(node + 8)
+    }
+    val fresh = zeroed(16)
+    raw_store(fresh, key)
+    raw_store(fresh + 8, raw_load(bucket))
+    raw_store(bucket, fresh)
+    false
+}
+
+fun free_cycle_seen(table: u64): void {
+    var i = 0u64
+    while i < 256 {
+        var node = raw_load(table + i * 8)
+        while node != 0 {
+            val next = raw_load(node + 8)
+            raw_os_free(node)
+            node = next
+        }
+        i = i + 1
+    }
+    raw_os_free(table)
+}
+
+// Local entries keep their original heap values until a thread transfer.
+// Check nested local and published cells directly so a cycle is rejected at
+// the write that creates it, even when an unrelated field is not transferable.
+fun reaches_control(value: u64, dest: u64): bool {
+    publish_blocks()
+    val objects = buffer_new()
+    val controls = buffer_new()
+    val seen = zeroed(2048)
+    if value != 0 { buffer_push(objects, value) }
+    var reaches = false
+    while (buffer_len(objects) != 0 || buffer_len(controls) != 0) && !reaches {
+        if buffer_len(objects) != 0 {
+            val obj = buffer_pop(objects)
+            if !cycle_seen(seen, obj) {
+                if transfer_kind(obj) == 3 {
+                    val control = raw_load(obj)
+                    if control == dest { reaches = true }
+                    else if !cycle_seen(seen, control) { buffer_push(controls, control) }
+                }
+                var i = 0u64
+                val n = edges(obj)
+                while i < n {
+                    val child = raw_load(edge(obj, i))
+                    if child != 0 && owner(child) != 0 { buffer_push(objects, child) }
+                    i = i + 1
+                }
+            }
+        } else {
+            val control = buffer_pop(controls)
+            if raw_load(control + 8) == 0 {
+                var entry = raw_load(control + 40)
+                while entry != 0 {
+                    val nested = raw_load(entry + 48)
+                    if nested != 0 && owner(nested) != 0 { buffer_push(objects, nested) }
+                    entry = raw_load(entry)
+                }
+            } else {
+                var entry = raw_load(control + 40)
+                while entry != 0 {
+                    var packet = raw_load(entry + 8)
+                    while packet != 0 {
+                        val obj = packet + 64
+                        if transfer_kind(obj) == 3 {
+                            val nested = raw_load(obj)
+                            if nested == dest { reaches = true }
+                            else if !cycle_seen(seen, nested) { buffer_push(controls, nested) }
+                        }
+                        packet = raw_load(packet)
+                    }
+                    entry = raw_load(entry)
+                }
+            }
+        }
+    }
+    buffer_free(objects)
+    buffer_free(controls)
+    free_cycle_seen(seen)
+    reaches
+}
+
+fun new_entry(control: u64, value: u64): u64 {
+    val entry = zeroed(64)
+    if raw_load(control + 8) == 0 {
+        if reaches_control(value, control) {
+            tls_transfer_error = 2
+            raw_os_free(entry)
+            return 0u64
+        }
+        raw_store(entry + 48, value)
+        rt_frond_gc_push(entry + 24, 0, 1)
+    } else {
+        val snapshot = publish(value, control)
+        if snapshot == 0 {
+            raw_os_free(entry)
+            return 0u64
+        }
+        raw_store(entry + 8, snapshot)
+    }
+    entry
+}
+
+fun read_entry(control: u64, entry: u64): u64 {
+    if raw_load(control + 8) == 0 { return raw_load(entry + 48) }
+    thaw(raw_load(entry + 8))
+}
+
+fun rt_frond_shared_new(handle: u64, capacity: u64, value: u64): void {
+    val control = zeroed(72)
+    raw_store(control, 1)
+    raw_store(control + 24, capacity)
+    if value != 0 {
+        lock_graph()
+        raw_store(control + 40, new_entry(control, value))
+        unlock_graph()
+    }
+    raw_store(handle, control)
+    watch(handle, control, 3)
+}
+
+fun rt_frond_shared_send(handle: u64, value: u64): u64 {
+    val control = raw_load(handle)
+    lock_graph()
+    defer unlock_graph()
+    val capacity = raw_load(control + 24)
+    val count = raw_load(control + 32)
+    if raw_load(control + 16) != 0 { return 1u64 }
+    if capacity > 0 && count >= capacity { return 2u64 }
+    val entry = new_entry(control, value)
+    if entry == 0 {
+        return if tls_transfer_error == 2 { 4u64 } else { 3u64 }
+    }
+    if count == 0 { raw_store(control + 40, entry) }
+    else { raw_store(raw_load(control + 48), entry) }
+    raw_store(control + 48, entry)
+    raw_store(control + 32, count + 1)
+    notify_channels()
+    0u64
+}
+
+fun rt_frond_shared_close(handle: u64): void {
+    lock_graph()
+    raw_store(raw_load(handle) + 16, 1)
+    notify_channels()
+    unlock_graph()
+}
+
+// Zero means pending. A closed and drained channel returns the caller's
+// typed empty value. Exactly one receiver owns each detached entry.
+fun rt_frond_shared_try(handle: u64, empty: u64): u64 {
+    val control = raw_load(handle)
+    lock_graph()
+    val count = raw_load(control + 32)
+    if count == 0 {
+        val closed = raw_load(control + 16)
+        unlock_graph()
+        return if closed == 0 { 0u64 } else { empty }
+    }
+    val entry = raw_load(control + 40)
+    raw_store(control + 40, raw_load(entry))
+    raw_store(control + 32, count - 1)
+    if count == 1 { raw_store(control + 48, 0) }
+    val value = read_entry(control, entry)
+    release_entry(control, entry)
+    unlock_graph()
+    value
+}
+
+fun wait_message(spins: u64, observed: u64, deadline: u64): void {
+    if tls_active != 0 {
+        raw_store(tls_active + 120, observed)
+        suspend_task(deadline, 0)
+        raw_store(tls_active + 120, 0)
+    } else if !dispatch() {
+        if spins < 32 { yield_thread() } else { idle(observed, deadline, true) }
+    }
+}
+
+fun rt_frond_shared_recv(handle: u64, empty: u64): u64 {
+    var spins = 0u64
+    while rt_frond_task_cancelled() == 0 {
+        val observed = generation()
+        val value = rt_frond_shared_try(handle, empty)
+        if value != 0 { return value }
+        wait_message(spins, observed, 0)
+        spins = spins + 1
+    }
+    empty
+}
+
+// For compare_exchange the compiler emits a typed equality comparison
+// between begin and finish. Neither side can run arbitrary Frond code.
+fun rt_frond_shared_begin(handle: u64): u64 {
+    lock_graph()
+    val control = raw_load(handle)
+    read_entry(control, raw_load(control + 40))
+}
+
+fun rt_frond_shared_finish(handle: u64, value: u64, update: u64): u64 {
+    defer unlock_graph()
+    if update == 0 { return 0u64 }
+    val control = raw_load(handle)
+    val replacement = new_entry(control, value)
+    if replacement == 0 {
+        return if tls_transfer_error == 2 { 3u64 } else { 2u64 }
+    }
+    val old = raw_load(control + 40)
+    raw_store(control + 40, replacement)
+    release_entry(control, old)
+    1u64
+}
+
+// Each source is evaluated once, in program order. A pending probe never
+// dequeues anything. The winning receive commits before returning its arm.
+fun rt_frond_shared_select(arms: u64, count: u64, output: u64): u64 {
+    var spins = 0u64
+    while rt_frond_task_cancelled() == 0 {
+        val observed = generation()
+        var deadline = 0u64
+        var i = 0u64
+        while i < count {
+            val arm = arms + i * 24
+            val handle = raw_load(arm)
+            if handle != 0 {
+                val value = rt_frond_shared_try(handle, raw_load(arm + 8))
+                if value != 0 {
+                    raw_store(output, value)
+                    return i
+                }
+            } else {
+                val due = raw_load(arm + 16)
+                if rt_frond_task_expired(due) != 0 { return i }
+                if deadline == 0 || due < deadline { deadline = due }
+            }
+            i = i + 1
+        }
+        wait_message(spins, observed, deadline)
+        spins = spins + 1
+    }
+    count
+}

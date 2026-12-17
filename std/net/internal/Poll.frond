@@ -1,0 +1,93 @@
+// Only the owning thread touches these requests. A waiter stays linked
+// until its caller resumes, even if another task closes the descriptor.
+// Layout: next, previous, fd, writing, completion (0 pending, 1 ready, -1 failed).
+import builtin.address.Raw.{raw_load, raw_os_free, raw_os___instant_now_ns, raw_store}
+import builtin.thread.Raw.{raw_task_wait_io}
+import std.core.mem.internal.Storage.{reserve, zeroed}
+import std.net.internal.Platform.{interrupted, net_error, poll_descriptor, poll_native, poll_ready, poll_stride}
+
+var tls_wait_head: u64 = 0
+var tls_wait_count: u64 = 0
+var tls_descriptors: u64 = 0
+var tls_capacity: u64 = 0
+
+// Invalidate ready requests too. A later socket can reuse the same fd
+// before a suspended caller has had a chance to retry its operation.
+fun close_waiters(fd: i64): void {
+    var w = tls_wait_head
+    while w != 0 {
+        if raw_load(w + 16) == fd as u64 { raw_store(w + 32, 0xffffffffffffffffu64) }
+        w = raw_load(w)
+    }
+}
+
+fun wait_fd(fd: i64, writing: bool, deadline: u64): i64 {
+    val w = zeroed(40)
+    raw_store(w, tls_wait_head)
+    raw_store(w + 16, fd as u64)
+    raw_store(w + 24, if writing { 1u64 } else { 0u64 })
+    if tls_wait_head != 0 { raw_store(tls_wait_head + 8, w) }
+    tls_wait_head = w
+    tls_wait_count = tls_wait_count + 1
+    val result = raw_task_wait_io(w + 32, deadline)
+    val next = raw_load(w)
+    val prev = raw_load(w + 8)
+    if prev == 0 { tls_wait_head = next } else { raw_store(prev, next) }
+    if next != 0 { raw_store(next + 8, prev) }
+    raw_os_free(w)
+    tls_wait_count = tls_wait_count - 1
+    if tls_wait_count == 0 {
+        raw_os_free(tls_descriptors)
+        tls_descriptors = 0
+        tls_capacity = 0
+    }
+    result
+}
+
+// Build one dense poll array for all pending operations. Reuse the storage
+// across scheduler ticks, and never poll descriptors already closed above.
+fun poll_io(timeout_ms: i32): void {
+    val stride = poll_stride()
+    if tls_wait_count > tls_capacity {
+        raw_os_free(tls_descriptors)
+        tls_capacity = tls_wait_count * 2
+        tls_descriptors = reserve(tls_capacity * stride)
+    }
+    var pending = 0u64
+    var w = tls_wait_head
+    while w != 0 {
+        if raw_load(w + 32) == 0 {
+            poll_descriptor(raw_load(w + 16) as i64, raw_load(w + 24) != 0, tls_descriptors + pending * stride)
+            pending = pending + 1
+        }
+        w = raw_load(w)
+    }
+    if pending == 0 { return }
+    val result = poll_native(tls_descriptors, pending, timeout_ms)
+    if result == 0 || (result < 0 && interrupted(net_error())) { return }
+    var index = 0u64
+    w = tls_wait_head
+    while w != 0 {
+        if raw_load(w + 32) == 0 {
+            if result < 0 { raw_store(w + 32, 0xffffffffffffffffu64) }
+            else if poll_ready(tls_descriptors + index * stride) { raw_store(w + 32, 1) }
+            index = index + 1
+        }
+        w = raw_load(w)
+    }
+}
+
+// Programs compiled without a task scheduler wait on the same request.
+fun wait_sync(signal: u64, deadline: u64): i64 {
+    while raw_load(signal) == 0 {
+        var timeout = -1
+        if deadline != 0 {
+            val now = raw_os___instant_now_ns() as u64
+            if now >= deadline { return 0i64 }
+            val ms = 1u64 + (deadline - now - 1) / 1000000
+            timeout = if ms > 2147483647 { 2147483647 } else { ms as i32 }
+        }
+        poll_io(timeout)
+    }
+    raw_load(signal) as i64
+}

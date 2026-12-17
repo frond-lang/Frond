@@ -1,14 +1,6 @@
-// Mono.frond — monomorph 收集与实例化(1E 片5):Rust core/src/sema/
-// Monomorph.rs 的镜像。collect_monomorph_instances(泛型调用点 → 实例集
-// + 实例化模式体重放)/ infer_type_args / validate_trait_method_bindings
-// / validate_trait_inheritance / collect_trait_default_instances。
-//
-// 表示裁决(超越镜像原则):
-// - 实例缓存键:引擎 FNV-u64 → 镜像结构串(module\x01func\x01各实参
-//   display);键不进 dump,行为等价(结构区分更精确);
-// - MAX_MONOMORPH_DEPTH:引擎 panic;镜像到顶即弃(病态语料不进差分);
-// - ChanLayout 不移植(dump 无此字段);
-// - walk 与引擎同构(含 LocalDecl 仅 FunDecl 体下钻)。
+// 收集泛型调用点的实例，验证 trait 约束，并为实例化函数体恢复类型信息。
+// 实例键由模块、函数名和类型实参的显示形式组成。遍历声明体时，局部函数
+// 只在函数声明内部继续分析。
 
 import std.collections.List
 import std.collections.Map
@@ -17,23 +9,23 @@ import syntax.Ast
 import types.Arena.{array_parts, display, fresh_type_var, make, make_adt, make_fn, make_generic, make_record, new_arena, resolve}
 import types.Ty
 
-import sema.Data.{new_err_path, new_inst_ctx}
+import sema.Data.{new_err_path}
 import sema.Envs.{define, root}
 import sema.Semares.{get_expr, get_trait_def, get_type_def, list_has_str, list_remove_str, module_expr_key, module_logical_path, put_dispatch, put_expr, resolve_method_binding, resolve_trait_key, resolve_type_key, trait_def_idx, trait_effective_methods, trait_parent_closure}
 import sema.Ictx.{insert_top, new_ictx, pop_this_type, push_this_type, push_type_bindings}
 import sema.Populate.{from_type_name_full, type_handle_name_matches, type_name_from_node}
 import sema.Typeast.{type_from_ast}
+import sema.Modenv.{str_list_sort}
 import sema.Infer.{infer_expr}
+import sema.Relate.{children}
 
-// ─── 类型节点展平解析(resolve_type_node_resolved 镜像)────────────
-// 注意:这是 monomorph 专用展平器,不是 type_from_ast/concretize ——
-// Generic 丢实参(Lazy 剥壳)、Nullable 剥壳、Ref/RawPtr → 裸 Adt、
-// Array → 裸 "array"、Function → fn([], Unknown)。怪癖即差分契约
-// (! monomorph 的 ret= 由它产出)。
+// ─── 单态化签名类型解析 ─────────────────────────────────────────
+// 为单态化实例签名生成简化类型表示。解析会剥离 Lazy、nullable
+// 和引用层，数组映射为裸 array 类型，函数映射为空参数且返回未知类型。
 
 fun resolve_named_flat(a: TypeArena, s: SemaRes, name: str, type_args: u32[],
     visiting: List<str>): u32 {
-    // 1. type_args 名匹配(占位 Adt(形参名) 命中)。
+    // 首先将名称与当前实例的类型实参匹配，以解析类型参数占位符。
     var i: usize = 0
     while i < type_args.len() {
         if type_handle_name_matches(a, type_args[i], name) {
@@ -41,12 +33,12 @@ fun resolve_named_flat(a: TypeArena, s: SemaRes, name: str, type_args: u32[],
         }
         i = i + 1
     }
-    // 2. 内建标量。
+    // 随后解析内建标量名称。
     match from_type_name_full(name) {
         null => {}
         t => { return make(a, t) }
     }
-    // 3. canonical + alias 链(visiting 环检测 + 深度保险丝 256)。
+    // 最后解析规范名称及其别名链，并检测循环和超过 256 层的递归。
     val canonical = resolve_type_key(s, name)
     if list_has_str(visiting, canonical) {
         return make_adt(a, canonical, [])
@@ -60,8 +52,10 @@ fun resolve_named_flat(a: TypeArena, s: SemaRes, name: str, type_args: u32[],
     match get_type_def(s, canonical) {
         null => {}
         td => {
-            target_ty = td.target_type
-            target_name = td.target_type_name
+            if td.kind == Data.TAlias {
+                target_ty = td.target_type
+                target_name = td.target_type_name
+            }
         },
     }
     if target_ty != null {
@@ -143,7 +137,7 @@ pub fun resolve_tn_flat(a: TypeArena, s: SemaRes, type_ref: i64?, type_args: u32
     }
 }
 
-// ─── 函数符号表(FuncTables 镜像)─────────────────────────────────
+// ─── 函数声明索引 ───────────────────────────────────────────────
 
 pub type FTabs = FTabs(
     // "module\0name" → 顶层 fun 声明。
@@ -152,12 +146,15 @@ pub type FTabs = FTabs(
     pub arenas: Map<str, AstArena>,
     // 注册序模块名。
     pub modules: List<str>,
+    // 路径后缀 → modules 下标。不同模块共享后缀时记为 -1。
+    pub suffix_owner: Map<str, i64>,
     // 裸名 → 定义模块(注册序)。
     pub owners: Map<str, List<str>>,
 )
 
 pub fun ftabs_new(): FTabs {
-    FTabs(Map.empty<str, Sd>(), Map.empty<str, AstArena>(), List.empty<str>(), Map.empty<str, List<str>>())
+    FTabs(Map.empty<str, Sd>(), Map.empty<str, AstArena>(), List.empty<str>(),
+        Map.empty<str, i64>(), Map.empty<str, List<str>>())
 }
 
 fun ftabs_key(module: str, name: str): str {
@@ -165,13 +162,35 @@ fun ftabs_key(module: str, name: str): str {
 }
 
 pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
+    val row = t.modules.len() as i64
     t.modules.push(m.name)
+    var base = m.name
+    if Str.ends_with(base, ".frond") {
+        base = Str.substring(base, 0, base.len() - 6)
+    }
+    val segments = Str.split(base, "/")
+    var suffix = ""
+    var n = segments.len()
+    loop {
+        match t.suffix_owner.get(suffix) {
+            null => { t.suffix_owner.set(suffix, row) }
+            prev => {
+                if prev >= 0 && (t.modules.get(prev as usize) ?? "") != m.name {
+                    t.suffix_owner.set(suffix, -1)
+                }
+            },
+        }
+        if n == 0 { break }
+        n = n - 1
+        suffix = segments[n] + "/" + suffix
+    }
     var di: usize = 0
     while di < m.decls.len() {
         match m.decls[di].decl {
             FunDeclD(_, name, _, _, _, _, _, _, _, _) => {
-                t.decls.set(ftabs_key(m.name, name), m.decls[di])
-                t.arenas.set(ftabs_key(m.name, name), m.arena)
+                val key = ftabs_key(m.name, name)
+                t.decls.set(key, m.decls[di])
+                t.arenas.set(key, m.arena)
                 match t.owners.get(name) {
                     null => {
                         val bucket = List.empty<str>()
@@ -179,7 +198,7 @@ pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
                         t.owners.set(name, bucket)
                     },
                     l => {
-                        // 切片 6g:同名去重 —— 模块可双重装载(builtin
+                        // 同名去重 —— 模块可双重装载(builtin
                         // 全量 + 显式 import 走 dep 键),重复入桶令唯一
                         // 性判定(len==1)误判多主,裸名 print 的实例化被吞。
                         var dup = false
@@ -203,7 +222,7 @@ pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
 }
 
 // 裸名归属:调用方模块自有 → 唯一定义模块;竞争 = null(不静默挑)。
-fun ftabs_resolve_owner(t: FTabs, name: str, from: str): str? {
+pub fun ftabs_resolve_owner(t: FTabs, name: str, from: str): str? {
     match t.owners.get(name) {
         null => { return null }
         owners => {
@@ -222,47 +241,40 @@ fun ftabs_resolve_owner(t: FTabs, name: str, from: str): str? {
     }
 }
 
-// 限定接收者路径段 → 后缀唯一匹配的模块名。
-// 切片 6e:Back 消费面——命名空间接收者路径段 → 归属模块名(与
-// fn_mods 同源路径形)。多主竞争 = null(调用方响亮报错)。
+// 将命名空间接收者路径解析为唯一模块名。路径存在歧义时返回 null。
 pub fun ftabs_module_by_path(t: FTabs, segs: str[]): str? {
-    var hit: str? = null
-    var mi: usize = 0
-    while mi < t.modules.len() {
-        val m = t.modules.get(mi) ?? ""
-        var base = m
-        if Str.ends_with(base, ".frond") {
-            base = Str.substring(base, 0, base.len() - 6)
-        }
-        val m_segs = Str.split(base, "/")
-        if m_segs.len() >= segs.len() {
-            var suffix_ok = true
-            var k: usize = 0
-            while k < segs.len() {
-                if m_segs[m_segs.len() - segs.len() + k] != segs[k] {
-                    suffix_ok = false
-                }
-                k = k + 1
-            }
-            if suffix_ok {
-                var clash = false
-                match hit {
-                    null => {}
-                    h => {
-                        if h != m {
-                            clash = true
-                        }
-                    },
-                }
-                if clash {
-                    return null
-                }
-                hit = if true { m } else { null }
-            }
-        }
-        mi = mi + 1
+    var suffix = ""
+    var i: usize = 0
+    while i < segs.len() {
+        if Str.contains(segs[i], "/") { return null }
+        suffix = suffix + segs[i] + "/"
+        i = i + 1
     }
-    hit
+    val row = t.suffix_owner.get(suffix) ?? -1
+    if row < 0 { return null }
+    t.modules.get(row as usize)
+}
+
+// If two modules share a suffix, resolve the qualifier against the
+// caller's imports. The same decision is used at collection and emission.
+pub fun ftabs_qualified_module(t: FTabs, s: SemaRes, caller: str, segs: str[]): str? {
+    val unique = ftabs_module_by_path(t, segs)
+    if unique != null { return unique }
+    val path = Semares.str_join(segs, ".")
+    val anchor = Semares.resolve_module_qualifier(s, caller, path)
+    if anchor == null || anchor.is_std { return null }
+    val expected = anchor!.anchor + "._"
+    var i: usize = 0
+    var found: str? = null
+    while i < t.modules.len() {
+        val owner = t.modules.get(i)!
+        if Semares.canonical_type_key(owner, "_") == expected {
+            if found != null { return null }
+            found = t.modules.get(i)
+        }
+        i = i + 1
+    }
+    found
 }
 
 fun ftabs_decl(t: FTabs, module: str, name: str): Sd? {
@@ -291,7 +303,7 @@ fun recv_path_segments(ast: AstArena, recv0: i64): List<str>? {
             _ => { return null }
         }
     }
-    // 逆序。
+    // 按原路径顺序返回各段。
     val out = List.empty<str>()
     var i: i64 = segs.len() as i64 - 1
     while i >= 0 {
@@ -328,10 +340,97 @@ fun tp_has(arr: str[], key: str): bool {
 
 // ─── infer_type_args(泛型调用实参推断)───────────────────────────
 
+// Follow the declared shape instead of treating a container as its element.
+// This also handles arguments nested inside a record, reference or callback.
+fun bind_type_arguments(a: TypeArena, s: SemaRes, owner: str, ast: AstArena, id: i64, actual: u32,
+    names: str[], bindings: Map<str, u32>): void {
+    val h = resolve(a, actual)
+    val ty = Arena.get(a, h)
+    match ty { TUnknown | TTypeVar(_) | TVoid => { return } _ => {} }
+    match ast.ty(id).node {
+        TNamed(name) => {
+            if tp_has(names, name) && !bindings.has(name) { bindings.set(name, h) }
+        }
+        TGeneric(name, args) => {
+            // Alias parameters need not follow the order of the target's
+            // children. Resolve them in the callee's module before matching
+            // the caller's syntax, e.g. MapFn<A, B> = (A) -> B.
+            val td = Semares.get_type_def_in(s, owner, name)
+            if td != null && td!.kind == Data.TAlias && td!.target_type != null && td!.type_params.len() == args.len() {
+                var j: usize = 0
+                while j < args.len() {
+                    val found = Relate.match_type_param(a, td!.type_params[j], td!.target_type!, h)
+                    if found != null {
+                        bind_type_arguments(a, s, owner, ast, args[j], found!, names, bindings)
+                    }
+                    j = j + 1
+                }
+                return
+            }
+            var inner: u32[] = []
+            match ty {
+                TAdt(_) => {
+                    val parts = Arena.adt_parts(a, h)
+                    if Semares.tail_seg(parts.a) == Semares.tail_seg(name) { inner = parts.b }
+                }
+                TGeneric(_) => {
+                    val parts = Arena.generic_parts(a, h)
+                    if Semares.tail_seg(parts.a) == Semares.tail_seg(name) { inner = parts.b }
+                }
+                TThrow(_) => { val pair = Arena.thr_parts(a, h)
+                    inner = [pair.a, pair.b] }
+                TAsync(_) => { inner = [Arena.async_value(a, h)] }
+                TChannel(_) => { inner = [Arena.channel_elem(a, h)] }
+                TSender(_) => { inner = [Arena.sender_elem(a, h)] }
+                TReceiver(_) => { inner = [Arena.receiver_elem(a, h)] }
+                TAtomic(_) => { inner = [Arena.atomic_elem(a, h)] }
+                TLazy(_) => { inner = [Arena.lazy_value(a, h)] }
+                _ => {}
+            }
+            var i: usize = 0
+            while i < args.len() && i < inner.len() {
+                bind_type_arguments(a, s, owner, ast, args[i], inner[i], names, bindings)
+                i = i + 1
+            }
+        }
+        TArray(element, _) => {
+            match ty {
+                TArray(_) => { bind_type_arguments(a, s, owner, ast, element, array_parts(a, h).a, names, bindings) }
+                _ => {}
+            }
+        }
+        TRef(inner) | TRawPtr(inner) => {
+            match ty {
+                TRef(_) => { bind_type_arguments(a, s, owner, ast, inner, Arena.ref_parts(a, h).a, names, bindings) }
+                _ => {}
+            }
+        }
+        TNullable(inner) => {
+            val value = match ty { TNullable(_) => Arena.nullable_inner(a, h), _ => h }
+            bind_type_arguments(a, s, owner, ast, inner, value, names, bindings)
+        }
+        TFunction(ps, ret) => {
+            match ty {
+                TFn(_) => {
+                    val fn = Arena.fn_parts(a, h)
+                    var i: usize = 0
+                    while i < ps.len() && i < fn.ps.len() {
+                        bind_type_arguments(a, s, owner, ast, ps[i], fn.ps[i], names, bindings)
+                        i = i + 1
+                    }
+                    bind_type_arguments(a, s, owner, ast, ret, fn.ret, names, bindings)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64[],
     type_args_hint: i64[], type_params: str[], fd_decl: Sd, fd_ast: AstArena,
-    ast: AstArena, module_name: str): u32[] {
-    // 1. 显式类型实参(turbofish):调用方 arena 解析。
+    ast: AstArena, module_name: str, owner: str): u32[] {
+    // 优先解析调用处显式指定的类型实参。
     if type_args_hint.len() > 0 {
         var args: u32[] = []
         var i: usize = 0
@@ -348,7 +447,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
         }
         return args
     }
-    // 2. 隐式推断。
+    // 未提供显式实参时，从参数和实参类型推导类型参数。
     var params: Prm[] = []
     var rt: i64? = null
     match fd_decl.decl {
@@ -361,30 +460,40 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
     val name_to_handle = Map.empty<str, u32>()
     val param_count = if params.len() < arguments.len() { params.len() } else { arguments.len() }
 
-    // Pass 1:.named 注解(init: A → 实参 ExprInfo 类型)。
+    // 根据具名类型参数与实参表达式类型建立推导结果。
     var i: usize = 0
     while i < param_count {
         match params[i].ta {
             null => {}
             pt => {
-                match fd_ast.ty(pt).node {
-                    TNamed(pname) => {
-                        if tp_has(type_params, pname) && !name_to_handle.has(pname) {
-                            val arg_key = module_expr_key(module_name, arguments[i])
-                            match get_expr(s, arg_key) {
-                                null => {}
-                                info => { name_to_handle.set(pname, info ?? 0) }
+                match get_expr(s, module_name, arguments[i]) {
+                    null => {}
+                    info => {
+                        // The null literal carries the shared nullable shape
+                        // inferred at the call site, even when a bare value
+                        // bound T first. A declared T? still binds its payload.
+                        match ast.expr(arguments[i]).node {
+                            NullLit => {
+                                match fd_ast.ty(pt).node {
+                                    TNamed(name) => {
+                                        if tp_has(type_params, name) {
+                                            name_to_handle.set(name, resolve(a, info ?? 0))
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
+                            _ => {}
                         }
-                    },
-                    _ => {},
+                        bind_type_arguments(a, s, owner, fd_ast, pt, info ?? 0, type_params, name_to_handle)
+                    }
                 }
             },
         }
         i = i + 1
     }
 
-    // Pass 1b:.array 注解(a: T[] → 实参元素类型;str → u8)。
+    // 数组形参从实参元素类型推导；str 实参按 u8 元素序列处理。
     i = 0
     while i < param_count {
         match params[i].ta {
@@ -395,8 +504,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
                         match fd_ast.ty(elem).node {
                             TNamed(pname) => {
                                 if tp_has(type_params, pname) && !name_to_handle.has(pname) {
-                                    val arg_key = module_expr_key(module_name, arguments[i])
-                                    match get_expr(s, arg_key) {
+                                    match get_expr(s, module_name, arguments[i]) {
                                         null => {}
                                         info => {
                                             val r = resolve(a, info ?? 0)
@@ -423,7 +531,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
         i = i + 1
     }
 
-    // Pass 2:.function 注解(f: (A, T) -> A)× lambda 实参。
+    // 函数形参通过 lambda 参数注解和返回类型注解参与推导。
     i = 0
     while i < param_count {
         match params[i].ta {
@@ -490,7 +598,40 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
         i = i + 1
     }
 
-    // 发射:未绑定形参 → 占位 Adt(形参名)。
+    // A nullary variant (None, Nil, ...) carries no value of an otherwise
+    // unconstrained type parameter. Use the bottom type only for those holes.
+    i = 0
+    while i < param_count && name_to_handle.len() < type_params.len() {
+        match ast.expr(arguments[i]).node {
+            Ident(ctor_name) => {
+                val ctor = Semares.get_ctor_def(s, ctor_name)
+                if ctor != null && ctor.field_types.len() == 0 && params[i].ta != null {
+                    match fd_ast.ty(params[i].ta!).node {
+                        TGeneric(name, inner) => {
+                            if Semares.tail_seg(ctor.type_name) == Semares.tail_seg(name) {
+                                var j: usize = 0
+                                while j < inner.len() {
+                                    match fd_ast.ty(inner[j]).node {
+                                        TNamed(tp) => {
+                                            if tp_has(type_params, tp) && !name_to_handle.has(tp) {
+                                                name_to_handle.set(tp, make(a, TNever))
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    j = j + 1
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+    // 尚未推导出的类型参数以同名 ADT 占位符保留。
     var args: u32[] = []
     var ti: usize = 0
     while ti < type_params.len() {
@@ -510,8 +651,7 @@ fun infer_lambda_return_type(a: TypeArena, s: SemaRes,
     body: LBody, ast: AstArena, module_name: str): u32? {
     match body {
         LExpr(body_expr) => {
-            val key = module_expr_key(module_name, body_expr)
-            get_expr(s, key)
+            get_expr(s, module_name, body_expr)
         },
         LBlock(block_expr) => {
             match ast.expr(block_expr).node {
@@ -519,8 +659,7 @@ fun infer_lambda_return_type(a: TypeArena, s: SemaRes,
                     match trailing {
                         null => { null }
                         t => {
-                            val key = module_expr_key(module_name, t ?? 0)
-                            get_expr(s, key)
+                            get_expr(s, module_name, t ?? 0)
                         },
                     }
                 },
@@ -530,18 +669,18 @@ fun infer_lambda_return_type(a: TypeArena, s: SemaRes,
     }
 }
 
-// ─── get_or_create_instance(占位预留 + 实例化重放 + 填充)────────
+// ─── 单态化实例创建 ──────────────────────────────────────────────
 
 pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_args: u32[],
     fd_decl: Sd, ast: AstArena, tables: FTabs, in_progress: Map<str, i64>,
     module_name: str): i64 {
     val cache_key = mono_cache_key(a, module_name, func_name, type_args)
-    // 1. 缓存命中。
+    // 优先复用已存在的实例。
     match s.monomorph_index.get(cache_key) {
         null => {}
         idx => { return idx ?? 0 }
     }
-    // 2. 环检测(前向引用)+ 深度保险丝(引擎 panic;镜像弃)。
+    // 返回正在创建的实例，以支持递归引用。
     match in_progress.get(cache_key) {
         null => {}
         existing => { return existing ?? 0 }
@@ -549,7 +688,6 @@ pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_ar
     if in_progress.len() >= 256 {
         return -1
     }
-    // 3. 声明视图。
     var type_params: str[] = []
     var params: Prm[] = []
     var rt: i64? = null
@@ -570,7 +708,7 @@ pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_ar
         _ => {},
     }
     val instance_id = s.monomorph_instances.len() as i64
-    // 返回类型(展平器 + type_args)。
+    // 根据具体类型实参解析返回类型。
     var return_handle = make(a, TUnknown)
     match resolve_tn_flat(a, s, rt, type_args, ast) {
         null => {
@@ -578,25 +716,122 @@ pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_ar
         },
         h => { return_handle = h ?? 0 },
     }
-    // 占位先行(嵌套实例化会取新 id)。
+    // 重放前先注册实例，以便递归调用能够引用该实例。
     s.monomorph_instances.push(Mono(instance_id, func_name, module_name, type_args,
         return_handle, is_async, 0))
     in_progress.set(cache_key, instance_id)
-    // 4. 实例化重放(局部表 + resolved;随后嵌套 walk)。
-    var local_count = resolve_instance_body_types(a, s, type_params, params, rt, body,
-        func_name, type_args, ast, tables, in_progress, module_name, instance_id)
-    // 5. 填槽 + 缓存。
+    // 重放函数体，生成实例化表达式类型并发现嵌套调用。
+    val local_count = resolve_instance_body_types(a, s, type_params, params, rt, body,
+        type_args, ast, tables, in_progress, module_name, instance_id)
+    // 保存完整实例，并按规范化键建立索引。
     s.monomorph_instances.set(instance_id as usize, Mono(instance_id, func_name, module_name,
         type_args, return_handle, is_async, local_count))
     s.monomorph_index.set(cache_key, instance_id)
     instance_id
 }
 
-// 实例化体解析:Step1 重放(Infer 实例化模式)→ Step2 walk 收嵌套调用点。
+// 暂存区由当前函数体独占。提交后才收集嵌套实例，推断期间仍能读取上次提交的类型。
+fun begin_replay(s: SemaRes, ast: AstArena): InstCtx {
+    val size = ast.exprs.len()
+    if size > s.replay_types.len() {
+        s.replay_types = [0u64, ..size]
+    }
+    InstCtx(s.replay_types, List.empty<i64>(), List.empty<i64>(), false)
+}
+
+// 仅缓存不依赖可变类型槽的实例。子句柄按构造顺序指向较早的槽，拒绝循环结构。
+fun stable_type(a: TypeArena, h: u32): bool {
+    val ty = Arena.get(a, h)
+    match ty {
+        TTypeVar(_) | TUnknown | TNever | TTraitObject(_) => { return false }
+        _ => {}
+    }
+    if Ty.is_atomic_unit(ty) { return true }
+    val parts = children(a, h)
+    var i: usize = 0
+    while i < parts.len() {
+        if parts[i] >= h || !stable_type(a, parts[i]) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fun save_body_types(a: TypeArena, s: SemaRes, instance_id: i64, module_name: str,
+    type_args: u32[], replay: InstCtx): void {
+    val cache = match s.instance_types {
+        null => { return }
+        table => { table }
+    }
+    var i: usize = 0
+    while i < type_args.len() {
+        if !stable_type(a, type_args[i]) { return }
+        i = i + 1
+    }
+    val n = replay.touched.len()
+    val handles = [0u32, ..(n + replay.locals.len())]
+    i = 0
+    while i < n {
+        val expr = replay.touched.get(i) ?? 0
+        val h = (replay.types[expr as usize] - 1u64) as u32
+        if !stable_type(a, h) { return }
+        handles[i] = h
+        i = i + 1
+    }
+    i = 0
+    while i < replay.locals.len() {
+        val stmt = replay.locals.get(i) ?? 0
+        match Semares.get_local_decl(s, module_name, stmt) {
+            null => { return }
+            ty => {
+                val h = ty ?? 0
+                if !stable_type(a, h) { return }
+                handles[n + i] = h
+            }
+        }
+        i = i + 1
+    }
+    cache.set("{instance_id}", BodyTypes(replay.touched, replay.locals, handles))
+}
+
+fun restore_body_types(s: SemaRes, inst: Mono, ast: AstArena): bool {
+    val cache = match s.instance_types {
+        null => { return false }
+        table => { table }
+    }
+    val saved = match cache.get("{inst.instance_id}") {
+        null => { return false }
+        hit => { hit }
+    }
+    val n = saved.expressions.len()
+    var i: usize = 0
+    while i < n {
+        put_expr(s, inst.module_name, saved.expressions.get(i) ?? 0, saved.handles[i], true, ast)
+        i = i + 1
+    }
+    i = 0
+    while i < saved.locals.len() {
+        Semares.put_local_decl(s, inst.module_name, saved.locals.get(i) ?? 0, saved.handles[n + i], ast)
+        i = i + 1
+    }
+    true
+}
+
+fun commit_replay(s: SemaRes, module_name: str, replay: InstCtx, ast: AstArena): void {
+    var i: usize = 0
+    while i < replay.touched.len() {
+        val expr = replay.touched.get(i) ?? 0
+        val index = expr as usize
+        put_expr(s, module_name, expr, (replay.types[index] - 1u64) as u32, true, ast)
+        replay.types[index] = 0u64
+        i = i + 1
+    }
+}
+
+// 使用具体类型实参重新推断函数体，并收集其中的嵌套泛型调用。
 fun resolve_instance_body_types(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
-    rt: i64?, body: i64, func_name: str, type_args: u32[], ast: AstArena, tables: FTabs,
+    rt: i64?, body: i64, type_args: u32[], ast: AstArena, tables: FTabs,
     in_progress: Map<str, i64>, module_name: str, instance_id: i64): i64 {
-    // Step 1:临时 InferContext,rigid → 具体实参,重放 infer_expr。
+    // 在独立推断上下文中用实例实参重新推断函数体。
     val saved_sema_module = s.current_module_name
     val ictx2 = new_ictx()
     ictx2.current_module_name = module_name
@@ -611,7 +846,8 @@ fun resolve_instance_body_types(a: TypeArena, s: SemaRes, type_params: str[], pa
     if tps.len() > 0 {
         push_type_bindings(ictx2, a, tps)
     }
-    val instc = new_inst_ctx(func_name, type_args, module_name, in_progress)
+    val instc = begin_replay(s, ast)
+    instc.reusable = instance_id >= 0 && s.instance_types != null
     ictx2.inst = instc
     k = 0
     while k < type_params.len() && k < type_args.len() {
@@ -647,28 +883,33 @@ fun resolve_instance_body_types(a: TypeArena, s: SemaRes, type_params: str[], pa
     }
     ictx2.expected_return = ret_ty
     val _bt = infer_expr(ictx2, a, s, body, ast, fn_env, ictx2.expected_return)
-    // Step 1 收尾:局部表并入全局 expr_types(键集 = HM 已覆盖,计数不变)。
-    var ki: usize = 0
-    while ki < instc.local_expr_types.len() {
-        val pair = instc.local_expr_types.get(ki) ?? ETMap(0, 0)
-        put_expr(s, module_expr_key(instc.module_name, pair.expr), pair.ty)
-        ki = ki + 1
-    }
+    if instc.reusable { save_body_types(a, s, instance_id, module_name, type_args, instc) }
+    commit_replay(s, module_name, instc, ast)
     s.current_module_name = saved_sema_module
-    // Step 2:walk 函数体,收集嵌套泛型调用点(实例化类型已在全局表)。
+    // 遍历已推断的函数体，收集嵌套泛型调用点。
     walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
-    instc.local_expr_types.len() as i64
+    instc.touched.len() as i64
 }
 
-// 切片 6e:Back 消费面——泛型类型方法体的实例化重放。check 期只为
+// Back 消费面——泛型类型方法体的实例化重放。check 期只为
 // 自由函数建实例(类型方法走共享 subgraph 的软值路径),Back 的逐
 // 实例静态布局需要代换后的体类型:与 resolve_instance_body_types
 // 同骨架,外加 push_this_type(实例化接收者型 —— TThis 首参与裸
 // 字段名都经 this 绑定解析)。重放产出并入全局 expr_types(键 =
 // 声明模块 + expr id),Back 按"重放→立即 lower"窗口消费。
 pub fun replay_method_body(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
-    rt: i64?, body: i64, func_name: str, type_args: u32[], this_h: u32,
+    rt: i64?, body: i64, type_args: u32[], this_h: u32,
     ast: AstArena, tables: FTabs, in_progress: Map<str, i64>, module_name: str): void {
+    replay_lexical_body(a, s, type_params, params, rt, body, type_args, this_h,
+        ast, tables, in_progress, module_name, [], [])
+}
+
+// Captures and the recursive binding belong to this particular lexical
+// instance. Recreate them before inferring its body and any nested calls.
+pub fun replay_lexical_body(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
+    rt: i64?, body: i64, type_args: u32[], this_h: u32,
+    ast: AstArena, tables: FTabs, in_progress: Map<str, i64>, module_name: str,
+    bindings: str[], types: u32[]): void {
     val saved_sema_module = s.current_module_name
     val ictx2 = new_ictx()
     ictx2.current_module_name = module_name
@@ -682,8 +923,8 @@ pub fun replay_method_body(a: TypeArena, s: SemaRes, type_params: str[], params:
     if tps.len() > 0 {
         push_type_bindings(ictx2, a, tps)
     }
-    push_this_type(ictx2, this_h)
-    val instc = new_inst_ctx(func_name, type_args, module_name, in_progress)
+    if this_h != 0 { push_this_type(ictx2, this_h) }
+    val instc = begin_replay(s, ast)
     ictx2.inst = instc
     k = 0
     while k < type_params.len() && k < type_args.len() {
@@ -702,6 +943,11 @@ pub fun replay_method_body(a: TypeArena, s: SemaRes, type_params: str[], params:
     }
     val fn_env = Envs.child(s.env, parent_env)
     var pi: usize = 0
+    while pi < bindings.len() {
+        define(s.env, fn_env, bindings[pi], types[pi])
+        pi = pi + 1
+    }
+    pi = 0
     while pi < params.len() {
         var h = fresh_type_var(a)
         match params[pi].ta {
@@ -718,22 +964,14 @@ pub fun replay_method_body(a: TypeArena, s: SemaRes, type_params: str[], params:
     }
     ictx2.expected_return = ret_ty
     val _bt = infer_expr(ictx2, a, s, body, ast, fn_env, ictx2.expected_return)
-    var ki: usize = 0
-    while ki < instc.local_expr_types.len() {
-        val pair = instc.local_expr_types.get(ki) ?? ETMap(0, 0)
-        put_expr(s, module_expr_key(instc.module_name, pair.expr), pair.ty)
-        ki = ki + 1
-    }
-    pop_this_type(ictx2)
+    commit_replay(s, module_name, instc, ast)
+    if this_h != 0 { pop_this_type(ictx2) }
     s.current_module_name = saved_sema_module
     walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
 }
 
 
-// 切片 6b:Back 侧实例类型重放入口——泛型多实例共享全局 expr_types
-// 体键(check 期重放末者胜),Back 按 instance_id 序"重放→立即 lower"
-// 逐实例取正确类型;序与 check 期一致,收尾终态不变。嵌套实例化在
-// 重放内经 walk_expr_m 追加,调用方循环动态拾取。
+// 发射前恢复实例类型。调用点表由同一函数的多个实例共享，嵌套调用必须按当前实例重新绑定。
 pub fun replay_instance_types(a: TypeArena, s: SemaRes, inst: Mono,
     tables: FTabs, in_progress: Map<str, i64>): void {
     val key = "{inst.module_name}\u{0}{inst.func_name}"
@@ -761,9 +999,13 @@ pub fun replay_instance_types(a: TypeArena, s: SemaRes, inst: Mono,
             match tables.arenas.get(key) {
                 null => {}
                 ast0 => {
+                    val ast = ast0 ?? new_arena()
+                    if restore_body_types(s, inst, ast) {
+                        walk_expr_m(a, body, ast, tables, in_progress, s, inst.module_name)
+                        return
+                    }
                     val _ = resolve_instance_body_types(a, s, type_params, params, rt, body,
-                        inst.func_name, inst.type_args, ast0 ?? new_arena(), tables, in_progress,
-                        inst.module_name, inst.instance_id)
+                        inst.type_args, ast, tables, in_progress, inst.module_name, -1)
                 },
             }
         },
@@ -814,7 +1056,7 @@ fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i6
     }
     val fd_ast = ftabs_arena(tables, owner, func_name) ?? ast
     val type_args = infer_type_args(a, s, func_name, arguments, type_args_hint, type_params,
-        fd_decl, fd_ast, ast, module_name)
+        fd_decl, fd_ast, ast, module_name, owner)
     val instance_id = get_or_create_instance(a, s, func_name, type_args, fd_decl, fd_ast,
         tables, in_progress, owner)
     if instance_id < 0 {
@@ -827,18 +1069,16 @@ fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i6
 fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
     type_args_hint: i64[], call_expr: i64, ast: AstArena, tables: FTabs,
     in_progress: Map<str, i64>, s: SemaRes, module_name: str): void {
+    if method == "iter" && arguments.len() == 0 {
+        val ty = get_expr(s, module_name, recv)
+        if ty != null && Arena.get(a, resolve(a, ty!)) == TStr { return }
+    }
     // 归属:纯路径接收者后缀匹配模块(且该模块定义此方法)→ 裸名解析。
     var owner: str? = null
     match recv_path_segments(ast, recv) {
         null => {}
         segs => {
-            var segs2: str[] = []
-            var si: usize = 0
-            while si < segs.len() {
-                segs2 = segs2 ++ [segs.get(si) ?? ""]
-                si = si + 1
-            }
-            match ftabs_module_by_path(tables, segs2) {
+            match ftabs_qualified_module(tables, s, module_name, segs.as_array()) {
                 null => {}
                 m => {
                     if ftabs_decl(tables, m, method) != null {
@@ -887,14 +1127,14 @@ fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
         ai = ai + 1
     }
     val type_args = infer_type_args(a, s, method, sugar_args, type_args_hint, type_params,
-        fd_decl, fd_ast, ast, module_name)
+        fd_decl, fd_ast, ast, module_name, owner2)
     val instance_id = get_or_create_instance(a, s, method, type_args, fd_decl, fd_ast,
         tables, in_progress, owner2)
     if instance_id < 0 {
         return
     }
     s.call_instantiations.set(module_expr_key(module_name, call_expr), instance_id)
-    // v3 phase 1:方法糖分派元数据(与 call_instantiations 同键)。
+    // 方法调用与普通泛型调用共用同一表达式键记录分派目标。
     put_dispatch(s, module_expr_key(module_name, call_expr))
 }
 
@@ -1136,16 +1376,10 @@ fun walk_stmt_m(a: TypeArena, stmt: i64, ast: AstArena, tables: FTabs,
     }
 }
 
-// ─── 主入口:collect_monomorph_instances ─────────────────────────
+// ─── 收集单态化实例 ──────────────────────────────────────────────
 
 pub fun collect_monomorph_instances(a: TypeArena, s: SemaRes, m: ModuleAst,
-    all_modules: List<ModuleAst>): void {
-    val tables = ftabs_new()
-    var mi: usize = 0
-    while mi < all_modules.len() {
-        ftabs_register(tables, all_modules.get(mi) ?? m)
-        mi = mi + 1
-    }
+    tables: FTabs): void {
     val in_progress = Map.empty<str, i64>()
     var di: usize = 0
     while di < m.decls.len() {
@@ -1192,9 +1426,9 @@ pub fun collect_monomorph_instances(a: TypeArena, s: SemaRes, m: ModuleAst,
     }
 }
 
-// ─── trait 方法绑定验证(R1-R4)+ trait 继承验证 + 默认实例收集 ────
+// ─── trait 方法绑定、继承与默认方法实例 ──────────────────────
 
-// reflect 自动实现方法名(override 可无 trait 默认目标)。
+// 反射方法由编译器自动提供，允许直接用 override 覆盖。
 fun is_reflect_method_name(name: str): bool {
     match name {
         "repr" => { true }
@@ -1209,15 +1443,14 @@ fun is_reflect_method_name(name: str): bool {
     }
 }
 
-// R1: 有体覆写须 override;R2: override 须指向已实现 trait 默认;
-// R3: 多 trait 同名默认未裁决 → 歧义;R4: delegate 目标校验。
+// 检查类型如何选择或覆盖已实现 trait 提供的默认方法。
 pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): void {
     var di: usize = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
         match sd.decl {
             TypeDeclD(_, name, _, _, implemented_traits, _, methods) => {
-                // 实现 trait(声明序去重)+ 传递父闭包。
+                // 按声明顺序收集实现的 trait，去重后补入所有直接和间接父 trait。
                 val traits = List.empty<str>()
                 var ti: usize = 0
                 while ti < implemented_traits.len() {
@@ -1292,7 +1525,8 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                     val column = sd.span.column
                     match declared {
                         null => {
-                            // R3:多默认未声明 → 歧义(子 trait 遮蔽豁免)。
+                            // 若某个 trait 继承了其余所有提供同名实现的 trait，则以它的实现为准。
+                            // 否则类型须显式覆写该方法或指定委托目标。
                             if providers.len() > 1 {
                                 var shadowed = false
                                 var pi: usize = 0
@@ -1331,7 +1565,7 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                             val mm = dm ?? Md("", [], [], null, null, false, null, Priv, false)
                             val has_body = mm.body != null
                             val is_override = mm.is_override
-                            // R4:delegate 目标。
+                            // 委托目标必须是已实现 trait 中的同名默认方法。
                             match mm.delegate {
                                 null => {}
                                 d => {
@@ -1372,13 +1606,13 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                                     }
                                 },
                             }
-                            // R2:override 须有默认目标(reflect 名豁免)。
+                            // 除反射方法外，override 必须对应已有的默认实现。
                             if is_override && providers.len() == 0 && !is_reflect_method_name(m_name) {
                                 Semares.add_error(s, new_err(
                                     "'override' on '{name}.{m_name}' but no implemented trait provides a default '{m_name}'",
                                     line, column))
                             }
-                            // R1:有体遮蔽默认须 override。
+                            // 提供方法体来覆盖默认实现时，必须显式标记 override。
                             if has_body && !is_override && providers.len() > 0 {
                                 var pnames: str[] = []
                                 var k: usize = 0
@@ -1403,14 +1637,14 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
 
 // trait 继承验证:声明位父默认冲突 + 实现位抽象要求。
 pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void {
-    // 1. 声明位:父默认冲突(子未重声明 → 错;重声明为抽象 → 错)。
+    // 验证 trait 声明中的父级默认方法冲突及子 trait 的重声明规则。
     var di: usize = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
         match sd.decl {
             TraitDeclD(_, name, _, parents, _, _) => {
                 if parents.len() > 0 {
-                    // 父默认按方法名聚合(名排序 = 引擎 BTreeMap 序)。
+                    // 按方法名排序父 trait 的默认方法，以保持确定性处理顺序。
                     val names = List.empty<str>()
                     val providers_map = Map.empty<str, List<str>>()
                     var pi: usize = 0
@@ -1436,7 +1670,7 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
                         }
                         pi = pi + 1
                     }
-                    Modenv.str_list_sort(names)
+                    str_list_sort(names)
                     // 子自身方法名集。
                     val own_has_body = Map.empty<str, bool>()
                     match get_trait_def(s, name) {
@@ -1492,7 +1726,7 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
         }
         di = di + 1
     }
-    // 2. 实现位:闭包内抽象方法须实现或继承默认。
+    // 验证实现类型的 trait 闭包中的抽象方法均已实现或继承默认实现。
     di = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
@@ -1701,7 +1935,7 @@ pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst):
                                             if bt == canonical {
                                                 val super_key = "{tname}\u{0}{bt}\u{0}{method_name}"
                                                 if overridden && !s.super_targets.has(super_key) {
-                                                    // 已覆写且不 super 进默认 → 无需特化。
+                                                // 已覆写且不 super 进默认 → 无需特化。
                                                 } else {
                                                     s.trait_default_instances.push(TDefI(tid, tname, trait_idx, canonical, method_idx))
                                                 }

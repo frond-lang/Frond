@@ -6,8 +6,6 @@
 // expected data, not a host failure. Round-trip guarantee:
 // decode(encode(data)) == data.
 //
-// The inner loops are the C kernels in builtin/encoding/Raw.frond (visible
-// by default as builtin); this facade only sizes the buffers and applies
-// the strict-validation contract.
+// The public API sizes the buffers and validates inputs before calling Raw.
 pub pack Hex
 pub pack Base64

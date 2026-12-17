@@ -12,6 +12,8 @@
 import std.os.Info
 import std.io.File
 import std.io.Path
+import std.ffi.FfiError
+import std.io.IOError
 
 var state: u64 = 0x9E3779B97F4A7C15
 

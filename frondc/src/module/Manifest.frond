@@ -1,9 +1,5 @@
-// Manifest.frond — Root.toml 清单发现/渲染 + std 根解析(从 Main 拆出;
-// 目录拓扑对位 Rust core/src/cli/Manifest.rs)。
-//
-// manifest 发现锚定入口父链(非 CWD),保证与 Rust oracle
-// (find_project_root_from)同输入;到盘符即止 — Rust PathBuf::pop 在
-// 盘符根上返回 false,不退化成相对 CWD 的空基目录。
+// 查找入口文件所属的 Root.toml，并解析标准库根目录配置。
+// 项目发现沿入口文件的父目录向上搜索，直到文件系统根目录。
 
 import std.os.Env
 import std.os.Os
@@ -24,14 +20,10 @@ fun parent_dir_of(p: str): str {
     }
 }
 
-// 从入口父链向上找 Root.toml(至多 64 级,镜像 find_project_root_from)。
+// 从入口文件的父目录向上查找 Root.toml。
 async fun find_root_toml(entry: str): Async<str?> {
     var dir = parent_dir_of(entry)
-    var hops: i64 = 0
-    while hops < 64 {
-        if dir == "" {
-            return null
-        }
+    while dir != "" {
         match read_text(join_path(dir, "Root.toml")).await() {
             null => {}
             content => { return content }
@@ -41,7 +33,6 @@ async fun find_root_toml(entry: str): Async<str?> {
             return null
         }
         dir = next
-        hops = hops + 1
     }
     null
 }
@@ -69,25 +60,21 @@ async fun render_manifest(entry: str): Async<str> {
 }
 
 // std 根解析:--std 旗标 > FRONDC_STD_ROOT 环境变量 > 从 CWD 向上
-// 探 <dir>/std/builtin/io/Raw.frond(至多 8 级)。空串 = 未提供(Env.get
+// 探 <dir>/std/builtin/io/Raw.frond。空串 = 未提供(Env.get
 // 约定)。
 async fun resolve_std_root(flag: str): Async<str?> {
     if flag != "" {
-        return flag
+        return norm_path(flag)
     }
     val env = Env.get("FRONDC_STD_ROOT")
     if env != "" {
-        return env
+        return norm_path(env)
     }
     match Os.current_dir() {
         Error(_) => { null }
         Ok(cwd) => {
             var dir = norm_path(cwd.to_str())
-            var hops: i64 = 0
-            while hops < 8 {
-                if dir == "" {
-                    return null
-                }
+            while dir != "" {
                 val probe = join_path(dir, "std/builtin/io/Raw.frond")
                 match Fs.exists(Path.from(probe)).await() {
                     Ok(true) => { return join_path(dir, "std") }
@@ -98,7 +85,6 @@ async fun resolve_std_root(flag: str): Async<str?> {
                     return null
                 }
                 dir = next
-                hops = hops + 1
             }
             null
         },

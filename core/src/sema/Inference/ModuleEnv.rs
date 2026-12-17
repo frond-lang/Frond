@@ -110,6 +110,21 @@ impl<'a> InferContext<'a> {
         parent_env
     }
 
+    pub(super) fn private_std_function(&self, scope: EnvId, name: &str) -> bool {
+        !self.current_module_name.starts_with("std/")
+            && !self.current_module_name.starts_with("builtin/")
+            && self.sema_result.private_std_functions.get(&scope)
+                .is_some_and(|names| names.contains(name))
+    }
+
+    pub(super) fn private_function_error(&mut self, name: &str, line: u32, column: u32) {
+        self.add_error_at(
+            &format!("'{name}' is @internal (a stdlib implementation primitive)"),
+            line,
+            column,
+        );
+    }
+
     /// Directory module semantics: look up a function in sibling modules' envs.
     ///
     /// When `sqrt` in `Math.sqrt` is defined in `Power.frond` (rather than `Math.frond`),
@@ -136,8 +151,8 @@ impl<'a> InferContext<'a> {
             if path == mod_path {
                 continue; // Skip self.
             }
-            if env_id == self_env {
-                continue; // Skip self env.
+            if env_id == self_env || self.private_std_function(env_id, method) {
+                continue;
             }
             if let Some(ty) = self.sema_result.env.lookup_local(env_id, method) {
                 return Some(ty);
@@ -168,7 +183,7 @@ impl<'a> InferContext<'a> {
             if path.is_empty() {
                 continue;
             }
-            let is_std = path == "std" || path.starts_with("std.");
+            let is_std = path == "std" || path.starts_with("std.") || path.starts_with("builtin.");
             // The hierarchy is anchored on the std layer for std paths (its
             // intermediate ModuleRefs live there too) and on root for locals.
             let anchor = if is_std { std_env } else { root_env };
@@ -239,6 +254,9 @@ impl<'a> InferContext<'a> {
                             .into_iter()
                             .collect();
                         for name in names {
+                            if self.private_std_function(target_env, &name) {
+                                continue;
+                            }
                             if let Some(sym_ty) =
                                 self.sema_result.env.lookup_local(target_env, &name)
                             {
@@ -309,10 +327,19 @@ impl<'a> InferContext<'a> {
                             let names: Vec<String> =
                                 self.sema_result.env.snapshot_names(origin_env).into_iter().collect();
                             for name in names {
+                                if self.private_std_function(origin_env, &name) {
+                                    continue;
+                                }
                                 if let Some(sym_ty) =
                                     self.sema_result.env.lookup_local(origin_env, &name)
                                 {
-                                    self.sema_result.env.define(env, &name, sym_ty);
+                                    if !self.sema_result.env.define(env, &name, sym_ty) {
+                                        if let Some(old_ty) = self.sema_result.env.lookup_local(env, &name) {
+                                            if matches!(self.arena.get(old_ty), Type::ModuleRef(_)) {
+                                                self.sema_result.env.redefine(env, &name, sym_ty);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             // Trailing short-name ModuleRef (e.g. `Hash` for
@@ -335,6 +362,10 @@ impl<'a> InferContext<'a> {
                 // into the current env.
                 if let Some(items) = items {
                     for item in items.iter() {
+                        if self.private_std_function(module_env, item.name) {
+                            self.private_function_error(item.name, decl.span.line, decl.span.column);
+                            continue;
+                        }
                         // Look up the symbol by bare name in the module env (does not traverse
                         // the parent env, to avoid importing global symbols).
                         if let Some(sym_ty) = self.sema_result.env.lookup_local(module_env, item.name) {
@@ -483,7 +514,7 @@ impl<'a> InferContext<'a> {
                 for (method_name, method_idx) in method_slots_vec {
                     slots.insert(method_name.into_boxed_str(), method_idx);
                 }
-                self.witness_table
+                self.sema_result.witness_table
                     .register(&trait_name, tid, &canonical, slots);
                 // Record module ownership for incremental purge (witness key).
                 let mod_name = self.current_module_name.clone();
@@ -599,7 +630,13 @@ impl<'a> InferContext<'a> {
         let mut seen_fns: FxHashSet<&str> = FxHashSet::default();
         for decl in module.declarations.iter() {
             match &decl.node {
-                Decl::FunDecl { name, type_params, params, return_type, is_async, attributes, .. } => {
+                Decl::FunDecl { name, type_params, params, return_type, is_async, attributes, visibility, .. } => {
+                    if (module.name.starts_with("std/") && !matches!(visibility, crate::ast::Ast::Visibility::Public))
+                        || crate::module::StdlibEmbed::is_primitive(module.name)
+                    {
+                        self.sema_result.private_std_functions.entry(module_env)
+                            .or_default().insert(name.to_string());
+                    }
                     if !seen_fns.insert(name) {
                         self.add_error_at(
                             &format!("duplicate definition of function '{}' in this module", name),
@@ -654,22 +691,15 @@ impl<'a> InferContext<'a> {
                     // Register into the module-dedicated env (bare name); ModuleRef lookup
                     // uses lookup_local in this env.
                     self.sema_result.env.define(module_env, name, fn_ty);
-                    // Ambient whitelist (Plan B, 2026-09-05): the historical root_env
-                    // define made EVERY loaded function globally bare-visible (a
-                    // ~330-name implicit glob; `get` x3 / `parse` x20 collisions,
-                    // method-sugar namespace pollution — see BOOTSTRAP_PLAN 附七).
-                    // The root layer now keeps ONLY the primitive surface:
-                    //   - the print family (language-level console I/O),
-                    //   - `__`-prefixed functions (builtin cross-module internals,
-                    //     named by convention, zero user-visible collision cost).
-                    // Everything else resolves bare ONLY inside its own module or
-                    // through an explicit selective import (S2c precedence).
-                    // @export 只对 builtin 层生效(环境面是引擎特权层
-                    // 的声明;user/std 模块打 @export 不产生全局可见性,
-                    // std 的跨模块内部互调走显式选择性导入)。
-                    let in_builtin = module.name.starts_with("builtin/");
-                    if in_builtin && is_ambient_exported(attributes) {
-                        self.sema_result.env.define(root_env, name, fn_ty);
+                    // Raw declarations stay on the std layer. Applications
+                    // receive only the exported prelude bindings at the root.
+                    if is_ambient_exported(attributes) && crate::module::StdlibEmbed::is_default(module.name) {
+                        let target = if crate::module::StdlibEmbed::is_primitive(module.name) {
+                            self.sema_result.module_envs.get("std.layer").copied().unwrap_or(root_env)
+                        } else {
+                            root_env
+                        };
+                        self.sema_result.env.define(target, name, fn_ty);
                     }
                     // Generic function: pop type_bindings (symmetric with check_decl).
                     if !type_params.is_empty() {
@@ -735,8 +765,7 @@ impl<'a> InferContext<'a> {
                                 let ctor_fn_ty = match &merged_ctor_reprs {
                                     Some(reprs) => {
                                         // Merged view: (inherited + own fields) -> Child.
-                                        // Return is always a plain Adt (matches
-                                        // build_ctor_fn_type — a rigid-var self_ty here
+                                        // Return is always a plain Adt. A rigid-var self_ty here
                                         // defeats Path 0b's ctor-receiver module-fn
                                         // fallback for generic children).
                                         let child_adt = self.arena.make_adt(canonical.clone(), Box::new([]));
@@ -772,6 +801,7 @@ impl<'a> InferContext<'a> {
                                     }
                                 };
                                 if is_stdlib_mod {
+                                    self.sema_result.env.redefine(module_env, ctor.name, ctor_fn_ty);
                                     self.sema_result.env.redefine(root_env, ctor.name, ctor_fn_ty);
                                 } else {
                                     self.sema_result.env.define(module_env, ctor.name, ctor_fn_ty);
@@ -791,6 +821,7 @@ impl<'a> InferContext<'a> {
                                 self_ty,
                             );
                             if is_stdlib_mod {
+                                self.sema_result.env.redefine(module_env, ctor_name, ctor_fn_ty);
                                 self.sema_result.env.redefine(root_env, ctor_name, ctor_fn_ty);
                             } else {
                                 self.sema_result.env.define(module_env, ctor_name, ctor_fn_ty);
@@ -813,33 +844,9 @@ impl<'a> InferContext<'a> {
         }
     }
 
-    /// Builds the function type for a constructor.
-    pub(super) fn build_ctor_fn_type(
-        &mut self,
-        ctor: &crate::ast::Ast::ConstructorDef<'_>,
-        type_name: &str,
-        ast: &AstArena<'_>,
-    ) -> TypeHandle {
-        let param_types: Vec<TypeHandle> = ctor
-            .fields
-            .iter()
-            .map(|f| self.type_from_ast(f.ty, ast))
-            .collect();
-        let ret_ty = match ctor.return_type {
-            Some(rt) => self.type_from_ast(rt, ast),
-            None => self.arena.make_adt(type_name.into(), Box::new([])),
-        };
-        // Zero-argument variants are values, not functions: Leaf's type should be Tree, not
-        // () -> Tree.
-        if param_types.is_empty() {
-            return ret_ty;
-        }
-        self.arena.make_fn(param_types.into_boxed_slice(), ret_ty)
-    }
-
     /// Check for cyclic type aliases (Bug #80).
     ///
-    /// Iterates through all type definitions; for each alias, follows the `target_type_name`
+    /// For each alias defined in this module, follows the canonical `target_type_name`
     /// chain to detect cycles. The existing `visiting`-based cycle detection in
     /// `resolve_name_to_type` / `resolve_named_type_resolved` is ineffective because the
     /// `target_type` short-circuit (returning the pre-resolved TypeHandle directly) bypasses
@@ -847,107 +854,45 @@ impl<'a> InferContext<'a> {
     ///
     /// This function reports a `cyclic type alias` error for each cycle found, e.g.:
     /// `type A = B` + `type B = A` → `cyclic type alias: A -> B -> A`.
-    pub(super) fn check_alias_cycles(&mut self) {
-        use std::collections::HashSet;
-        // Collect already-reported cycle messages to avoid duplicates across modules
-        // (sema_result.type_defs is cumulative across all modules).
-        let existing: HashSet<String> = self.sema_result.errors.iter()
-            .filter_map(|e| {
-                e.message.as_ref().strip_prefix("cyclic type alias: ").map(String::from)
-            })
-            .collect();
-        let mut reported: HashSet<String> = existing;
-        let mut cycles_to_report: Vec<String> = Vec::new();
-        for td in self.sema_result.type_defs.values() {
-            if td.kind != crate::sema::Sema::TypeDefKind::Alias {
-                continue;
-            }
-            let mut chain: Vec<String> = Vec::new();
-            let mut visiting: HashSet<String> = HashSet::new();
-            let start_name = td.name.to_string();
-            chain.push(start_name.clone());
-            visiting.insert(start_name.clone());
-            let mut current = td.target_type_name.as_deref().map(String::from);
-            loop {
-                match current {
-                    None => break, // No target_name: not a cycle (or target is a non-named type).
-                    Some(ref target_name) => {
-                        if visiting.contains(target_name) {
-                            // Cycle detected: build the cycle path for the error message.
-                            chain.push(target_name.clone());
-                            let cycle_start = chain.iter().position(|n| n == target_name)
-                                .unwrap_or(0);
-                            let cycle_path = chain[cycle_start..].join(" -> ");
-                            if reported.insert(cycle_path.clone()) {
-                                cycles_to_report.push(cycle_path);
-                            }
-                            break;
-                        }
-                        // Look up the target's type def to continue the chain.
-                        let target_td = self.sema_result.get_type_def(target_name);
-                        match target_td {
-                            Some(t) if t.kind == crate::sema::Sema::TypeDefKind::Alias => {
-                                visiting.insert(target_name.clone());
-                                chain.push(target_name.clone());
-                                current = t.target_type_name.as_deref().map(String::from);
-                            }
-                            _ => break, // Target is not an alias: no cycle.
-                        }
-                    }
+    pub(super) fn check_alias_cycles(&mut self, module: &str) {
+        use crate::sema::Sema::TypeDefKind;
+        let Some(owned) = self.sema_result.module_ownership.type_def_indices.get(module) else {
+            return;
+        };
+        let mut checked = FxHashSet::default();
+        let mut cycles = Vec::new();
+        for &root in owned {
+            let mut idx = root;
+            let mut chain = Vec::new();
+            let mut positions = FxHashMap::default();
+            while let Some(def) = self.sema_result.type_defs.get(&idx) {
+                if def.kind != TypeDefKind::Alias || checked.contains(&idx) {
+                    break;
                 }
-            }
-        }
-        for cycle_path in cycles_to_report {
-            self.sema_result.add_error(crate::sema::Sema::SemaError::new(
-                &format!("cyclic type alias: {}", cycle_path),
-                0, 0,
-            ));
-        }
-    }
-
-    /// Check for duplicate named fields within a single constructor (Bug #82).
-    ///
-    /// ADT/record constructors may have positional (unnamed) fields, which are
-    /// allowed to repeat; only named fields must be unique. Pattern matching and
-    /// field access rely on unique names to disambiguate.
-    pub(super) fn check_duplicate_ctor_fields(&mut self) {
-        use std::collections::HashSet;
-        // Collect (ctor_name, field_name) pairs already reported, to dedupe across
-        // modules (type_defs is cumulative).
-        let mut reported: HashSet<(String, String)> = self.sema_result.errors.iter()
-            .filter_map(|e| {
-                e.message.as_ref().strip_prefix("duplicate field '").and_then(|s| {
-                    let mut it = s.split("' in constructor ");
-                    let field = it.next()?.to_string();
-                    let ctor = it.next()?.to_string();
-                    Some((field, ctor))
-                })
-            })
-            .collect();
-        let mut new_errors: Vec<String> = Vec::new();
-        for td in self.sema_result.type_defs.values() {
-            for ctor in td.constructors.iter() {
-                let mut seen: HashSet<String> = HashSet::new();
-                for fname_opt in ctor.field_names.iter() {
-                    if let Some(fname) = fname_opt {
-                        let fname_s = fname.to_string();
-                        let key = (fname_s.clone(), ctor.name.to_string());
-                        if reported.contains(&key) {
-                            continue;
-                        }
-                        if !seen.insert(fname_s.clone()) {
-                            new_errors.push(format!(
-                                "duplicate field '{}' in constructor {}",
-                                fname_s, ctor.name
-                            ));
-                            reported.insert(key);
-                        }
-                    }
+                if let Some(&start) = positions.get(&idx) {
+                    let cycle: &mut [&str] = &mut chain[start..];
+                    // Use the same path in diagnostics for every entry into a cycle.
+                    let first = cycle.iter().enumerate().min_by_key(|(_, name)| *name).unwrap().0;
+                    cycle.rotate_left(first);
+                    cycles.push(format!("cyclic type alias: {} -> {}", cycle.join(" -> "), cycle[0]));
+                    break;
                 }
+                positions.insert(idx, chain.len());
+                chain.push(def.name.as_ref());
+                // Alias targets were resolved in the defining module during populate.
+                let Some(target) = def.target_type_name.as_deref().and_then(|n| self.sema_result.type_def_idx(n)) else {
+                    break;
+                };
+                idx = target;
             }
+            checked.extend(positions.into_keys());
         }
-        for msg in new_errors {
-            self.sema_result.add_error(crate::sema::Sema::SemaError::new(&msg, 0, 0));
+        for message in cycles {
+            if !self.sema_result.errors.iter().any(|err| err.message.as_ref() == message) {
+                self.sema_result.add_error(crate::sema::Sema::SemaError::new_with_path(
+                    &message, module, 0, 0,
+                ));
+            }
         }
     }
 
@@ -959,16 +904,9 @@ impl<'a> InferContext<'a> {
     pub(super) fn check_decl(&mut self, decl: &Decl<'_>, decl_span: crate::ast::Ast::Span, ast: &AstArena<'_>, env: EnvId) {
         match decl {
             Decl::FunDecl { name, type_params, params, return_type, body, extern_c_body, is_async, attributes, .. } => {
-                // ── FFI permission check ──
-                // `@extern` / `@c_include` / `#{ }#` are only allowed in builtin (stdlib) modules;
-                // `@internal` marks stdlib implementation primitives (callable only from
-                // `builtin/**` / `std/**` — enforced at call binding in the IR builder) and may
-                // be declared anywhere inside the stdlib, but never in user code.
-                // The builtin check is based on the module-name path prefix
-                // (`current_module_name` is set from `module.name` in `check_module_with_env`;
-                // builtin module names look like "builtin/io/Raw.frond").
-                let is_builtin = self.current_module_name.starts_with("builtin/");
-                let is_stdlib = is_builtin || self.current_module_name.starts_with("std/");
+                // Prelude visibility does not grant privileges. Only Raw
+                // declarations on the embedded manifest may use host attributes.
+                let is_builtin = crate::module::StdlibEmbed::is_primitive(&self.current_module_name);
                 if !is_builtin {
                     for attr in attributes {
                         match attr.name {
@@ -988,7 +926,7 @@ impl<'a> InferContext<'a> {
                             _ => {}
                         }
                     }
-                    if extern_c_body.is_some() {
+                    if extern_c_body.is_some_and(|body| !body.is_empty()) {
                         self.add_error_at(
                             "inline C body (#{ }#) is only allowed in builtin (stdlib) modules",
                             decl_span.line,
@@ -1017,7 +955,7 @@ impl<'a> InferContext<'a> {
                 }
                 // @extern("C") function: register the signature but skip body type checking
                 // (the body is C code, not a Frond expression).
-                if extern_c_body.is_some() {
+                if extern_c_body.is_some_and(|body| !body.is_empty()) {
                     if !type_params.is_empty() {
                         self.pop_type_bindings();
                     }
@@ -1078,6 +1016,7 @@ impl<'a> InferContext<'a> {
                         &format!("function '{}'", name),
                         ret_ty,
                         *body,
+                        body_ty,
                         ast,
                         decl_span.line,
                         decl_span.column,
@@ -1292,6 +1231,7 @@ impl<'a> InferContext<'a> {
                                 &format!("method '{}'", method.name),
                                 r,
                                 body,
+                                body_ty,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,
@@ -1396,6 +1336,7 @@ impl<'a> InferContext<'a> {
                                 &format!("method '{}'", method.name),
                                 r,
                                 body,
+                                body_ty,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,

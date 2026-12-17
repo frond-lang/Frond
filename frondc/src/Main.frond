@@ -1,41 +1,23 @@
-// frondc — 自举编译器 CLI(Stage 1 + Stage 2 切片 0)。薄分发层;
-// 实现按目录模块组织:
-//
-//   syntax/  前端(1A/1B):Lex / Ast / Parse / Dump(tokens/ast 呈现)
-//   module/  模块加载(1C,镜像 Rust core/src/module/):
-//            StdPaths(生成清单)/ Toml / Loader / Manifest
-//   types/   1D 类型系统;sema/ 1E sema 全家
-//   backend/ Stage 2:Back(切片 0 lowering)+ Llvm(绑定)+ Toolchain
-//
-// 子命令:
-//   lex|parse|lexmany|parsemany <file>...
-//                1A/1B 差分(见 tests/scripts/diff_lex.sh / diff_ast.sh)。
-//   loaddeps|loadmany [--std <dir>] <file>...
-//                1C 差分:Root.toml 清单 + import 图,输出与
-//                `frond debug --stage load` 逐字节一致的 load-dump v1。
-//                批量形态 = loadmany(分隔行 "@@FRONDC_SPLIT_9Q7Z@@ <path>")。
-//   check|checkmany [--std <dir>] <file>...
-//                1E 差分:sema 全管线,输出 sema-dump v1。
-//   native [--run] [--std <dir>] <file>...
-//                Stage 2 切片 0:sema → LLVM AST 直下 → .obj → 资产 lld
-//                链接;--run 跑产物回显退出码。
-//
-// 用法(跑在 Rust 引擎上):
-//   cd Frond/frondc && frond run -- lex <abs-path-to-file.frond>
+// frondc 命令行入口，负责分发源码检查、模块加载、语义检查和本地编译。
+// `lex`、`parse` 处理单个文件，`lexmany`、`parsemany` 在一次进程中处理多文件。
+// `loaddeps`、`check` 支持指定标准库目录，`loadmany`、`checkmany` 提供批处理。
+// `native` 将通过检查的模块降为 LLVM 目标文件并链接可执行文件。
 
+import memory.Region.{task_begin, task_end}
+import std.io.Console.{print, println, eprintln}
 import std.os.Proc
 import std.io.Fs
 import std.io.Path
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
-import builtin.io.Console
 import syntax.Lex
-import syntax.Ast.{print_module}
+import syntax.Ast
+import syntax.AstPrinter.{print_module}
 import syntax.Parse.{parse_module_text}
 import syntax.Dump.{canonical_std_entry_name, dump_ast, dump_tokens}
 import syntax.AstCodec.{decode_module, encode_module}
-import module.Loader.{force_load_std, load_transitive_imports, new_loader, preload_builtins, read_text, render_graph}
+import module.Loader.{force_load_std, load_transitive_imports, new_loader, preload_defaults, read_text, render_graph}
 import module.Manifest.{norm_path, parent_dir_of, render_manifest, resolve_std_root}
 import module.Toml
 import module.StdPaths
@@ -44,21 +26,24 @@ import types.Tyops
 import types.Arena
 import sema.Data
 import sema.Envs.{root}
-import sema.Semares.{SErr, find_last_sub, new_semares}
+import sema.Data.{SErr}
+import sema.Semares.{find_last_sub, new_semares}
 import sema.Ictx.{new_ictx}
 import sema.Populate.{populate_module}
 import sema.Modenv.{predeclare_declarations, predeclare_declarations_with_origin, register_builtins, register_module_aliases}
 import sema.Check.{check_module_with_env}
+import sema.Mono.{ftabs_new, ftabs_register}
 import sema.Sdump.{render}
 import backend.Back
 import backend.Toolchain.{link, toolchain_dir}
 import std.os.Info
+import std.os.Env
 
-// 单入口的完整 load-dump v1(与 Rust dump_load 逐字节对齐)。
-// std_cache 跨入口共享(loadmany 场景 N 入口一份 std 解析)。
+// 为单个入口模块生成规范的加载报告。
+// 批处理入口通过 std_cache 共享已解析的标准库模块。
 async fun dump_load_entry(entry_raw: str, std_root: str?, std_cache: Map<str, ModuleAst>): void {
-    // 全程用规范化路径(反斜杠 → /):manifest 爬链、读文件、parse。
-    // entry_raw 只在 readfail 诊断行里原样保留。
+    // 清理路径后用于清单查询、文件访问和语法分析。
+    // 读取失败诊断保留用户传入的原始参数。
     val entry = norm_path(entry_raw)
     println("load-dump v1")
     print(render_manifest(entry).await())
@@ -76,18 +61,12 @@ async fun dump_load_entry(entry_raw: str, std_root: str?, std_cache: Map<str, Mo
                 },
                 Ok(entry_module) => {
                     val loader = new_loader(std_root, std_cache)
-                    preload_builtins(loader).await()
+                    preload_defaults(loader).await()
                     loader.search.push(parent_dir_of(entry))
-                    // std-first:先全量载 std(终局反正要载),兄弟回退 5b
-                    // 退化为缓存查询 — 消除 Rust"5b 试探解析 + force 重解
-                    // 析"的双重浪费;依赖图后序不受影响(算法同,只是
-                    // 步骤 3 全程缓存命中)。
+                    // 先加载标准库，再遍历导入，使兄弟导出查询复用解析缓存。
                     force_load_std(loader).await()
                     val dep_keys = load_transitive_imports(loader, entry_module).await()
-                    // deps(后序)/modules(逻辑路径字节序)/errors(发生序):
-                    // render_graph 与 Rust dump_load 逐字节对齐。sema 归
-                    // check/checkmany(dump_sema_entry)——此处的 run_sema 试跑
-                    // 是 M2 期误接,破坏 diff_load 字节契约,已摘除。
+                    // 保留加载器产生的依赖、模块和诊断顺序。
                     print(render_graph(loader, dep_keys))
                 },
             }
@@ -118,20 +97,20 @@ async fun cmd_load(cmd: str, args: str[]): void {
             println("frondc: std root not found (pass --std <dir> or set FRONDC_STD_ROOT)")
         },
         root => {
-            // 跨入口共享 std 解析缓存:parse 纯函数 + ModuleAst 载后只读,
-            // 一次 loadmany 全程每个 std 文件恰解析一次(超越 Rust 的
-            // 逐编译全量重解析)。盘快照(AstDiskCache)在此之上再跨进程:
-            // 预载有效快照 → 本轮只解析 miss 的 → 结束回写。
+            // 多入口共享解析结果，并在进程间持久化标准库 AST。
+            // 仅解析和回写缓存未命中的模块。
             val dcache = AstDiskCache.open().await()
             val warmed = warm(dcache, root).await()
             val std_cache = warmed.cache
             var j: usize = 0
             while j < entries.len() {
+                task_begin()
                 val entry = entries.get(j) ?? ""
                 if cmd == "loadmany" {
                     println("@@FRONDC_SPLIT_9Q7Z@@ " + entry)
                 }
                 dump_load_entry(entry, root, std_cache).await()
+                task_end()
                 j = j + 1
             }
             flush(dcache, root, std_cache, warmed.from_disk).await()
@@ -139,13 +118,7 @@ async fun cmd_load(cmd: str, args: str[]): void {
     }
 }
 
-// ─── 1E check:sema 全管线 + sema-dump v1 ─────────────────────────
-// 镜像 Rust dump_sema(CommonPipeline::run_sema_pipeline_or_exit):
-// prepipeline(root/std 层 + 别名 + POPULATE-FIRST + predeclare 轮)→
-// check 循环(builtin → std → dep → entry,新增 errors/warnings 即时打
-// stderr)→ 有错免 dump;无错 dump。
-
-// 键("std/io/Fs.frond")→ 逻辑路径("std.io.Fs")。
+// 将 std/io/Fs.frond 形式的加载器键转换为 std.io.Fs 逻辑路径。
 fun key_to_logical(key: str): str {
     var p = key
     if Str.ends_with(p, ".frond") {
@@ -161,17 +134,8 @@ fun loader_module(loader: Loader, key: str): ModuleAst? {
     }
 }
 
-// 检查循环模块列表序:builtin → std → dep(逐 key)。
-fun check_one(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst,
-    root_env: u32, std_env: u32, all_modules: List<ModuleAst>, use_std_env: bool): void {
-    val env0 = if use_std_env { std_env } else { root_env }
-    check_module_with_env(ctx, a, s, m, env0, all_modules)
-}
-
-// 分段诊断(镜像 Rust run_sema_pipeline_or_exit 的 stderr 契约):每模块
-// check 完打印新增 errors/warnings;格式 "{path}:{line}:{column}: {message}"
-// (warning 多插 " warning:")。error 前缀只有 builtin 段查 err 自带路径,
-// std/dep/entry 段用段键;warning 前缀一律自带路径优先。
+// 输出检查当前模块时新增的诊断。
+// 错误缺少源路径时使用 fallback，警告优先使用诊断自带路径。
 fun print_diag_segment(s: SemaRes, err_base: usize, warn_base: usize,
     fallback: str, err_use_path: bool): void {
     var ei: usize = err_base
@@ -190,40 +154,56 @@ fun print_diag_segment(s: SemaRes, err_base: usize, warn_base: usize,
     }
 }
 
-// sema 产物(native 消费;不含 LLVM 句柄,record 无软类型风险)。
-type SemaOk = SemaOk(pub a: TypeArena, pub s: SemaRes, pub root_env: u32)
+// 同一下标对应加载键及其逻辑路径。别名注册和原生依赖收集共享这份快照。
+type ModulePaths = ModulePaths(pub keys: str[], pub logical: List<str>)
 
-// 全 sema 管线(诊断即时 stderr;有错 = null)。check 与 native 共用;
-// check 再走 render,native 走 backend.Back.lower_entry。
-fun run_sema_core(loader: Loader, dep_keys: List<str>, entry_module: ModuleAst,
-    entry_filename: str): SemaOk? {
-    val a = types.Arena.new_arena()
+fun index_module_paths(loader: Loader, s: SemaRes): ModulePaths {
+    val keys = loader.modules.keys()
+    val logical = List.empty<str>()
+    var i: usize = 0
+    while i < keys.len() {
+        val path = key_to_logical(keys[i])
+        logical.push(path)
+        if !(path == "std" || path.starts_with("std.") || path.starts_with("builtin.")) {
+            Semares.index_user_module(s, path)
+        }
+        i = i + 1
+    }
+    ModulePaths(keys, logical)
+}
+
+type SemaOk = SemaOk(pub a: TypeArena, pub s: SemaRes, pub root_env: u32, pub paths: ModulePaths)
+
+// 为 `check` 和 `native` 执行共用的语义分析，存在错误时返回 null。
+fun run_sema_core(loader: Loader, imports: List<str>, entry_module: ModuleAst,
+    entry_filename: str, native: bool): SemaOk? {
+    if loader.denied != "" {
+        println("! errors 1")
+        eprintln("module not found or private: " + loader.denied)
+        return null
+    }
+    // 标准库已经按清单登记。显式导入只增加名字绑定，避免重复检查和实例化。
+    val dep_keys = List.empty<str>()
+    var j: usize = 0
+    while j < imports.len() {
+        val key = imports.get(j) ?? ""
+        if !Str.starts_with(key, "std/") && !Str.starts_with(key, "builtin/") { dep_keys.push(key) }
+        j = j + 1
+    }
+    val a = types.Arena.new_interned_arena()
     val s = new_semares()
+    if native { s.instance_types = Map.empty<str, BodyTypes>() }
     val ctx = new_ictx()
     val root_env = root(s.env)
     register_builtins(ctx, a, s, root_env)
     val std_env = Envs.child(s.env, root_env)
     s.module_envs.set("std.layer", std_env)
-    val all_keys = loader.modules.keys()
-    val logical_paths = List.empty<str>()
+    val paths = index_module_paths(loader, s)
+    register_module_aliases(ctx, a, s, root_env, std_env, paths.logical)
+    val default_paths = StdPaths.default_paths()
     var i: usize = 0
-    while i < all_keys.len() {
-        logical_paths.push(key_to_logical(all_keys[i]))
-        i = i + 1
-    }
-    register_module_aliases(ctx, a, s, root_env, std_env, logical_paths)
-    i = 0
-    while i < logical_paths.len() {
-        val p = logical_paths.get(i) ?? ""
-        if !(p == "std" || p.starts_with("std.") || p.starts_with("builtin.")) {
-            s.user_module_paths.push(p)
-        }
-        i = i + 1
-    }
-    val builtin_paths = StdPaths.builtin_paths()
-    i = 0
-    while i < builtin_paths.len() {
-        match loader_module(loader, builtin_paths[i]) {
+    while i < default_paths.len() {
+        match loader_module(loader, default_paths[i]) {
             null => {}
             m => { predeclare_declarations(ctx, a, s, m, root_env) }
         }
@@ -231,8 +211,8 @@ fun run_sema_core(loader: Loader, dep_keys: List<str>, entry_module: ModuleAst,
     }
     val all_modules = List.empty<ModuleAst>()
     i = 0
-    while i < builtin_paths.len() {
-        match loader_module(loader, builtin_paths[i]) {
+    while i < default_paths.len() {
+        match loader_module(loader, default_paths[i]) {
             null => {}
             m => { all_modules.push(m) }
         }
@@ -256,18 +236,20 @@ fun run_sema_core(loader: Loader, dep_keys: List<str>, entry_module: ModuleAst,
         i = i + 1
     }
     all_modules.push(entry_module)
+    val tables = ftabs_new()
     i = 0
     while i < all_modules.len() {
-        populate_module(a, s, all_modules.get(i) ?? entry_module, all_modules)
+        val m = all_modules.get(i) ?? entry_module
+        ftabs_register(tables, m)
+        populate_module(a, s, m, all_modules)
         i = i + 1
     }
-    val std_paths2 = StdPaths.std_paths()
     i = 0
-    while i < std_paths2.len() {
-        match loader_module(loader, std_paths2[i]) {
+    while i < std_paths.len() {
+        match loader_module(loader, std_paths[i]) {
             null => {}
             m => {
-                predeclare_declarations_with_origin(ctx, a, s, m, std_env, key_to_logical(std_paths2[i]))
+                predeclare_declarations_with_origin(ctx, a, s, m, std_env, key_to_logical(std_paths[i]))
             },
         }
         i = i + 1
@@ -280,30 +262,29 @@ fun run_sema_core(loader: Loader, dep_keys: List<str>, entry_module: ModuleAst,
         }
         i = i + 1
     }
-    // check: builtin → std → dep → entry;每模块新增 errors/warnings 即时
-    // 打 stderr(镜像 run_sema_pipeline_or_exit 的分段水位诊断)。
+    // 按 builtin、std、依赖和入口模块的顺序检查，并在每个模块后输出新增诊断。
     i = 0
-    while i < builtin_paths.len() {
-        match loader_module(loader, builtin_paths[i]) {
+    while i < default_paths.len() {
+        match loader_module(loader, default_paths[i]) {
             null => {}
             m => {
                 val eb = s.errors.len()
                 val wb = s.warnings.len()
-                check_module_with_env(ctx, a, s, m, root_env, all_modules)
-                print_diag_segment(s, eb, wb, builtin_paths[i], true)
+                check_module_with_env(ctx, a, s, m, root_env, all_modules, tables)
+                print_diag_segment(s, eb, wb, default_paths[i], true)
             },
         }
         i = i + 1
     }
     i = 0
-    while i < std_paths2.len() {
-        match loader_module(loader, std_paths2[i]) {
+    while i < std_paths.len() {
+        match loader_module(loader, std_paths[i]) {
             null => {}
             m => {
                 val eb = s.errors.len()
                 val wb = s.warnings.len()
-                check_module_with_env(ctx, a, s, m, std_env, all_modules)
-                print_diag_segment(s, eb, wb, std_paths2[i], false)
+                check_module_with_env(ctx, a, s, m, std_env, all_modules, tables)
+                print_diag_segment(s, eb, wb, std_paths[i], false)
             },
         }
         i = i + 1
@@ -315,7 +296,7 @@ fun run_sema_core(loader: Loader, dep_keys: List<str>, entry_module: ModuleAst,
             m => {
                 val eb = s.errors.len()
                 val wb = s.warnings.len()
-                check_module_with_env(ctx, a, s, m, root_env, all_modules)
+                check_module_with_env(ctx, a, s, m, root_env, all_modules, tables)
                 print_diag_segment(s, eb, wb, dep_keys.get(i) ?? "", false)
             },
         }
@@ -324,35 +305,36 @@ fun run_sema_core(loader: Loader, dep_keys: List<str>, entry_module: ModuleAst,
     {
         val eb = s.errors.len()
         val wb = s.warnings.len()
-        check_module_with_env(ctx, a, s, entry_module, root_env, all_modules)
+        check_module_with_env(ctx, a, s, entry_module, root_env, all_modules, tables)
         print_diag_segment(s, eb, wb, entry_filename, false)
     }
     if s.errors.len() > 0 {
         return null
     }
-    SemaOk(a, s, root_env)
+    SemaOk(a, s, root_env, paths)
 }
 
 fun run_sema(loader: Loader, dep_keys: List<str>, entry_module: ModuleAst,
     entry_filename: str): str? {
-    match run_sema_core(loader, dep_keys, entry_module, entry_filename) {
+    match run_sema_core(loader, dep_keys, entry_module, entry_filename, false) {
         null => { null }
         ok => { render(ok.a, ok.s) }
     }
 }
 
-// std 文件直入时按 std 键名归类(与引擎 canonical_std_entry_name 同规):
-// 入口位于 std 根下、且键在 StdPaths 清单内 → 用键名当模块名,让
-// @internal 等 std 专属属性保持合法;否则维持原路径(用户入口)。
-// (引擎侧另做内容核对——嵌入副本与磁盘一致性;镜像的 std 就是磁盘
-// 本身,路径命中即同一文件,内容核对退化恒真。)
+// 入口位于 std_root 且命中标准库清单时，使用清单键作为模块名。
+// 其他入口使用源文件路径作为模块名。
 fun std_entry_module_name(entry: str, std_root: str): str {
     val prefix = std_root + "/"
-    if !Str.starts_with(entry, prefix) { return entry }
+    if !Str.starts_with(entry, prefix) {
+        // Logical standard-library keys must never be minted by a relative user entry.
+        if Str.starts_with(entry, "builtin/") || Str.starts_with(entry, "std/") { return "./" + entry }
+        return entry
+    }
     val b = entry.bytes()
     val rel = (b[prefix.len() as usize..entry.len() as usize]) as str
     val key = if Str.starts_with(rel, "builtin/") { rel } else { "std/" + rel }
-    val bp = StdPaths.builtin_paths()
+    val bp = StdPaths.default_paths()
     var i = 0 as usize
     while i < bp.len() {
         if bp[i] == key { return key }
@@ -364,7 +346,7 @@ fun std_entry_module_name(entry: str, std_root: str): str {
         if sp[j] == key { return key }
         j = j + 1
     }
-    entry
+    "./" + entry
 }
 
 async fun dump_sema_entry(entry_raw: str, std_root: str, std_cache: Map<str, ModuleAst>): void {
@@ -382,7 +364,7 @@ async fun dump_sema_entry(entry_raw: str, std_root: str, std_cache: Map<str, Mod
                 },
                 Ok(entry_module) => {
                     val loader = new_loader(std_root, std_cache)
-                    preload_builtins(loader).await()
+                    preload_defaults(loader).await()
                     loader.search.push(parent_dir_of(entry))
                     force_load_std(loader).await()
                     val dep_keys = load_transitive_imports(loader, entry_module).await()
@@ -426,11 +408,13 @@ async fun cmd_check(cmd: str, args: str[]): void {
             val std_cache = warmed.cache
             var j: usize = 0
             while j < entries.len() {
+                task_begin()
                 val entry = entries.get(j) ?? ""
                 if cmd == "checkmany" {
                     println("@@FRONDC_SPLIT_9Q7Z@@ " + entry)
                 }
                 dump_sema_entry(entry, root, std_cache).await()
+                task_end()
                 j = j + 1
             }
             flush(dcache, root, std_cache, warmed.from_disk).await()
@@ -438,12 +422,14 @@ async fun cmd_check(cmd: str, args: str[]): void {
     }
 }
 
-// ─── Stage 2 native:sema → LLVM lower → .obj → lld 链接(→ 跑产物)─
-// 产物落 CWD:<base>.o / <base>.exe(base = 入口尾段去扩展)。--run 时
-// 跑产物回显退出码(切片 0 验收口径:main 整型返回 = 进程退出码)。
+// 将入口模块及依赖编译为目标文件，并在当前目录链接为可执行文件。
 fun out_base(entry: str): str {
-    var seg = entry
-    val pos = find_last_sub(entry, "/")
+    // CLI paths may use either separator even when the compiler runs on
+    // Windows. Normalize before taking the last component so the separator
+    // never leaks into the output path.
+    val normalized = norm_path(entry)
+    var seg = normalized
+    val pos = find_last_sub(normalized, "/")
     if pos >= 0 {
         seg = Str.substring(entry, (pos + 1) as usize, entry.len())
     }
@@ -456,112 +442,208 @@ fun out_base(entry: str): str {
     seg
 }
 
-async fun native_entry(entry_raw: str, std_root: str, do_run: bool,
-    std_cache: Map<str, ModuleAst>): void {
+// An invocation can compile several entries whose basenames collide. Reserve
+// each object and executable path before compiling so later entries cannot
+// silently replace an earlier result. Windows compares ASCII names without
+// regard to case.
+fun same_output_path(left: str, right: str, os: str): bool {
+    if os == "windows" {
+        Str.to_lower_ascii(left) == Str.to_lower_ascii(right)
+    } else {
+        left == right
+    }
+}
+
+fun output_names_overlap(left: str, right: str, os: str): bool {
+    val left_object = left + ".o"
+    val right_object = right + ".o"
+    val left_program = if os == "windows" { left + ".exe" } else { left }
+    val right_program = if os == "windows" { right + ".exe" } else { right }
+    same_output_path(left_object, right_object, os) ||
+        same_output_path(left_object, right_program, os) ||
+        same_output_path(left_program, right_object, os) ||
+        same_output_path(left_program, right_program, os)
+}
+
+fun has_non_ascii(text: str): bool {
+    val bytes = text.bytes()
+    var i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] >= (128 as u8) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fun native_output_bases(entries: List<str>, os: str): List<str> {
+    val bases = List.empty<str>()
+    var i: usize = 0
+    while i < entries.len() {
+        val original = out_base(entries.get(i) ?? "")
+        // NTFS case folding is Unicode-aware. This string library only folds
+        // ASCII, so use ASCII-only temporary basenames for multi-entry builds
+        // that include Unicode names.
+        val base = if os == "windows" && entries.len() > 1 && has_non_ascii(original) {
+            "frondc_entry_" + decimal_u64(i as u64 + 1u64)
+        } else {
+            original
+        }
+        var candidate = base
+        var suffix = 2u64
+        var conflict = true
+        while conflict {
+            conflict = false
+            var j: usize = 0
+            while j < bases.len() {
+                if output_names_overlap(candidate, bases.get(j) ?? "", os) {
+                    conflict = true
+                    break
+                }
+                j = j + 1
+            }
+            if conflict {
+                candidate = base + "_" + decimal_u64(suffix)
+                suffix = suffix + 1
+            }
+        }
+        bases.push(candidate)
+        i = i + 1
+    }
+    bases
+}
+
+fun decimal_u64(value: u64): str {
+    if value == 0 { return "0" }
+    var n = value
+    var reversed: u8[] = []
+    while n > 0 {
+        reversed = reversed ++ [(48 + (n % 10)) as u8]
+        n = n / 10
+    }
+    var digits: u8[] = [0, ..reversed.len()]
+    var i: usize = 0
+    while i < reversed.len() {
+        digits[i] = reversed[reversed.len() - i - 1]
+        i = i + 1
+    }
+    (digits[0..digits.len()]) as str
+}
+
+// 每个逻辑路径按首次出现的位置分组。先发射用户模块，再发射内建和标准库模块。
+// 同一路径下的加载键保持原顺序，多个键引用同名 AST 时只登记第一次。
+fun native_dependencies(loader: Loader, paths: ModulePaths, entry_name: str): List<ModuleAst> {
+    val keys = paths.keys
+    val tails = Map.empty<str, usize>()
+    val next = [keys.len(), ..keys.len()]
+    val users = List.empty<usize>()
+    val libraries = List.empty<usize>()
+    var i: usize = 0
+    while i < keys.len() {
+        val path = paths.logical.get(i) ?? ""
+        if path != "" && path != "std" {
+            match tails.get(path) {
+                null => {
+                    if path.starts_with("builtin.") || path.starts_with("std.") {
+                        libraries.push(i)
+                    } else {
+                        users.push(i)
+                    }
+                }
+                tail => { next[(tail ?? 0) as usize] = i }
+            }
+            tails.set(path, i)
+        }
+        i = i + 1
+    }
+    val seen = Map.empty<str, bool>()
+    seen.set(entry_name, true)
+    val deps = List.empty<ModuleAst>()
+    val groups = [users, libraries]
+    var g: usize = 0
+    while g < groups.len() {
+        val starts = groups[g]
+        i = 0
+        while i < starts.len() {
+            var k = starts.get(i) ?? keys.len()
+            while k < keys.len() {
+                match loader_module(loader, keys[k]) {
+                    null => {}
+                    m => {
+                        if !seen.has(m.name) {
+                            seen.set(m.name, true)
+                            deps.push(m)
+                        }
+                    }
+                }
+                k = next[k]
+            }
+            i = i + 1
+        }
+        g = g + 1
+    }
+    deps
+}
+
+async fun native_entry(entry_raw: str, std_root: str, do_run: bool, options: Back.NativeOptions,
+    std_cache: Map<str, ModuleAst>, output_base: str): i32 {
+    var exit_code: i32 = 0
     val entry = norm_path(entry_raw)
-    eprintln("M1 pre-read")
     match read_text(entry).await() {
         null => {
             eprintln("frondc: native: readfail {entry_raw}")
+            exit_code = 1
         },
         text => {
-            eprintln("M2 read-ok")
             match parse_module_text(text, std_entry_module_name(entry, std_root)) {
                 Error(e) => {
                     eprintln("frondc: native: parsefail {e.line}:{e.column}: {e.message}")
+                    exit_code = 1
                 },
                 Ok(entry_module) => {
-                    eprintln("M3 parse-ok")
                     val loader = new_loader(std_root, std_cache)
-                    preload_builtins(loader).await()
+                    preload_defaults(loader).await()
                     loader.search.push(parent_dir_of(entry))
                     force_load_std(loader).await()
                     val dep_keys = load_transitive_imports(loader, entry_module).await()
-                    match run_sema_core(loader, dep_keys, entry_module, entry) {
+                    match run_sema_core(loader, dep_keys, entry_module, entry, true) {
                         null => {
                             eprintln("frondc: native: sema failed (diagnostics above)")
+                            exit_code = 1
                         },
                         ok => {
-                            eprintln("M4 sema-ok")
-                            val base = out_base(entry)
+                            val base = output_base
                             val os = Info.os_name()
                             val obj = base + ".o"
                             val exe = if os == "windows" { base + ".exe" } else { base }
-                            eprintln("M5 pre-lower")
-                            // 切片 6a/6e:用户依赖模块序(user_module_paths
-                            // 序)+ builtin 模块 + std 模块(全量原型注册,
-                            // 可达性发射只编被调者;std 泛型 List/Map 族由
-                            // 此进收集面)。loader 键 = 文件路径,key_to_logical
-                            // 对齐逻辑名。
-                            val dep_mods = List.empty<ModuleAst>()
-                            val allk = loader.modules.keys()
-                            var ui: usize = 0
-                            while ui < ok.s.user_module_paths.len() + allk.len() {
-                                val lp = if ui < ok.s.user_module_paths.len() {
-                                    ok.s.user_module_paths.get(ui) ?? ""
-                                } else {
-                                    val k2 = allk[ui - ok.s.user_module_paths.len() as usize]
-                                    val l2 = key_to_logical(k2)
-                                    if Str.starts_with(l2, "builtin.") || Str.starts_with(l2, "std.") {
-                                        l2
-                                    } else {
-                                        ""
-                                    }
-                                }
-                                if lp == "" {
-                                    ui = ui + 1
-                                    continue
-                                }
-                                var ki: usize = 0
-                                while ki < allk.len() {
-                                    val k = allk[ki]
-                                    if key_to_logical(k) == lp {
-                                        match loader.modules.get(k) {
-                                            null => {}
-                                            ld => {
-                                                val dm = (ld ?? Loaded(entry_module, List.empty<str>())).module
-                                                var dup = dm.name == entry_module.name
-                                                var dj: usize = 0
-                                                while dj < dep_mods.len() {
-                                                    if (dep_mods.get(dj) ?? entry_module).name == dm.name {
-                                                        dup = true
-                                                    }
-                                                    dj = dj + 1
-                                                }
-                                                if !dup {
-                                                    dep_mods.push(dm)
-                                                }
-                                            },
-                                        }
-                                    }
-                                    ki = ki + 1
-                                }
-                                ui = ui + 1
-                            }
-                            match Back.lower_entry(ok.a, ok.s, entry_module, dep_mods, obj, ok.root_env) {
+                            val dep_mods = native_dependencies(loader, ok.paths, entry_module.name)
+                            match Back.lower_entry(ok.a, ok.s, entry_module, dep_mods, obj, ok.root_env, std_root, entry, options).await() {
                                 Error(e) => {
                                     eprintln("frondc: native: lower/emit failed: {e}")
+                                    exit_code = 1
                                 },
                                 Ok(_) => {
-                                    eprintln("M6 lower-ok")
                                     println("native: {obj} emitted")
-                                    eprintln("M7 pre-link")
+                                    if options.object_only { return 0 }
                                     match link(toolchain_dir(), os, Info.arch(), obj, exe) {
                                         Error(e) => {
                                             eprintln("frondc: native: {e}")
+                                            exit_code = 1
                                         },
                                         Ok(rc) => {
                                             if rc != 0 {
                                                 eprintln("frondc: native: lld exit {rc}")
+                                                exit_code = 1
                                             } else {
                                                 println("native: linked {exe}")
                                                 if do_run {
                                                     match Toolchain.run(exe) {
                                                         Error(e2) => {
                                                             eprintln("frondc: native: {e2}")
+                                                            exit_code = 1
                                                         },
                                                         Ok(code) => {
                                                             println("native: run {exe} -> exit {code}")
+                                                            exit_code = code
                                                         },
                                                     }
                                                 }
@@ -576,46 +658,110 @@ async fun native_entry(entry_raw: str, std_root: str, do_run: bool,
             }
         },
     }
+    exit_code
+}
+
+fun native_usage(): void {
+    println("usage: frondc native [--run | --emit-obj] [--std <dir>] [--target <triple>] [--cpu <name>] [-O0..-O3 | --opt <level>] <entry>...")
+    println("host target: " + Back.default_target() + "  default CPU: generic  default optimization: O2")
 }
 
 async fun cmd_native(args: str[]): void {
     var std_flag = ""
     var do_run = false
+    var object_only = false
+    var triple = Back.default_target()
+    var cpu = "generic"
+    var opt = Env.get("FRONDC_NATIVE_OPT")
+    if opt == "" { opt = "2" }
+    var show_help = false
+    var argument_error: str? = null
     val entries = List.empty<str>()
     var i: i64 = 1
     while i < args.len() as i64 {
         val a = args[i as usize]
-        if a == "--std" && i + 1 < args.len() as i64 {
-            std_flag = args[(i + 1) as usize]
+        if a == "--std" || a == "--target" || a == "--cpu" || a == "--opt" {
+            if i + 1 >= args.len() as i64 || args[(i + 1) as usize] == "" ||
+                Str.starts_with(args[(i + 1) as usize], "-") {
+                argument_error = if true { "native: {a} requires a value" } else { null }
+                break
+            }
+            val value = args[(i + 1) as usize]
+            if a == "--std" { std_flag = value }
+            else if a == "--target" { triple = value }
+            else if a == "--cpu" { cpu = value }
+            else { opt = value }
             i = i + 2
+        } else if Str.starts_with(a, "-O") {
+            opt = Str.substring(a, 2, a.len())
+            i = i + 1
+        } else if a == "--emit-obj" {
+            object_only = true
+            i = i + 1
         } else if a == "--run" {
             do_run = true
             i = i + 1
+        } else if a == "--help" || a == "-h" {
+            show_help = true
+            i = i + 1
+        } else if Str.starts_with(a, "-") {
+            argument_error = if true { "native: unknown option '{a}'" } else { null }
+            break
         } else {
             entries.push(a)
             i = i + 1
         }
     }
-    if entries.is_empty() {
-        println("usage: frondc native [--run] [--std <dir>] <entry>...")
+    val options = Back.NativeOptions(triple, cpu, opt, object_only)
+    if argument_error == null && !show_help {
+        if do_run && object_only {
+            argument_error = if true { "native: --run and --emit-obj cannot be combined" } else { null }
+        } else {
+            argument_error = Back.validate_options(options)
+        }
+    }
+    match argument_error {
+        null => {}
+        message => {
+            eprintln("frondc: {message ?? \"invalid arguments\"}")
+            native_usage()
+            Proc.exit(2)
+            return
+        },
+    }
+    if show_help {
+        native_usage()
         return
     }
+    if entries.is_empty() {
+        native_usage()
+        Proc.exit(2)
+        return
+    }
+    var exit_code: i32 = 0
     match resolve_std_root(std_flag).await() {
         null => {
             println("frondc: std root not found (pass --std <dir> or set FRONDC_STD_ROOT)")
+            exit_code = 1
         },
         root => {
             val dcache = AstDiskCache.open().await()
             val warmed = warm(dcache, root).await()
             val std_cache = warmed.cache
+            val output_bases = native_output_bases(entries, Info.os_name())
             var j: usize = 0
             while j < entries.len() {
-                native_entry(entries.get(j) ?? "", root, do_run, std_cache).await()
+                task_begin()
+                val code = native_entry(entries.get(j) ?? "", root, do_run, options, std_cache,
+                    output_bases.get(j) ?? "frondc_out").await()
+                if exit_code == 0 && code != 0 { exit_code = code }
+                task_end()
                 j = j + 1
             }
             flush(dcache, root, std_cache, warmed.from_disk).await()
         },
     }
+    if exit_code != 0 { Proc.exit(exit_code) }
 }
 
 async fun main(): void {
@@ -626,7 +772,12 @@ async fun main(): void {
         return
     }
     if args.len() < 2 {
+        if args.len() == 1 && args[0] == "native" {
+            cmd_native(args).await()
+            return
+        }
         println("usage: frondc tyops|lex|parse|lexmany|parsemany|loaddeps|loadmany|check|checkmany|native [--run] [--std <dir>] <file>...")
+        Proc.exit(2)
         return
     }
     val cmd = args[0]
@@ -643,14 +794,15 @@ async fun main(): void {
         return
     }
     if cmd != "lex" && cmd != "parse" && cmd != "lexmany" && cmd != "parsemany" && cmd != "astcheck" {
-        println("unknown command: {cmd}")
+        eprintln("unknown command: {cmd}")
+        Proc.exit(2)
         return
     }
     if cmd == "lexmany" || cmd == "parsemany" {
-        // 批量模式:一次启动吃全部文件(差分脚本用,免逐文件冷启动)。
-        // 每个文件前打一行 "===== <path>" 分隔;读失败打 "!!!!! <path>"。
+        // 在一次调用中处理所有输入文件，并在每段输出前标记源文件路径。
         var i: i64 = 1
         while i < args.len() as i64 {
+            task_begin()
             val path = args[i as usize]
             match Fs.read_file(Path.from(path)).await() {
                 Ok(text) => {
@@ -663,6 +815,7 @@ async fun main(): void {
                 },
                 Error(e) => { println("@@FRONDC_SPLIT_9Q7Z@@ " + path + " @READFAIL@") },
             }
+            task_end()
             i = i + 1
         }
         return
@@ -675,6 +828,7 @@ async fun main(): void {
             } else if cmd == "astcheck" {
                 var fi: i64 = 1
                 while fi < args.len() as i64 {
+                    task_begin()
                     val fpath = args[fi as usize]
                     match Fs.read_file(Path.from(fpath)).await() {
                         Ok(ftext) => {
@@ -695,6 +849,7 @@ async fun main(): void {
                         },
                         Error(e) => { println("ASTCHECK READFAIL {fpath}") },
                     }
+                    task_end()
                     fi = fi + 1
                 }
             } else {

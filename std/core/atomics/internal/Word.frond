@@ -1,0 +1,9 @@
+import builtin.atomics.Raw.{raw_cas, raw_fetch_add, raw_load_atomic, raw_store_atomic}
+
+// Naturally aligned machine words. CAS returns the observed value.
+fun load_acquire(ptr: u64): u64 { raw_load_atomic(ptr) }
+fun store_release(ptr: u64, value: u64): void { raw_store_atomic(ptr, value) }
+fun fetch_add_relaxed(ptr: u64, amount: u64): u64 { raw_fetch_add(ptr, amount) }
+fun compare_exchange_relaxed(ptr: u64, expected: u64, desired: u64): u64 {
+    raw_cas(ptr, expected, desired)
+}

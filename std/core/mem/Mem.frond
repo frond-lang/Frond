@@ -19,6 +19,7 @@
 
 // Fills the whole buffer with value. Scalar element types (u8 through f64)
 // take the C fast path; every other element type falls to the loop.
+import std.core.reflect.Reflect
 pub fun fill<T>(buf: T[], value: T): void {
     val n = buf.type_name()
     if n == "u8[]" {
@@ -111,10 +112,21 @@ pub fun copy<T>(dst: T[], dst_at: usize, src: T[], src_at: usize, count: usize):
     } else if n == "f128[]" {
         __mem_copy_f128(dst as f128[], dst_at, src as f128[], src_at, count)
     } else {
-        var i = 0 as usize
-        while i < count {
-            dst[dst_at + i] = src[src_at + i]
-            i = i + 1
+        if count == 0 { return }
+        // Copy backwards when the destination starts inside the source
+        // window. This also works when two bindings share the same array.
+        if dst_at > src_at && dst_at - src_at < count {
+            var i = count
+            while i > 0 {
+                i = i - 1
+                dst[dst_at + i] = src[src_at + i]
+            }
+        } else {
+            var i = 0 as usize
+            while i < count {
+                dst[dst_at + i] = src[src_at + i]
+                i = i + 1
+            }
         }
     }
 }
@@ -171,6 +183,7 @@ pub fun reverse<T>(buf: T[]): void {
         __mem_reverse_f128(buf as f128[])
     } else {
         var i = 0 as usize
+        if buf.len() < 2 { return }
         var j = buf.len() - 1
         while i < j {
             val t = buf[i]

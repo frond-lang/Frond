@@ -1,0 +1,89 @@
+import syntax.Ast
+import sema.Semares
+import types.Arena
+import std.collections.Map
+import backend.layout.Types.{agg_kind}
+
+// Prove that the accumulating local has just one use in a loop:
+// the left operand of "s = s + part". Unknown syntax, nested scopes,
+// captures, shadowing and any other use conservatively disable reuse.
+fun independent_expr(ast: AstArena, eid: i64, name: str): bool {
+    match ast.expr(eid).node {
+        IntLit(_, _) | FloatLit(_, _) | BoolLit(_) | CharLit(_) | StrLit(_) | NullLit | VoidLit => true,
+        Ident(id) => id != name,
+        BinaryE(_, l, r) | IndexE(l, r) | AssignE(l, r) | CompAssignE(_, l, r) =>
+            independent_expr(ast, l, name) && independent_expr(ast, r, name),
+        UnaryE(_, e) | AsCast(e, _) | FieldAccessE(e, _) => independent_expr(ast, e, name),
+        CallE(r, args, _) | MethodCallE(r, _, args, _) => {
+            if !independent_expr(ast, r, name) { return false }
+            var i: usize = 0
+            while i < args.len() {
+                if !independent_expr(ast, args[i], name) { return false }
+                i = i + 1
+            }
+            true
+        },
+        _ => false
+    }
+}
+
+fun local_append(a: TypeArena, s: SemaRes, ast: AstArena, tyslots: Map<str, u32>,
+    target: i64, value: i64): str {
+    val name = match ast.expr(target).node { Ident(id) => id, _ => "" }
+    if name == "" { return "" }
+    match ast.expr(value).node {
+        BinaryE(Add, lhs, rhs) => {
+            match ast.expr(lhs).node {
+                Ident(id) => {
+                    if id != name { return "" }
+                    val ty = tyslots.get(name)
+                    if ty == null || agg_kind(a, s, ty!) != 5 { return "" }
+                    if independent_expr(ast, rhs, name) { return name }
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    ""
+}
+
+pub fun append_in_loop(a: TypeArena, s: SemaRes, ast: AstArena, tyslots: Map<str, u32>,
+    cond: i64, body: i64): i64 {
+    match ast.expr(body).node {
+        BlockE(stmts, tail) => {
+            var name = ""
+            var site = -1i64
+            var i: usize = 0
+            while i < stmts.len() && site < 0 {
+                match ast.stmt(stmts[i]).node {
+                    AssignS(l, r) => {
+                        name = local_append(a, s, ast, tyslots, l, r)
+                        if name != "" { site = r }
+                    },
+                    _ => {}
+                }
+                i = i + 1
+            }
+            if site < 0 || !independent_expr(ast, cond, name) { return -1 }
+            if tail != null && !independent_expr(ast, tail ?? 0, name) { return -1 }
+            i = 0
+            while i < stmts.len() {
+                val valid = match ast.stmt(stmts[i]).node {
+                    ValDeclS(n, _, init, _) | VarDeclS(n, _, init, _) =>
+                        n != name && independent_expr(ast, init, name),
+                    AssignS(l, r) => r == site ||
+                        (independent_expr(ast, l, name) && independent_expr(ast, r, name)),
+                    CompAssignS(l, _, r) => independent_expr(ast, l, name) && independent_expr(ast, r, name),
+                    ExprS(e) => independent_expr(ast, e, name),
+                    BreakS | ContinueS => true,
+                    _ => false
+                }
+                if !valid { return -1 }
+                i = i + 1
+            }
+            site
+        },
+        _ => -1i64
+    }
+}

@@ -36,7 +36,8 @@ pub async fun sleep_secs(secs: i64): Async<void> {
 pub async fun ticker_loop(ch: Channel<Instant>, period: Duration): Async<void> {
     loop {
         sleep(period).await()
-        ch.send(std.time.Instant.now())
+        match ch.send(std.time.Instant.now()) { Ok(_) => {}, Error(_) => { return } }
+        void
     }
 }
 
@@ -52,7 +53,8 @@ pub async fun ticker(period: Duration): Async<Receiver<Instant>> {
 // Background worker: sends a single void to ch after sleep(d), then exits
 pub async fun timeout_worker(ch: Channel<void>, d: Duration): Async<void> {
     sleep(d).await()
-    ch.send(void)
+    match ch.send(void) { Ok(_) => {}, Error(_) => {} }
+    void
 }
 
 // One-shot timer: returns Receiver<void> immediately; the channel receives void after d

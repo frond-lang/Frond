@@ -4,7 +4,7 @@
 //! RecordRef for single-block records); a reference CYCLE never reaches zero
 //! and leaks. Every potentially-cyclic allocation registers its address here
 //! (drop deregisters). Record blocks register with the low bit SET to
-//! disambiguate them from HeapObj pointers in the shared registry — the
+//! disambiguate them from HeapObj pointers in the local registry — the
 //! collector walks a mixed heap.
 //!
 //! `collect_cycles` never force-drops an object: it cushions every dead
@@ -13,30 +13,32 @@
 //! normal drops. Soundness rests on ROOT COMPLETENESS (see Schedule.rs call
 //! site) and on the quiescent stop-the-world point.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 
 use crate::value::{HeapObj, Value};
 
 /// A HeapObj can only join a cycle if it holds `Value` edges. Childless kinds
-/// skip registration entirely. (Records register unconditionally through
-/// `register_record` — they always hold fields.)
+/// skip registration entirely. Records register through their intrusive list
+/// only when their shape includes Value slots.
 pub fn can_cycle(obj: &HeapObj) -> bool {
     !matches!(
         obj,
         HeapObj::Range(_)
             | HeapObj::OpaquePtr(_)
             | HeapObj::LibVal(_)
+            | HeapObj::ThreadHandle(_)
             | HeapObj::ForeignFnVal(_)
             | HeapObj::GlobalSlotRef { .. }
     )
 }
 
-static REGISTRY: OnceLock<Mutex<FxHashSet<usize>>> = OnceLock::new();
-
-fn registry() -> &'static Mutex<FxHashSet<usize>> {
-    REGISTRY.get_or_init(|| Mutex::new(FxHashSet::default()))
+// Each interpreter thread owns a disjoint heap. Only the owner's roots
+// are complete for these addresses, including during worker teardown.
+thread_local! {
+    static REGISTRY: RefCell<FxHashSet<usize>> = RefCell::default();
 }
 
 /// Low tag distinguishing record blocks from HeapObj pointers in the mixed
@@ -46,7 +48,7 @@ pub const RECORD_TAG: usize = 1;
 /// Called at every Arc<HeapObj> allocation site (Value::ref_val /
 /// register_arc funnels; the funnels gate on `can_cycle`).
 pub fn register(ptr: usize) {
-    registry().lock().unwrap().insert(ptr);
+    REGISTRY.with_borrow_mut(|reg| reg.insert(ptr));
 }
 
 /// Record-block registration is intrusive (Value.rs list); kept for API
@@ -57,7 +59,8 @@ pub fn register_record(ptr: usize) {
 
 /// Called from HeapObj::drop (absent pointers are a no-op miss).
 pub fn deregister(ptr: usize) {
-    registry().lock().unwrap().remove(&ptr);
+    // TLS arenas may drop their last values after the registry is gone.
+    let _ = REGISTRY.try_with(|reg| reg.borrow_mut().remove(&ptr));
 }
 
 /// Record-block deregistration is intrusive (Value.rs list).
@@ -67,7 +70,7 @@ pub fn deregister_record(ptr: usize) {
 
 /// Number of currently unreclaimed heap objects (alive or leaked-cyclic).
 pub fn registered_count() -> usize {
-    registry().lock().unwrap().len() + crate::value::record_list_count()
+    REGISTRY.with_borrow(|reg| reg.len()) + crate::value::record_list_count()
 }
 
 /// Visits every Value edge of a HeapObj. Records never enter here — their
@@ -85,9 +88,12 @@ pub fn for_each_child(obj: &HeapObj, f: &mut dyn FnMut(&Value)) {
             let v = c.get();
             f(&v);
         }
-        HeapObj::AtomicVal(a) => {
-            let v = a.load();
-            f(&v);
+        // Shared payloads are snapshots. Only local storage has GC edges.
+        HeapObj::AtomicVal(a) => a.each_local(f),
+        HeapObj::AsyncVal(task) => {
+            if let Some(value) = task.value() {
+                f(value);
+            }
         }
         HeapObj::Closure(cl) => {
             for u in &cl.upvalues {
@@ -134,7 +140,9 @@ pub fn for_each_child(obj: &HeapObj, f: &mut dyn FnMut(&Value)) {
 fn push_value_edges(v: &Value, work: &mut Vec<usize>) {
     match v {
         Value::Ref(a) => work.push(Arc::as_ptr(a) as usize),
-        Value::Record(r) => work.push(crate::value::record_tagged_ptr(r) | RECORD_TAG),
+        Value::Record(r) if r.shape().value_region_bytes != 0 => {
+            work.push(crate::value::record_tagged_ptr(r) | RECORD_TAG);
+        }
         _ => {}
     }
 }
@@ -142,9 +150,8 @@ fn push_value_edges(v: &Value, work: &mut Vec<usize>) {
 /// Collects cyclic garbage. `roots` must enumerate every live Value.
 /// Returns the number of objects whose reclamation was initiated.
 pub fn collect_cycles(roots: &[Value]) -> usize {
-    let reg = registry().lock().unwrap();
     let record_total = crate::value::record_list_count();
-    if reg.is_empty() && record_total == 0 {
+    if record_total == 0 && REGISTRY.with_borrow(|reg| reg.is_empty()) {
         return 0;
     }
     let mut marked: FxHashSet<usize> = FxHashSet::default();
@@ -168,8 +175,7 @@ pub fn collect_cycles(roots: &[Value]) -> usize {
     }
     // Sweep: dead HeapObjs = hash-set entries not marked; dead records =
     // intrusive-list members not marked (tagged pointers).
-    let mut dead: Vec<usize> = reg.difference(&marked).copied().collect();
-    drop(reg);
+    let mut dead: Vec<usize> = REGISTRY.with_borrow(|reg| reg.difference(&marked).copied().collect());
     // SAFETY: stop-the-world quiescent point (the valve runs between frames;
     // no concurrent thread/unthread — see record_list_walk).
     unsafe {
@@ -179,25 +185,27 @@ pub fn collect_cycles(roots: &[Value]) -> usize {
             }
         });
     }
-    let reg_clear: Vec<usize> = dead.iter().copied().filter(|p| p & RECORD_TAG == 0).collect();
-    { let mut reg = registry().lock().unwrap(); for p in &reg_clear { reg.remove(p); } }
-    // Phase 1: cushion EVERY dead source (+1) — record blocks get a borrowed
-    // RecordRef, HeapObj sources get their outgoing edges cloned. This
-    // guarantees no cascade free can happen while releases below are running
-    // (the classic double-own hazard the old from_raw scheme hit).
+    REGISTRY.with_borrow_mut(|reg| {
+        for p in dead.iter().filter(|p| *p & RECORD_TAG == 0) {
+            reg.remove(p);
+        }
+    });
+    // Phase 1: cushion every dead source itself (+1). Keeping each allocation
+    // alive prevents a released edge from freeing a later source in this pass,
+    // including cycles that cross between HeapObj and RecordRef.
     let mut held: Vec<Arc<HeapObj>> = Vec::new();
     let mut held_records: Vec<crate::value::RecordRef> = Vec::new();
     for &p in &dead {
         if p & RECORD_TAG != 0 {
             held_records.push(unsafe { crate::value::record_cushion_tagged(p) });
         } else {
-            // SAFETY: alive — referenced by its own/other edges.
-            let obj = unsafe { &*(p as *const HeapObj) };
-            for_each_child(obj, &mut |v: &Value| {
-                if let Value::Ref(a) = v {
-                    held.push(a.clone());
-                }
-            });
+            // SAFETY: the registered allocation is live at this quiescent
+            // point. from_raw owns precisely the increment added here.
+            let ptr = p as *const HeapObj;
+            unsafe {
+                Arc::increment_strong_count(ptr);
+                held.push(Arc::from_raw(ptr));
+            }
         }
     }
     // Phase 2: release each dead source's OWN outgoing edges.
@@ -207,8 +215,8 @@ pub fn collect_cycles(roots: &[Value]) -> usize {
             // itself stays alive under the cushion.
             unsafe { crate::value::record_release_edges_tagged(p) };
         } else {
-            // SAFETY: stop-the-world quiescent point; cushion keeps children
-            // alive through this pass.
+            // SAFETY: stop-the-world quiescent point; this source's cushion
+            // keeps its allocation alive through this pass.
             let old = unsafe {
                 std::ptr::replace(
                     p as *mut HeapObj,

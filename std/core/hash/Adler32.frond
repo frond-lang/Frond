@@ -9,6 +9,7 @@
 // adler32, not sum: the engine's monomorph cache keys generic
 // instantiations by bare name, so same-named generics across packs would
 // collide.)
+import std.core.reflect.Reflect
 pub fun adler32<T>(data: T): u32 {
     match data.type_name() {
         "str" => {

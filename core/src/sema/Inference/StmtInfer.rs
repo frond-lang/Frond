@@ -258,6 +258,7 @@ impl<'a> InferContext<'a> {
                     let val_ty = self.infer_expr(*v, ast, env, expected);
                     if let Some(fn_ret) = self.expected_return {
                         let ret_span = ast.stmt(stmt).span;
+                        self.check_missing_return_value("return", fn_ret, *v, val_ty, ast, ret_span.line, ret_span.column);
                         if self
                             .unify_return_type(fn_ret, val_ty, ret_span.line, ret_span.column)
                             .is_err()
@@ -305,6 +306,19 @@ impl<'a> InferContext<'a> {
                     }
                     Some(val_ty)
                 } else {
+                    if let Some(mut ret) = self.expected_return {
+                        if matches!(self.arena.get(self.arena.resolve(ret)), Type::Async(_)) {
+                            ret = self.arena.async_value(self.arena.resolve(ret));
+                        }
+                        // Throw<void, E> also permits a successful early return without a payload.
+                        if matches!(self.arena.get(self.arena.resolve(ret)), Type::Throw(_)) {
+                            ret = self.arena.throw_parts(self.arena.resolve(ret)).0;
+                        }
+                        if !matches!(self.arena.get(self.arena.resolve(ret)), Type::Void | Type::TypeVar(_) | Type::Unknown) {
+                            let span = ast.stmt(stmt).span;
+                            self.add_error_at("missing return value: bare return in a non-void function", span.line, span.column);
+                        }
+                    }
                     Some(self.make_builtin(Type::Void))
                 }
             }
@@ -419,11 +433,12 @@ impl<'a> InferContext<'a> {
                     );
                 }
                 let _ = self.infer_expr(*body, ast, env, None);
-                None
+                (matches!(ast.expr(*condition).node, Expr::BoolLit(true)) && !loop_can_break(ast, *body))
+                    .then(|| self.make_builtin(Type::Never))
             }
             Stmt::Loop { body } => {
                 let _ = self.infer_expr(*body, ast, env, None);
-                None
+                (!loop_can_break(ast, *body)).then(|| self.make_builtin(Type::Never))
             }
             Stmt::LocalDecl { decl } => {
                 // Route through check_decl uniformly: nested function/type/trait declarations

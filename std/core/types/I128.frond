@@ -6,6 +6,7 @@
 // the same overflow-to-error contract as the float family (F*.parse), never
 // a silent wrap.
 
+import std.core.error.ParseError
 pub val MAX: i128 = 170141183460469231731687303715884105727
 pub val MIN: i128 = -170141183460469231731687303715884105728
 

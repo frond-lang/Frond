@@ -1,0 +1,750 @@
+import backend.Llvm
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.Target.{current_module, target_macos, target_windows}
+import backend.layout.Scalar.{llty_for, opaque_ptr}
+import backend.runtime.Alloc.{emit_trap}
+import backend.runtime.Externals.{external_fn, external_handle, external_type, has_external, register_external, runtime_fn}
+import std.ffi.FfiError
+
+var process_runtime_used: bool = false
+var network_runtime_used: bool = false
+
+// The target subset has 32-bit ports. Widen the public u16 on the way in.
+fun network_params(name: str): str {
+    if name == "__net_tcp_connect_v4" { return "uuw" }
+    if name == "__net_tcp_connect_v6" { return "qquw" }
+    if name == "__net_tcp_connect_status" { return "w" }
+    if name == "__net_tcp_listen_v4" || name == "__net_udp_bind_v4" { return "uub" }
+    if name == "__net_tcp_listen_v6" || name == "__net_udp_bind_v6" { return "qqub" }
+    if name == "__net_tcp_accept" || name == "__net_local_addr" { return "wa" }
+    if name == "__net_tcp_close_raw" { return "w" }
+    if name == "__net_tcp_read" || name == "__net_tcp_write" { return "wan" }
+    if name == "__net_udp_recv_from" { return "waa" }
+    if name == "__net_udp_send_to_v4" { return "wuuan" }
+    if name == "__net_udp_send_to_v6" { return "wqquan" }
+    if name == "__net_resolve_into" { return "san" }
+    ""
+}
+
+fun declare_views(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
+    name: str, spec: str): Throw<bool, FfiError> {
+    if spec == "" { return Ok(false) }
+    if has_external(name) { return Ok(true) }
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val bytes = Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)
+    var params: u32[] = []
+    var args: u64[] = []
+    val kinds = spec.bytes()
+    var i: usize = 0
+    while i < kinds.len() {
+        val kind = kinds[i]
+        if kind == 'a' as u8 || kind == 's' as u8 {
+            params = params ++ [if kind == 'a' as u8 { bytes } else { Arena.from_scalar_name(a, "str") }]
+            args = args ++ [ptr, word]
+        } else {
+            val scalar = if kind == 'u' as u8 { "u32" } else if kind == 'q' as u8 { "u64" }
+                else if kind == 'b' as u8 { "bool" } else if kind == 'n' as u8 { "usize" } else { "i64" }
+            val h = Arena.from_scalar_name(a, scalar)
+            params = params ++ [h]
+            args = args ++ [llty_for(lib, ctx, cache, Arena.get(a, h))?]
+        }
+        i = i + 1
+    }
+    val ret = if name == "__net_tcp_close_raw" || name == "__net_tcp_connect_status" { Llvm.i32_type(lib, ctx)? } else { word }
+    val ft = Llvm.function_type(lib, ret, args, false)?
+    register_external(name, runtime_fn(lib, current_module(), name, ft)?, ft, params, false)
+    Ok(true)
+}
+
+// These Raw functions use a scalar or two length-delimited byte views.
+// Bind only the primitives from the exact module selected by sema.
+pub fun declare_data_primitive(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
+    owner: str, name: str): Throw<bool, FfiError> {
+    if owner == "builtin/crypto/Raw.frond" {
+        val spec = if name == "__sha256_into" { "aa" } else if name == "__sha512_into" { "aau" }
+            else if name == "__x25519" || name == "__ecdsa_p256_verify" || name == "__ecdsa_p384_verify" { "aaa" }
+            else if name == "__aes_gcm_seal" || name == "__aes_gcm_open" { "aaaaaa" } else { "" }
+        return declare_views(lib, ctx, cache, a, name, spec)
+    }
+    if owner == "builtin/net/Raw.frond" {
+        network_runtime_used = true
+        if name != "__net_resolve_into" { emit_rt_instant_now_ns(lib, ctx, cache)? }
+        return declare_views(lib, ctx, cache, a, name, network_params(name))
+    }
+    if owner == "builtin/rand/Raw.frond" && name == "__rand_step" {
+        if !has_external(name) {
+            val word = llty_for(lib, ctx, cache, TU64)?
+            val ft = Llvm.function_type(lib, word, [word], false)?
+            val fnref = runtime_fn(lib, current_module(), name, ft)?
+            register_external(name, fnref, ft, [Arena.from_scalar_name(a, "u64")], false)
+        }
+        return Ok(true)
+    }
+    if owner == "builtin/io/Raw.frond" {
+        return declare_file_primitive(lib, ctx, cache, a, name)
+    }
+    if owner != "builtin/encoding/Raw.frond" { return Ok(false) }
+    val encode = name == "__hex_encode" || name == "__b64_encode"
+    if !encode && name != "__hex_decode" && name != "__b64_decode" { return Ok(false) }
+    if !has_external(name) {
+        val bytes = Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)
+        val src = if encode { bytes } else { Arena.from_scalar_name(a, "str") }
+        val p = opaque_ptr(lib, ctx, cache)?
+        val word = llty_for(lib, ctx, cache, TI64)?
+        val ret = if encode { Llvm.void_type(lib, ctx)? } else { word }
+        val ft = Llvm.function_type(lib, ret, [p, word, p, word], false)?
+        val fnref = runtime_fn(lib, current_module(), name, ft)?
+        register_external(name, fnref, ft, [bytes, src], encode)
+    }
+    Ok(true)
+}
+
+// The Raw ABI expands each string or byte buffer to (data, length).
+fun declare_file_primitive(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
+    name: str): Throw<bool, FfiError> {
+    if name != "__file_copy_raw" && name != "__file_chmod_raw" &&
+        name != "__fs_realpath_into" && name != "__dir_list_into" { return Ok(false) }
+    if has_external(name) { return Ok(true) }
+    val word = llty_for(lib, ctx, cache, TI64)?
+    val int_ty = llty_for(lib, ctx, cache, TI32)?
+    val p = opaque_ptr(lib, ctx, cache)?
+    val path = Arena.from_scalar_name(a, "str")
+    val bytes = Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)
+    var params = [path, path]
+    var args = [p, word, p, word]
+    var ret = int_ty
+    if name == "__file_chmod_raw" {
+        params = [path, Arena.from_scalar_name(a, "i32")]
+        args = [p, word, int_ty]
+    } else if name == "__fs_realpath_into" {
+        params = [path, bytes]
+        ret = word
+    } else if name == "__dir_list_into" {
+        params = [path, bytes, bytes, bytes, Arena.from_scalar_name(a, "usize")]
+        args = [p, word, p, word, p, word, p, word, word]
+        ret = word
+    }
+    val ft = Llvm.function_type(lib, ret, args, false)?
+    val f = runtime_fn(lib, current_module(), name, ft)?
+    register_external(name, f, ft, params, false)
+    Ok(true)
+}
+
+// ── std 尺寸族常量 C builtin 桩(Usize/Isize 的 MAX/MIN
+// 模块 val init 依赖;LLP64:x64 usize/isize = i64 域)─────────────
+pub fun emit_rt_size_consts(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val specs: str[] = [
+        "__os_usize_max", "18446744073709551615",
+        "__os_isize_max", "9223372036854775807",
+        "__os_isize_min", "-9223372036854775808",
+        "__os_usize_min", "0",
+    ]
+    var i: usize = 0
+    while i < specs.len() {
+        val nm = specs[i]
+        val txt = specs[i + 1]
+        if !has_external(nm) {
+            val ft = Llvm.function_type0(lib, i64ty, false)?
+            val fh = Llvm.add_function(lib, module, nm, ft)?
+            Llvm.set_linkage_private(lib, fh)?
+            val b = Llvm.create_builder(lib, ctx)?
+            val blk = Llvm.append_block(lib, ctx, fh, "entry")?
+            Llvm.position_builder_at_end(lib, b, blk)?
+            Llvm.build_ret(lib, b, Llvm.const_int_str(lib, i64ty, txt, 10u8)?)?
+            Llvm.dispose_builder(lib, b)
+            register_external(nm, fh, ft, [], false)
+        }
+        i = i + 2
+    }
+    Ok(void)
+}
+
+// builtin.os.Raw requires capacity strictly greater than the ASCII name length.
+pub fun emit_rt_os_name_into(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena, name: str, value: str): Throw<void, FfiError> {
+    if has_external(name) {
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val bytes = value.bytes()
+    val n = bytes.len()
+    val n64 = Llvm.const_int(lib, i64ty, n as u64, false)?
+    val ft = Llvm.function_type(lib, i64ty, [ptrty, i64ty], false)?
+    val fnh = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnh, "entry")?
+    val too_small = Llvm.append_block(lib, ctx, fnh, "too_small")?
+    val copy = Llvm.append_block(lib, ctx, fnh, "copy")?
+    val buf = Llvm.get_param(lib, fnh, 0u32)?
+    Llvm.position_builder_at_end(lib, builder, entry)?
+    val cap = Llvm.get_param(lib, fnh, 1u32)?
+    val insufficient = Llvm.build_icmp(lib, builder, n64, cap, 35u32, "small")?
+    Llvm.build_cond_br(lib, builder, insufficient, too_small, copy)?
+
+    Llvm.position_builder_at_end(lib, builder, too_small)?
+    Llvm.build_ret(lib, builder,
+        Llvm.const_int(lib, i64ty, 18446744073709551614u64, false)?)?
+
+    Llvm.position_builder_at_end(lib, builder, copy)?
+    var i: usize = 0
+    while i < n {
+        val offset = Llvm.const_int(lib, i64ty, i as u64, false)?
+        val dst = Llvm.build_inbounds_gep2(lib, builder, i8ty, buf, [offset], "dst")?
+        val byte = Llvm.const_int(lib, i8ty, bytes[i] as u64, false)?
+        Llvm.build_store(lib, builder, byte, dst)?
+        i = i + 1
+    }
+    Llvm.build_ret(lib, builder, n64)?
+    Llvm.dispose_builder(lib, builder)
+    register_external(name, fnh, ft, [Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)], false)
+    Ok(void)
+}
+
+// Process id for std/os/Proc.getpid. The platform APIs return a 32-bit
+// process id on both Windows and POSIX; widen it to the Frond i64 result.
+pub fun emit_rt_os_getpid(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>): Throw<void, FfiError> {
+    val name = "__os_getpid"
+    if has_external(name) {
+        return Ok(void)
+    }
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val ft = Llvm.function_type0(lib, i64ty, false)?
+    val fnh = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnh, "entry")?
+    Llvm.position_builder_at_end(lib, builder, entry)?
+    val pid_ft = Llvm.function_type0(lib, i32ty, false)?
+    val pid_fn = external_fn(lib, module, cache,
+        if target_windows() { "GetCurrentProcessId" } else { "getpid" }, pid_ft)?
+    val pid = Llvm.build_call2_0(lib, builder, pid_ft, pid_fn, "pid")?
+    val widened = Llvm.build_zext(lib, builder, pid, i64ty, "pid64")?
+    Llvm.build_ret(lib, builder, widened)?
+    Llvm.dispose_builder(lib, builder)
+    register_external(name, fnh, ft, [], false)
+    Ok(void)
+}
+
+pub fun emit_rt_instant_now_ns(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<void, FfiError> {
+    emit_clock(lib, ctx, cache, false)
+}
+
+// Both clocks return i64 nanoseconds. Only the wall clock uses the Unix epoch.
+pub fun emit_clock(lib: Lib, ctx: u64, cache: Map<str, u64>, wall: bool): Throw<void, FfiError> {
+    val name = if wall { "__systemtime_now_ns" } else { "__instant_now_ns" }
+    if has_external(name) { return Ok(void) }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val ft = Llvm.function_type0(lib, i64ty, false)?
+    val fnref = Llvm.add_function(lib, current_module(), name, ft)?
+    Llvm.set_linkage_private(lib, fnref)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnref, "entry")?
+    val convert = Llvm.append_block(lib, ctx, fnref, "convert")?
+    val failed = Llvm.append_block(lib, ctx, fnref, "failed")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+    if target_windows() && wall {
+        // FILETIME stores 100 ns ticks since 1601-01-01.
+        val get_ft = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [ptrty], false)?
+        val get = external_fn(lib, current_module(), cache, "GetSystemTimeAsFileTime", get_ft)?
+        val time = Llvm.build_alloca(lib, b, i64ty, "filetime")?
+        Llvm.build_call2(lib, b, get_ft, get, [time], "")?
+        Llvm.build_br(lib, b, convert)?
+        Llvm.position_builder_at_end(lib, b, convert)?
+        val ticks = Llvm.build_load(lib, b, i64ty, time, "ticks")?
+        val epoch = Llvm.const_int(lib, i64ty, 116444736000000000u64, false)?
+        val unix = Llvm.build_sub(lib, b, ticks, epoch, "unix.ticks")?
+        Llvm.build_ret(lib, b, Llvm.build_mul(lib, b, unix, Llvm.const_int(lib, i64ty, 100u64, false)?, "ns")?)?
+    } else if target_windows() {
+        val query_ft = Llvm.function_type(lib, i32ty, [ptrty], false)?
+        val qpf = external_fn(lib, current_module(), cache, "QueryPerformanceFrequency", query_ft)?
+        val qpc = external_fn(lib, current_module(), cache, "QueryPerformanceCounter", query_ft)?
+        val freq = Llvm.build_alloca(lib, b, i64ty, "frequency")?
+        val count = Llvm.build_alloca(lib, b, i64ty, "counter")?
+        val fr = Llvm.build_call2(lib, b, query_ft, qpf, [freq], "qpf")?
+        val cr = Llvm.build_call2(lib, b, query_ft, qpc, [count], "qpc")?
+        val ok = Llvm.build_and(lib, b, Llvm.build_icmp(lib, b, fr, zero, 33u32, "freq.ok")?,
+            Llvm.build_icmp(lib, b, cr, zero, 33u32, "counter.ok")?, "ok")?
+        Llvm.build_cond_br(lib, b, ok, convert, failed)?
+        Llvm.position_builder_at_end(lib, b, convert)?
+        val hz = Llvm.build_load(lib, b, i64ty, freq, "hz")?
+        val ticks = Llvm.build_load(lib, b, i64ty, count, "ticks")?
+        // A 10 MHz counter has exactly 100 ns per tick. Other frequencies
+        // need a wide product to avoid wrapping long before the i64 result.
+        val fast = Llvm.append_block(lib, ctx, fnref, "ten_mhz")?
+        val scale = Llvm.append_block(lib, ctx, fnref, "scale")?
+        val common = Llvm.const_int(lib, i64ty, 10000000u64, false)?
+        Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, hz, common, 32u32, "is_ten_mhz")?, fast, scale)?
+        Llvm.position_builder_at_end(lib, b, fast)?
+        Llvm.build_ret(lib, b, Llvm.build_mul(lib, b, ticks, Llvm.const_int(lib, i64ty, 100u64, false)?, "ns")?)?
+        Llvm.position_builder_at_end(lib, b, scale)?
+        val wide = llty_for(lib, ctx, cache, TI128)?
+        val product = Llvm.build_mul(lib, b, Llvm.build_zext(lib, b, ticks, wide, "ticks128")?,
+            Llvm.const_int(lib, wide, 1000000000u64, false)?, "product")?
+        val ns = Llvm.build_udiv(lib, b, product, Llvm.build_zext(lib, b, hz, wide, "hz128")?, "ns128")?
+        Llvm.build_ret(lib, b, Llvm.build_trunc(lib, b, ns, i64ty, "result")?)?
+    } else {
+        // On 64-bit Linux and Darwin, timespec contains two 64-bit fields.
+        val ts_ty = Llvm.struct_type(lib, ctx, [i64ty, i64ty])?
+        val ts = Llvm.build_alloca(lib, b, ts_ty, "timespec")?
+        val clock_ft = Llvm.function_type(lib, i32ty, [i32ty, ptrty], false)?
+        val clock_fn = external_fn(lib, current_module(), cache, "clock_gettime", clock_ft)?
+        val clock_id = if wall { 0u64 } else if target_macos() { 6u64 } else { 1u64 }
+        val clock = Llvm.const_int(lib, i32ty, clock_id, false)?
+        val rc = Llvm.build_call2(lib, b, clock_ft, clock_fn, [clock, ts], "rc")?
+        Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, rc, zero, 32u32, "ok")?, convert, failed)?
+        Llvm.position_builder_at_end(lib, b, convert)?
+        val seconds = Llvm.build_load(lib, b, i64ty, ts, "seconds")?
+        val fraction = Llvm.build_struct_gep(lib, b, ts_ty, ts, 1u32, "tv_nsec")?
+        val nanos = Llvm.build_load(lib, b, i64ty, fraction, "nanos")?
+        val whole = Llvm.build_mul(lib, b, seconds, Llvm.const_int(lib, i64ty, 1000000000u64, false)?, "whole")?
+        Llvm.build_ret(lib, b, Llvm.build_add(lib, b, whole, nanos, "ns")?)?
+    }
+    Llvm.position_builder_at_end(lib, b, failed)?
+    emit_trap(lib, b)?
+    Llvm.build_unreachable(lib, b)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnref, ft, [], false)
+    Ok(void)
+}
+
+pub fun is_process_primitive(name: str): bool {
+    name == "__os_spawn" || name == "__os_process_wait" || name == "__os_process_close"
+        || name == "__os_process_wait_timeout" || name == "__os_process_pid" || name == "__os_process_kill"
+        || name == "__os_system" || name == "__os_exit" || name == "__os_executable_into"
+        || name == "__os_capture_spawn" || name == "__os_capture_read_into" || name == "__os_capture_finish"
+        || name == "__os_env_vars_count" || name == "__os_env_var_get_into"
+        || name == "__os_env_set" || name == "__os_env_remove" || name == "__os_set_cwd"
+        || name == "__os_is_tty" || name == "__os_hostname_into" || name == "__os_cpu_count" || name == "__os_disk_space_into"
+        || name == "__os_home_dir_into" || name == "__os_user_name_into" || name == "__os_tmp_dir_into"
+}
+
+// Reuse Env.get's length-delimited UTF-8 lookup for Info's fixed keys.
+fun read_info_key(lib: Lib, ctx: u64, b: u64, word: u64, key: str, buf: u64, cap: u64): Throw<u64, FfiError> {
+    val n = key.bytes().len()
+    val ty = Llvm.array_type2(lib, Llvm.int_type(lib, ctx, 8u32)?, n as u64)?
+    val p = Llvm.build_alloca(lib, b, ty, "key")?
+    Llvm.build_store(lib, b, Llvm.const_string2(lib, ctx, key, n)?, p)?
+    Llvm.build_call2(lib, b, external_type("__os_env_get_into"), external_handle("__os_env_get_into"),
+        [p, Llvm.const_int(lib, word, n as u64, false)?, buf, cap], "lookup")
+}
+
+fun emit_info_env(lib: Lib, ctx: u64, cache: Map<str, u64>, bytes: u32, name: str): Throw<void, FfiError> {
+    val word = llty_for(lib, ctx, cache, TI64)?
+    val ft = Llvm.function_type(lib, word, [opaque_ptr(lib, ctx, cache)?, word], false)?
+    val f = Llvm.add_function(lib, current_module(), name, ft)?
+    Llvm.set_linkage_private(lib, f)?
+    val b = Llvm.create_builder(lib, ctx)?
+    Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, f, "entry")?)?
+    val buf = Llvm.get_param(lib, f, 0u32)?
+    val cap = Llvm.get_param(lib, f, 1u32)?
+    val tmp = name == "__os_tmp_dir_into"
+    val home = name == "__os_home_dir_into"
+    val key = if tmp { "TMPDIR" } else if home {
+        if target_windows() { "USERPROFILE" } else { "HOME" }
+    } else if target_windows() { "USERNAME" } else { "USER" }
+    val n = read_info_key(lib, ctx, b, word, key, buf, cap)?
+    if !target_windows() && !home {
+        // Fall back only for an absent or empty value. Preserve -2 (too small).
+        val fallback = Llvm.append_block(lib, ctx, f, "fallback")?
+        val done = Llvm.append_block(lib, ctx, f, "done")?
+        val empty = Llvm.build_icmp(lib, b, n, Llvm.const_int(lib, word, 0u64, false)?, 32u32, "empty")?
+        val missing = Llvm.build_icmp(lib, b, n, Llvm.const_int_str(lib, word, "-1", 10u8)?, 32u32, "missing")?
+        Llvm.build_cond_br(lib, b, Llvm.build_or(lib, b, empty, missing, "use_default")?, fallback, done)?
+        Llvm.position_builder_at_end(lib, b, fallback)?
+        if tmp {
+            val copy = Llvm.append_block(lib, ctx, f, "copy")?
+            val small = Llvm.append_block(lib, ctx, f, "small")?
+            val size = Llvm.const_int(lib, word, 4u64, false)?
+            Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, cap, size, 34u32, "fits")?, copy, small)?
+            Llvm.position_builder_at_end(lib, b, small)?
+            Llvm.build_ret(lib, b, Llvm.const_int_str(lib, word, "-2", 10u8)?)?
+            Llvm.position_builder_at_end(lib, b, copy)?
+            Llvm.build_store(lib, b, Llvm.const_string2(lib, ctx, "/tmp", 4)?, buf)?
+            Llvm.build_ret(lib, b, size)?
+        } else {
+            Llvm.build_ret(lib, b, read_info_key(lib, ctx, b, word, "LOGNAME", buf, cap)?)?
+        }
+        Llvm.position_builder_at_end(lib, b, done)?
+    }
+    Llvm.build_ret(lib, b, n)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, f, ft, [bytes], false)
+    Ok(void)
+}
+
+// Declare only reachable Raw calls. Their Frond bodies are emitted into this module.
+pub fun declare_process_primitive(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
+    name: str): Throw<void, FfiError> {
+    if has_external(name) { return Ok(void) }
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    var ret = llty_for(lib, ctx, cache, TI32)?
+    var args = [i64ty]
+    var params = [Arena.from_scalar_name(a, "u64")]
+    val bytes = Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)
+    if name == "__os_home_dir_into" || name == "__os_user_name_into" || (name == "__os_tmp_dir_into" && !target_windows()) {
+        return emit_info_env(lib, ctx, cache, bytes, name)
+    }
+    if name == "__os_env_vars_count" || name == "__os_cpu_count" {
+        args = []
+        params = []
+        ret = i64ty
+    } else if name == "__os_is_tty" {
+        args = [llty_for(lib, ctx, cache, TI32)?]
+        params = [Arena.from_scalar_name(a, "i32")]
+    } else if name == "__os_disk_space_into" {
+        args = [ptrty, i64ty, ptrty, i64ty]
+        params = [Arena.from_scalar_name(a, "str"), bytes]
+    } else if name == "__os_env_var_get_into" {
+        params = [Arena.from_scalar_name(a, "i64"), bytes]
+        args = [i64ty, ptrty, i64ty]
+        ret = i64ty
+    } else if name == "__os_env_set" {
+        val string_ty = Arena.from_scalar_name(a, "str")
+        params = [string_ty, string_ty]
+        args = [ptrty, i64ty, ptrty, i64ty]
+    } else if name == "__os_spawn" || name == "__os_capture_spawn" {
+        val string_ty = Arena.from_scalar_name(a, "str")
+        params = [string_ty, bytes, string_ty, bytes]
+        args = [ptrty, i64ty, ptrty, i64ty, ptrty, i64ty, ptrty, i64ty]
+        ret = i64ty
+    } else if name == "__os_executable_into" || name == "__os_tmp_dir_into" || name == "__os_hostname_into" {
+        params = [bytes]
+        args = [ptrty, i64ty]
+        ret = i64ty
+    } else if name == "__os_process_pid" {
+        ret = i64ty
+    } else if name == "__os_process_wait_timeout" {
+        args = [i64ty, i64ty]
+        params = params ++ [Arena.from_scalar_name(a, "i64")]
+        if !target_windows() { emit_rt_instant_now_ns(lib, ctx, cache)? }
+    } else if name == "__os_exit" {
+        ret = Llvm.void_type(lib, ctx)?
+        args = [llty_for(lib, ctx, cache, TI32)?]
+        params = [Arena.from_scalar_name(a, "i32")]
+    } else if name == "__os_system" || name == "__os_env_remove" || name == "__os_set_cwd" {
+        args = [ptrty, i64ty]
+        params = [Arena.from_scalar_name(a, "str")]
+    } else if name == "__os_capture_read_into" {
+        params = params ++ [bytes]
+        args = args ++ [ptrty, i64ty]
+        ret = i64ty
+    }
+    val ft = if args.len() == 0 { Llvm.function_type0(lib, ret, false)? } else { Llvm.function_type(lib, ret, args, false)? }
+    val fnref = runtime_fn(lib, current_module(), name, ft)?
+    register_external(name, fnref, ft, params, name == "__os_exit")
+    process_runtime_used = true
+    Ok(void)
+}
+
+// Keys from Frond strings are length-delimited and may lack a trailing NUL.
+// calloc supplies the terminator for both the byte and wide key copies.
+fun emit_env_posix(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>, b: u64, fnref: u64,
+    ptrty: u64, i64ty: u64, key_copy: u64, key: u64, key_len: u64,
+    dst: u64, cap: u64): Throw<u64, FfiError> {
+    val copy_ft = Llvm.function_type(lib, ptrty, [ptrty, ptrty, i64ty], false)?
+    val copy_fn = external_fn(lib, module, cache, "memcpy", copy_ft)?
+    val get_ft = Llvm.function_type(lib, ptrty, [ptrty], false)?
+    val get_fn = external_fn(lib, module, cache, "getenv", get_ft)?
+    val len_ft = Llvm.function_type(lib, i64ty, [ptrty], false)?
+    val len_fn = external_fn(lib, module, cache, "strlen", len_ft)?
+    val measure = Llvm.append_block(lib, ctx, fnref, "measure")?
+    val copy = Llvm.append_block(lib, ctx, fnref, "copy")?
+    val done = Llvm.append_block(lib, ctx, fnref, "done")?
+    val result = Llvm.build_alloca(lib, b, i64ty, "result")?
+    Llvm.build_store(lib, b, Llvm.const_int_str(lib, i64ty, "-1", 10u8)?, result)?
+    Llvm.build_call2(lib, b, copy_ft, copy_fn, [key_copy, key, key_len], "key_copied")?
+    val value = Llvm.build_call2(lib, b, get_ft, get_fn, [key_copy], "value")?
+    val found = Llvm.build_icmp(lib, b, value, Llvm.const_null(lib, ptrty)?, 33u32, "found")?
+    Llvm.build_cond_br(lib, b, found, measure, done)?
+
+    Llvm.position_builder_at_end(lib, b, measure)?
+    val n = Llvm.build_call2(lib, b, len_ft, len_fn, [value], "bytes")?
+    Llvm.build_store(lib, b, Llvm.const_int_str(lib, i64ty, "-2", 10u8)?, result)?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, n, cap, 37u32, "fits")?, copy, done)?
+
+    Llvm.position_builder_at_end(lib, b, copy)?
+    Llvm.build_call2(lib, b, copy_ft, copy_fn, [dst, value, n], "copied")?
+    Llvm.build_store(lib, b, n, result)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    Llvm.build_load(lib, b, i64ty, result, "count")
+}
+
+fun emit_env_windows(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>, b: u64, fnref: u64,
+    ptrty: u64, i32ty: u64, i64ty: u64, key_copy: u64, key: u64, key_len: u64,
+    dst: u64, cap: u64, calloc_ft: u64, calloc_fn: u64, free_ft: u64, free_fn: u64): Throw<u64, FfiError> {
+    val decode_ft = Llvm.function_type(lib, i32ty, [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty], false)?
+    val decode = external_fn(lib, module, cache, "MultiByteToWideChar", decode_ft)?
+    val get_ft = Llvm.function_type(lib, i32ty, [ptrty, ptrty, i32ty], false)?
+    val get_fn = external_fn(lib, module, cache, "GetEnvironmentVariableW", get_ft)?
+    val error_ft = Llvm.function_type0(lib, i32ty, false)?
+    val get_error = external_fn(lib, module, cache, "GetLastError", error_ft)?
+    val encode_ft = Llvm.function_type(lib, i32ty, [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty, ptrty, ptrty], false)?
+    val encode = external_fn(lib, module, cache, "WideCharToMultiByte", encode_ft)?
+    val nil = Llvm.const_null(lib, ptrty)?
+    val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+    val zero64 = Llvm.const_int(lib, i64ty, 0u64, false)?
+    val utf8 = Llvm.const_int(lib, i32ty, 65001u64, false)?
+    val strict_utf8 = Llvm.const_int(lib, i32ty, 8u64, false)?
+    val strict_utf16 = Llvm.const_int(lib, i32ty, 128u64, false)?
+    val query = Llvm.append_block(lib, ctx, fnref, "query")?
+    val missing = Llvm.append_block(lib, ctx, fnref, "missing")?
+    val alloc_value = Llvm.append_block(lib, ctx, fnref, "alloc_value")?
+    val read_value = Llvm.append_block(lib, ctx, fnref, "read_value")?
+    val measure = Llvm.append_block(lib, ctx, fnref, "measure")?
+    val small = Llvm.append_block(lib, ctx, fnref, "too_small")?
+    val write = Llvm.append_block(lib, ctx, fnref, "write")?
+    val release = Llvm.append_block(lib, ctx, fnref, "release_value")?
+    val done = Llvm.append_block(lib, ctx, fnref, "done")?
+    val result = Llvm.build_alloca(lib, b, i64ty, "result")?
+    Llvm.build_store(lib, b, zero64, result)?
+    val key_n = Llvm.build_trunc(lib, b, key_len, i32ty, "key_len32")?
+    val units = Llvm.build_call2(lib, b, decode_ft, decode,
+        [utf8, strict_utf8, key, key_n, key_copy, key_n], "key_units")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, units, zero, 38u32, "valid_key")?, query, done)?
+
+    Llvm.position_builder_at_end(lib, b, query)?
+    val size = Llvm.build_call2(lib, b, get_ft, get_fn, [key_copy, nil, zero], "wide_capacity")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, size, zero, 32u32, "absent")?, missing, alloc_value)?
+
+    Llvm.position_builder_at_end(lib, b, missing)?
+    val err = Llvm.build_call2_0(lib, b, error_ft, get_error, "last_error")?
+    val absent = Llvm.build_icmp(lib, b, err, Llvm.const_int(lib, i32ty, 203u64, false)?, 32u32, "not_found")?
+    val rc = Llvm.build_select(lib, b, absent, Llvm.const_int_str(lib, i64ty, "-1", 10u8)?, zero64, "status")?
+    Llvm.build_store(lib, b, rc, result)?
+    Llvm.build_br(lib, b, done)?
+
+    Llvm.position_builder_at_end(lib, b, alloc_value)?
+    val wide = Llvm.build_call2(lib, b, calloc_ft, calloc_fn, [Llvm.build_zext(lib, b, size, i64ty, "units")?,
+        Llvm.const_int(lib, i64ty, 2u64, false)?], "wide")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, wide, nil, 32u32, "oom")?, done, read_value)?
+
+    Llvm.position_builder_at_end(lib, b, read_value)?
+    val n = Llvm.build_call2(lib, b, get_ft, get_fn, [key_copy, wide, size], "wide_len")?
+    // A value can disappear or grow between the two queries.
+    val nonempty = Llvm.build_icmp(lib, b, n, zero, 33u32, "nonempty")?
+    val complete = Llvm.build_icmp(lib, b, n, size, 36u32, "complete")?
+    Llvm.build_cond_br(lib, b, Llvm.build_and(lib, b, nonempty, complete, "read_ok")?, measure, release)?
+
+    Llvm.position_builder_at_end(lib, b, measure)?
+    val bytes = Llvm.build_call2(lib, b, encode_ft, encode,
+        [utf8, strict_utf16, wide, n, nil, zero, nil, nil], "bytes")?
+    val bytes64 = Llvm.build_zext(lib, b, bytes, i64ty, "bytes64")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, bytes64, cap, 34u32, "too_large")?, small, write)?
+
+    Llvm.position_builder_at_end(lib, b, small)?
+    Llvm.build_store(lib, b, Llvm.const_int_str(lib, i64ty, "-2", 10u8)?, result)?
+    Llvm.build_br(lib, b, release)?
+
+    Llvm.position_builder_at_end(lib, b, write)?
+    // An explicit source length excludes the NUL even on an exact fit.
+    val written = Llvm.build_call2(lib, b, encode_ft, encode,
+        [utf8, strict_utf16, wide, n, dst, bytes, nil, nil], "written")?
+    Llvm.build_store(lib, b, Llvm.build_zext(lib, b, written, i64ty, "written64")?, result)?
+    Llvm.build_br(lib, b, release)?
+
+    Llvm.position_builder_at_end(lib, b, release)?
+    Llvm.clear_value_name(lib, Llvm.build_call2(lib, b, free_ft, free_fn, [wide], "release")?)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    Llvm.build_load(lib, b, i64ty, result, "count")
+}
+
+pub fun emit_rt_os_env_get_into(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val ft = Llvm.function_type(lib, i64ty, [ptrty, i64ty, ptrty, i64ty], false)?
+    val name = "__os_env_get_into"
+    val fnh = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val calloc_ft = Llvm.function_type(lib, ptrty, [i64ty, i64ty], false)?
+    val calloc_fn = external_fn(lib, module, cache, "calloc", calloc_ft)?
+    val free_ft = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [ptrty], false)?
+    val free_fn = external_fn(lib, module, cache, "free", free_ft)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnh, "entry")?
+    val lookup = Llvm.append_block(lib, ctx, fnh, "lookup")?
+    val failed = Llvm.append_block(lib, ctx, fnh, "failed")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val key = Llvm.get_param(lib, fnh, 0u32)?
+    val key_len = Llvm.get_param(lib, fnh, 1u32)?
+    val dst = Llvm.get_param(lib, fnh, 2u32)?
+    if target_windows() {
+        val alloc_key = Llvm.append_block(lib, ctx, fnh, "alloc_key")?
+        val max_int = Llvm.const_int(lib, i64ty, 2147483647u64, false)?
+        Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, key_len, max_int, 34u32, "too_long")?, failed, alloc_key)?
+        Llvm.position_builder_at_end(lib, b, alloc_key)?
+    }
+    val one = Llvm.const_int(lib, i64ty, 1u64, false)?
+    val width = if target_windows() { Llvm.const_int(lib, i64ty, 2u64, false)? } else { one }
+    val count = Llvm.build_add(lib, b, key_len, one, "key_capacity")?
+    val key_copy = Llvm.build_call2(lib, b, calloc_ft, calloc_fn, [count, width], "key_copy")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, key_copy, Llvm.const_null(lib, ptrty)?, 32u32, "oom")?, failed, lookup)?
+
+    Llvm.position_builder_at_end(lib, b, failed)?
+    Llvm.build_ret(lib, b, Llvm.const_int(lib, i64ty, 0u64, false)?)?
+    Llvm.position_builder_at_end(lib, b, lookup)?
+    val cap = Llvm.get_param(lib, fnh, 3u32)?
+    val rc = if target_windows() {
+        emit_env_windows(lib, ctx, module, cache, b, fnh, ptrty, llty_for(lib, ctx, cache, TI32)?, i64ty,
+            key_copy, key, key_len, dst, cap, calloc_ft, calloc_fn, free_ft, free_fn)?
+    } else {
+        emit_env_posix(lib, ctx, module, cache, b, fnh, ptrty, i64ty, key_copy, key, key_len, dst, cap)?
+    }
+    Llvm.clear_value_name(lib, Llvm.build_call2(lib, b, free_ft, free_fn, [key_copy], "release")?)?
+    Llvm.build_ret(lib, b, rc)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnh, ft, [Arena.from_scalar_name(a, "str"), Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)], false)
+    Ok(void)
+}
+
+// Current working directory as UTF-8 bytes, matching builtin/os/Raw.frond.
+pub fun emit_rt_os_cwd_into(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    if has_external("__os_cwd_into") {
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val ft = Llvm.function_type(lib, i64ty, [ptrty, i64ty], false)?
+    val fnh = Llvm.add_function(lib, module, "__os_cwd_into", ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnh, "entry")?
+    Llvm.position_builder_at_end(lib, builder, entry)?
+    val data = Llvm.get_param(lib, fnh, 0u32)?
+    val cap = Llvm.get_param(lib, fnh, 1u32)?
+    val neg1 = Llvm.const_int(lib, i64ty, 18446744073709551615u64, false)?
+    if target_windows() {
+        val getcwd_ft = Llvm.function_type(lib, i32ty, [i32ty, ptrty], false)?
+        val getcwd_fn = external_fn(lib, module, cache, "GetCurrentDirectoryW", getcwd_ft)?
+        val encode_ft = Llvm.function_type(lib, i32ty,
+            [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty, ptrty, ptrty], false)?
+        val encode_fn = external_fn(lib, module, cache, "WideCharToMultiByte", encode_ft)?
+        val malloc_ft = Llvm.function_type(lib, ptrty, [i64ty], false)?
+        val malloc_fn = external_fn(lib, module, cache, "malloc", malloc_ft)?
+        val free_ft = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [ptrty], false)?
+        val free_fn = external_fn(lib, module, cache, "free", free_ft)?
+        val zero32 = Llvm.const_int(lib, i32ty, 0u64, false)?
+        val zero_ptr = Llvm.const_null(lib, ptrty)?
+        val size = Llvm.build_call2(lib, builder, getcwd_ft, getcwd_fn,
+            [zero32, zero_ptr], "wide_size")?
+        val failed = Llvm.append_block(lib, ctx, fnh, "cwd_failed")?
+        val allocate = Llvm.append_block(lib, ctx, fnh, "cwd_allocate")?
+        Llvm.build_cond_br(lib, builder,
+            Llvm.build_icmp(lib, builder, size, zero32, 32u32, "empty_path")?, failed, allocate)?
+
+        Llvm.position_builder_at_end(lib, builder, failed)?
+        Llvm.build_ret(lib, builder, neg1)?
+
+        Llvm.position_builder_at_end(lib, builder, allocate)?
+        val size64 = Llvm.build_zext(lib, builder, size, i64ty, "size64")?
+        val wide_bytes = Llvm.build_mul(lib, builder, size64,
+            Llvm.const_int(lib, i64ty, 2u64, false)?, "wide_bytes")?
+        val wide = Llvm.build_call2(lib, builder, malloc_ft, malloc_fn, [wide_bytes], "wide_path")?
+        val oom = Llvm.build_icmp(lib, builder, wide, zero_ptr, 32u32, "oom")?
+        val alloc_failed = Llvm.append_block(lib, ctx, fnh, "cwd_alloc_failed")?
+        val read = Llvm.append_block(lib, ctx, fnh, "cwd_read")?
+        Llvm.build_cond_br(lib, builder, oom, alloc_failed, read)?
+
+        Llvm.position_builder_at_end(lib, builder, alloc_failed)?
+        Llvm.build_ret(lib, builder, neg1)?
+
+        Llvm.position_builder_at_end(lib, builder, read)?
+        val wide_len = Llvm.build_call2(lib, builder, getcwd_ft, getcwd_fn,
+            [size, wide], "wide_len")?
+        val valid = Llvm.build_icmp(lib, builder, wide_len, size, 36u32, "path_valid")?
+        val bad_path = Llvm.append_block(lib, ctx, fnh, "cwd_bad_path")?
+        val encode = Llvm.append_block(lib, ctx, fnh, "cwd_encode")?
+        Llvm.build_cond_br(lib, builder, valid, encode, bad_path)?
+
+        Llvm.position_builder_at_end(lib, builder, bad_path)?
+        val free_bad = Llvm.build_call2(lib, builder, free_ft, free_fn, [wide], "free_bad")?
+        Llvm.clear_value_name(lib, free_bad)?
+        Llvm.build_ret(lib, builder, neg1)?
+
+        Llvm.position_builder_at_end(lib, builder, encode)?
+        val bytes = Llvm.build_call2(lib, builder, encode_ft, encode_fn,
+            [Llvm.const_int(lib, i32ty, 65001u64, false)?, Llvm.const_int(lib, i32ty, 128u64, false)?,
+             wide, wide_len, zero_ptr, zero32, zero_ptr, zero_ptr], "utf8_size")?
+        val bytes64 = Llvm.build_zext(lib, builder, bytes, i64ty, "utf8_size64")?
+        val valid_utf8 = Llvm.build_icmp(lib, builder, bytes, zero32, 38u32, "utf8_valid")?
+        val bad_utf8 = Llvm.append_block(lib, ctx, fnh, "cwd_bad_utf8")?
+        val check_capacity = Llvm.append_block(lib, ctx, fnh, "cwd_check_capacity")?
+        Llvm.build_cond_br(lib, builder, valid_utf8, check_capacity, bad_utf8)?
+
+        Llvm.position_builder_at_end(lib, builder, bad_utf8)?
+        val free_utf8 = Llvm.build_call2(lib, builder, free_ft, free_fn, [wide], "free_utf8")?
+        Llvm.clear_value_name(lib, free_utf8)?
+        Llvm.build_ret(lib, builder, neg1)?
+
+        Llvm.position_builder_at_end(lib, builder, check_capacity)?
+        val small = Llvm.append_block(lib, ctx, fnh, "cwd_too_small")?
+        val write = Llvm.append_block(lib, ctx, fnh, "cwd_write")?
+        Llvm.build_cond_br(lib, builder,
+            Llvm.build_icmp(lib, builder, bytes64, cap, 34u32, "too_small")?, small, write)?
+
+        Llvm.position_builder_at_end(lib, builder, small)?
+        val free_small = Llvm.build_call2(lib, builder, free_ft, free_fn, [wide], "free_small")?
+        Llvm.clear_value_name(lib, free_small)?
+        Llvm.build_ret(lib, builder, Llvm.const_int(lib, i64ty, 18446744073709551614u64, false)?)?
+
+        Llvm.position_builder_at_end(lib, builder, write)?
+        val written = Llvm.build_call2(lib, builder, encode_ft, encode_fn,
+            [Llvm.const_int(lib, i32ty, 65001u64, false)?, Llvm.const_int(lib, i32ty, 128u64, false)?,
+             wide, wide_len, data, bytes, zero_ptr, zero_ptr], "utf8_path")?
+        val free_path = Llvm.build_call2(lib, builder, free_ft, free_fn, [wide], "free_path")?
+        Llvm.clear_value_name(lib, free_path)?
+        val write_ok = Llvm.build_icmp(lib, builder, written, bytes, 32u32, "write_ok")?
+        val success = Llvm.append_block(lib, ctx, fnh, "cwd_success")?
+        val write_failed = Llvm.append_block(lib, ctx, fnh, "cwd_write_failed")?
+        Llvm.build_cond_br(lib, builder, write_ok, success, write_failed)?
+
+        Llvm.position_builder_at_end(lib, builder, success)?
+        Llvm.build_ret(lib, builder, bytes64)?
+
+        Llvm.position_builder_at_end(lib, builder, write_failed)?
+        Llvm.build_ret(lib, builder, neg1)?
+    } else {
+        val getcwd_ft = Llvm.function_type(lib, ptrty, [ptrty, i64ty], false)?
+        val getcwd_fn = external_fn(lib, module, cache, "getcwd", getcwd_ft)?
+        val strlen_ft = Llvm.function_type(lib, i64ty, [ptrty], false)?
+        val strlen_fn = external_fn(lib, module, cache, "strlen", strlen_ft)?
+        val cwd = Llvm.build_call2(lib, builder, getcwd_ft, getcwd_fn, [data, cap], "cwd")?
+        val failed = Llvm.append_block(lib, ctx, fnh, "cwd_failed")?
+        val success = Llvm.append_block(lib, ctx, fnh, "cwd_success")?
+        Llvm.build_cond_br(lib, builder,
+            Llvm.build_icmp(lib, builder, cwd, Llvm.const_null(lib, ptrty)?, 32u32, "failed")?,
+            failed, success)?
+        Llvm.position_builder_at_end(lib, builder, failed)?
+        Llvm.build_ret(lib, builder, neg1)?
+        Llvm.position_builder_at_end(lib, builder, success)?
+        val size = Llvm.build_call2(lib, builder, strlen_ft, strlen_fn, [data], "cwd_len")?
+        Llvm.build_ret(lib, builder, size)?
+    }
+    Llvm.dispose_builder(lib, builder)
+    register_external("__os_cwd_into", fnh, ft, [Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)], false)
+    Ok(void)
+}
+
+pub fun reset_process_runtime(): void {
+    process_runtime_used = false
+    network_runtime_used = false
+}
+pub fun uses_network_runtime(): bool { network_runtime_used }
+pub fun uses_process_runtime(): bool { process_runtime_used }

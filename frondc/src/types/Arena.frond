@@ -1,16 +1,9 @@
-// Arena.frond — 类型竞技场(Stage 1 / 1D):Rust core/src/types/Arena.rs
-// + Display.rs 的忠实镜像。
-//
-// 镜像要点:
-// - types/details/tvars/kvars 全序贯分配(handle 序号确定性 — 差分锚);
-// - resolve_mut 带路径压缩;unify 的 never/unknown 走**原槽覆写**
-//   (display(原 handle) 会看到吸收后的类型 — battery 验证点);
-// - make_nullable 的 T?? 塌缩(返回原 handle);
-// - unify 全分支:rigid 双侧 / occurs / kind 门 / 结构族逐对递归
-//   / Trait~TraitObject 同名互通。
-// - kvars 用 KVRec(bool 是否已绑)存 SemKind?,避免泛型装 nullable。
+// 类型节点、结构详情、类型变量和 kind 变量均按句柄顺序保存在竞技场中。
+// 类型解析会压缩变量绑定路径。合一对 never 和 unknown 原位覆写，使已有句柄
+// 解析到吸收后的类型。可空类型构造会折叠嵌套包装，kind 变量单独存储绑定状态。
 
 import std.collections.List
+import std.core.hash.Hash
 import types.Ty.{is_atomic_unit, ty_eq, ty_name}
 import types.Ty.{from_type_name, kind_eq}
 
@@ -19,12 +12,23 @@ pub type TypeArena = TypeArena(
     pub details: List<Detail>,
     pub tvars: List<TV>,
     pub kvars: List<KVRec>,
+    pub scalars: u32[],
+    pub named_types: u64[],
+    pub named_count: usize,
 )
 
 pub type KVRec = KVRec(pub bound: bool, pub target: SemKind)
 
 pub fun new_arena(): TypeArena {
-    TypeArena(List.empty(), List.empty(), List.empty(), List.empty())
+    TypeArena(List.empty(), List.empty(), List.empty(), List.empty(), [], [], 0)
+}
+
+// 编译过程共享不可变类型。tyops 使用按构造次序编号的独立竞技场。
+pub fun new_interned_arena(): TypeArena {
+    val a = new_arena()
+    a.scalars = [0u32, ..22]
+    a.named_types = [0u64, ..256]
+    a
 }
 
 // ─── 基础访问 ─────────────────────────────────────────────────────
@@ -33,9 +37,45 @@ pub fun get(a: TypeArena, h: u32): Ty {
     a.types.get(h as usize) ?? TUnknown
 }
 
-pub fun make(a: TypeArena, t: Ty): u32 {
+fun append_type(a: TypeArena, t: Ty): u32 {
     val h = a.types.len() as u32
     a.types.push(t)
+    h
+}
+
+// never 和 unknown 会在合一时被原位改写，类型变量也必须保留独立身份。
+pub fun make(a: TypeArena, t: Ty): u32 {
+    if a.scalars.len() == 0 { return append_type(a, t) }
+    val index: usize = match t {
+        TBool => 0
+        TChar => 1
+        TI8 => 2
+        TI16 => 3
+        TI32 => 4
+        TI64 => 5
+        TI128 => 6
+        TU8 => 7
+        TU16 => 8
+        TU32 => 9
+        TU64 => 10
+        TU128 => 11
+        TIsize => 12
+        TUsize => 13
+        TF16 => 14
+        TF32 => 15
+        TF64 => 16
+        TF128 => 17
+        TStr => 18
+        TNull => 19
+        TVoid => 20
+        TLib => 21
+        _ => { return append_type(a, t) }
+    }
+    // 后端以 0 标识缺省句柄，因此首个类型槽不作为共享句柄返回。
+    val cached = a.scalars[index]
+    if cached != 0 { return cached }
+    val h = append_type(a, t)
+    a.scalars[index] = h
     h
 }
 
@@ -106,7 +146,7 @@ pub fun make_fn(a: TypeArena, params: u32[], return_type: u32): u32 {
     make(a, TFn(id))
 }
 
-// T?? 塌缩为 T?:Frond 的 nullable 无 Some 构造,包一层 null 不可表示。
+// 内部 Nullable<Nullable<T>> 归一为 Nullable<T>。源码显式 T?? 由 sema 拒绝。
 pub fun make_nullable(a: TypeArena, inner: u32): u32 {
     val resolved = resolve(a, inner)
     match get(a, resolved) {
@@ -118,9 +158,76 @@ pub fun make_nullable(a: TypeArena, inner: u32): u32 {
     }
 }
 
+// 哈希仅用于选桶。以原始子句柄判等，类型变量绑定变化不会改变驻留表的键。
+fun same_args(left: u32[], right: u32[]): bool {
+    if left.len() != right.len() { return false }
+    var i: usize = 0
+    while i < left.len() {
+        if left[i] != right[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fun grow_named_types(a: TypeArena): void {
+    val old = a.named_types
+    val slots = [0u64, ..(old.len() * 2)]
+    val mask = slots.len() - 1
+    var i: usize = 0
+    while i < old.len() {
+        val entry = old[i]
+        if entry != 0u64 {
+            var pos = ((entry >> 32u64) as usize) & mask
+            while slots[pos] != 0u64 { pos = (pos + 1) & mask }
+            slots[pos] = entry
+        }
+        i = i + 1
+    }
+    a.named_types = slots
+}
+
+fun make_named(a: TypeArena, name: str, args: u32[], generic: bool): u32 {
+    var hash = 0u64
+    var pos: usize = 0
+    if a.named_types.len() > 0 {
+        hash = Hash.key(name)
+        if generic { hash = hash ^ 0x9e3779b9u64 }
+        var i: usize = 0
+        while i < args.len() {
+            hash = (hash ^ (args[i] as u64)) * 16777619u64
+            i = i + 1
+        }
+        hash = hash & 0xffffffffu64
+        val mask = a.named_types.len() - 1
+        pos = (hash as usize) & mask
+        while a.named_types[pos] != 0u64 {
+            val entry = a.named_types[pos]
+            if (entry >> 32u64) == hash {
+                val h = entry as u32
+                match detail_of(a, detail_id_of(get(a, h))) {
+                    DAdt(n, xs) => { if !generic && n == name && same_args(xs, args) { return h } }
+                    DGeneric(n, xs) => { if generic && n == name && same_args(xs, args) { return h } }
+                    _ => {}
+                }
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    val h = if generic {
+        append_type(a, TGeneric(make_detail(a, DGeneric(name, args))))
+    } else {
+        append_type(a, TAdt(make_detail(a, DAdt(name, args))))
+    }
+    if a.named_types.len() > 0 && h != 0 {
+        a.named_types[pos] = (hash << 32u64) | (h as u64)
+        a.named_count = a.named_count + 1
+        if a.named_count * 3 >= a.named_types.len() * 2 { grow_named_types(a) }
+    }
+    h
+}
+
 pub fun make_adt(a: TypeArena, name: str, type_args: u32[]): u32 {
-    val id = make_detail(a, DAdt(name, type_args))
-    make(a, TAdt(id))
+    make_named(a, name, type_args, false)
 }
 
 pub fun make_record(a: TypeArena, fields: FT[], name: str?): u32 {
@@ -144,8 +251,7 @@ pub fun make_module_ref(a: TypeArena, path: str, env: u32): u32 {
 }
 
 pub fun make_generic(a: TypeArena, name: str, args: u32[]): u32 {
-    val id = make_detail(a, DGeneric(name, args))
-    make(a, TGeneric(id))
+    make_named(a, name, args, true)
 }
 
 pub fun from_scalar_name(a: TypeArena, name: str): u32 {
@@ -342,7 +448,7 @@ pub fun kind_of(a: TypeArena, ty: u32): SemKind {
     }
 }
 
-// kind 变量解析(沿绑定链;递归形态 — 循环形态会被 match 窄化卡住)。
+// 沿绑定链解析 kind 变量。
 pub fun resolve_kind(a: TypeArena, kind: SemKind): SemKind {
     match kind {
         SKVar(idx) => {
@@ -361,9 +467,7 @@ pub fun resolve_kind(a: TypeArena, kind: SemKind): SemKind {
     }
 }
 
-// kind 合一:成功则绑定 kind 变量。
-// Rust Result<(),()> 的 bool 镜像(true=Ok)。void 载荷的 Throw 在引擎
-// 上有运行期风险,不用。
+// 合一两个 kind。冲突时返回 false，成功时绑定未解析的 kind 变量。
 pub fun unify_kind(a: TypeArena, k1: SemKind, k2: SemKind): bool {
     val r1 = resolve_kind(a, k1)
     val r2 = resolve_kind(a, k2)
@@ -409,7 +513,7 @@ fun bind_kind(a: TypeArena, idx: u32, target: SemKind): void {
 
 // ─── resolve / occurs / unify ─────────────────────────────────────
 
-// ── tvar 直访(片4b:求解器候选写回 + 9.4 默认绑定)──
+// ── 类型变量表访问 ──────────────────────────────────────────────
 
 pub fun tvars_len(a: TypeArena): usize {
     a.tvars.len()
@@ -431,8 +535,7 @@ pub fun tvar_is_rigid(a: TypeArena, idx: u32): bool {
 
 // 原槽绑定(覆盖 bound;保 is_rigid/kind)。
 pub fun bind_var(a: TypeArena, idx: u32, target: u32): void {
-    // Direct indexed set: the ported linear scan made every bind O(tvars) —
-    // 21% of ALL node executions in std checking.
+    // Handle indices address the variable table directly.
     if (idx as usize) < a.tvars.len() {
         match a.tvars.get(idx as usize) {
             null => {}
@@ -444,7 +547,7 @@ pub fun bind_var(a: TypeArena, idx: u32, target: u32): void {
 pub fun resolve(a: TypeArena, h: u32): u32 {
     var cur = h
     var guard: i64 = 0
-    while guard < 100000 {
+    while guard <= a.tvars.len() as i64 {
         match get(a, cur) {
             TTypeVar(idx) => {
                 match a.tvars.get(idx as usize) {
@@ -478,7 +581,7 @@ pub fun resolve_mut(a: TypeArena, h: u32): u32 {
     }
     var cur = h
     var guard: i64 = 0
-    while guard < 100000 {
+    while guard <= a.tvars.len() as i64 {
         match get(a, cur) {
             TTypeVar(idx) => {
                 match a.tvars.get(idx as usize) {
@@ -625,7 +728,7 @@ pub fun occurs(a: TypeArena, var_idx: u32, ty: u32): bool {
     }
 }
 
-// ─── unify(镜像 Arena.rs unify 全分支)────────────────────────────
+// ─── 类型合一 ───────────────────────────────────────────────────
 
 pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
     val x = resolve_mut(a, t1)
@@ -928,7 +1031,7 @@ fun named_parts(a: TypeArena, h: u32, which: str): SU {
     }
 }
 
-// ─── display(Display.rs 镜像)─────────────────────────────────────
+// ─── 类型格式化 ─────────────────────────────────────────────────
 
 pub fun display(a: TypeArena, h: u32): str {
     val resolved = resolve(a, h)

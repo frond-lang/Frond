@@ -1,0 +1,9 @@
+// Zero means the requested nonempty, aligned extent cannot be represented.
+// A zero-length allocation still occupies one alignment unit.
+pub fun aligned_size(bytes: u64, alignment: u64): u64 {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 { return 0u64 }
+    if bytes == 0 { return alignment }
+    val mask = alignment - 1
+    if bytes > 0xffffffffffffffffu64 - mask { return 0u64 }
+    (bytes + mask) & (0xffffffffffffffffu64 - mask)
+}

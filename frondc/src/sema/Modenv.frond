@@ -1,18 +1,18 @@
-// Modenv.frond — 模块环境层(1E):Rust Inference/ModuleEnv.rs 的镜像。
-// register_builtins / ensure_module_env(逐层 env 层级)/ register_module_aliases
-// / process_import_decls(Bug#103 std 层再输出)/ predeclare_declarations(_with_origin)
-// / populate_witness_table / wrap_async_return。
+// 建立模块作用域，注册内建名称，解析导入并预声明符号。
+// Trait 见证表和异步返回类型也在此模块中构造。
 
+import module.StdPaths.{is_primitive_module, is_prelude_module}
+import module.Strings.{sort_strings}
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import syntax.Ast
-import types.Arena.{fresh_rigid_var, fresh_type_var, make, make_adt, make_array, make_async, make_channel, make_fn, make_module_ref, make_nullable, make_ref, make_throw, resolve}
+import types.Arena.{fresh_rigid_var, fresh_type_var, get, make, make_adt, make_array, make_async, make_channel, make_fn, make_module_ref, make_nullable, make_ref, make_throw, resolve}
 import types.Ty
 
 import sema.Data.{new_err}
 import sema.Envs.{define, lookup, lookup_local, redefine, snapshot_names}
-import sema.Semares.{dynamic_type_id, find_last_sub, get_trait_def, get_type_def, list_has_str, module_logical_path, record_module_import, resolve_trait_key, resolve_type_key, tail_seg, trait_parent_closure, type_def_idx, witness_register}
+import sema.Semares.{cached_tail_seg, dynamic_type_id, find_last_sub, get_trait_def, get_type_def, list_has_str, module_logical_path, record_module_import, resolve_trait_key, resolve_type_key, tail_seg, trait_parent_closure, type_def_idx, witness_register}
 import sema.Ictx.{is_builtin_generic_type, is_this_param, lookup_type_binding, make_builtin_generic, numeric_builtin_names, numeric_ty_of, pop_frame, push_type_bindings}
 import sema.Populate.{collect_module_trait_names, collect_module_type_names, from_type_name_full}
 import sema.Typeast.{type_from_ast}
@@ -93,10 +93,10 @@ pub fun register_module_aliases(ctx: ICtx, a: TypeArena, s: SemaRes,
     while i < module_paths.len() {
         val path = module_paths.get(i) ?? ""
         if path.len() > 0 {
-            val is_std = path == "std" || Str.starts_with(path, "std.")
+            val is_std = path == "std" || Str.starts_with(path, "std.") || Str.starts_with(path, "builtin.")
             val anchor = if is_std { std_env } else { root_env }
             val module_env = ensure_module_env(ctx, a, s, path, anchor)
-            val last_seg = tail_seg(path)
+            val last_seg = Semares.cached_tail_seg(s, path)
             if last_seg.len() > 0 && Str.contains(path, ".") {
                 if lookup(s.env, anchor, last_seg) == null {
                     val mod_ref_ty = make_module_ref(a, path, module_env)
@@ -108,7 +108,7 @@ pub fun register_module_aliases(ctx: ICtx, a: TypeArena, s: SemaRes,
     }
 }
 
-// ─── process_import_decls(Bug#103 std 层再输出)───────────────────
+// ─── process_import_decls( std 层再输出)───────────────────
 
 
 fun last_dot_index(s: str): i64 {
@@ -117,8 +117,7 @@ fun last_dot_index(s: str): i64 {
 
 
 
-// ─── std origin 索引(一次预建;算法优化轮)──────────────────────
-// 语义等价:hit = origin ∈ subtree(F) ∪ direct(parent(F));排序去重不变。
+// 为标准库导入建立子树和同目录索引，查询结果按名称排序并去重。
 
 fun origin_index_build(s: SemaRes): void {
     val keys = s.std_binding_origins.keys()
@@ -207,6 +206,9 @@ fun origins_for_import(s: SemaRes, full_path: str, import_parent: str): List<str
 }
 
 pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, env: u32): void {
+    // The target pass has already bound exactly the requested local names.
+    if s.restricted { return }
+    val application = !Str.starts_with(m.name, "std/") && !is_primitive_module(m.name)
     // 本模块路径前缀(env 链自引用解析)。
     match module_logical_path(m.name) {
         null => {}
@@ -225,20 +227,23 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
                 val full_path = Semares.str_join(module_path, ".")
                 record_module_import(s, m.name, full_path)
                 val module_env = ensure_module_env(ctx, a, s, full_path, env)
-                // ── 方案 B:用户模块导入的成员再输出(引擎 ModuleEnv 同步;
-                // 历史上 `import Helper; helper_value()` 经 root 预declare glob
-                // 解析,环境面收缩后导入语句成为唯一通道)──
+                // 显式导入的用户模块成员注册到当前模块环境。
                 match s.module_envs.get(full_path) {
                     null => {}
                     target_env => {
                         if (target_env ?? 0) != env {
+                            val source = Str.join(module_path, "/") + ".frond\u{0}"
                             val names = Envs.snapshot_names(s.env, target_env ?? 0)
                             var ni: usize = 0
                             while ni < names.len() {
                                 val nm = names.get(ni) ?? ""
                                 match Envs.lookup_local(s.env, target_env ?? 0, nm) {
                                     null => {}
-                                    sym_ty => { Envs.define(s.env, env, nm, sym_ty ?? 0) }
+                                    sym_ty => {
+                                        if !application || !s.private_functions.has(source + nm) {
+                                            Envs.define(s.env, env, nm, sym_ty ?? 0)
+                                        }
+                                    }
                                 }
                                 ni = ni + 1
                             }
@@ -251,13 +256,10 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
                 if dot >= 0 {
                     import_parent = Str.substring(full_path, 0, dot as usize)
                 }
-                // origins:自身子树 + 同目录兄弟(Go 目录包语义)。
-                // 算法优化:一次预建索引(subtree[prefix] = 子树全部 origin;
-                // direct[parent] = 直接子 origin),查询 O(命中数)——替代
-                // 逐 import 全量扫描 + 每 origin split(语义等价:hit =
-                // origin ∈ subtree(F) ∪ direct(parent(F)),排序去重不变)。
+                // 返回导入模块自身子树及同目录兄弟模块的来源。预建索引避免对每个导入项
+                // 重复扫描全部来源路径；结果仍按名称排序并去重。
                 val origins = origins_for_import(s, full_path, import_parent)
-                // 排序 + 去重(Rust sort+dedup 语义)。
+                // 按字典序排序并去重，以保持导入成员的处理顺序稳定。
                 str_list_sort(origins)
                 // 首段 ModuleRef(std. 限定链)再注册进导入方 env。
                 val first = Str.split(full_path, ".")[0]
@@ -277,6 +279,7 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
                         null => {}
                         origin_env => {
                             // origin 模块 env 的全部绑定再输出(函数/ctor)。
+                            val source = Str.replace(origin, ".", "/") + ".frond\u{0}"
                             val names = snapshot_names(s.env, origin_env)
                             str_list_sort(names)
                             var ni: usize = 0
@@ -284,12 +287,27 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
                                 val name = names.get(ni) ?? ""
                                 match lookup_local(s.env, origin_env, name) {
                                     null => {}
-                                    sym_ty => { define(s.env, env, name, sym_ty) }
+                                    sym_ty => {
+                                        if !application || !s.private_functions.has(source + name) {
+                                            // 目录包短名可能与导出成员同名，成员导入应保留为可调用绑定。
+                                            if !define(s.env, env, name, sym_ty) {
+                                                match lookup_local(s.env, env, name) {
+                                                    null => {}
+                                                    old_ty => {
+                                                        match get(a, old_ty ?? 0) {
+                                                            TModuleRef(_) => { redefine(s.env, env, name, sym_ty) }
+                                                            _ => {}
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 ni = ni + 1
                             }
                             // 尾短名 ModuleRef(限定短形态)。
-                            val short = tail_seg(origin)
+                            val short = Semares.cached_tail_seg(s, origin)
                             if lookup(s.env, env, short) == null {
                                 val mod_ref_ty = make_module_ref(a, origin, origin_env)
                                 define(s.env, env, short, mod_ref_ty)
@@ -300,12 +318,18 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
                 }
                 // ── 选择导入:目标模块 env 按裸名取符号注册别名 ──
                 match items {
-                    null => {}
                     NoItems => {}
                     Items(iis) => {
                         var ki: usize = 0
                         while ki < iis.len() {
                             val item = iis[ki]
+                            val declaration = Str.join(module_path, "/") + ".frond\u{0}" + item.name
+                            if application && s.private_functions.has(declaration) {
+                                val sp = m.decls[di].span
+                                Semares.add_error(s, new_err("'{item.name}' is @internal (a stdlib implementation primitive)", sp.line, sp.column))
+                                ki = ki + 1
+                                continue
+                            }
                             match lookup_local(s.env, module_env, item.name) {
                                 null => {}
                                 sym_ty => {
@@ -314,15 +338,13 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
                                         null => {}
                                         al => { local = al }
                                     }
-                                    // S2c 优先级格(env 层):显式条目 define
-                                    // 失败(std 预declare 同层首胜)时 redefine
-                                    // 覆盖 —— 显式 > 环境层任意既有绑定。
+                                    // 显式导入优先于模块环境中已有的同名绑定。
                                     if !define(s.env, env, local, sym_ty) {
                                         redefine(s.env, env, local, sym_ty)
                                     }
-                                    // S2c:显式条目归属登记(裸名多主零静默
-                                    // 的豁免面;引擎 alias_keys 同步语义)。
-                                    s.import_alias_owners.set(s.current_module_name + "\u{0}" + local, true)
+                                    val owner = Semares.str_join(module_path, "/") + ".frond"
+                                    s.import_alias_targets.set(m.name + "\u{0}" + local,
+                                        owner + "\u{0}" + item.name)
                                 },
                             }
                             ki = ki + 1
@@ -336,23 +358,14 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
     }
 }
 
-// 字节序排序(镜像 Rust sort:字节级)。
+// 按 UTF-8 字节序排序名称。
 pub fun str_list_sort(items: List<str>): void {
-    var i: usize = 1
-    while i < items.len() {
-        val key = items.get(i) ?? ""
-        var j: i64 = i as i64 - 1
-        var go = true
-        while go && j >= 0 {
-            val cur = items.get(j as usize) ?? ""
-            if str_bytes_lt(key, cur) {
-                items.set((j + 1) as usize, cur)
-                j = j - 1
-            } else {
-                go = false
-            }
-        }
-        items.set((j + 1) as usize, key)
+    if items.len() < 2 { return }
+    val sorted = items.as_array()
+    sort_strings(sorted)
+    var i: usize = 0
+    while i < sorted.len() {
+        items.set(i, sorted[i])
         i = i + 1
     }
 }
@@ -404,10 +417,9 @@ pub fun predeclare_declarations_with_origin(ctx: ICtx, a: TypeArena, s: SemaRes,
 }
 
 pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, root_env: u32): void {
-    // 模块上下文(镜像 populate_module:canonical 化需要)。
+    // 设置当前模块，以便类型名称解析使用模块作用域。
     s.current_module_name = m.name
-    s.pending_own_types = collect_module_type_names(m)
-    s.pending_own_traits = collect_module_trait_names(m)
+    Semares.set_pending_own_names(s, collect_module_type_names(m), collect_module_trait_names(m))
     var di: usize = 0
     while di < m.decls.len() {
         match m.decls[di].decl {
@@ -426,13 +438,16 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
         mp => { ensure_module_env(ctx, a, s, mp, root_env) }
     }
     ctx.current_module_env = module_env
-    // 同模块重复函数定义(define 第一获胜,静默 → Bug#94 报错)。
+    // 同一模块中的重复函数定义会报告错误。
     val seen_fns = List.empty<str>()
     di = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
         match sd.decl {
-            FunDeclD(_, name, tps, params, rt, _, is_async, _, attrs, _) => {
+            FunDeclD(vis, name, tps, params, rt, _, is_async, _, attrs, _) => {
+                if !s.restricted && vis == Priv && Str.starts_with(m.name, "std/") {
+                    s.private_functions.set(m.name + "\u{0}" + name, true)
+                }
                 if list_has_str(seen_fns, name) {
                     Semares.add_error(s, new_err(
                         "duplicate definition of function '{name}' in this module", sd.span.line, sd.span.column))
@@ -463,10 +478,7 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                 val ret_ty = wrap_async_return(a, ret_ty_raw, is_async)
                 val fn_ty = make_fn(a, param_types, ret_ty)
                 define(s.env, module_env, name, fn_ty)
-                // 方案 B(用户裁决 2026-09-05):root 环境面(全模块裸
-                // 可见)只收 @export 且仅 builtin 层生效(引擎
-                // ModuleEnv is_ambient_exported 同步);其余裸名一律模块
-                // 内或显式选择性导入(S2c 优先级格)。
+                // Raw 只供标准库使用，prelude 的公开声明进入应用根作用域。
                 var exported = false
                 var xi: usize = 0
                 while xi < attrs.len() {
@@ -475,7 +487,10 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                     }
                     xi = xi + 1
                 }
-                if exported && Str.starts_with(s.current_module_name, "builtin/") {
+                if exported && is_primitive_module(m.name) {
+                    define(s.env, s.module_envs.get("std.layer") ?? root_env, name, fn_ty)
+                    s.raw_owners.set(name, m.name)
+                } else if exported && is_prelude_module(m.name) {
                     define(s.env, root_env, name, fn_ty)
                 }
                 if tps.len() > 0 {
@@ -555,6 +570,7 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                                 }
                             }
                             if is_stdlib_mod {
+                                redefine(s.env, module_env, ctor.name, ctor_fn_ty)
                                 redefine(s.env, root_env, ctor.name, ctor_fn_ty)
                             } else {
                                 define(s.env, module_env, ctor.name, ctor_fn_ty)
@@ -568,6 +584,7 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                         val inner_ty = type_from_ast(ctx, a, s, inner, m.arena)
                         val ctor_fn_ty = make_fn(a, [inner_ty], self_ty)
                         if is_stdlib_mod {
+                            redefine(s.env, module_env, ctor_name, ctor_fn_ty)
                             redefine(s.env, root_env, ctor_name, ctor_fn_ty)
                         } else {
                             define(s.env, module_env, ctor_name, ctor_fn_ty)

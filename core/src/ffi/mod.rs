@@ -1,12 +1,9 @@
 #![allow(non_snake_case)]
 //! ffi — Foreign Function Interface modules.
 //!
-//! FFI form: **only** stdlib `@extern("C") #{ }#` (compiled and linked into the
-//! frond binary by build.rs). Runtime symbol resolution goes through [`Symbols`]
-//! (dlsym self-lookup + cache); there is no longer a compile-time binding table.
-//!
-//! User code is not allowed to use FFI directly (`@extern`/`#{ }#` are only
-//! available to builtin modules).
+//! The host build pairs declaration-only Raw functions with implementations
+//! in core/src/ffi/host. Symbols resolves the resulting registry at runtime.
+//! The native backend binds its own primitives independently.
 //!
 //! Aggregates:
 //! - [`Abi`]: C ABI dynamic invoker (trampoline table, architecture-independent)

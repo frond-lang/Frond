@@ -1,0 +1,40 @@
+import builtin.address.Raw.{raw_load, raw_load8}
+
+fun space(c: u8): bool { c == 32 || (c >= 9 && c <= 13) }
+
+fun known_atom(start: u64, end: u64, names: u64): bool {
+    if start == end { return false }
+    if raw_load8(start) == 42 { return true }
+    var pos = names + 8
+    val limit = pos + raw_load(names)
+    while pos < limit {
+        val first = pos
+        while pos < limit && raw_load8(pos) != 44 { pos = pos + 1 }
+        if pos - first == end - start {
+            var i = 0u64
+            while first + i < pos && raw_load8(first + i) == raw_load8(start + i) { i = i + 1 }
+            if first + i == pos { return true }
+        }
+        pos = pos + 1
+    }
+    false
+}
+
+// A whitespace-only signature has zero parameters. Every comma requires
+// a non-empty type on both sides, including for dynamically built strings.
+fun rt_ffi_signature(text: u64, names: u64): i32 {
+    var pos = text + 8
+    val limit = pos + raw_load(text)
+    while pos < limit && space(raw_load8(pos)) { pos = pos + 1 }
+    if pos == limit { return 1 }
+    loop {
+        val start = pos
+        while pos < limit && raw_load8(pos) != 44 { pos = pos + 1 }
+        var end = pos
+        while end > start && space(raw_load8(end - 1)) { end = end - 1 }
+        if !known_atom(start, end, names) { return 0 }
+        if pos == limit { return 1 }
+        pos = pos + 1
+        while pos < limit && space(raw_load8(pos)) { pos = pos + 1 }
+    }
+}

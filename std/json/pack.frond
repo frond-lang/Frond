@@ -10,3 +10,4 @@
 pub pack Json
 pub pack Parse
 pub pack Format
+pub pack JsonError

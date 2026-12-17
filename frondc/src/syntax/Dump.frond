@@ -1,35 +1,39 @@
-// Dump.frond — 前端差分呈现(1A/1B):tokens/ast 两级输出(从 Main 拆出)。
-//
-// 与 Rust 侧对位:debug_tokens 的 "{:>4}:{:<3} {:<20} {}" 行格式与
-// debug_ast 的 S 表达式打印。差分口径见 tests/scripts/diff_lex.sh 与
-// diff_ast.sh。
+// 输出 token 列表和语法树的稳定调试表示。
 
-import std.core.types.Str
-import syntax.Lex.{lexeme, tokenize}
-import syntax.Ast.{print_module}
+import syntax.Lex.{lexeme, tokenize_bytes}
+import syntax.AstPrinter.{print_module}
 import syntax.Parse.{parse_module_text}
+import std.io.Console.{print, println}
+import std.core.reflect.Reflect
 
-// {:>4} 的对位:右对齐补空格。
+val spaces: str[] = [
+    "", " ", "  ", "   ", "    ", "     ", "      ", "       ", "        ", "         ",
+    "          ", "           ", "            ", "             ", "              ",
+    "               ", "                ", "                 ", "                  ",
+    "                   ", "                    ",
+]
+
+// 将行号按指定宽度右对齐。
 fun pad_left(s: str, width: i64): str {
     val n = s.len() as i64
     if n >= width {
         s
     } else {
-        Str.repeat(" ", (width - n) as i32) + s
+        spaces[(width - n) as usize] + s
     }
 }
 
-// {:<3}/{:<20} 的对位:左对齐补空格。
+// 将列号和 token 名称按指定宽度左对齐。
 fun pad_right(s: str, width: i64): str {
     val n = s.len() as i64
     if n >= width {
         s
     } else {
-        s + Str.repeat(" ", (width - n) as i32)
+        s + spaces[(width - n) as usize]
     }
 }
 
-// 一行 token 输出:与 Rust debug_tokens 的 "{:>4}:{:<3} {:<20} {}" 对位。
+// 输出行号、列号、token 名称和源码词素。
 fun format_line(sb: u8[], t: Tk): str {
     val lex = lexeme(sb, t)
     pad_left("{t.line}", 4) + ":" + pad_right("{t.column}", 3) + " " +
@@ -38,7 +42,7 @@ fun format_line(sb: u8[], t: Tk): str {
 
 fun dump_tokens(text: str): void {
     val sb = text.bytes()
-    val toks = tokenize(text)
+    val toks = tokenize_bytes(sb)
     var i: i64 = 0
     val count = toks.len() as i64
     while i < count {

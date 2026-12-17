@@ -76,8 +76,7 @@ pub fn cmd_init(name: Option<String>) {
     } else {
         format!("{}/{}", target_dir, DEFAULT_ENTRY)
     };
-    // Console is under builtin/io and visible by default, so no import is needed.
-    let main_content = "fun main(): void {\n    println(\"Hello, Frond!\")\n}\n";
+    let main_content = "import std.io.Console.{println}\n\nfun main(): void {\n    println(\"Hello, Frond!\")\n}\n";
     if let Err(e) = fs::write(&main_path, main_content) {
         eprintln!("error: could not write '{}': {}", main_path, e);
         process::exit(1);

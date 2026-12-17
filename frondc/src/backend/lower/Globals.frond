@@ -1,0 +1,298 @@
+import backend.Llvm
+import backend.Target.{target_data}
+import backend.runtime.Tracing.{uses_concurrency}
+import syntax.Ast
+import sema.Semares
+import types.Arena
+import types.Ty
+import std.core.types.Str
+import std.collections.List
+import std.collections.Map
+import backend.instance.Generics.{type_repr_h}
+import backend.layout.Scalar.{ty_kind}
+import backend.layout.Types.{llty_for_h}
+import backend.lower.Literals.{int_digits, int_radix}
+import std.ffi.FfiError
+
+// 查找结果写入 gv_ptr 和 gv_key，供调用方读取槽位及其类型。
+var restricted_globals: bool = false
+var gv_ptr: u64 = 0
+var gv_key: str = ""
+
+// ── 模块级 var/val(全局槽)──────────────────────────────
+// 模块级 var/val 使用 LLVM private 全局槽，并在 main 中按模块初始化顺序赋值。
+// 槽位按模块名和变量名索引，类型注解优先，无注解变量在初始化时确定类型。
+var gvar_slots: Map<str, u64> = Map.empty<str, u64>()
+var gvar_tys: Map<str, u32> = Map.empty<str, u32>()
+var gvar_n: i64 = 0
+var gvar_keys: List<str> = List.empty<str>()
+var compiler_slots: List<u64> = List.empty<u64>()
+var compiler_types: List<u64> = List.empty<u64>()
+var compiler_saved: List<u64> = List.empty<u64>()
+var heap_state_field_indices: Map<str, u64> = Map.empty<str, u64>()
+var heap_state_fields: List<u64> = List.empty<u64>()
+var heap_state_values: List<u64> = List.empty<u64>()
+var heap_state_offset: u64 = 0
+var heap_state_type: u64 = 0
+var heap_state_tls: u64 = 0
+var heap_context_override: u64 = 0
+
+// Snapshot only the compiler backend's globals. Its tables are rebound
+// before use, so restoring the original bindings removes every task edge.
+pub fun save_compiler_globals(lib: Lib, b: u64, save: bool): Throw<void, FfiError> {
+    var i: usize = 0
+    while i < compiler_slots.len() {
+        val slot = compiler_slots.get(i) ?? 0u64
+        val saved = compiler_saved.get(i) ?? 0u64
+        val ty = compiler_types.get(i) ?? 0u64
+        val src = if save { slot } else { saved }
+        val dst = if save { saved } else { slot }
+        Llvm.build_store(lib, b, Llvm.build_load(lib, b, ty, src, "state")?, dst)?
+        i = i + 1
+    }
+    Ok(void)
+}
+
+pub fun collect_gvars(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, mods: List<ModuleAst>, runtime: bool): Throw<void, FfiError> {
+    restricted_globals = runtime
+    gvar_n = 0
+    gvar_keys = List.empty<str>()
+    compiler_slots = List.empty<u64>()
+    compiler_types = List.empty<u64>()
+    compiler_saved = List.empty<u64>()
+    heap_state_field_indices = Map.empty<str, u64>()
+    heap_state_fields = List.empty<u64>()
+    heap_state_values = List.empty<u64>()
+    heap_state_offset = 0
+    heap_state_type = 0
+    heap_state_tls = 0
+    heap_context_override = 0
+    gvar_slots = Map.empty<str, u64>()
+    gvar_tys = Map.empty<str, u32>()
+    var mi: usize = 0
+    while mi < mods.len() {
+        val m = mods.get(mi) ?? (mods.get(0) ?? ModuleAst("", null,
+            AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []))
+        var di: usize = 0
+        while di < m.decls.len() {
+            match m.decls[di].decl {
+                ExprDeclD(_, stmt0) => {
+                    match stmt0 {
+                        null => {}
+                        st0 => {
+                            match m.arena.stmt(st0 ?? 0).node {
+                                VarDeclS(name, ta, init, _) | ValDeclS(name, ta, init, _) => {
+                                    collect_one_gvar(lib, ctx, module, a, s, cache, m, name, ta, init, runtime)?
+                                },
+                                _ => {},
+                            }
+                        },
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1
+        }
+        mi = mi + 1
+    }
+    if runtime {
+        val keys = s.import_alias_targets.keys()
+        var i: usize = 0
+        while i < keys.len() {
+            val key = keys[i]
+            val owner = s.import_alias_targets.get(key) ?? ""
+            if gvar_slots.has(owner) {
+                gvar_slots.set(key, gvar_slots.get(owner) ?? 0u64)
+                gvar_tys.set(key, gvar_tys.get(owner) ?? 0u32)
+                if heap_state_field_indices.has(owner) {
+                    heap_state_field_indices.set(key, heap_state_field_indices.get(owner) ?? 0u64)
+                }
+            }
+            i = i + 1
+        }
+        finish_heap_state(lib, ctx, module)?
+    }
+    Ok(void)
+}
+
+fun heap_state_module(name: str): bool {
+    name == "memory/target/heap/Immix.frond" || name == "memory/target/Resources.frond" ||
+        name == "memory/target/lxr/Work.frond" || name == "memory/target/lxr/Trace.frond" ||
+        name == "memory/target/lxr/Parallel.frond" || name == "memory/target/lxr/Lxr.frond"
+}
+
+fun heap_state_aligned(name: str): bool {
+    name == "occupied" || name == "allocated" || name == "changed_blocks" ||
+        name == "updates" || name == "decrements" || name == "trace_queue"
+}
+
+fun align_heap_state_offset(offset: u64, alignment: u64): u64 {
+    if alignment <= 1 { return offset }
+    val rem = offset % alignment
+    if rem == 0 { offset } else { offset + alignment - rem }
+}
+
+fun append_heap_state_field(lib: Lib, ctx: u64, key: str, name: str, ty: u64,
+    initial: u64): Throw<void, FfiError> {
+    val alignment = if heap_state_aligned(name) { 128u64 }
+        else { Llvm.abi_alignment_of_type(lib, target_data(), ty)? as u64 }
+    val field_offset = align_heap_state_offset(heap_state_offset, alignment)
+    if field_offset > heap_state_offset {
+        val byte = Llvm.int_type(lib, ctx, 8u32)?
+        val padding = Llvm.array_type2(lib, byte, field_offset - heap_state_offset)?
+        heap_state_fields.push(padding)
+        heap_state_values.push(Llvm.const_null(lib, padding)?)
+        heap_state_offset = field_offset
+    }
+    heap_state_field_indices.set(key, heap_state_fields.len() as u64)
+    heap_state_fields.push(ty)
+    heap_state_values.push(initial)
+    heap_state_offset = field_offset + Llvm.abi_size_of_type(lib, target_data(), ty)?
+    Ok(void)
+}
+
+fun finish_heap_state(lib: Lib, ctx: u64, module: u64): Throw<void, FfiError> {
+    if heap_state_fields.len() == 0 { return Ok(void) }
+    heap_state_type = Llvm.struct_type(lib, ctx, heap_state_fields.as_array())?
+    heap_state_tls = Llvm.add_global(lib, module, heap_state_type, ".frond.heap.state")?
+    Llvm.set_linkage_private(lib, heap_state_tls)?
+    Llvm.set_initializer(lib, heap_state_tls, Llvm.const_struct(lib, ctx, heap_state_values.as_array())?)?
+    Llvm.set_alignment(lib, heap_state_tls, 128u32)?
+    Llvm.set_thread_local(lib, heap_state_tls)?
+    val ptr = Llvm.ptr_type(lib, ctx)?
+    heap_context_override = Llvm.add_global(lib, module, ptr, ".frond.heap.override")?
+    Llvm.set_linkage_private(lib, heap_context_override)?
+    Llvm.set_initializer(lib, heap_context_override, Llvm.const_null(lib, ptr)?)?
+    Llvm.set_thread_local(lib, heap_context_override)?
+    Ok(void)
+}
+
+fun current_heap_state(lib: Lib, ctx: u64, builder: u64): Throw<u64, FfiError> {
+    val ptr = Llvm.ptr_type(lib, ctx)?
+    val context = Llvm.build_load(lib, builder, ptr, heap_context_override, "heap.context")?
+    val is_bound = Llvm.build_icmp(lib, builder, context,
+        Llvm.const_null(lib, ptr)?, 33u32, "heap.bound")?
+    Llvm.build_select(lib, builder, is_bound, context, heap_state_tls, "heap.state")
+}
+
+pub fun heap_context_pointer(lib: Lib, ctx: u64, builder: u64): Throw<u64, FfiError> {
+    if heap_state_tls == 0 { throw FfiError(Other, "GC heap context is unavailable") }
+    current_heap_state(lib, ctx, builder)
+}
+
+pub fun heap_context_override_slot(): u64 { heap_context_override }
+
+pub fun global_address(lib: Lib, ctx: u64, builder: u64, key: str): Throw<u64, FfiError> {
+    match heap_state_field_indices.get(key) {
+        null => match gvar_slots.get(key) {
+            null => throw FfiError(Other, "missing global slot " + key)
+            slot => Ok(slot ?? 0u64)
+        },
+        field => Llvm.build_struct_gep(lib, builder, heap_state_type,
+            current_heap_state(lib, ctx, builder)?, (field ?? 0u64) as u32, "heap.slot")
+    }
+}
+
+// There is no second main to run dynamic initializers. Encode scalar
+// literals in the module and reject any initializer we cannot honor.
+fun runtime_initializer(lib: Lib, a: TypeArena, name: str, th: u32, lt: u64, init: Se): Throw<u64, FfiError> {
+    if th != 0 {
+        val kind = ty_kind(Arena.get(a, Arena.resolve(a, th)))
+        match init.node {
+            IntLit(text, _) => {
+                if kind == 0 { return Llvm.const_int_str(lib, lt, int_digits(text), int_radix(text)) }
+            },
+            BoolLit(value) => {
+                if kind == 2 { return Llvm.const_int(lib, lt, if value { 1u64 } else { 0u64 }, false) }
+            },
+            _ => {}
+        }
+    }
+    throw FfiError(Other, "runtime global '{name}' needs an explicit type and an integer or boolean literal")
+}
+
+fun collect_one_gvar(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, m: ModuleAst, name: str, ta: i64?, init: i64, runtime: bool): Throw<void, FfiError> {
+    // 未注解的全局变量先使用 i128 占位槽，初始化时再确定实际类型。
+    var th = 0u32
+    match ta {
+        null => {}
+        t0 => { th = type_repr_h(a, s, m.arena, t0 ?? 0) }
+    }
+    val key = "{m.name}\u{0}{name}"
+    if gvar_slots.get(key) == null {
+        val lt = if th != 0 {
+            llty_for_h(lib, ctx, cache, a, s, th)?
+        } else {
+            Llvm.int_type(lib, ctx, 128u32)?
+        }
+        gvar_keys.push(key)
+        gvar_n = gvar_n + 1
+        val initial = if runtime { runtime_initializer(lib, a, name, th, lt, m.arena.expr(init))? }
+            else { Llvm.const_null(lib, lt)? }
+        if runtime && heap_state_module(m.name) {
+            append_heap_state_field(lib, ctx, key, name, lt, initial)?
+            gvar_slots.set(key, 0u64)
+            if th != 0 { gvar_tys.set(key, th) }
+            return Ok(void)
+        }
+        val symbol = if runtime { "frond.rt." + name } else { "frond_gv{gvar_n}" }
+        val g = Llvm.add_global(lib, module, lt, symbol)?
+        if runtime && (Str.starts_with(name, "tls_") ||
+            (uses_concurrency() && Str.starts_with(m.name, "memory/target/") && !Str.starts_with(name, "shared_"))) {
+            Llvm.set_thread_local(lib, g)?
+        }
+        // The collector updates line accounting while the mutator advances
+        // the allocation counters. Keep these hot words off shared cache lines.
+        if runtime && heap_state_aligned(name) { Llvm.set_alignment(lib, g, 128u32)? }
+        Llvm.set_linkage_private(lib, g)?
+        Llvm.set_initializer(lib, g, initial)?
+        if Str.starts_with(m.name, "backend/") {
+            val saved = Llvm.add_global(lib, module, lt, "frond_saved{gvar_n}")?
+            Llvm.set_linkage_private(lib, saved)?
+            Llvm.set_initializer(lib, saved, Llvm.const_null(lib, lt)?)?
+            compiler_slots.push(g)
+            compiler_types.push(lt)
+            compiler_saved.push(saved)
+        }
+        gvar_slots.set(key, g)
+        if th != 0 {
+            gvar_tys.set(key, th)
+        }
+        if !runtime && gvar_slots.get(name) == null {
+            gvar_slots.set(name, g)
+            if th != 0 {
+                gvar_tys.set(name, th)
+            }
+        }
+    }
+    Ok(void)
+}
+
+pub fun find_gvar(mname: str, name: str): bool {
+    gv_key = "{mname}\u{0}{name}"
+    match gvar_slots.get(gv_key) {
+        null => {
+            if restricted_globals { return false }
+            gv_key = name
+            match gvar_slots.get(name) {
+                null => { return false }
+                g1 => { gv_ptr = g1 ?? 0 }
+            }
+        }
+        g0 => { gv_ptr = g0 ?? 0 }
+    }
+    true
+}
+
+pub fun global_slot(key: str): u64? { gvar_slots.get(key) }
+pub fun global_type(key: str): u32? { gvar_tys.get(key) }
+pub fun set_global_type(key: str, ty: u32): void { gvar_tys.set(key, ty) }
+pub fun resolved_global_key(): str { gv_key }
+pub fun resolved_global_slot(): u64 { gv_ptr }
+pub fun resolved_global_address(lib: Lib, ctx: u64, builder: u64): Throw<u64, FfiError> {
+    global_address(lib, ctx, builder, gv_key)
+}
+
+pub fun application_globals(): List<str> { gvar_keys }

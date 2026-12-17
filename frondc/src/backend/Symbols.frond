@@ -1,0 +1,53 @@
+import sema.Semares
+import sema.Data
+import std.core.types.Str
+
+pub fun mangle(name: str): str {
+    if name == "main" {
+        return "main"
+    }
+    "frond_" + name
+}
+
+// ── 跨模块 ────────────────────────────────────────────────
+
+// 返回模块专属签名环境；模块环境缺失时使用 root 环境。
+pub fun env_of_module(s: SemaRes, mod_name: str, root_env: u32): u32 {
+    match Semares.module_logical_path(mod_name) {
+        null => root_env
+        el => {
+            match s.module_envs.get(el ?? "") {
+                null => root_env
+                me => me ?? root_env
+            }
+        }
+    }
+}
+
+// 入口模块沿用 mangle 生成的符号名以保持 ABI 兼容。
+// 依赖模块的符号名包含模块路径，避免不同模块中的同名函数冲突。
+pub fun mangled_mod_fn(entry_name: str, mod_name: str, fname: str): str {
+    if mod_name == entry_name {
+        return mangle(fname)
+    }
+    var mp = mod_name
+    if Str.ends_with(mp, ".frond") {
+        mp = Str.substring(mp, 0, mp.len() - (6 as usize))
+    }
+    mp = Str.replace(mp, "/", "_")
+    mp = Str.replace(mp, ".", "_")
+    "frond_u_" + mp + "_" + fname
+}
+
+// 函数表键(模块隔离:同名函数跨模块不撞)。
+pub fun fn_key(mod_name: str, fname: str): str {
+    mod_name + "\u{0}" + fname
+}
+
+// 本模块函数已在调用点查询。显式选择导入可消解同名或重命名的函数。
+pub fun resolve_cross_module(s: SemaRes, cur_mod: str, name: str): FSig? {
+    match Semares.imported_func_sig(s, cur_mod, name) {
+        null => if s.restricted { null } else { Semares.get_func_sig(s, name) }
+        target => target
+    }
+}

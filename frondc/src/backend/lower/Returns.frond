@@ -1,0 +1,150 @@
+import backend.Llvm
+import sema.Semares
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.Target.{target_data}
+import backend.layout.Aggregate.{nullable_layout}
+import backend.layout.Scalar.{is_agg_kind, llty_for, opaque_ptr, tmp, ty_kind}
+import backend.layout.Types.{agg_kind, ty_same}
+import backend.lower.Convert.{conv_value}
+import backend.lower.Variants.{result_storage, throw_arm_layout, write_some}
+import backend.runtime.Tracing.{tracing, root_stack_object}
+import memory.Escape.{has_result_slot}
+import std.ffi.FfiError
+
+// 函数返回类型、入口状态和控制流目标块。
+var cur_ret_h: u32 = 0
+var cur_is_main: bool = false
+var cur_nullable_slot: u64 = 0
+var cur_ok_slot: u64 = 0
+
+pub fun ok_slot(): u64 { cur_ok_slot }
+
+// A void return discards its evaluated expression. Only value returns need
+// conversion to the function's declared result type.
+pub fun needs_return_value(a: TypeArena): bool {
+    return cur_is_main || ty_kind(Arena.get(a, Arena.resolve(a, cur_ret_h))) != 4
+}
+
+pub fun return_value_ir(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, value: u64, value_h: u32): Throw<u64, FfiError> {
+    if ty_kind(Arena.get(a, Arena.resolve(a, cur_ret_h))) == 4 {
+        return Ok(value)
+    }
+    // 已有的 nullable 和 null 常量直接转发。仅在值提升到 Some 时
+    // 选择存储位置，调用方的临时槽不会进入普通装箱或嵌套调用。
+    if cur_nullable_slot != 0 {
+        val k = ty_kind(Arena.get(a, Arena.resolve(a, value_h)))
+        val inner = Arena.nullable_inner(a, Arena.resolve(a, cur_ret_h))
+        if (k >= 0 && k < 4) || (agg_kind(a, s, value_h) != 9 && ty_same(a, s, value_h, inner)) {
+            val v = conv_value(lib, ctx, builder, cache, a, s, value, value_h, inner, tmp())?
+            val lt = nullable_layout(lib, ctx, cache, a, s, inner)?
+            val size = Llvm.abi_size_of_type(lib, target_data(), lt)?
+            val dst = result_storage(lib, ctx, builder, cache, cur_nullable_slot, lt, size, false)?
+            return write_some(lib, ctx, builder, cache, lt, dst, v)
+        }
+    }
+    conv_value(lib, ctx, builder, cache, a, s, value, value_h, cur_ret_h, tmp())
+}
+
+pub fun emit_value_return(lib: Lib, builder: u64, a: TypeArena, value: u64): Throw<void, FfiError> {
+    if ty_kind(Arena.get(a, Arena.resolve(a, cur_ret_h))) == 4 {
+        Llvm.build_ret_void(lib, builder)?
+    } else {
+        Llvm.build_ret(lib, builder, value)?
+    }
+    Ok(void)
+}
+
+// 隐式返回(main → i32 0;void → ret void;值类型 → 零值兜底)。
+pub fun emit_implicit_ret(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, ret_h: u32, is_main: bool): Throw<void, FfiError> {
+    if is_main {
+        val i32ty = llty_for(lib, ctx, cache, TI32)?
+        val z = Llvm.const_int_str(lib, i32ty, "0", 10u8)?
+        match Llvm.build_ret(lib, builder, z) {
+            Ok(_) => {}
+            Error(e) => throw e
+        }
+        return Ok(void)
+    }
+    val rt = Arena.resolve(a, ret_h)
+    if ty_kind(Arena.get(a, rt)) == 4 {
+        Llvm.build_ret_void(lib, builder)?
+        return Ok(void)
+    }
+    val raw = Arena.get(a, rt)
+    // 聚合隐式返回 = null ptr 兜底(控制流完整性优先,语义
+    // 上"漏 return 的聚合值"本就是残缺程序)。
+    if is_agg_kind(agg_kind(a, s, rt)) {
+        val lt = opaque_ptr(lib, ctx, cache)?
+        val z = Llvm.const_null(lib, lt)?
+        match Llvm.build_ret(lib, builder, z) {
+            Ok(_) => {}
+            Error(e) => throw e
+        }
+        return Ok(void)
+    }
+    val lt = llty_for(lib, ctx, cache, raw)?
+    val z = if ty_kind(raw) == 1 {
+        Llvm.const_real_str(lib, lt, "0")?
+    } else {
+        Llvm.const_int_str(lib, lt, "0", 10u8)?
+    }
+    match Llvm.build_ret(lib, builder, z) {
+        Ok(_) => {}
+        Error(e) => throw e
+    }
+    Ok(void)
+}
+
+// main 尾值族判定:void / Throw(async void main 的尾/return 族)。
+pub fun main_tail_nonint(a: TypeArena, h: u32): bool {
+    val raw = Arena.get(a, Arena.resolve(a, h))
+    if ty_kind(raw) == 4 {
+        return true
+    }
+    match raw {
+        TThrow(_) => { true }
+        _ => { false }
+    }
+}
+
+pub fun set_return_target(lib: Lib, fref: u64, a: TypeArena, result: u32,
+    is_main: bool, arity: usize): Throw<void, FfiError> {
+    cur_ret_h = result
+    cur_is_main = is_main
+    cur_nullable_slot = 0
+    cur_ok_slot = 0
+    if !is_main && has_result_slot(a, result) {
+        val slot = Llvm.get_param(lib, fref, arity as u32)?
+        match Arena.get(a, Arena.resolve(a, result)) {
+            TThrow(_) => { cur_ok_slot = slot }
+            _ => { cur_nullable_slot = slot }
+        }
+    }
+    Ok(void)
+}
+
+pub fun return_type(): u32 { cur_ret_h }
+pub fun in_main(): bool { cur_is_main }
+
+pub fun caller_slot(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, ret: u32, consume: bool): Throw<u64, FfiError> {
+    if !consume { return Llvm.const_null(lib, opaque_ptr(lib, ctx, cache)?) }
+    // The largest inline payload is a 128-bit scalar. Its ABI can require
+    // 16-byte alignment. A fixed upper bound also covers generic replay.
+    val bytes = Llvm.array_type2(lib, llty_for(lib, ctx, cache, TI8)?, 32u64)?
+    val name = match Arena.get(a, ret) { TThrow(_) => "ok.tmp", _ => "some.tmp" }
+    val slot = Llvm.build_alloca(lib, builder, bytes, name)?
+    Llvm.set_alignment(lib, slot, 16u32)?
+    if tracing() {
+        val layout = match Arena.get(a, ret) {
+            TThrow(_) => throw_arm_layout(lib, ctx, cache, a, s, Arena.thr_parts(a, ret).a, false)?,
+            _ => nullable_layout(lib, ctx, cache, a, s, Arena.nullable_inner(a, ret))?,
+        }
+        root_stack_object(lib, slot, layout)?
+    }
+    Ok(slot)
+}

@@ -1,0 +1,203 @@
+import builtin.address.Raw.{raw_copy, raw_load32, raw_os_free, raw_store32, raw_store8}
+import builtin.filesystem.Raw.{raw_os_SetCurrentDirectoryW, raw_os_CopyFileW, raw_os__wchmod, raw_os_GetFinalPathNameByHandleW, raw_os_FindFirstFileW, raw_os_FindNextFileW, raw_os_FindClose, raw_os_GetLastError}
+import builtin.process.Raw.{raw_os_wcslen, raw_os_memchr}
+import builtin.filesystem.Raw.{raw_os_GetDiskFreeSpaceExW}
+import std.core.mem.internal.Storage.{zeroed}
+import std.os.internal.process.Platform.{utf16, copy_wide}
+import builtin.address.Raw.{raw_load, raw_store}
+import builtin.filesystem.Raw.{raw_os_WriteFile, raw_os_DeleteFileW, raw_os_LoadLibraryExW, raw_os_FreeLibrary, raw_os_QueryPerformanceCounter}
+import builtin.process.Raw.{raw_os_GetTempPathW, raw_os_CreateFileW}
+import builtin.handles.Raw.{raw_os_CloseHandle}
+
+// A loaded image cannot be unlinked on Windows. Keep the exact file name
+// next to the handle until the last owner releases the library.
+fun rt_embed_close(record: u64): i32 {
+    val result = raw_os_FreeLibrary(raw_load(record))
+    raw_os_DeleteFileW(record + 8)
+    raw_os_free(record)
+    result
+}
+
+fun rt_embed_open(image: u64, size: u64, context: u64): u64 {
+    val record = zeroed(65544)
+    val path = record + 8
+    val n = raw_os_GetTempPathW(32768, path)
+    if n <= 0 || n > 32740 { raw_os_free(record); return 0u64 }
+    val suffix = path + (n as u64) * 2
+    raw_store(suffix, 0x006e006f00720066u64)
+    raw_store(suffix + 8, 0x00000000002d0064u64)
+    var retry = 0u64
+    var file = 0u64
+    loop {
+        raw_os_QueryPerformanceCounter(record)
+        var id = raw_load(record) + retry
+        var i = 0u64
+        while i < 16 {
+            raw_store8(suffix + 12 + i * 2, (97u64 + (id & 15u64)) as u8)
+            id = id >> 4
+            i = i + 1
+        }
+        raw_store(suffix + 44, 0x006c006c0064002eu64)
+        // CREATE_NEW never overwrites an existing path.
+        file = raw_os_CreateFileW(path, 1073741824, 0, 0, 1, 256, 0)
+        if file != 18446744073709551615u64 { break }
+        retry = retry + 1
+        if retry == 16 || raw_os_GetLastError() != 80 { raw_os_free(record); return 0u64 }
+    }
+    var pos = 0u64
+    while pos < size {
+        val count = if size - pos > 1048576 { 1048576 } else { (size - pos) as i32 }
+        if raw_os_WriteFile(file, image + pos, count, record, 0) == 0 || raw_load32(record) == 0 { break }
+        pos = pos + (raw_load32(record) as u64)
+    }
+    val closed = raw_os_CloseHandle(file)
+    if closed != 0 && pos == size {
+        val handle = raw_os_LoadLibraryExW(path, 0, 4096)
+        if handle != 0 {
+            raw_store(record, handle)
+            raw_store(context, record)
+            return handle
+        }
+    }
+    raw_os_DeleteFileW(path)
+    raw_os_free(record)
+    0u64
+}
+
+fun wide_path(path: u64, n: u64): u64 {
+    if raw_os_memchr(path, 0, n) != 0 { return 0u64 }
+    utf16(path, n)
+}
+
+fun rt_os_set_cwd(path: u64, n: u64): i32 {
+    val wide = wide_path(path, n)
+    if wide == 0 { return -1 }
+    val ok = raw_os_SetCurrentDirectoryW(wide)
+    raw_os_free(wide)
+    if ok == 0 { -1 } else { 0 }
+}
+
+fun rt_os_disk_space_into(path: u64, n: u64, buf: u64, cap: u64): i32 {
+    if cap < 16 || n == 0 { return -1 }
+    val wide = wide_path(path, n)
+    if wide == 0 { return -1 }
+    val ok = raw_os_GetDiskFreeSpaceExW(wide, buf, buf + 8, 0)
+    raw_os_free(wide)
+    if ok == 0 { -1 } else { 0 }
+}
+
+fun rt_file_copy_raw(src: u64, sn: u64, dst: u64, dn: u64): i32 {
+    val from = wide_path(src, sn)
+    if from == 0 { return -1 }
+    val to = wide_path(dst, dn)
+    var ok = 0
+    if to != 0 {
+        ok = raw_os_CopyFileW(from, to, 0)
+        raw_os_free(to)
+    }
+    raw_os_free(from)
+    if ok == 0 { -1 } else { 0 }
+}
+
+fun rt_file_chmod_raw(path: u64, n: u64, mode: i32): i32 {
+    val wide = wide_path(path, n)
+    if wide == 0 { return -1 }
+    // The Windows CRT accepts only the owner read/write bits.
+    val rc = raw_os__wchmod(wide, mode & 384)
+    raw_os_free(wide)
+    rc
+}
+
+fun rt_fs_realpath_into(path: u64, n: u64, dst: u64, cap: u64): i64 {
+    val wide = wide_path(path, n)
+    if wide == 0 { return -1i64 }
+    // Open files and directories with FILE_FLAG_BACKUP_SEMANTICS and shared
+    // access, then ask the handle for its final path. This resolves symlinks
+    // and junctions as well as relative components.
+    val handle = raw_os_CreateFileW(wide, 0, 7, 0, 3, 0x02000000, 0)
+    raw_os_free(wide)
+    if handle == 18446744073709551615u64 { return -1i64 }
+    val needed = raw_os_GetFinalPathNameByHandleW(handle, 0, 0, 0)
+    if needed <= 0 {
+        raw_os_CloseHandle(handle)
+        return -1i64
+    }
+    val buf = zeroed((needed as u64 + 1) * 2)
+    val units = raw_os_GetFinalPathNameByHandleW(handle, buf, needed + 1, 0)
+    raw_os_CloseHandle(handle)
+    var result = -1i64
+    if units > 0 && units <= needed {
+        // The API returns extended DOS paths. Remove the \?\ prefix, or
+        // translate \?\UNC\server into the regular UNC form.
+        if units >= 8 && raw_load(buf) == 0x005c003f005c005cu64 &&
+            raw_load(buf + 8) == 0x005c0043004e0055u64 {
+            if cap < 2 { result = -2i64 }
+            else {
+                raw_store8(dst, 92u8)
+                raw_store8(dst + 1, 92u8)
+                result = copy_wide(buf + 16, units - 8, dst + 2, cap - 2)
+            }
+            if result >= 0 { result = result + 2 }
+        } else if units >= 4 && raw_load(buf) == 0x005c003f005c005cu64 {
+            result = copy_wide(buf + 8, units - 4, dst, cap)
+        } else {
+            result = copy_wide(buf, units, dst, cap)
+        }
+    }
+    raw_os_free(buf)
+    result
+}
+
+// WIN32_FIND_DATAW begins with dwFileAttributes. cFileName starts at byte 44.
+// The output spans have independent capacities. Each offset counts UTF-8 bytes.
+fun collect_names(handle: u64, data: u64, names: u64, cap: u64, offsets: u64,
+    offset_cap: u64, kinds: u64, kind_cap: u64, limit: u64): i64 {
+    var count = 0u64
+    var pos = 0u64
+    loop {
+        val text = data + 44
+        val units = raw_os_wcslen(text)
+        val head = raw_load32(text)
+        if !((units == 1 && head == 46) || (units == 2 && head == 0x002e002e)) {
+            if count >= limit { return -3i64 }
+            if count >= offset_cap / 4 || count >= kind_cap || pos > 4294967295u64 { return -2i64 }
+            val bytes = copy_wide(text, units as i32, names + pos, cap - pos)
+            if bytes < 0 { return -2i64 }
+            val attrs = raw_load32(data)
+            val kind = if (attrs & 16u32) != 0 { 1u8 } else if (attrs & 1024u32) != 0 { 2u8 } else { 0u8 }
+            raw_store32(offsets + count * 4, pos as u32)
+            raw_store8(kinds + count, kind)
+            pos = pos + bytes as u64
+            count = count + 1
+        }
+        if raw_os_FindNextFileW(handle, data) == 0 {
+            // ERROR_NO_MORE_FILES is the only successful end of enumeration.
+            if raw_os_GetLastError() != 18 { return -1i64 }
+            break
+        }
+    }
+    if pos < cap { raw_store8(names + pos, 0u8) }
+    count as i64
+}
+
+fun rt_dir_list_into(path: u64, n: u64, names: u64, cap: u64, offsets: u64,
+    offset_cap: u64, kinds: u64, kind_cap: u64, limit: u64): i64 {
+    val wide = wide_path(path, n)
+    if wide == 0 { return -1i64 }
+    val bytes = raw_os_wcslen(wide) * 2
+    val pattern = zeroed(bytes + 6)
+    raw_copy(pattern, wide, bytes)
+    raw_os_free(wide)
+    raw_store8(pattern + bytes, 92u8)
+    raw_store8(pattern + bytes + 2, 42u8)
+    val data = zeroed(592)
+    val handle = raw_os_FindFirstFileW(pattern, data)
+    raw_os_free(pattern)
+    var result = -1i64
+    if handle != 18446744073709551615u64 {
+        result = collect_names(handle, data, names, cap, offsets, offset_cap, kinds, kind_cap, limit)
+        raw_os_FindClose(handle)
+    }
+    raw_os_free(data)
+    result
+}

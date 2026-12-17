@@ -1,11 +1,18 @@
 //! Per-document state: text, parse cache, sema snapshot.
 
 use bumpalo::Bump;
+use std::path::Path;
+
+use crate::module::ModuleLoader;
+use crate::sema::Sema::{SemaResult, TypeArena};
+use super::Index::WorkspaceIndex;
 
 use crate::pass::Analyzer;
 use crate::tooling::Common::Diagnostic::Diagnostic;
 use crate::tooling::Common::Pipeline;
-use crate::tooling::Lint::RuleRegistry;
+use crate::tooling::Lint::{LintConfig, RuleRegistry};
+
+pub(super) type CheckCache = (ModuleLoader, TypeArena, SemaResult);
 
 /// Per-document state.
 pub struct DocState {
@@ -18,6 +25,7 @@ pub struct DocState {
     pub prev_decls: Option<Vec<DeclSignature>>,
     /// Cached module key (e.g. "src/Foo.frond") for incremental sema loader lookup.
     pub module_key: Option<String>,
+    previous_types: Vec<String>,
 }
 
 /// Symbol info for documentSymbol and completion.
@@ -76,6 +84,7 @@ impl DocState {
             symbols: Vec::new(),
             prev_decls: None,
             module_key: None,
+            previous_types: Vec::new(),
         }
     }
 
@@ -86,54 +95,100 @@ impl DocState {
         self.content_hash = new_hash;
     }
 
-    /// Recheck: parse → sema → analyze → lint → update diagnostics.
-    /// Phase 1: full recheck on every call (no incremental).
+    /// Check an in-memory document with workspace-relative imports.
     pub fn recheck(&mut self, state: &super::Server::ServerState) -> Vec<Diagnostic> {
-        let arena = Bump::new();
-        let filename = "lsp_buffer.frond";
-
-        // Parse (LSP-safe, never exits)
-        let parse_result = Pipeline::parse_entry_module_lsp(&arena, &self.text, filename);
-        let mut all_diag = parse_result.diagnostics;
-
-        // Load + sema (LSP-safe)
-        let (loader, std_keys, dep_keys) = Pipeline::load_all_modules_or_exit(
-            &parse_result.module, filename
+        let key = self
+            .module_key
+            .clone()
+            .unwrap_or_else(|| "lsp_buffer.frond".to_string());
+        self.check_buffer(
+            &key,
+            &key,
+            state.root.as_deref(),
+            &state.lint_config,
+            None,
+            None,
         );
+        self.diagnostics.clone()
+    }
 
-        match Pipeline::run_sema_pipeline_lsp(
-            &loader, &std_keys, &dep_keys, &parse_result.module, filename
-        ) {
-            Pipeline::SemaOutcome::Ok { sema_result, diagnostics: sema_diag, .. } => {
-                all_diag.extend(sema_diag);
-
-                // Analyze + lint
-                let analysis = Analyzer::analyze(
-                    &parse_result.module,
-                    &parse_result.module.arena,
-                    &sema_result
-                );
-
-                let registry = RuleRegistry::new();
-                let lint_diag = registry.run_all(
-                    &parse_result.module,
-                    &parse_result.module.arena,
-                    &sema_result,
-                    Some(&analysis),
-                    &state.lint_config
-                );
-                all_diag.extend(lint_diag);
-
-                // Extract symbols
-                self.symbols = extract_symbols(&parse_result.module);
-            }
-            Pipeline::SemaOutcome::Err(sema_diag) => {
-                all_diag.extend(sema_diag);
-            }
+    pub(super) fn check_buffer(
+        &mut self,
+        key: &str,
+        path: &str,
+        root: Option<&Path>,
+        lint: &LintConfig,
+        index: Option<&mut WorkspaceIndex>,
+        cache: Option<CheckCache>,
+    ) -> Option<CheckCache> {
+        let bump = Bump::new();
+        let parsed = Pipeline::parse_entry_module_lsp(&bump, &self.text, key);
+        let module = &parsed.module;
+        self.diagnostics = parsed.diagnostics;
+        self.symbols = extract_symbols(module);
+        if let Some(index) = index {
+            index.update_module(key, module);
         }
 
-        self.diagnostics = all_diag.clone();
-        all_diag
+        let signatures = extract_decl_signatures(module);
+        // Declaration signatures refer to types by arena index. The same
+        // index can describe a different annotation after an edit.
+        let types: Vec<_> = module.arena.types.iter().map(|ty| format!("{:?}", ty.node)).collect();
+        let body_edit = self
+            .prev_decls
+            .as_ref()
+            .is_some_and(|old| !is_api_change(old, &signatures) && types == self.previous_types);
+        self.previous_types = types;
+        self.prev_decls = Some(signatures);
+        self.module_key = Some(key.to_owned());
+
+        // Cache a single entry with its dependencies. Rebuild on declaration
+        // changes so imports, removed bindings and their diagnostics stay current.
+        let incremental =
+            cache
+                .filter(|_| body_edit)
+                .and_then(|(mut loader, mut arena, mut sema)| {
+                    if !loader.replace_module(key, &self.text) {
+                        return None;
+                    }
+                    let dirty = [key.to_owned()].into_iter().collect();
+                    match Pipeline::run_sema_incremental(&loader, &dirty, &mut arena, &mut sema) {
+                        Pipeline::SemaIncrementalOutcome::Ok {
+                            type_arena,
+                            sema_result,
+                            diagnostics,
+                            ..
+                        } => Some((loader, type_arena, sema_result, diagnostics)),
+                        _ => None,
+                    }
+                });
+        let (loader, arena, sema, diagnostics) = match incremental {
+            Some(checked) => checked,
+            None => {
+                let (loader, std_keys, dep_keys) = Pipeline::load_all_modules(module, path, root);
+                if loader.has_load_errors() {
+                    self.diagnostics
+                        .extend(Pipeline::load_diagnostics(&loader, key));
+                    return None;
+                }
+                let (arena, sema, diagnostics) =
+                    Pipeline::check_modules(&loader, &std_keys, &dep_keys, module, key);
+                (loader, arena, sema, diagnostics)
+            }
+        };
+
+        self.diagnostics.extend(diagnostics);
+        let analysis = Analyzer::analyze(module, &module.arena, &sema);
+        self.diagnostics.extend(RuleRegistry::new().run_all(
+            module,
+            &module.arena,
+            &sema,
+            Some(&analysis),
+            lint,
+        ));
+
+        // A failed snapshot can contain partial definitions or old diagnostics.
+        (!sema.has_error).then_some((loader, arena, sema))
     }
 }
 
@@ -213,7 +268,7 @@ pub fn extract_decl_signatures(module: &crate::ast::Ast::Module) -> Vec<DeclSign
                 DeclSignature::Import {
                     module_path: module_path.iter().map(|s| s.to_string()).collect(),
                     items: items.as_ref().map(|is| {
-                        is.iter().map(|i| i.name.to_string()).collect()
+                        is.iter().map(|i| format!("{i:?}")).collect()
                     }),
                 }
             }

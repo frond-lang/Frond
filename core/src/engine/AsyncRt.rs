@@ -4,9 +4,10 @@
 use super::*;
 use crate::ir::Ir::*;
 use crate::ir::Ir::Frame;
-use crate::value::Value;
-use std::collections::BinaryHeap;
+use crate::value::{AsyncHandle, AsyncStatus, ChannelValue, HeapObj, Value};
 use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
+use std::sync::Arc;
 
 /// Name of the `duration` field in a Timer event Record.
 const TIMER_DURATION_NS_FIELD: &str = "duration_ns";
@@ -26,8 +27,11 @@ pub struct TimerRuntime {
     /// Monotonically-increasing id allocator (no longer a Vec index, so entries can be popped and
     /// re-pushed).
     next_id: u32,
+    // A select may need to repoll after a different engine took its
+    // message. Keep its original timeout until an arm wins or is cancelled.
+    select_ids: HashSet<TimerId>,
     /// Set of fired ids that have not yet been queried by is_fired (lazily cleaned).
-    fired_set: std::collections::HashSet<crate::ir::Ir::TimerId>,
+    fired_set: HashSet<TimerId>,
 }
 
 struct TimerHeapEntry {
@@ -58,7 +62,8 @@ impl TimerRuntime {
         Self {
             heap: BinaryHeap::new(),
             next_id: 0,
-            fired_set: std::collections::HashSet::new(),
+            fired_set: HashSet::new(),
+            select_ids: HashSet::new(),
         }
     }
     pub fn start(&mut self, duration: std::time::Duration) -> crate::ir::Ir::TimerId {
@@ -71,6 +76,23 @@ impl TimerRuntime {
         }));
         id
     }
+    fn start_select(&mut self, duration: std::time::Duration) -> TimerId {
+        let id = self.start(duration);
+        self.select_ids.insert(id);
+        id
+    }
+
+    fn finish_select(&mut self, timers: &mut Vec<(usize, TimerId)>) {
+        if timers.is_empty() {
+            return;
+        }
+        self.heap.retain(|Reverse(entry)| !timers.iter().any(|&(_, id)| id == entry.id));
+        for (_, id) in timers.drain(..) {
+            self.select_ids.remove(&id);
+            self.fired_set.remove(&id);
+        }
+    }
+
     /// Checks for expired timers, pops them, and returns the list of fired TimerIds.
     /// Returns immediately when the heap top has not expired (O(log n) pop).
     pub fn check_and_fire(&mut self) -> Vec<crate::ir::Ir::TimerId> {
@@ -98,20 +120,23 @@ impl TimerRuntime {
     pub fn next_deadline(&self) -> Option<std::time::Instant> {
         self.heap.peek().map(|Reverse(e)| e.deadline)
     }
-    /// Clears fired_set (all fired-timer events have already been dispatched via check_timers ->
-    /// on_event_arrived).
+    /// Clear all recorded timer notifications.
     pub fn cleanup(&mut self) {
         self.fired_set.clear();
     }
-    /// Clears fired_set except the given ids. Used by check_timers to preserve just-fired timers
-    /// for one event-loop iteration so that a woken `select` frame can still consume them via
-    /// `is_fired` (the consuming-read invariant). Entries not consumed by `is_fired` (regular
-    /// timer awaits, which do not re-query is_fired after firing) are cleaned on the next call.
-    pub fn cleanup_except(&mut self, keep: &[crate::ir::Ir::TimerId]) {
-        if keep.is_empty() {
-            self.fired_set.clear();
-        } else {
-            self.fired_set.retain(|id| keep.contains(id));
+
+    /// Retain only the listed notifications.
+    pub fn cleanup_except(&mut self, keep: &[TimerId]) {
+        self.fired_set.retain(|id| keep.contains(id));
+    }
+
+    /// Discard ordinary timer notifications after delivery. A select needs
+    /// its fired id until the waiting frame actually runs again.
+    fn finish_delivery(&mut self, fired: &[TimerId]) {
+        for id in fired {
+            if !self.select_ids.contains(id) {
+                self.fired_set.remove(id);
+            }
         }
     }
 }
@@ -122,295 +147,248 @@ impl Default for TimerRuntime {
     }
 }
 
-/// AsyncJoin runtime: manages the async-call -> AsyncHandle mapping + completion results.
-///
-/// When an async function call starts a child frame, it registers async_id -> child_fid. When the
-/// child frame completes, it sets the result and fires an AsyncJoin event to wake the awaiting
-/// frame.
-///
-/// Uses dual HashMaps for O(1) bidirectional lookup: async_id -> entry + child_fid -> async_id.
-/// FrameIds are monotonically increasing and never reused, so child_index has no collision risk.
+/// Only live tasks are scheduler roots. Frame ids are never reused on this
+/// thread, so a task's root frame also identifies its completion event.
+/// After completion, the last user handle owns the result's lifetime.
+#[derive(Default)]
 pub struct AsyncJoinRuntime {
-    entries: std::collections::HashMap<crate::ir::Ir::AsyncHandleId, AsyncJoinEntry>,
-    child_index: std::collections::HashMap<FrameId, crate::ir::Ir::AsyncHandleId>,
-    next_async_id: u32,
+    active: std::collections::HashMap<FrameId, Value>,
+    // During shutdown a defer can itself start and await a task. Give that
+    // cleanup a chance to finish before cancelling any new orphan tasks.
+    draining: HashSet<FrameId>,
 }
-struct AsyncJoinEntry {
-    child_fid: FrameId,
-    result: Option<Value>,
-}
+
 impl AsyncJoinRuntime {
-    /// Cycle-collector roots: resolved child results waiting to be joined
-    /// (held outside any frame's value table).
-    /// Hang-watchdog dump: "id(ready)" per pending join entry.
-    pub fn debug_dump(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .map(|(k, v)| format!("{:?}(ready={})", k, v.result.is_some()))
-            .collect()
-    }
-
-    pub fn collect_results(&self, out: &mut Vec<Value>) {
-        for e in self.entries.values() {
-            if let Some(v) = &e.result {
-                out.push(v.clone());
-            }
-        }
-    }
-
     pub fn new() -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            child_index: std::collections::HashMap::new(),
-            next_async_id: 0,
+        Self::default()
+    }
+
+    pub(super) fn register(&mut self, root: FrameId) -> Value {
+        let handle = Value::ref_val(HeapObj::AsyncVal(AsyncHandle::task(root.0)));
+        self.active.insert(root, handle.clone());
+        handle
+    }
+
+    fn shutdown_batch(&mut self) -> Vec<FrameId> {
+        if !self.draining.is_empty() {
+            return Vec::new();
         }
+        let mut roots: Vec<_> = self.active.keys().copied().collect();
+        roots.sort_unstable_by_key(|id| id.0);
+        self.draining.extend(&roots);
+        roots
     }
-    /// Atomically allocates an async_id and registers child_fid (eliminating the race window
-    /// between alloc_id + register).
-    pub fn alloc_and_register(&mut self, child_fid: FrameId) -> crate::ir::Ir::AsyncHandleId {
-        let async_id = crate::ir::Ir::AsyncHandleId(self.next_async_id);
-        self.next_async_id += 1;
-        self.child_index.insert(child_fid, async_id);
-        self.entries.insert(async_id, AsyncJoinEntry { child_fid, result: None });
-        async_id
-    }
-    pub fn find_by_child(&self, child_fid: FrameId) -> Option<crate::ir::Ir::AsyncHandleId> {
-        // Only return incomplete (result=None) entries: a completed old entry's child_fid mapping
-        // may not have been cleaned up yet, so the result state must be double-checked.
-        let async_id = self.child_index.get(&child_fid)?;
-        let entry = self.entries.get(async_id)?;
-        if entry.result.is_none() { Some(*async_id) } else { None }
-    }
-    pub fn find_child_by_async_id(&self, async_id: crate::ir::Ir::AsyncHandleId) -> Option<FrameId> {
-        self.entries.get(&async_id).map(|e| e.child_fid)
-    }
-    /// Tries to fetch an async result. If the result is ready, consumes (removes) the entry.
-    /// Consuming reads prevent entries from growing unbounded.
-    pub fn try_get_result(&mut self, async_id: crate::ir::Ir::AsyncHandleId) -> Option<Value> {
-        let entry = self.entries.get(&async_id)?;
-        if entry.result.is_none() {
-            return None;
-        }
-        let entry = self.entries.remove(&async_id)?;
-        self.child_index.remove(&entry.child_fid);
-        entry.result
-    }
-    pub fn set_result(&mut self, async_id: crate::ir::Ir::AsyncHandleId, value: Value) {
-        if let Some(e) = self.entries.get_mut(&async_id) {
-            e.result = Some(value);
-        }
-    }
-    /// Removes the entry for the given async_id (the waiter has already been woken by
-    /// on_event_arrived and the value injected).
-    pub fn remove_entry(&mut self, async_id: crate::ir::Ir::AsyncHandleId) {
-        if let Some(entry) = self.entries.remove(&async_id) {
-            self.child_index.remove(&entry.child_fid);
-        }
-    }
-}
 
-impl Default for AsyncJoinRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// =========================================================================
-// EventSource trait — event-source abstraction
-//
-// Unifies the "decode + atomically check readiness" semantics of await event sources, eliminating
-// the three-way EventSourceKind branch inside resolve_check_and_register_await. Adding a new event
-// source = adding a unit struct + impl + one dispatch line.
-//
-// Each implementation is responsible for:
-// 1. Decoding source-specific data from PendingAwait.
-// 2. Checking readiness inside the source-specific lock (the lock is released before returning, to
-//    avoid a lock-ordering conflict with the event_waiters lock).
-// 3. Returning (event, ready_value): ready_value=Some means ready; None means a waiter must be
-//    registered.
-//
-// Waiter registration is performed uniformly by the caller, eliminating the three-way duplicated
-// push.
-// =========================================================================
-
-/// Event-source trait: unifies decode + readiness check for await event sources.
-trait EventSource<S: LockStrategy> {
-    fn resolve(
-        &self,
-        engine: &Engine<S>,
-        pending: &crate::ir::Ir::PendingAwait,
-    ) -> (RuntimeEvent, Option<Value>);
-}
-
-struct AsyncJoinSource;
-struct ChannelSource;
-struct TimerSource;
-
-impl<S: LockStrategy> EventSource<S> for AsyncJoinSource {
-    fn resolve(
-        &self,
-        engine: &Engine<S>,
-        pending: &crate::ir::Ir::PendingAwait,
-    ) -> (RuntimeEvent, Option<Value>) {
-        // Inline-sync completion fast path: when the awaited callee has no
-        // suspension point, it runs to completion inline and the call node's
-        // value is already the RESULT (e.g. a ThrowVal), not an AsyncHandle.
-        // Awaiting it must resolve immediately — reading it as a handle id
-        // would wait forever on an id that was never registered (the
-        // sync-fn-with-async-defer hang). Sema guarantees `await` only applies
-        // to Async<T> values, whose runtime representation is an i32 handle,
-        // so "not an i32 scalar" reliably means "already the result".
-        if !matches!(
-            pending.event_obj,
-            crate::value::Value::Scalar(_, crate::value::ValueTag::I32)
-        ) {
-            return (
-                RuntimeEvent::AsyncJoin(crate::ir::Ir::AsyncHandleId(u32::MAX)),
-                Some(pending.event_obj.clone()),
-            );
-        }
-        let async_id = crate::ir::Ir::AsyncHandleId(pending.event_obj.as_i32() as u32);
-        let event = RuntimeEvent::AsyncJoin(async_id);
-        // try_get_result is a consuming read: if the result is ready it removes the entry and
-        // returns the value.
-        // The async_join_runtime lock is a temporary; released at end of statement. The
-        // event_waiters lock is taken separately by the caller, so there is no nesting.
-        let val = engine.async_join_runtime.lock().try_get_result(async_id);
-        (event, val)
-    }
-}
-
-impl<S: LockStrategy> EventSource<S> for ChannelSource {
-    fn resolve(
-        &self,
-        _engine: &Engine<S>,
-        pending: &crate::ir::Ir::PendingAwait,
-    ) -> (RuntimeEvent, Option<Value>) {
-        let ch = pending
-            .event_obj
-            .heap_obj()
-            .and_then(|h| h.channel())
-            .expect("await on non-channel value");
-        // recv failed but the channel is closed -> inject Null; otherwise None (register a waiter).
-        let v = ch
-            .recv()
-            .or_else(|| if ch.is_closed() { Some(Value::Null) } else { None });
-        let event = RuntimeEvent::ChannelReady(crate::ir::Ir::ChannelId(ch.id()));
-        (event, v)
-    }
-}
-
-impl<S: LockStrategy> EventSource<S> for TimerSource {
-    fn resolve(
-        &self,
-        engine: &Engine<S>,
-        pending: &crate::ir::Ir::PendingAwait,
-    ) -> (RuntimeEvent, Option<Value>) {
-        let duration_ns = match pending.event_obj.as_record() {
-            Some(r) => {
-                let i = r.shape().field_names.iter()
-                    .position(|n| n.as_deref() == Some(TIMER_DURATION_NS_FIELD))
-                    .expect("timer event record missing duration_ns field");
-                r.field(i).as_i64()
-            }
-            None => pending.event_obj.as_i64(),
+    /// Mark the task before unwinding its stack. A defer may call cancel
+    /// again, including while its parent frame is running inline.
+    pub(super) fn begin_cancel(&self, id: FrameId) -> bool {
+        let Some(HeapObj::AsyncVal(task)) = self.active.get(&id).and_then(Value::heap_obj) else {
+            return false;
         };
-        // start + is_fired are atomicized inside the timer_runtime lock (check_and_fire uses the
-        // same lock). Explicitly drop the timer lock before the caller registers the waiter (to
-        // avoid a lock-ordering conflict with the event_waiters lock).
-        let mut tr = engine.timer_runtime.lock();
-        let timer_id = tr.start(std::time::Duration::from_nanos(duration_ns as u64));
-        let event = RuntimeEvent::TimerFired(timer_id);
-        let fired = tr.is_fired(timer_id);
-        drop(tr);
-        let val = if fired { Some(Value::VOID) } else { None };
-        (event, val)
+        if task.status() == AsyncStatus::Cancelling {
+            return false;
+        }
+        task.set_status(AsyncStatus::Cancelling);
+        true
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    pub(super) fn remove(&mut self, id: FrameId) -> Option<Value> {
+        self.draining.remove(&id);
+        self.active.remove(&id)
+    }
+
+    pub fn collect_roots(&self, out: &mut Vec<Value>) {
+        out.extend(self.active.values().cloned());
+    }
+
+    pub fn debug_dump(&self) -> Vec<String> {
+        self.active.keys().map(|id| format!("task {id:?}")).collect()
     }
 }
 
-// =========================================================================
-// impl<S: LockStrategy> Engine<S> — event-handling methods
-// =========================================================================
+pub(super) enum AwaitOutcome {
+    Ready(Value),
+    Waiting(RuntimeEvent),
+    Cancelled,
+}
 
 impl<S: LockStrategy> Engine<S> {
-    /// Resolves the await event source, atomically checks readiness, and registers a waiter
-    /// (eliminating the TOCTOU race).
-    ///
-    /// Returns (event, ready_value, await_node_local):
-    /// - ready_value = Some(v): the event is ready; the caller injects the value and continues
-    ///   execution.
-    /// - ready_value = None: the event is not ready; a waiter has been registered and the caller
-    ///   only needs to set the frame state and return.
-    ///
-    /// Event-source decode + readiness check are delegated to the EventSource trait; waiter
-    /// registration is performed uniformly here. Each source-specific lock is released inside
-    /// EventSource::resolve, so the event_waiters lock never nests with a source lock.
-    pub(super) fn resolve_check_and_register_await(
-        &self,
-        pending: &crate::ir::Ir::PendingAwait,
-        fid: FrameId,
-    ) -> (RuntimeEvent, Option<Value>, crate::ir::Ir::NodeId) {
-        use crate::ir::Ir::EventSourceKind;
-        let await_node = pending.await_node_local;
-        let (event, val) = match pending.event_kind {
-            EventSourceKind::AsyncJoin => AsyncJoinSource.resolve(self, pending),
-            EventSourceKind::Channel => ChannelSource.resolve(self, pending),
-            EventSourceKind::Timer => TimerSource.resolve(self, pending),
-            EventSourceKind::SubgraphComplete => {
-                panic!("SubgraphComplete should not go through await path");
+    fn poll_channel(&self, channel: &Arc<ChannelValue>) -> Option<Value> {
+        let result = channel.poll(&self.channel_inbox);
+        if result.is_none() {
+            self.channel_watches.borrow_mut()
+                .entry(ChannelId(channel.id())).or_insert_with(|| channel.clone());
+        }
+        result
+    }
+
+    pub(super) fn check_channels(&self, queue: &QueueHandle<'_>) {
+        for id in self.channel_inbox.take() {
+            let id = ChannelId(id);
+            self.channel_watches.borrow_mut().remove(&id);
+            self.on_event_arrived(RuntimeEvent::ChannelReady(id), Value::VOID, queue);
+        }
+    }
+
+    pub(super) fn has_external_channel_wait(&self) -> bool {
+        let waiters = self.event_waiters.lock();
+        let mut watches = self.channel_watches.borrow_mut();
+        watches.retain(|id, channel| {
+            let active = waiters.get(&RuntimeEvent::ChannelReady(*id)).is_some_and(|w| !w.is_empty());
+            if !active {
+                channel.unsubscribe(&self.channel_inbox);
             }
-        };
-        // Uniform waiter registration: only register when not ready. Each source-specific lock has
-        // already been released inside EventSource::resolve, so the event_waiters lock here does
-        // not nest with a source lock, avoiding lock-ordering conflicts.
-        if val.is_none() {
-            self.event_waiters.lock().entry(event).or_default().push(fid);
-            // Post-registration re-poll (Multi await-loop hang root): the
-            // awaited child may complete BETWEEN resolve()'s first poll and
-            // this registration — on_event_arrived then finds no waiter and
-            // keeps the result 'for a consuming read' that nothing performs;
-            // the frame suspends forever. Re-poll under the same rules; on a
-            // raced-in result, deregister the just-pushed waiter and return
-            // ready (no suspension). Sound against concurrent fires: if
-            // on_event_arrived consumed the waiter meanwhile, the entry is
-            // gone and this re-poll answers None.
-            let raced = match pending.event_kind {
-                EventSourceKind::AsyncJoin => match pending.event_obj {
-                    crate::value::Value::Scalar(_, crate::value::ValueTag::I32) => {
-                        let id = crate::ir::Ir::AsyncHandleId(
-                            pending.event_obj.as_i32() as u32,
-                        );
-                        self.async_join_runtime.lock().try_get_result(id)
-                    }
-                    _ => None,
-                },
+            active
+        });
+        watches.values().any(|channel| channel.is_shared())
+    }
+
+    // Poll arms in source order. A channel read and the check for EOF
+    // are one operation. If another receiver won, subscribe again.
+    pub(super) fn poll_select(&self, frame: &mut Frame, info: &SelectInfo) -> Option<(SubGraphId, Option<Value>)> {
+        let mut pending = Vec::new();
+        let mut selected = None;
+        for (index, branch) in info.branches.iter().enumerate() {
+            let source = frame.get_value_by_global_ref(branch.event_source_node);
+            let event = match branch.event_kind {
                 EventSourceKind::Channel => {
-                    let ch = pending
-                        .event_obj
-                        .heap_obj()
-                        .and_then(|h| h.channel());
-                    ch.and_then(|c| {
-                        c.recv().or_else(|| {
-                            if c.is_closed() {
-                                Some(crate::value::Value::Null)
-                            } else {
-                                None
-                            }
-                        })
-                    })
+                    let ch = source.heap_obj().and_then(|h| h.channel()).expect("select on non-channel");
+                    if let Some(message) = self.poll_channel(ch) {
+                        selected = Some((branch.subgraph_id, Some(message)));
+                        break;
+                    }
+                    RuntimeEvent::ChannelReady(ChannelId(ch.id()))
                 }
-                // Timers fire via this engine's own poll loop; no completion
-                // can race into the poll→register window.
-                EventSourceKind::Timer | EventSourceKind::SubgraphComplete => None,
+                EventSourceKind::Timer => {
+                    let mut timers = self.timer_runtime.lock();
+                    let id = match frame.select_timers.iter().find(|(i, _)| *i == index) {
+                        Some(&(_, id)) => id,
+                        None => {
+                            let duration = std::time::Duration::from_nanos(source.as_i64() as u64);
+                            let id = timers.start_select(duration);
+                            frame.select_timers.push((index, id));
+                            id
+                        }
+                    };
+                    if timers.is_fired(id) {
+                        selected = Some((branch.subgraph_id, None));
+                        break;
+                    }
+                    RuntimeEvent::TimerFired(id)
+                }
+                _ => continue,
             };
-            if let Some(v) = raced {
-                if let Some(bucket) = self.event_waiters.lock().get_mut(&event) {
-                    bucket.retain(|f| *f != fid);
+            pending.push(event);
+        }
+
+        if selected.is_some() {
+            if !frame.select_timers.is_empty() {
+                self.timer_runtime.lock().finish_select(&mut frame.select_timers);
+            }
+            if !pending.is_empty() {
+                self.unregister_events(frame.id, pending);
+            }
+        } else {
+            let mut waiters = self.event_waiters.lock();
+            for event in pending {
+                let bucket = waiters.entry(event).or_default();
+                if bucket.last() != Some(&frame.id) {
+                    bucket.push(frame.id);
                 }
-                return (event, Some(v), await_node);
             }
         }
-        (event, val, await_node)
+        selected
+    }
+
+    // Remove the losing registrations before re-running a select. Otherwise
+    // messages and timeouts from a previous select can wake a later one.
+    fn unregister_select(&self, frame: &Frame, gate: NodeId) {
+        let Some(info) = self.graph.select_info_at(gate.0 as usize) else { return };
+        let events = info.branches.iter().filter_map(|branch| {
+            if branch.event_kind != EventSourceKind::Channel {
+                return None;
+            }
+            let source = frame.get_value_by_global_ref(branch.event_source_node);
+            let ch = source.heap_obj()?.channel()?;
+            Some(RuntimeEvent::ChannelReady(ChannelId(ch.id())))
+        }).chain(frame.select_timers.iter().map(|&(_, id)| RuntimeEvent::TimerFired(id)));
+        self.unregister_events(frame.id, events);
+    }
+
+    // A single engine subscribes once per channel. Remove the subscription
+    // only after the last frame has left its waiter bucket.
+    fn unregister_events(&self, fid: FrameId, events: impl IntoIterator<Item = RuntimeEvent>) {
+        let mut waiters = self.event_waiters.lock();
+        let mut watches = self.channel_watches.borrow_mut();
+        for event in events {
+            if let Some(bucket) = waiters.get_mut(&event) {
+                bucket.retain(|&id| id != fid);
+                if !bucket.is_empty() {
+                    continue;
+                }
+                waiters.remove(&event);
+            }
+            if let RuntimeEvent::ChannelReady(id) = event {
+                if let Some(channel) = watches.remove(&id) {
+                    channel.unsubscribe(&self.channel_inbox);
+                }
+            }
+        }
+    }
+
+    /// Task completion and timer delivery only run on this event loop.
+    /// A shared channel subscribes under its queue lock and notifies the
+    /// inbox, which is drained on the next turn. Nothing can wake a frame
+    /// between the readiness check and local waiter registration.
+    pub(super) fn resolve_check_and_register_await(
+        &self,
+        pending: &PendingAwait,
+        fid: FrameId,
+    ) -> AwaitOutcome {
+        let event = match pending.event_kind {
+            EventSourceKind::AsyncJoin => {
+                let Some(HeapObj::AsyncVal(task)) = pending.event_obj.heap_obj() else {
+                    // Compatibility with inline results in older graphs.
+                    return AwaitOutcome::Ready(pending.event_obj.clone());
+                };
+                match task.status() {
+                    AsyncStatus::Completed => {
+                        return AwaitOutcome::Ready(task.value().expect("missing task result").clone());
+                    }
+                    AsyncStatus::Cancelled | AsyncStatus::Failed => return AwaitOutcome::Cancelled,
+                    AsyncStatus::Pending | AsyncStatus::Running | AsyncStatus::Cancelling => {}
+                }
+                let id = task.task_id.expect("unbound task handle");
+                RuntimeEvent::AsyncJoin(AsyncHandleId(id))
+            }
+            EventSourceKind::Channel => {
+                let ch = pending.event_obj.heap_obj().and_then(|h| h.channel())
+                    .expect("await on non-channel value");
+                if let Some(value) = self.poll_channel(ch) {
+                    return AwaitOutcome::Ready(value);
+                }
+                RuntimeEvent::ChannelReady(ChannelId(ch.id()))
+            }
+            EventSourceKind::Timer => {
+                let duration_ns = match pending.event_obj.as_record() {
+                    Some(r) => {
+                        let i = r.shape().field_names.position(TIMER_DURATION_NS_FIELD)
+                            .expect("timer event record missing duration_ns field");
+                        r.field(i).as_i64()
+                    }
+                    None => pending.event_obj.as_i64(),
+                };
+                let duration = std::time::Duration::from_nanos(duration_ns.max(0) as u64);
+                RuntimeEvent::TimerFired(self.timer_runtime.lock().start(duration))
+            }
+            EventSourceKind::SubgraphComplete => unreachable!("subgraph completion in await"),
+        };
+        self.event_waiters.lock().entry(event).or_default().push(fid);
+        AwaitOutcome::Waiting(event)
     }
 
     /// Injects the event value into the waiting frame and wakes it (sets Ready + pushes to the
@@ -422,7 +400,7 @@ impl<S: LockStrategy> Engine<S> {
     pub(super) fn apply_event_to_frame(&self, frame: &mut Frame, value: Value) -> bool {
         let await_node = match frame.suspend_state {
             SuspendState::WaitingEvent(node) => node,
-            other => {
+            _ => {
                 return false;
             }
         };
@@ -432,13 +410,16 @@ impl<S: LockStrategy> Engine<S> {
         // select frame (gate node has SelectInfo): re-push the gate node, do not inject a value.
         let is_select = self.graph.has_select_info(await_graph_id.0 as usize);
         // Channel await: the ChannelReady event carries VOID (not the recv'd value).
-        // Re-push the await node so compute_await re-executes ChannelSource::resolve,
-        // which calls ch.recv() to obtain the actual value. If the channel is empty
+        // Re-push the await node so compute_await polls the channel again,
+        // obtaining the actual value. If the channel is empty
         // (data consumed by another waiter), the frame re-suspends and re-registers.
         let is_channel_await = matches!(
             frame.suspend_event,
             Some(RuntimeEvent::ChannelReady(_))
         );
+        if is_select {
+            self.unregister_select(frame, await_graph_id);
+        }
         if is_select || is_channel_await {
             frame.state = FrameState::Ready;
             frame.suspend_state = SuspendState::NotSuspended;
@@ -487,7 +468,7 @@ impl<S: LockStrategy> Engine<S> {
             // forever (the third Multi await-loop hang) — and its remove/
             // reinsert window raced the loop-body relaunch's frames.remove(bfid)
             // into creating a duplicate body and orphaning the original.
-            let mut frame_box = {
+            let frame_box = {
                 let mut frames = self.frames.lock();
                 let waiting_on_this = match frames.get(&fid) {
                     Some(f) => {
@@ -535,57 +516,105 @@ impl<S: LockStrategy> Engine<S> {
             queue.push(fid);
             delivered += 1;
         }
-        // Delivered (injected or stashed for the frame's next suspension), NOT
-        // merely waiter-removed: the async-completion callers use this to drop
-        // the join entry holding the result. A skipped delivery (frame not
-        // waiting on this event at check time) must KEEP the entry so a frame
-        // that suspends on this event afterwards still finds the result via
-        // try_get_result — counting removed waiters here deleted the result and
-        // left the re-registered waiter dead forever (an await-loop hang root).
         delivered
     }
 
-    /// Cancels a frame: Suspended -> Cancelling + enqueue.
-    pub(super) fn cancel_frame(&self, frame_id: FrameId, queue: &QueueHandle<'_>) {
-        let mut frame_box = {
-            let mut frames = self.frames.lock();
-            match frames.remove(&frame_id) {
-                Some(b) => b,
-                None => return, // Frame is being processed by another worker; skip.
+    /// Follow synchronous calls to the innermost frame. An awaited task
+    /// owns a separate stack, so only unregister this frame's wait for it.
+    /// A missing live frame is on the currently executing inline call stack.
+    /// Return true to unwind that stack at the cancel node itself.
+    pub(super) fn cancel_frame(&self, mut id: FrameId, queue: &QueueHandle<'_>) -> bool {
+        let mut frames = self.frames.lock();
+        loop {
+            let Some(frame) = frames.get_mut(&id) else {
+                return true;
+            };
+            match &mut frame.suspend_state {
+                SuspendState::WaitingSubgraph(child) => {
+                    id = *child;
+                    continue;
+                }
+                SuspendState::WaitingDefer { cancelled, .. } => {
+                    // A second request must not interrupt an in-flight defer.
+                    *cancelled = true;
+                    return false;
+                }
+                _ => {}
             }
-        };
-        let frame: &mut Frame = &mut *frame_box;
-
-        if frame.state != FrameState::Suspended {
-            self.frames.lock().insert(frame_id, frame_box);
-            return;
+            if !matches!(frame.state, FrameState::Suspended | FrameState::Ready) {
+                return false;
+            }
+            if let Some(event) = frame.suspend_event.take() {
+                self.unregister_events(id, [event]);
+                if let RuntimeEvent::TimerFired(timer) = event {
+                    let mut timers = self.timer_runtime.lock();
+                    timers.heap.retain(|Reverse(entry)| entry.id != timer);
+                    timers.fired_set.remove(&timer);
+                }
+            } else if let SuspendState::WaitingEvent(node) = frame.suspend_state {
+                self.unregister_select(frame, NodeId(node.0 + frame.node_offset));
+            }
+            self.timer_runtime.lock().finish_select(&mut frame.select_timers);
+            self.pending_events.lock().remove(&id);
+            self.pending_completions.lock().remove(&id);
+            // Ready frames already have a queue slot, including newly spawned tasks.
+            if frame.state == FrameState::Suspended {
+                queue.push(id);
+            }
+            frame.state = FrameState::Cancelling;
+            frame.suspend_state = SuspendState::NotSuspended;
+            return false;
         }
+    }
 
-        // Remove the event-waiter registration.
-        if let Some(event) = frame.suspend_event {
-            if let Some(bucket) = self.event_waiters.lock().get_mut(&event) {
-                bucket.retain(|fid| *fid != frame_id);
-            }
-        } else {
-            // select frame: remove all event-waiter entries for this frame.
-            // Select frames are rare (one per select); a per-bucket sweep is
-            // bounded by the number of distinct awaited events, strictly
-            // cheaper than the old full-table retain.
-            let mut event_waiters = self.event_waiters.lock();
-            for bucket in event_waiters.values_mut() {
-                bucket.retain(|fid| *fid != frame_id);
+    /// Keep the event loop alive until cancellation and all cleanup finish.
+    pub(super) fn finished_result(&self, queue: &QueueHandle<'_>) -> Option<Result<Value, ()>> {
+        let mut result = self.result.lock();
+        result.as_ref()?;
+        let mut tasks = self.async_join_runtime.lock();
+        if tasks.is_empty() {
+            return result.take();
+        }
+        let roots = tasks.shutdown_batch();
+        drop(tasks);
+        drop(result);
+        if !roots.is_empty() {
+            let protected = self.cleanup_dependencies();
+            for root in roots {
+                if !protected.contains(&root) && self.async_join_runtime.lock().begin_cancel(root) {
+                    self.cancel_frame(root, queue);
+                }
             }
         }
-        // Clean up pending_events (events stashed when the frame was absent from the HashMap on
-        // arrival).
-        self.pending_events.lock().remove(&frame_id);
+        None
+    }
 
-        frame.state = FrameState::Cancelling;
-        frame.suspend_state = SuspendState::NotSuspended;
-        frame.suspend_event = None;
-
-        self.frames.lock().insert(frame_id, frame_box);
-        queue.push(frame_id);
+    /// An already running defer may be awaiting another task when the
+    /// thread entry returns. Follow that wait through synchronous calls
+    /// and nested awaits so shutdown does not interrupt the cleanup.
+    fn cleanup_dependencies(&self) -> HashSet<FrameId> {
+        let mut protected = HashSet::new();
+        let frames = self.frames.lock();
+        for parent in frames.values() {
+            let SuspendState::WaitingDefer { child, .. } = parent.suspend_state else {
+                continue;
+            };
+            let mut id = child;
+            while let Some(frame) = frames.get(&id) {
+                match (frame.suspend_state, frame.suspend_event) {
+                    (SuspendState::WaitingSubgraph(child), _) => id = child,
+                    (SuspendState::WaitingEvent(_), Some(RuntimeEvent::AsyncJoin(task))) => {
+                        id = FrameId(task.0);
+                        if !protected.insert(id) {
+                            break;
+                        }
+                    }
+                    // Nested defers are visited by the outer loop.
+                    _ => break,
+                }
+            }
+        }
+        protected
     }
 
     /// Checks for timer events.
@@ -594,20 +623,8 @@ impl<S: LockStrategy> Engine<S> {
         for tid in &fired_timers {
             self.on_event_arrived(RuntimeEvent::TimerFired(*tid), Value::VOID, queue);
         }
-        // Clean up residual fired_set entries while preserving any id a still-suspended frame may
-        // need to observe via `is_fired`. A `select` frame woken by on_event_arrived is re-enqueued
-        // but not processed in this call, so its just-fired timer (and any other TimerFired event
-        // still pending in event_waiters) must survive until the frame re-runs the gate and consumes
-        // it via `is_fired`. Entries with no remaining waiter (regular timer awaits, which never
-        // re-query is_fired) are cleaned now.
         if !fired_timers.is_empty() {
-            let mut keep: Vec<crate::ir::Ir::TimerId> = fired_timers.clone();
-            for (e, _) in self.event_waiters.lock().iter() {
-                if let RuntimeEvent::TimerFired(tid) = e {
-                    keep.push(*tid);
-                }
-            }
-            self.timer_runtime.lock().cleanup_except(&keep);
+            self.timer_runtime.lock().finish_delivery(&fired_timers);
         }
     }
 }

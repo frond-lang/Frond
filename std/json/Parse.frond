@@ -7,6 +7,7 @@
 // and UTF-8 passthrough) / array / object. Errors carry the byte position.
 
 import std.core.types
+import std.json.JsonError
 
 // ─── Parser (module-internal) ──────────────────────────────────────
 

@@ -261,6 +261,11 @@ pub struct SectionEntry {
     pub len: u32,
 }
 
+impl SectionEntry {
+    // On disk: kind (u8), offset (u32), length (u32).
+    pub(super) const ENCODED_SIZE: usize = 9;
+}
+
 // ==================== LE read/write helpers ====================
 
 pub fn write_u8(w: &mut Vec<u8>, v: u8) { w.push(v); }
@@ -320,12 +325,30 @@ pub struct GraphMemory {
     header: SolidifyHeader,
     /// kind -> (offset, len); offset is relative to the start of the backing.
     sections: HashMap<u8, (u32, u32)>,
+    /// Frequently accessed sections used by the interpreter's node hot path.
+    hot_sections: [Option<(u32, u32)>; 5],
+}
+
+#[inline]
+fn hot_section_slot(kind: SectionKind) -> Option<usize> {
+    match kind {
+        SectionKind::Nodes => Some(0),
+        SectionKind::Inputs => Some(1),
+        SectionKind::TailCallFlags => Some(2),
+        SectionKind::SafeOpFlags => Some(3),
+        SectionKind::SliceInclusive => Some(4),
+        _ => None,
+    }
 }
 
 impl GraphMemory {
     /// Parses from owned bytes: validates magic/version/CRC and parses the section index.
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        Self::from_backing(GraphBacking::Owned(data.to_vec()))
+        Self::from_vec(data.to_vec())
+    }
+
+    pub(crate) fn from_vec(data: Vec<u8>) -> io::Result<Self> {
+        Self::from_backing(GraphBacking::Owned(data))
     }
 
     /// Loads from a file via mmap: maps the file -> validates -> parses the section index.
@@ -341,51 +364,19 @@ impl GraphMemory {
 
     /// Parses from backing bytes (shared logic).
     fn from_backing(backing: GraphBacking) -> io::Result<Self> {
-        let data: &[u8] = &backing;
-        if data.len() < SolidifyHeader::SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "file too small"));
-        }
-
-        // Parse the header.
-        let mut r = data;
-        let header = SolidifyHeader::read_from(&mut r)?;
-
-        if header.magic != SOLIDIFY_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
-        }
-        if header.schema_version != SOLIDIFY_SCHEMA_VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("schema version mismatch: file={}, expected={}", header.schema_version, SOLIDIFY_SCHEMA_VERSION)));
-        }
-        if header.abi_version != SOLIDIFY_ABI_VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("ABI version mismatch: file={}, expected={}", header.abi_version, SOLIDIFY_ABI_VERSION)));
-        }
-        if header.compute_fn_count != COMPUTE_FN_COUNT {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("compute_fn count mismatch: file={}, expected={}", header.compute_fn_count, COMPUTE_FN_COUNT)));
-        }
-
-        // CRC validation (all bytes after the header).
-        let body_start = SolidifyHeader::SIZE;
-        let body = &data[body_start..];
-        let computed_crc = crc32(body);
-        if computed_crc != header.crc32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("CRC mismatch: file=0x{:08X}, computed=0x{:08X}", header.crc32, computed_crc)));
-        }
-
-        // Parse the section index.
-        let mut sections: HashMap<u8, (u32, u32)> = HashMap::new();
-        let mut sec_r = &data[body_start..];
-        for _ in 0..header.section_count {
-            let kind = read_u8(&mut sec_r);
-            let offset = read_u32(&mut sec_r);
-            let len = read_u32(&mut sec_r);
-            sections.insert(kind, (offset, len));
-        }
-
-        Ok(Self { backing, header, sections })
+        let header = SolidifyHeader::parse_checked(&backing)?;
+        let body = &backing[SolidifyHeader::SIZE..];
+        header.check_crc(crc32(body))?;
+        let sections = parse_section_index(body, header.section_count);
+        let hot_sections = [
+            SectionKind::Nodes,
+            SectionKind::Inputs,
+            SectionKind::TailCallFlags,
+            SectionKind::SafeOpFlags,
+            SectionKind::SliceInclusive,
+        ]
+        .map(|kind| sections.get(&(kind as u8)).copied());
+        Ok(Self { backing, header, sections, hot_sections })
     }
 
     /// Returns the header.
@@ -393,12 +384,20 @@ impl GraphMemory {
 
     /// Whether a section of this kind is present.
     pub fn has_section(&self, kind: SectionKind) -> bool {
-        self.sections.contains_key(&(kind as u8))
+        match hot_section_slot(kind) {
+            Some(slot) => self.hot_sections[slot].is_some(),
+            None => self.sections.contains_key(&(kind as u8)),
+        }
     }
 
     /// Returns the byte slice of the specified section.
+    #[inline]
     pub fn section(&self, kind: SectionKind) -> &[u8] {
-        let (off, len) = self.sections[&(kind as u8)];
+        let (off, len) = match hot_section_slot(kind) {
+            Some(slot) => self.hot_sections[slot]
+                .unwrap_or_else(|| panic!("missing graph section {:?}", kind)),
+            None => self.sections[&(kind as u8)],
+        };
         &self.backing[off as usize..(off + len) as usize]
     }
 
@@ -415,12 +414,58 @@ impl GraphMemory {
 
     /// Returns details of all sections `(kind_u8, offset, len)`, sorted by kind.
     pub fn sections_detail(&self) -> Vec<(u8, u32, u32)> {
-        let mut v: Vec<(u8, u32, u32)> = self.sections.iter()
-            .map(|(&k, &(o, l))| (k, o, l))
-            .collect();
-        v.sort_by_key(|&(k, _, _)| k);
-        v
+        sorted_section_details(&self.sections)
     }
+}
+
+impl SolidifyHeader {
+    pub(super) fn parse_checked(data: &[u8]) -> io::Result<Self> {
+        if data.len() < Self::SIZE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "file too small"));
+        }
+        let header = Self::read_from(&mut &data[..])?;
+        if header.schema_version != SOLIDIFY_SCHEMA_VERSION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("schema version mismatch: file={}, expected={}", header.schema_version, SOLIDIFY_SCHEMA_VERSION)));
+        }
+        if header.abi_version != SOLIDIFY_ABI_VERSION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("ABI version mismatch: file={}, expected={}", header.abi_version, SOLIDIFY_ABI_VERSION)));
+        }
+        if header.compute_fn_count != COMPUTE_FN_COUNT {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("compute_fn count mismatch: file={}, expected={}", header.compute_fn_count, COMPUTE_FN_COUNT)));
+        }
+
+        Ok(header)
+    }
+
+    pub(super) fn check_crc(&self, computed_crc: u32) -> io::Result<()> {
+        if computed_crc != self.crc32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("CRC mismatch: file=0x{:08X}, computed=0x{:08X}", self.crc32, computed_crc)));
+        }
+
+        Ok(())
+    }
+}
+
+pub(super) fn parse_section_index(mut sec_r: &[u8], count: u16) -> HashMap<u8, (u32, u32)> {
+    let mut sections: HashMap<u8, (u32, u32)> = HashMap::new();
+    for _ in 0..count {
+        let kind = read_u8(&mut sec_r);
+        let offset = read_u32(&mut sec_r);
+        let len = read_u32(&mut sec_r);
+        sections.insert(kind, (offset, len));
+    }
+
+    sections
+}
+
+pub(super) fn sorted_section_details(sections: &HashMap<u8, (u32, u32)>) -> Vec<(u8, u32, u32)> {
+    let mut details: Vec<_> = sections.iter().map(|(&kind, &(off, len))| (kind, off, len)).collect();
+    details.sort_unstable_by_key(|entry| entry.0);
+    details
 }
 
 // ==================== String Pool ====================
@@ -475,6 +520,7 @@ pub fn read_str(pool: &[u8], offset: u32, len: u32) -> String {
 
 /// `NodeKind` -> u8 (via `#[repr(u8)]`, directly `as u8`).
 pub fn node_kind_to_u8(k: NodeKind) -> u8 { k as u8 }
+#[inline]
 pub fn u8_to_node_kind(v: u8) -> NodeKind {
     <NodeKind as num_enum::TryFromPrimitive>::try_from_primitive(v)
         .unwrap_or_else(|_| panic!("invalid NodeKind: {}", v))
@@ -638,18 +684,42 @@ pub fn read_abi_type(r: &mut &[u8]) -> crate::ffi::Abi::AbiType {
 
 // ==================== CRC32 ====================
 
-/// Simple CRC32 implementation (IEEE 802.3 polynomial).
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFFFFFF;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB88320;
-            } else {
-                crc >>= 1;
+/// IEEE CRC32 used by the artifact header and the streaming inspector.
+pub use crc32fast::hash as crc32;
+
+#[cfg(test)]
+mod tests {
+    use super::crc32;
+
+    fn crc32_bitwise(data: &[u8]) -> u32 {
+        let mut crc = u32::MAX;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB88320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32_known_vectors() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF43926);
+        assert_eq!(crc32(&[0; 32]), 0x190A55AD);
+        assert_eq!(crc32(&[0xFF; 32]), 0xFF6CAB0B);
+    }
+
+    #[test]
+    fn crc32_matches_bitwise_at_chunk_boundaries_and_offsets() {
+        let data: Vec<u8> = (0..8208usize)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 3)) as u8)
+            .collect();
+        for offset in 0..16 {
+            for len in (0..=257).chain([511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 8192]) {
+                let bytes = &data[offset..offset + len];
+                assert_eq!(crc32(bytes), crc32_bitwise(bytes), "offset={offset}, len={len}");
             }
         }
     }
-    !crc
 }

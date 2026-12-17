@@ -1,0 +1,162 @@
+import backend.Llvm
+import backend.Target.{current_module, target_data}
+import backend.layout.Scalar.{cmp_build, llty_for, opaque_ptr}
+import backend.runtime.Alloc.{check_range}
+import backend.runtime.Bytes.{emit_rt_mem_copy, emit_search}
+import backend.runtime.Externals.{external_handle, external_type, has_external, register_external}
+import std.collections.Map
+import std.core.types.Str
+import types.Arena
+import types.Ty
+import std.ffi.FfiError
+
+// Emit only the scalar operations selected by the generic std.core.mem facade.
+pub fun emit_memory(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, name: str): Throw<void, FfiError> {
+    if has_external(name) { return Ok(void) }
+    val parts = Str.split(name, "_")
+    val op = parts[3]
+    val elem = if parts.len() == 4 { "u8" } else { parts[parts.len() - 1] }
+    val scalar = from_type_name(elem)
+    val ty = llty_for(lib, ctx, cache, scalar)?
+    val width = Llvm.abi_size_of_type(lib, target_data(), ty)?
+    if op == "copy" {
+        return emit_rt_mem_copy(lib, ctx, current_module(), cache, a, name, elem, width)
+    }
+    if op == "index" {
+        return emit_search(lib, ctx, current_module(), cache, a, name, elem, false)
+    }
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val size = llty_for(lib, ctx, cache, TUsize)?
+    val int_ty = llty_for(lib, ctx, cache, TI32)?
+    val elem_h = Arena.from_scalar_name(a, elem)
+    val arr_h = Arena.make_array(a, elem_h, null)
+    val index_h = Arena.from_scalar_name(a, "usize")
+    val pattern = op == "fill" && (width == 16 || elem == "f16")
+    val compare = op == "compare" || op == "equal"
+    var params = [ptr, size]
+    var handles = [arr_h]
+    if compare || pattern {
+        params = params ++ [ptr, size]
+        handles = handles ++ [arr_h]
+    } else if op == "fill" {
+        params = params ++ [ty]
+        handles = handles ++ [elem_h]
+    } else if op == "swap" {
+        params = params ++ [size, size]
+        handles = handles ++ [index_h, index_h]
+    } else if op != "reverse" {
+        throw FfiError(Other, "unknown memory primitive " + name)
+    }
+    val result = if compare { int_ty } else { Llvm.void_type(lib, ctx)? }
+    val ft = Llvm.function_type(lib, result, params, false)?
+    val f = Llvm.add_function(lib, current_module(), name, ft)?
+    Llvm.set_linkage_private(lib, f)?
+    val b = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, b)
+    Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, f, "entry")?)?
+    val buf = Llvm.get_param(lib, f, 0u32)?
+    val len = Llvm.get_param(lib, f, 1u32)?
+    val zero = Llvm.const_null(lib, size)?
+    val one = Llvm.const_int(lib, size, 1u64, false)?
+    if op == "equal" {
+        val key = "__mem_compare_u8"
+        val compared = Llvm.build_call2(lib, b, external_type(key), external_handle(key),
+            [buf, len, Llvm.get_param(lib, f, 2u32)?, Llvm.get_param(lib, f, 3u32)?], "cmp")?
+        val same = Llvm.build_icmp(lib, b, compared, Llvm.const_null(lib, int_ty)?, 32u32, "same")?
+        Llvm.build_ret(lib, b, Llvm.build_zext(lib, b, same, int_ty, "equal")?)?
+    } else if op == "swap" {
+        val i = Llvm.get_param(lib, f, 2u32)?
+        val j = Llvm.get_param(lib, f, 3u32)?
+        check_range(lib, ctx, b, f, len, i, one)?
+        check_range(lib, ctx, b, f, len, j, one)?
+        swap_at(lib, b, ty, buf, i, j)?
+        Llvm.build_ret_void(lib, b)?
+    } else {
+        val test = Llvm.append_block(lib, ctx, f, "test")?
+        val body = Llvm.append_block(lib, ctx, f, "body")?
+        val done = Llvm.append_block(lib, ctx, f, "done")?
+        val slot = Llvm.build_alloca(lib, b, size, "index")?
+        Llvm.build_store(lib, b, zero, slot)?
+        var n = len
+        var value = 0u64
+        var by_length = 0u64
+        if op == "reverse" {
+            n = Llvm.build_lshr(lib, b, len, one, "half")?
+        } else if op == "fill" {
+            value = Llvm.get_param(lib, f, 2u32)?
+            if pattern {
+                check_range(lib, ctx, b, f, Llvm.get_param(lib, f, 3u32)?, zero, one)?
+                value = Llvm.build_load(lib, b, ty, value, "pattern")?
+            }
+        } else {
+            val other = Llvm.get_param(lib, f, 3u32)?
+            val shorter = Llvm.build_icmp(lib, b, len, other, 36u32, "shorter")?
+            val longer = Llvm.build_icmp(lib, b, len, other, 34u32, "longer")?
+            n = Llvm.build_select(lib, b, shorter, len, other, "common")?
+            by_length = order(lib, b, int_ty, shorter, longer)?
+        }
+        Llvm.build_br(lib, b, test)?
+        Llvm.position_builder_at_end(lib, b, test)?
+        val i = Llvm.build_load(lib, b, size, slot, "i")?
+        Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, i, n, 36u32, "more")?, body, done)?
+        Llvm.position_builder_at_end(lib, b, body)?
+        val next = Llvm.build_add(lib, b, i, one, "next")?
+        Llvm.build_store(lib, b, next, slot)?
+        if op == "reverse" {
+            swap_at(lib, b, ty, buf, i, Llvm.build_sub(lib, b, len, next, "j")?)?
+            Llvm.build_br(lib, b, test)?
+        } else if op == "fill" {
+            val dest = Llvm.build_inbounds_gep2(lib, b, ty, buf, [i], "dest")?
+            Llvm.build_store(lib, b, value, dest)?
+            Llvm.build_br(lib, b, test)?
+        } else {
+            val other = Llvm.get_param(lib, f, 2u32)?
+            val left = Llvm.build_inbounds_gep2(lib, b, ty, buf, [i], "left")?
+            val right = Llvm.build_inbounds_gep2(lib, b, ty, other, [i], "right")?
+            var x = Llvm.build_load(lib, b, ty, left, "x")?
+            var y = Llvm.build_load(lib, b, ty, right, "y")?
+            var raw = scalar
+            if elem == "f128" {
+                raw = TU128
+                val bits = llty_for(lib, ctx, cache, raw)?
+                x = total_key(lib, b, bits, x)?
+                y = total_key(lib, b, bits, y)?
+            }
+            val less = cmp_build(lib, b, raw, x, y, 40u32, 4u32)?
+            val greater = cmp_build(lib, b, raw, x, y, 38u32, 2u32)?
+            val diff = Llvm.append_block(lib, ctx, f, "diff")?
+            Llvm.build_cond_br(lib, b, Llvm.build_or(lib, b, less, greater, "different")?, diff, test)?
+            Llvm.position_builder_at_end(lib, b, diff)?
+            Llvm.build_ret(lib, b, order(lib, b, int_ty, less, greater)?)?
+        }
+        Llvm.position_builder_at_end(lib, b, done)?
+        if compare { Llvm.build_ret(lib, b, by_length)? } else { Llvm.build_ret_void(lib, b)? }
+    }
+    register_external(name, f, ft, handles, !compare)
+    Ok(void)
+}
+
+fun swap_at(lib: Lib, b: u64, ty: u64, buf: u64, i: u64, j: u64): Throw<void, FfiError> {
+    val left = Llvm.build_inbounds_gep2(lib, b, ty, buf, [i], "left")?
+    val right = Llvm.build_inbounds_gep2(lib, b, ty, buf, [j], "right")?
+    val x = Llvm.build_load(lib, b, ty, left, "x")?
+    val y = Llvm.build_load(lib, b, ty, right, "y")?
+    Llvm.build_store(lib, b, x, right)?
+    Llvm.build_store(lib, b, y, left)?
+    Ok(void)
+}
+
+fun order(lib: Lib, b: u64, ty: u64, lt: u64, gt: u64): Throw<u64, FfiError> {
+    val neg = Llvm.build_zext(lib, b, lt, ty, "less")?
+    val pos = Llvm.build_zext(lib, b, gt, ty, "greater")?
+    Llvm.build_sub(lib, b, pos, neg, "order")
+}
+
+// Binary128 compare uses IEEE totalOrder. Search still uses numeric equality.
+fun total_key(lib: Lib, b: u64, ty: u64, x: u64): Throw<u64, FfiError> {
+    val bits = Llvm.build_bitcast(lib, b, x, ty, "bits")?
+    val high = Llvm.const_int(lib, ty, 127u64, false)?
+    val sign = Llvm.build_shl(lib, b, Llvm.const_int(lib, ty, 1u64, false)?, high, "sign")?
+    val neg = Llvm.build_ashr(lib, b, bits, high, "neg")?
+    Llvm.build_xor(lib, b, bits, Llvm.build_or(lib, b, neg, sign, "mask")?, "key")
+}

@@ -342,11 +342,7 @@ impl<'a> InferContext<'a> {
                 if let Some(tname) = tname {
                     if let crate::types::Ty::Type::Adt(_) = self.arena.get(ra) {
                         let (aname, _) = self.arena.adt_parts(ra);
-                        // The InferContext's OWN table carries this module's
-                        // fresh witnesses (sema_result's mirror is only synced
-                        // post-inference, step 10).
-                        let has_witness = self
-                            .witness_table
+                        let has_witness = self.sema_result.witness_table
                             .entries()
                             .any(|e| e.trait_name.as_ref() == tname && {
                                 self.sema_result

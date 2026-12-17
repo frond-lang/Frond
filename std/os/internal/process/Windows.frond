@@ -1,0 +1,291 @@
+import builtin.address.Raw.{raw_copy, raw_fill, raw_load, raw_load32, raw_load8, raw_os_calloc, raw_os_free, raw_os_malloc, raw_store, raw_store32, raw_store8}
+import builtin.handles.Raw.{raw_os_WaitForSingleObject}
+import builtin.process.Raw.{raw_os_GetComputerNameW, raw_os_GetSystemInfo, raw_os__isatty}
+import builtin.process.Raw.{raw_os_GetEnvironmentStringsW, raw_os_FreeEnvironmentStringsW, raw_os_GetTempPathW, raw_os__wputenv_s, raw_os_wcslen, raw_os_GetModuleFileNameW, raw_os_WideCharToMultiByte, raw_os_GetProcessId, raw_os_TerminateProcess, raw_os__wsystem, raw_os_CreateFileW, raw_os_CreatePipe, raw_os_CreateProcessW, raw_os_DeleteProcThreadAttributeList, raw_os_GetExitCodeProcess, raw_os_InitializeProcThreadAttributeList, raw_os_MultiByteToWideChar, raw_os_ReadFile, raw_os_UpdateProcThreadAttribute, raw_os_memchr}
+import std.core.mem.internal.Storage.{reserve, zeroed}
+import std.os.internal.handles.Windows.{close_handle, wait_handle}
+import std.os.internal.process.Process.{spawn_valid, valid_env_key}
+
+// Win64 ABI. These declarations are lowered only for reachable system calls.
+
+fun utf16(src: u64, n: u64): u64 {
+    if n == 0 || n > 2147483647 { return 0u64 }
+    val dst = raw_os_calloc(n + 1, 2)
+    if dst == 0 { return 0u64 }
+    if raw_os_MultiByteToWideChar(65001, 8, src, n as i32, dst, n as i32) == 0 {
+        raw_os_free(dst)
+        return 0u64
+    }
+    dst
+}
+
+// Escape a run of backslashes only before a quote or the closing delimiter.
+fun append_arg(dest: u64, src: u64, n: u64): u64 {
+    // Bare switches such as /c must remain switches for cmd.exe. Apply
+    // CRT escaping only when an argument actually requires quotes.
+    if n > 0 && raw_os_memchr(src, 32, n) == 0 && raw_os_memchr(src, 9, n) == 0 &&
+        raw_os_memchr(src, 34, n) == 0 {
+        raw_copy(dest, src, n)
+        return dest + n
+    }
+    raw_store8(dest, 34u8)
+    var dst = dest + 1
+    var i = 0u64
+    while i < n {
+        val start = i
+        while i < n && raw_load8(src + i) == 92 { i = i + 1 }
+        var count = i - start
+        if i == n || raw_load8(src + i) == 34 {
+            count = count * 2
+            if i < n { count = count + 1 }
+        }
+        raw_fill(dst, 92u8, count)
+        dst = dst + count
+        if i < n {
+            raw_store8(dst, raw_load8(src + i))
+            dst = dst + 1
+            i = i + 1
+        }
+    }
+    raw_store8(dst, 34u8)
+    dst + 1
+}
+
+fun command_line(prog: u64, pn: u64, args: u64, an: u64): u64 {
+    if pn > 131068 || an > 131068 || raw_os_memchr(prog, 34, pn) != 0 { return 0u64 }
+    val cmd = raw_os_malloc(pn * 2 + an * 4 + 3)
+    if cmd == 0 { return 0u64 }
+    defer raw_os_free(cmd)
+    var tail = append_arg(cmd, prog, pn)
+    var i = 0u64
+    while i < an {
+        val end = raw_os_memchr(args + i, 0, an - i)
+        if end == 0 { return 0u64 }
+        raw_store8(tail, 32u8)
+        tail = append_arg(tail + 1, args + i, end - args - i)
+        i = end - args + 1
+    }
+    utf16(cmd, tail - cmd)
+}
+
+// STARTUPINFOEXW is 112 bytes. Follow it with SECURITY_ATTRIBUTES, the
+// write handle, the NUL name, the list size and the two inherited handles.
+fun launch_capture(cmd: u64, flags: i32, env: u64, dir: u64, pi: u64, rd: u64, si: u64): i32 {
+    raw_store32(si, 112u32)
+    val sa = si + 112
+    raw_store32(sa, 24u32)
+    raw_store32(sa + 16, 1u32)
+    if raw_os_CreatePipe(rd, si + 136, sa, 0) == 0 { return 0 }
+    val output = raw_load(si + 136)
+    defer close_handle(output)
+    raw_store(si + 144, 0x004c0055004eu64)
+    val input = raw_os_CreateFileW(si + 144, 0x80000000u32 as i32, 3, sa, 3, 0, 0)
+    if input == 0xffffffffffffffffu64 { return 0 }
+    defer close_handle(input)
+    val size = si + 152
+    raw_os_InitializeProcThreadAttributeList(0, 1, 0, size)
+    val list = raw_os_malloc(raw_load(size))
+    if list == 0 { return 0 }
+    defer raw_os_free(list)
+    if raw_os_InitializeProcThreadAttributeList(list, 1, 0, size) == 0 { return 0 }
+    defer raw_os_DeleteProcThreadAttributeList(list)
+    raw_store(si + 160, input)
+    raw_store(si + 168, output)
+    if raw_os_UpdateProcThreadAttribute(list, 0, 131074, si + 160, 16, 0, 0) == 0 { return 0 }
+    raw_store(si + 104, list)
+    raw_store32(si + 60, 256u32)
+    raw_store(si + 80, input)
+    raw_store(si + 88, output)
+    raw_store(si + 96, output)
+    raw_os_CreateProcessW(0, cmd, 0, 0, 1, flags | 524288, env, dir, si, pi)
+}
+
+fun spawn_child(prog: u64, pn: u64, args: u64, an: u64, dir: u64, dn: u64, env: u64, en: u64, capture: bool): u64 {
+    if !spawn_valid(prog, pn, args, an, dir, dn, env, en) { return 0u64 }
+    val cmd = command_line(prog, pn, args, an)
+    defer raw_os_free(cmd)
+    val cwd = utf16(dir, dn)
+    defer raw_os_free(cwd)
+    val vars = utf16(env, en)
+    defer raw_os_free(vars)
+    if cmd == 0 || (dn != 0 && cwd == 0) || (en != 0 && vars == 0) { return 0u64 }
+    val flags = if en == 0 { 0i32 } else { 1024i32 }
+    val si = zeroed(200)
+    defer raw_os_free(si)
+    val pi = si + 176
+    if capture {
+        val record = zeroed(16)
+        if launch_capture(cmd, flags, vars, cwd, pi, record + 8, si) == 0 {
+            if raw_load(record + 8) != 0 { close_handle(raw_load(record + 8)) }
+            raw_os_free(record)
+            return 0u64
+        }
+        close_handle(raw_load(pi + 8))
+        raw_store(record, raw_load(pi))
+        return record
+    }
+    raw_store32(si, 104u32)
+    if raw_os_CreateProcessW(0, cmd, 0, 0, 0, flags, vars, cwd, si, pi) == 0 { return 0u64 }
+    close_handle(raw_load(pi + 8))
+    raw_load(pi)
+}
+
+fun rt_os_process_wait(handle: u64): i32 {
+    if wait_handle(handle) != 0 { return -1 }
+    val slot = reserve(4)
+    defer raw_os_free(slot)
+    if raw_os_GetExitCodeProcess(handle, slot) == 0 { return -1 }
+    raw_load32(slot) as i32
+}
+
+fun rt_os_process_close(handle: u64): i32 {
+    if close_handle(handle) != 0 { 0 } else { -1 }
+}
+
+fun rt_os_capture_read_into(handle: u64, buf: u64, n: u64): i64 {
+    val size = if n > 4294967295u64 { -1i32 } else { n as i32 }
+    val count = reserve(4)
+    defer raw_os_free(count)
+    if raw_os_ReadFile(raw_load(handle + 8), buf, size, count, 0) == 0 { return -1i64 }
+    raw_load32(count) as i64
+}
+
+fun rt_os_capture_finish(handle: u64): i32 {
+    val child = raw_load(handle)
+    close_handle(raw_load(handle + 8))
+    raw_os_free(handle)
+    val status = rt_os_process_wait(child)
+    rt_os_process_close(child)
+    status
+}
+
+fun rt_os_process_pid(handle: u64): i64 {
+    raw_os_GetProcessId(handle) as u32 as i64
+}
+
+fun rt_os_process_wait_timeout(handle: u64, ms: i64): i32 {
+    var left = if ms < 0 { 0u64 } else { ms as u64 }
+    loop {
+        val part = if left > 4294967294u64 { 4294967294u64 } else { left }
+        val result = raw_os_WaitForSingleObject(handle, part as i32)
+        if result == 0 { return rt_os_process_wait(handle) }
+        if result != 258 { return -1 }
+        if part == left { return -2 }
+        left = left - part
+    }
+    -1
+}
+
+fun rt_os_process_kill(handle: u64): i32 {
+    if raw_os_TerminateProcess(handle, 1) != 0 { 0 } else { -1 }
+}
+
+fun rt_os_system(command: u64, len: u64): i32 {
+    if len == 0 { return 0 }
+    if raw_os_memchr(command, 0, len) != 0 { return -1 }
+    val wide = utf16(command, len)
+    if wide == 0 { return -1 }
+    defer raw_os_free(wide)
+    raw_os__wsystem(wide)
+}
+
+fun rt_os_executable_into(buf: u64, len: u64): i64 {
+    val path = reserve(65536)
+    defer raw_os_free(path)
+    val wide = raw_os_GetModuleFileNameW(0, path, 32768)
+    if wide <= 0 || wide >= 32768 { return -1i64 }
+    val size = raw_os_WideCharToMultiByte(65001, 0, path, wide, 0, 0, 0, 0)
+    if size <= 0 { return -1i64 }
+    if size as u64 > len { return -2i64 }
+    raw_os_WideCharToMultiByte(65001, 0, path, wide, buf, size, 0, 0) as i64
+}
+
+fun copy_wide(text: u64, units: i32, dst: u64, cap: u64): i64 {
+    val size = raw_os_WideCharToMultiByte(65001, 128, text, units, 0, 0, 0, 0)
+    if size <= 0 { return -1i64 }
+    if size as u64 > cap { return -2i64 }
+    if raw_os_WideCharToMultiByte(65001, 128, text, units, dst, size, 0, 0) != size { return -1i64 }
+    size as i64
+}
+
+// GetEnvironmentStringsW returns a snapshot including drive entries (=C:=...).
+// Count and lookup must skip exactly the same entries. A negative index counts.
+fun env_entry(index: i64, buf: u64, cap: u64): i64 {
+    val block = raw_os_GetEnvironmentStringsW()
+    if block == 0 { return if index < 0 { 0i64 } else { -1i64 } }
+    defer raw_os_FreeEnvironmentStringsW(block)
+    var p = block
+    var count = 0i64
+    while raw_load8(p) != 0 || raw_load8(p + 1) != 0 {
+        val units = raw_os_wcslen(p)
+        if raw_load8(p) != 61 || raw_load8(p + 1) != 0 {
+            if count == index { return copy_wide(p, units as i32, buf, cap) }
+            count = count + 1
+        }
+        p = p + (units + 1) * 2
+    }
+    if index < 0 { count } else { -1i64 }
+}
+
+fun rt_os_env_vars_count(): i64 { env_entry(-1, 0, 0) }
+
+fun rt_os_env_var_get_into(index: i64, buf: u64, cap: u64): i64 {
+    if index < 0 { return -1i64 }
+    env_entry(index, buf, cap)
+}
+
+fun rt_os_env_set(key: u64, n: u64, value: u64, len: u64): i32 {
+    if !valid_env_key(key, n) || (len > 0 && raw_os_memchr(value, 0, len) != 0) { return -1 }
+    val k = utf16(key, n)
+    if k == 0 { return -1 }
+    defer raw_os_free(k)
+    val v = if len == 0 { zeroed(2) } else { utf16(value, len) }
+    if v == 0 { return -1 }
+    defer raw_os_free(v)
+    if raw_os__wputenv_s(k, v) == 0 { 0 } else { -1 }
+}
+
+fun rt_os_env_remove(key: u64, n: u64): i32 {
+    // As in the host CRT, setting an empty value removes the variable.
+    rt_os_env_set(key, n, 0, 0)
+}
+
+fun rt_os_is_tty(fd: i32): i32 {
+    if fd < 0 { return 0 }
+    raw_os__isatty(fd)
+}
+
+fun rt_os_cpu_count(): i64 {
+    // Win64 SYSTEM_INFO.dwNumberOfProcessors follows the pointer-sized mask.
+    val info = zeroed(48)
+    raw_os_GetSystemInfo(info)
+    val count = raw_load32(info + 32)
+    raw_os_free(info)
+    count as i64
+}
+
+fun rt_os_hostname_into(buf: u64, cap: u64): i64 {
+    val tmp = zeroed(516)
+    val units = tmp + 512
+    raw_store32(units, 256u32)
+    var n = -1i64
+    if raw_os_GetComputerNameW(tmp, units) != 0 {
+        n = copy_wide(tmp, raw_load32(units) as i32, buf, cap)
+    }
+    raw_os_free(tmp)
+    n
+}
+
+fun rt_os_tmp_dir_into(buf: u64, cap: u64): i64 {
+    val path = reserve(524)
+    defer raw_os_free(path)
+    var n = raw_os_GetTempPathW(262, path)
+    if n <= 0 || n >= 262 { return -2i64 }
+    // Keep a drive root such as C:\ absolute.
+    while n > 3 {
+        val last = path + (n as u64 - 1) * 2
+        if raw_load8(last) != 92 || raw_load8(last + 1) != 0 { break }
+        n = n - 1
+    }
+    copy_wide(path, n, buf, cap)
+}

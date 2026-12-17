@@ -6,8 +6,8 @@
 // Underlying @extern("C") primitives (__net_udp_bind_v4 / __net_udp_send_to_v4 etc.)
 // are declared in builtin/net/Raw.frond. __net_udp_bind / __net_udp_send_to are Frond wrappers.
 // __net_tcp_close is defined in TcpStream.frond (shared by TCP/UDP).
-// async function bodies currently call synchronous primitives directly; spawn semantics
-// will be added once the IR/Engine async model is ready.
+// Native operations use nonblocking sockets and suspend the current task while
+// a datagram operation is not ready. The host implementation retains its own behavior.
 //
 // RecvFromResult layout (aligned with syscall/net.zig makeRecordWithNames):
 //   fields = [__tag=0, data=u8[], src_addr=SocketAddr]
@@ -15,7 +15,10 @@
 // ─── Frond wrapper: @extern("C") raw return value → Throw ──────────────
 
 // __net_udp_bind(ip: IpAddr, port: u16, reuse_addr: bool): Throw<i64, IOError>
+import std.net.Addr.{__net_decode_endpoint, __net_bound_addr}
 import std.net.TcpStream.{__net_tcp_close}
+import std.time.Timer
+import std.io.IOError
 
 fun __net_udp_bind(ip: IpAddr, port: u16, reuse_addr: bool): Throw<i64, IOError> {
     match ip {
@@ -37,22 +40,19 @@ fun __net_udp_bind(ip: IpAddr, port: u16, reuse_addr: bool): Throw<i64, IOError>
 }
 
 // __net_udp_send_to(fd: i64, ip: IpAddr, port: u16, buf: u8[]): Throw<usize, IOError>
-fun __net_udp_send_to(fd: i64, ip: IpAddr, port: u16, buf: u8[]): Throw<usize, IOError> {
-    match ip {
-        V4(v4_addr) => {
-            val n = __net_udp_send_to_v4(fd, v4_addr.bits, port, buf, buf.len())
-            if n < 0 {
-                throw IOError(Other, "udp send_to failed", 0, null)
-            }
-            Ok(n as usize)
-        },
-        V6(v6_addr) => {
-            val n = __net_udp_send_to_v6(fd, v6_addr.hi, v6_addr.lo, port, buf, buf.len())
-            if n < 0 {
-                throw IOError(Other, "udp send_to failed", 0, null)
-            }
-            Ok(n as usize)
-        },
+async fun __net_udp_send_to(fd: i64, ip: IpAddr, port: u16, buf: u8[]): Async<Throw<usize, IOError>> {
+    loop {
+        val n = match ip {
+            V4(v4_addr) => __net_udp_send_to_v4(fd, v4_addr.bits, port, buf, buf.len()),
+            V6(v6_addr) => __net_udp_send_to_v6(fd, v6_addr.hi, v6_addr.lo, port, buf, buf.len()),
+        }
+        if n == -3 {
+            Timer(1000000i64).await()
+        } else if n < 0 {
+            throw IOError(Other, "udp send_to failed", 0, null)
+        } else {
+            return Ok(n as usize)
+        }
     }
 }
 
@@ -64,7 +64,7 @@ pub type RecvFromResult = RecvFromResult(pub data: u8[], pub src_addr: SocketAdd
 
 // UdpSocket: newtype, fd is cross-platform i64 storage handle
 pub type UdpSocket = UdpSocket(fd: i64, local_addr: SocketAddr, is_closed: bool) {
-    // Returns the bound address (local address passed in at construction)
+    // Returns the bound address including the port assigned by the OS
     pub fun local_addr(): SocketAddr {
         local_addr
     }
@@ -75,31 +75,29 @@ pub type UdpSocket = UdpSocket(fd: i64, local_addr: SocketAddr, is_closed: bool)
         if is_closed {
             throw IOError(InvalidInput, "socket closed", 0, null)
         }
-        __net_udp_send_to(fd, dst.ip, dst.port, buf)?
+        __net_udp_send_to(fd, dst.ip, dst.port, buf).await()?
     }
 
     // Receives a UDP datagram. Returns RecvFromResult(data, src_addr).
-    // Currently calls synchronous C primitive directly; will switch to spawn + channel
-    // mode once the IR/Engine async model is ready.
-    // Note: __net_udp_recv_from_v4/v6 currently does not return src_addr; an extra call
-    // is needed to get the sender address.
-    // Temporarily uses local_addr as a placeholder; the syscall layer will add a src_addr
-    // output parameter to recvfrom later.
-    // Dispatches to the corresponding primitive based on local_addr.ip's family
-    // (family is fixed at socket creation).
     pub async fun recv_from(len: usize): Async<Throw<RecvFromResult, IOError>> {
         if is_closed {
             throw IOError(InvalidInput, "socket closed", 0, null)
         }
         val buf: u8[] = [0, ..len]
-        val n = match local_addr.ip {
-            V4(_) => __net_udp_recv_from_v4(fd, buf, len),
-            V6(_) => __net_udp_recv_from_v6(fd, buf, len),
+        val source: u8[] = [0u8, ..19]
+        loop {
+            if is_closed { throw IOError(InvalidInput, "socket closed", 0, null) }
+            val n = __net_udp_recv_from(fd, buf, source)
+            if n == -3 {
+                Timer(1000000i64).await()
+            } else if n == -2 {
+                throw IOError(TimedOut, "udp recv_from timed out", 0, null)
+            } else if n < 0 {
+                throw IOError(ConnectionReset, "udp recv_from failed", 0, null)
+            } else {
+                return Ok(RecvFromResult(buf[0..n as usize], __net_decode_endpoint(source)))
+            }
         }
-        if n < 0 {
-            throw IOError(ConnectionReset, "udp recv_from failed", 0, null)
-        }
-        Ok(RecvFromResult(buf[0..n as usize], local_addr))
     }
 
     // Closes the socket. Idempotent: repeated close does not error.
@@ -117,8 +115,9 @@ pub type UdpSocket = UdpSocket(fd: i64, local_addr: SocketAddr, is_closed: bool)
 
 // ─── Top-level async functions ("static method" semantics) ───────────────────────────
 
-// Binds a UDP address. reuse_addr is a reserved parameter (currently unused by the syscall layer).
+// Binds a UDP address. reuse_addr controls SO_REUSEADDR.
 pub async fun bind(addr: SocketAddr, reuse_addr: bool): Async<Throw<UdpSocket, IOError>> {
     val fd = __net_udp_bind(addr.ip, addr.port, reuse_addr)?
-    Ok(UdpSocket(fd, addr, false))
+    val local = __net_bound_addr(fd, addr)?
+    Ok(UdpSocket(fd, local, false))
 }

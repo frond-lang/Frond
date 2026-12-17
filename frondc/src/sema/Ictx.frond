@@ -1,6 +1,5 @@
-// Ictx.frond — 推断上下文(1E):Rust Inference/Core.rs InferContext 的
-// 状态子集 + 类型绑定栈/this 栈操作 + 内建泛型工具。
-// 独立底层文件(Typeast 与 Modenv 都消费,避免环)。
+// 保存类型推断所需的作用域、约束、流事实和当前模块状态。
+// 类型声明和模块环境共用此定义，以避免模块间循环依赖。
 
 import std.collections.List
 import std.collections.Map
@@ -19,13 +18,13 @@ pub type ICtx = ICtx(
     pub current_module_env: u32?,
     // 构造器短名 → 定义模块 env(Zig @This 语义)。
     pub ctor_module_envs: Map<str, u32>,
-    // 实例化模式上下文(片5 monomorph;null = HM 模式)。
+    // 实例化模式上下文( monomorph;null = HM 模式)。
     pub inst: InstCtx?,
     // 当前逻辑路径(check 期注册 mangled 名用)。
     pub current_module_logical_path: str?,
     // 当前 trait 名(trait 默认方法体内裸方法调用解析)。
     pub current_trait_name: str?,
-    // ── 片4b:体推断状态 ──
+    // ── 体推断状态 ──
     // 期望返回类型(throw 表达式逆向推断)。
     pub expected_return: u32?,
     // 约束求解器(等式定点 + 候选/歧义)。
@@ -36,18 +35,19 @@ pub type ICtx = ICtx(
     pub current_module_name: str,
     // 当前类型声明的实现 trait 闭包(super 解析;块外 null)。
     pub current_type_decl_traits: List<str>?,
-    // 挂起方法调用(裸 TypeVar 接收者;9.2 重试)。
+    // 接收者类型未确定、需要在约束求解后重试的方法调用。
     pub deferred_calls: List<DCall>,
-    // 局部绑定可变性(键 = "{env}\x00{name}";Bug#76 遮蔽检测)。
-    pub local_mutability: Map<str, bool>,
+    // A var keeps its declaration id so a closure can mark the exact slot.
+    // Immutable bindings use -1. Keys include the defining lexical scope.
+    pub local_bindings: Map<str, i64>,
 )
 
 pub fun new_ictx(): ICtx {
     ICtx(List.empty<Map<str, u32>>(), List.empty<u32>(), null, Map.empty<str, u32>(), null, null, "",
-        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, bool>())
+        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, i64>())
 }
 
-// reset_state(引擎 Core.rs:期望返回/绑定栈/solver/flow;env 不动)。
+// 重置声明级推断状态并保留当前环境。
 pub fun reset_state(ctx: ICtx): void {
     ctx.expected_return = null
     ctx.tb_frames = List.empty<Map<str, u32>>()

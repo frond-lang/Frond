@@ -1,17 +1,12 @@
-// Check.frond — 模块检查编排(1E):Rust tooling/Common/Pipeline.rs
-// sema_prepipeline + Inference/Core.rs check_module_with_env 的镜像。
-//
-// 片4b:populate → alias 环/ctor 重名检查 → 状态复位 → import 处理 →
-// predeclare → witness 填充 → **真实体推断(check_decl)** → kind
-// 检查 → solver 定点 + 9.1 歧义上报 + 9.2 挂起重试 + 9.4 未绑默认 void。
-// monomorph 实例收集(第 8 步)属片5:引擎侧该步只写 resolved_types/
-// call_instantiations 等(不进 HM 错误面),跳过无行为差异。
+// 按声明顺序完成模块注册、导入处理、类型推断和约束求解。
+// 检查前注册构造器、函数签名和 trait 见证，随后检查声明体并收集
+// 单态化实例。诊断只包含当前模块新增的错误和警告。
 
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import syntax.Ast
-import types.Arena.{bind_var, display, make, resolve, tvars_len}
+import types.Arena.{TypeArena, bind_var, display, make, resolve, tvars_len}
 import types.Ty
 
 import sema.Data.{new_err}
@@ -21,10 +16,24 @@ import sema.Ictx.{reset_state}
 import sema.Populate.{populate_module}
 import sema.Modenv.{populate_witness_table, predeclare_declarations, process_import_decls}
 import sema.Relate.{check_type_node}
-import sema.Infer.{check_decl, infer_expr, solver_solve}
+import sema.Infer.{check_decl, infer_expr}
+import sema.inference.Solver.{solver_solve}
 import sema.Mono.{collect_monomorph_instances, collect_trait_default_instances, validate_trait_inheritance, validate_trait_method_bindings}
 
-// ─── check_alias_cycles(Bug#80)────────────────────────────────────
+fun bound_type_var_count(a: TypeArena): usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < a.tvars.len() {
+        match a.tvars.get(i) {
+            null => {}
+            tv => { if tv.bound != null { count = count + 1 } }
+        }
+        i = i + 1
+    }
+    count
+}
+
+// ─── check_alias_cycles────────────────────────────────────
 
 pub fun check_alias_cycles(s: SemaRes): void {
     // 已报环的去重(跨模块累积表)。
@@ -38,7 +47,7 @@ pub fun check_alias_cycles(s: SemaRes): void {
         i = i + 1
     }
     val to_report = List.empty<str>()
-    // 增量:只扫本模块新增(环在末成员落位时被发现,旧成员已扫)。
+    // 只检查本模块新增的别名。环中最后一个别名注册后，就能从它找到整个环。
     i = s.checks_scan_base
     while i < s.type_defs.len() {
         val td = s.type_defs.get(i) ?? TDef("", TAlias, [], [], null, null, [], [])
@@ -105,7 +114,7 @@ pub fun check_alias_cycles(s: SemaRes): void {
     }
 }
 
-// ─── check_duplicate_ctor_fields(Bug#82)───────────────────────────
+// ─── check_duplicate_ctor_fields───────────────────────────
 
 pub fun check_duplicate_ctor_fields(s: SemaRes): void {
     val reported = List.empty<str>()
@@ -160,6 +169,10 @@ fun bsig(name: str, param_reprs: TR[], return_repr: TR?, intrinsic: IK?): MSig {
     MSig(name, pir, false, false, false, param_reprs, return_repr, intrinsic, true, null, true)
 }
 
+fun throw_result(value: TR): TR {
+    TRGeneric("Throw", [value, TRNamed("Error")])
+}
+
 fun reg_builtin_type(s: SemaRes, type_name: str, type_params: str[], methods: MSig[]): void {
     if type_def_has(s, type_name) {
         return
@@ -172,23 +185,22 @@ pub fun register_builtin_method_sigs(s: SemaRes): void {
         bsig("is_ok", [TRThis], TRNamed("bool"), null),
     ])
     reg_builtin_type(s, "Channel", ["T"], [
-        bsig("send", [TRThis, TRNamed("T")], TRNamed("void"), IKBinOp(282)),
+        bsig("send", [TRThis, TRNamed("T")], throw_result(TRNamed("void")), IKBinOp(282)),
         bsig("recv", [TRThis], TRNamed("T"), IKChannelAwait),
         bsig("close", [TRThis], TRNamed("void"), IKUnOp(283)),
     ])
     reg_builtin_type(s, "Atomic", ["T"], [
-        bsig("swap", [TRThis, TRNamed("T")], TRNamed("T"), IKBinOp(314)),
-        bsig("compare_exchange", [TRThis, TRNamed("T"), TRNamed("T")], TRNamed("bool"), IKTriOp(315)),
+        bsig("swap", [TRThis, TRNamed("T")], throw_result(TRNamed("T")), IKBinOp(314)),
+        bsig("compare_exchange", [TRThis, TRNamed("T"), TRNamed("T")], throw_result(TRNamed("bool")), IKTriOp(315)),
         bsig("load", [TRThis], TRNamed("T"), IKUnOp(312)),
-        bsig("store", [TRThis, TRNamed("T")], TRNamed("void"), IKBinOp(313)),
+        bsig("store", [TRThis, TRNamed("T")], throw_result(TRNamed("void")), IKBinOp(313)),
     ])
     reg_builtin_type(s, "Async", ["T"], [
-        bsig("status", [TRThis], TRNamed("str"), null),
         bsig("await", [TRThis], TRNamed("T"), IKAwait),
         bsig("cancel", [TRThis], TRNamed("void"), IKUnOp(42)),
     ])
     reg_builtin_type(s, "Sender", ["T"], [
-        bsig("send", [TRThis, TRNamed("T")], TRNamed("void"), IKBinOp(282)),
+        bsig("send", [TRThis, TRNamed("T")], throw_result(TRNamed("void")), IKBinOp(282)),
         bsig("close", [TRThis], TRNamed("void"), IKUnOp(283)),
     ])
     reg_builtin_type(s, "Receiver", ["T"], [
@@ -212,7 +224,7 @@ pub fun register_builtin_method_sigs(s: SemaRes): void {
     ])
 }
 
-// ─── kind 检查(第 7 步;注解树逐节点元数核对)────────────────────
+// ─── kind 检查 ───────────────────────────────────────────────────
 
 pub fun run_kind_checks(s: SemaRes, m: ModuleAst): void {
     val errors = List.empty<SErr>()
@@ -261,45 +273,43 @@ pub fun run_kind_checks(s: SemaRes, m: ModuleAst): void {
     }
 }
 
-// ─── check_module_with_env(片4b:真实体推断)────────────────────────
+// ─── 模块语义分析入口 ────────────────────────────────────────────
 
 pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
-    m: ModuleAst, root_env: u32, all_modules: List<ModuleAst>): void {
-    // 1. populate(幂等)。
+    m: ModuleAst, root_env: u32, all_modules: List<ModuleAst>, tables: Mono.FTabs): void {
+    // 注册当前模块中的类型和方法信息。
     populate_module(a, s, m, all_modules)
-    // 1b/1d. alias 环 + ctor 字段重名(增量化水位)。
+    // 检查别名循环和构造器字段重名。
     check_alias_cycles(s)
     check_duplicate_ctor_fields(s)
     s.checks_scan_base = s.type_defs.len()
-    // 2. 状态复位 + 模块上下文 + tvars 基线(诊断只计本模块新增)。
+    // 初始化本模块的推断上下文，并记录本轮新增类型变量的起点。
     reset_state(ctx)
     ctx.current_module_env = null
     ctx.current_module_logical_path = module_logical_path(m.name)
     ctx.current_module_name = m.name
     s.current_module_name = m.name
     val type_vars_baseline = tvars_len(a)
-    // 3. import 处理。
     process_import_decls(ctx, a, s, m, root_env)
-    // 4. predeclare(幂等;含泛型签名绑定)。
+    // 预声明符号，以支持声明体中的前向引用。
     predeclare_declarations(ctx, a, s, m, root_env)
-    // 5. witness 填充。
+    // 构造 trait 见证表。
     populate_witness_table(ctx, s, m)
-    // builtin 合成类型注册是 collect_monomorph_instances 的第一步,
-    // types 节依赖它,无条件先落。
+    // 注册内建合成类型，供类型检查和单态化收集使用。
     register_builtin_method_sigs(s)
-    // 6. 声明体推断(module_env 为基:函数体经 env 链解析同模块符号)。
+    // 在模块环境中推断声明体。
     val check_env = ctx.current_module_env ?? root_env
     var di: usize = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
-        check_decl(ctx, a, s, sd.decl, sd.span, m.arena, check_env)
+        check_decl(ctx, a, s, sd.decl, sd.span, m.arena, check_env, -1)
         di = di + 1
     }
-    // 7. kind 检查。
+    // 检查类型构造器的 kind 约束。
     run_kind_checks(s, m)
-    // 8. monomorph 实例收集(泛型调用点 → 实例集 + 实例化重放)。
-    collect_monomorph_instances(a, s, m, all_modules)
-    // 9. 求解定点 + 9.1 歧义上报(仅 "ambiguous" 理由)。
+    // 收集泛型调用点并推断对应实例的类型。
+    collect_monomorph_instances(a, s, m, tables)
+    // 求解约束并报告歧义。
     solver_solve(ctx, a)
     {
         var ei: usize = 0
@@ -315,16 +325,20 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
             ei = ei + 1
         }
     }
-    // 9.2 挂起方法调用重试轮(裸 var 接收者;求解后重推,≤8 轮)。
+    // 约束求解后重试接收者类型尚未确定的方法调用。
     {
         var rounds: i64 = 0
         var go = true
+        // A dependency chain can span the whole expression tree. Stop when
+        // a pass leaves both the queue and type-variable bindings unchanged.
+        val round_limit = (m.arena.exprs.len() as i64) + 1
         while go {
-            if ctx.deferred_calls.len() == 0 || rounds >= 8 {
+            if ctx.deferred_calls.len() == 0 || rounds >= round_limit {
                 go = false
             } else {
                 rounds = rounds + 1
                 val deferred = ctx.deferred_calls
+                val bound_before = bound_type_var_count(a)
                 ctx.deferred_calls = List.empty<DCall>()
                 var i: usize = 0
                 while i < deferred.len() {
@@ -332,11 +346,24 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
                     val _t = infer_expr(ctx, a, s, d.expr, m.arena, d.env, null)
                     i = i + 1
                 }
+                var same_queue = deferred.len() == ctx.deferred_calls.len()
+                i = 0
+                while i < deferred.len() && same_queue {
+                    val before = deferred.get(i) ?? DCall(0, 0)
+                    val after = ctx.deferred_calls.get(i) ?? DCall(-1, 0)
+                    if before.expr != after.expr || before.env != after.env {
+                        same_queue = false
+                    }
+                    i = i + 1
+                }
+                if same_queue && bound_type_var_count(a) == bound_before {
+                    go = false
+                }
             }
         }
         ctx.deferred_calls = List.empty<DCall>()
     }
-    // 9.4 未绑非 rigid TypeVar 默认 void(ML 默认化;非错误回退)。
+    // 未约束的非刚性类型变量默认解析为 void。
     {
         val void_ty = make(a, TVoid)
         var i: usize = type_vars_baseline
@@ -352,7 +379,7 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
             i = i + 1
         }
     }
-    // 9.5/11. 残留 TypeVar 诊断(9.4 后恒空;保形)。
+    // 报告默认化后仍未解析的类型变量。
     {
         var count: i64 = 0
         var i: usize = type_vars_baseline
@@ -371,7 +398,7 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
             Semares.add_error(s, new_err("{count} unresolved type variable(s) after constraint solving", 0, 0))
         }
     }
-    // 10a. trait 方法绑定/继承验证 + trait 默认实例收集(依赖见证表)。
+    // 验证 trait 方法绑定与继承关系，并收集默认方法实例。
     validate_trait_method_bindings(a, s, m)
     validate_trait_inheritance(a, s, m)
     collect_trait_default_instances(a, s, m)

@@ -1,15 +1,6 @@
-// Data.frond — sema 数据结构(Stage 1 / 1E):Rust core/src/sema/Sema.rs
-// 结构族的镜像(只保留 dump/正确性承重的字段)。
-//
-// 表示映射(超越镜像原则:差分锁 oracle 输出,不锁内部算法):
-// - Rust FxHashMap<u16, T> + Sym 键索引 → List<T>(idx 即分配序)+ Map<str, i64>;
-// - TypeHandle = u32(1D 口径);span/行号 = i64;
-// - TypeRepr 加 TR 前缀;TypeDefKind 加 TDK;IntrinsicKind 加 IK
-//   (跨模块 ADT 构造器撞名教训,SemaKind.KArrow 先例);
-// - ExprInfo 族(地址键,只进 stats)暂不落地,推断切片再补。
-//
-// 未移植(Stage 2 / IR 域):ChanLayout/CaptureInfo/CoroutineMeta/ReflectMeta/
-// ModuleOwnership(incremental purge 专用)/dynamic_ops。
+// 语义分析与后端共用的数据结构。
+// 定义和实例列表保留注册顺序，名称索引保存规范键与声明位置。
+// TypeRepr 保留源码级类型形状，供跨模块签名解析和后端实例化使用。
 
 import std.collections.List
 import std.collections.Map
@@ -20,7 +11,7 @@ import types.Ty
 
 pub type TDK = | TAdt | TRecord | TAlias | TNewtype
 
-// Rust Debug 形态(差分契约:kind={:?})。
+// 保持语义转储中的定义种类表示稳定。
 pub fun tdk_debug(k: TDK): str {
     match k {
         TAdt => "Adt"
@@ -30,7 +21,7 @@ pub fun tdk_debug(k: TDK): str {
     }
 }
 
-// 自包含类型表示(跨模块方法签名恢复;镜像 TypeRepr)。
+// 保留完整的源码类型形状，以便在跨模块解析方法签名时恢复类型。
 pub type TR =
     | TRNamed(str)
     | TRThis
@@ -41,7 +32,7 @@ pub type TR =
     | TRFun(TR[], TR)
     | TRArray(TR, i64?)
 
-// 内建方法降低策略(镜像 IntrinsicKind)。
+// 标记后端需要直接降低的内建方法操作。
 pub type IK =
     | IKUnOp(i64)
     | IKAwait
@@ -74,14 +65,14 @@ pub type MSig = MSig(pub name: str, pub param_is_ref: bool[], pub return_is_ref:
 pub type TDef = TDef(pub name: str, pub kind: TDK, pub constructors: Ctor[], pub type_params: str[],
     pub target_type_name: str?, pub target_type: u32?, pub methods: MSig[], pub bases: str[])
 
-// trait 定义(methods 复用 1D 的 TMS 形态)。
+// 每个 trait 保存直接父 trait 的名称和自身声明的方法签名。
 pub type TTDef = TTDef(pub name: str, pub parents: str[], pub methods: TMS[])
 
 // 函数签名(顶层 fun;键 = "module\0name")。
 pub type FSig = FSig(pub name: str, pub module_name: str, pub type_params: str[], pub return_type: u32,
     pub param_is_ref: bool[], pub return_is_ref: bool, pub is_async: bool, pub is_throwing: bool)
 
-// ─── 见证表(镜像 WitnessTable:条目 + (trait,type_id) 索引)──────────
+// ─── Trait 见证表 ──────────────────────────────────────────────
 
 pub type WEnt = WEnt(pub trait_name: str, pub type_id: i64, pub method_slots: Map<str, i64>, pub type_name: str)
 
@@ -100,19 +91,19 @@ pub type InhI = InhI(pub type_id: i64, pub type_name: str, pub method_idx: i64, 
 pub type SErr = SErr(pub message: str, pub line: i64, pub column: i64, pub file_path: str?)
 
 pub fun new_err(message: str, line: i64, column: i64): SErr {
-    SErr(message, line, column, "")
+    SErr(message, line, column, null)
 }
 
 pub fun new_err_path(message: str, file_path: str, line: i64, column: i64): SErr {
     SErr(message, line, column, file_path)
 }
 
-// ─── 推断期状态(片4b;行为在 Infer.frond,类型居低层供 Ictx 引用)──
+// ─── 推断状态 ──────────────────────────────────────────────────
 
 // 等式约束(t1 = t2)。
 pub type CEq = CEq(pub t1: u32, pub t2: u32)
 
-// 求解错误(reason 含 "ambiguous" 时 9.1 步上报)。
+// 等式约束冲突及其诊断原因。
 pub type CErr = CErr(pub t1: u32, pub t2: u32, pub reason: str)
 
 // 约束求解器:等式队列 + 候选多值记录(键 = "{var_idx}")。
@@ -147,25 +138,12 @@ pub fun new_flow(): FlowCtx {
     FlowCtx(scopes)
 }
 
-// 挂起方法调用(裸 TypeVar 接收者;求解后 9.2 重试轮)。
+// 接收者类型尚未确定时暂存的方法调用。
 pub type DCall = DCall(pub expr: i64, pub env: u32)
 
-// ─── 实例化模式上下文(片5;行为在 Mono.frond,类型居低层)─────────
-// local_expr_types:实例内暂存表达式类型——(expr id, type) 对表,append
-// O(1);module_expr_key 串只在 Step1 合并时构造一次(此前每 expr 一次串
-// 构造+一次 Map<str> set,是 Map.set 风暴主源)。in_progress:cache_key →
-// instance_id(环检测/前向引用,跨嵌套实例共享同一记录)。
-pub type ETMap = ETMap(pub expr: i64, pub ty: u32)
+// touched 按首次访问顺序登记 AST 编号。types 暂存句柄加一，零表示本次重放尚未访问。
+pub type InstCtx = InstCtx(pub types: u64[], pub touched: List<i64>, pub locals: List<i64>,
+    pub reusable: bool)
 
-pub type InstCtx = InstCtx(
-    pub func_name: str,
-    pub type_args: u32[],
-    pub module_name: str,
-    pub local_expr_types: List<ETMap>,
-    pub in_progress: Map<str, i64>,
-)
-
-pub fun new_inst_ctx(func_name: str, type_args: u32[], module_name: str,
-    in_progress: Map<str, i64>): InstCtx {
-    InstCtx(func_name, type_args, module_name, List.empty<ETMap>(), in_progress)
-}
+// 两组节点编号依次对应 handles 中的表达式类型和局部声明类型。
+pub type BodyTypes = BodyTypes(pub expressions: List<i64>, pub locals: List<i64>, pub handles: u32[])

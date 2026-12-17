@@ -1,0 +1,49 @@
+// Target-only declarations. The native backend verifies the ABI before lowering.
+fun raw_os_GetComputerNameW(name: u64, size: u64): i32 { 0 }
+fun raw_os_GetSystemInfo(info: u64): void {}
+fun raw_os__isatty(fd: i32): i32 { 0 }
+fun raw_os_gethostname(name: u64, size: u64): i32 { 0 }
+fun raw_os_sysconf(key: i32): i64 { 0i64 }
+fun raw_os_isatty(fd: i32): i32 { 0 }
+fun raw_os_MultiByteToWideChar(cp: i32, flags: i32, src: u64, n: i32, dst: u64, cap: i32): i32 { 0 }
+fun raw_os_CreateProcessW(app: u64, cmd: u64, sa: u64, ta: u64, inherit: i32, flags: i32, env: u64, dir: u64, si: u64, pi: u64): i32 { 0 }
+fun raw_os_CreatePipe(rd: u64, wr: u64, sa: u64, size: i32): i32 { 0 }
+fun raw_os_CreateFileW(path: u64, access: i32, share: i32, sa: u64, mode: i32, flags: i32, template: u64): u64 { 0u64 }
+fun raw_os_InitializeProcThreadAttributeList(list: u64, n: i32, flags: i32, size: u64): i32 { 0 }
+fun raw_os_UpdateProcThreadAttribute(list: u64, flags: i32, attr: u64, data: u64, n: u64, old: u64, size: u64): i32 { 0 }
+fun raw_os_DeleteProcThreadAttributeList(list: u64): void {}
+fun raw_os_GetExitCodeProcess(handle: u64, code: u64): i32 { 0 }
+fun raw_os_ReadFile(handle: u64, data: u64, size: i32, read_count: u64, overlapped: u64): i32 { 0 }
+fun raw_environment(): u64 { 0u64 }
+fun raw_os_GetEnvironmentStringsW(): u64 { 0u64 }
+fun raw_os_FreeEnvironmentStringsW(block: u64): i32 { 0 }
+fun raw_os__wputenv_s(key: u64, value: u64): i32 { 0 }
+fun raw_os_GetTempPathW(size: i32, buf: u64): i32 { 0 }
+fun raw_os_wcslen(text: u64): u64 { 0u64 }
+fun raw_os_strlen(text: u64): u64 { 0u64 }
+fun raw_os_setenv(key: u64, value: u64, replace: i32): i32 { 0 }
+fun raw_os_unsetenv(key: u64): i32 { 0 }
+fun raw_os_posix_spawnp(pid: u64, file: u64, actions: u64, attr: u64, argv: u64, env: u64): i32 { 0 }
+fun raw_os_posix_spawn_file_actions_init(actions: u64): i32 { 0 }
+fun raw_os_posix_spawn_file_actions_destroy(actions: u64): i32 { 0 }
+fun raw_os_posix_spawn_file_actions_addchdir_np(actions: u64, path: u64): i32 { 0 }
+fun raw_os_posix_spawn_file_actions_addopen(actions: u64, fd: i32, path: u64, flags: i32, mode: i32): i32 { 0 }
+fun raw_os_posix_spawn_file_actions_adddup2(actions: u64, fd: i32, dest: i32): i32 { 0 }
+fun raw_os_posix_spawn_file_actions_addclose(actions: u64, fd: i32): i32 { 0 }
+fun raw_os_pipe(fds: u64): i32 { 0 }
+fun raw_os_fcntl(fd: i32, op: i32, arg: i32): i32 { 0 }
+fun raw_os_close(fd: i32): i32 { 0 }
+fun raw_os_read(fd: i32, buf: u64, size: u64): i64 { 0i64 }
+fun raw_os_waitpid(pid: i32, status: u64, flags: i32): i32 { 0 }
+fun raw_os_memchr(src: u64, byte: i32, n: u64): u64 { 0u64 }
+
+fun raw_os_GetProcessId(handle: u64): i32 { 0 }
+fun raw_os_TerminateProcess(handle: u64, status: i32): i32 { 0 }
+fun raw_os__wsystem(command: u64): i32 { 0 }
+fun raw_os_system(command: u64): i32 { 0 }
+fun raw_os_kill(pid: i32, signal: i32): i32 { 0 }
+fun raw_os_usleep(usec: i32): i32 { 0 }
+
+fun raw_os_GetModuleFileNameW(module: u64, buf: u64, size: i32): i32 { 0 }
+fun raw_os_WideCharToMultiByte(page: i32, flags: i32, src: u64, len: i32, buf: u64, size: i32, fallback: u64, used: u64): i32 { 0 }
+fun raw_os_readlink(path: u64, buf: u64, size: u64): i64 { 0i64 }

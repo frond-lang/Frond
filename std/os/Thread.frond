@@ -1,0 +1,29 @@
+// The Rust host and LLVM backend bind these declarations by module identity.
+pub type ThreadError: Err = ThreadError(pub message: str) {
+    override fun type_name(): str { "thread error" }
+}
+
+// Construct with spawn. Copies share one join right. Dropping the last
+// handle detaches the worker, which may run until the process exits.
+pub type JoinHandle<T> = JoinHandle() {
+    // Wait once. A second join or a cancelled worker returns an error.
+    pub fun join(): Throw<T, ThreadError> {
+        throw ThreadError("thread join requires runtime support")
+    }
+}
+
+// Captures and initialized globals are copied at spawn. Channel, Sender,
+// Receiver and Atomic share their state, including inside messages and
+// join results. Async tasks, join handles and native resources cannot cross
+// the boundary. Ordinary object graphs and nested shared snapshots have no
+// fixed depth limit. Cyclic ordinary values are supported, while links that
+// would make shared channels or atomics retain each other are rejected.
+pub fun spawn<T>(task: () -> T): Throw<JoinHandle<T>, ThreadError> {
+    throw ThreadError("thread spawn requires runtime support")
+}
+
+// Opaque nonzero id, stable for this thread within the process.
+pub fun current_id(): u64 { 0u64 }
+
+// Give the OS scheduler an opportunity to run another thread.
+pub fun yield_now(): void { void }

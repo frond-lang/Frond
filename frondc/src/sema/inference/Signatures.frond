@@ -1,0 +1,162 @@
+import std.collections.List
+import std.collections.Map
+import syntax.Ast
+import types.Arena.{TypeArena, fresh_type_var, make_adt, make_array, make_fn, make_generic, make_nullable, make_ref, make_trait}
+import sema.Data
+import sema.Populate.{expand_type_alias}
+import sema.Semares.{SemaRes, get_type_def, is_trait_annotation, resolve_trait_key, resolve_type_key}
+import sema.Ictx.{ICtx, current_this_type, is_builtin_generic_type, make_builtin_generic}
+import sema.Typeast.{resolve_name_to_type}
+import sema.inference.Diagnostics.{add_error_at}
+
+// ─── TypeRepr → TypeHandle(签名恢复;ctx 感知 this/解析链)────────
+
+pub fun type_repr_to_handle_ctx(ctx: ICtx, a: TypeArena, s: SemaRes, r: TR): u32 {
+    match r {
+        TRNamed(name) => {
+            val visiting = List.empty<str>()
+            resolve_name_to_type(ctx, a, s, name, Map.empty<str, u32>(), visiting)
+        },
+        TRThis => {
+            match current_this_type(ctx) {
+                null => { fresh_type_var(a) }
+                ty => { ty }
+            }
+        },
+        TRGeneric(name, args) => {
+            var hs: u32[] = []
+            var i: usize = 0
+            while i < args.len() {
+                hs = hs ++ [type_repr_to_handle_ctx(ctx, a, s, args[i])]
+                i = i + 1
+            }
+            if is_builtin_generic_type(name) {
+                return make_builtin_generic(a, name, hs)
+            }
+            if is_trait_annotation(s, name) {
+                return make_trait(a, resolve_trait_key(s, name), hs)
+            }
+            val canonical = resolve_type_key(s, name)
+            var has_params = false
+            match get_type_def(s, canonical) {
+                null => {}
+                d => {
+                    val alias = expand_type_alias(a, d, hs)
+                    if alias != null { return alias! }
+                    if d.type_params.len() > 0 {
+                        has_params = true
+                    }
+                },
+            }
+            if has_params {
+                return make_adt(a, canonical, hs)
+            }
+            make_generic(a, canonical, hs)
+        },
+        TRNullable(inner) => {
+            make_nullable(a, type_repr_to_handle_ctx(ctx, a, s, inner))
+        },
+        TRRef(inner) => {
+            make_ref(a, type_repr_to_handle_ctx(ctx, a, s, inner), false)
+        },
+        TRRaw(inner) => {
+            make_ref(a, type_repr_to_handle_ctx(ctx, a, s, inner), true)
+        },
+        TRFun(ps, ret) => {
+            var hs: u32[] = []
+            var i: usize = 0
+            while i < ps.len() {
+                hs = hs ++ [type_repr_to_handle_ctx(ctx, a, s, ps[i])]
+                i = i + 1
+            }
+            make_fn(a, hs, type_repr_to_handle_ctx(ctx, a, s, ret))
+        },
+        TRArray(elem, _) => {
+            make_array(a, type_repr_to_handle_ctx(ctx, a, s, elem), null)
+        },
+    }
+}
+
+pub fun ctor_field_type_sub(ctx: ICtx, a: TypeArena, s: SemaRes, r0: TR, params: str[], args: u32[]): u32 {
+    // 参数即席重绑:match 会窄化 var,尾部调用须用未窄化句柄。
+    val r = r0
+    match r {
+        TRNamed(name) => {
+            var i: usize = 0
+            while i < params.len() {
+                if params[i] == name {
+                    if i < args.len() {
+                        return args[i]
+                    }
+                }
+                i = i + 1
+            }
+            type_repr_to_handle_ctx(ctx, a, s, r0)
+        },
+        _ => { type_repr_to_handle_ctx(ctx, a, s, r) }
+    }
+}
+
+// ─── this 参数 ────────────────────────────────────────────────────
+
+// this 参数接受 ThisType 或 RefType<ThisType>。
+pub fun is_this_param_full(ta: i64?, ast: AstArena): bool {
+    match ta {
+        null => { false }
+        tr => {
+            match ast.ty(tr ?? 0).node {
+                TThis => { true }
+                TRef(inner) => {
+                    match ast.ty(inner).node {
+                        TThis => { true }
+                        _ => { false }
+                    }
+                },
+                _ => { false }
+            }
+        },
+    }
+}
+
+// this 参数类型:ThisType → 域类型;RefType<ThisType> → Ref<域类型>;
+// 显式注解 → 报错 + 新 var。
+pub fun infer_this_param(ctx: ICtx, a: TypeArena, s: SemaRes, ta: i64?, ast: AstArena): u32 {
+    val this_ty = current_this_type(ctx)
+    if this_ty == null {
+        var line: i64 = 0
+        var column: i64 = 0
+        match ta {
+            null => {}
+            tr => {
+                line = ast.ty(tr ?? 0).span.line
+                column = ast.ty(tr ?? 0).span.column
+            },
+        }
+        add_error_at(s, "this parameter requires enclosing type or trait block", line, column)
+        return fresh_type_var(a)
+    }
+    match ta {
+        null => { this_ty ?? 0 }
+        tr => {
+            val st = ast.ty(tr ?? 0)
+            match st.node {
+                TThis => { this_ty ?? 0 }
+                TRef(inner) => {
+                    match ast.ty(inner).node {
+                        TThis => { make_ref(a, this_ty ?? 0, false) }
+                        _ => {
+                            add_error_at(s, "this parameter does not allow explicit type annotation",
+                                st.span.line, st.span.column)
+                            fresh_type_var(a)
+                        },
+                    }
+                },
+                _ => {
+                    add_error_at(s, "this parameter does not allow explicit type annotation",
+                        st.span.line, st.span.column)
+                    fresh_type_var(a)
+                },
+            }
+        },
+    }
+}
