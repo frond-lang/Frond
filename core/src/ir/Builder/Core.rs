@@ -1829,11 +1829,27 @@ impl<'a> IrBuilder<'a> {
         // 0a-inh-links. Record (child, base) pairs for runtime match
         // disambiguation (an ADT child inherits the base's ctor set verbatim,
         // so a value of the child type must match arms compiled for the base).
-        for d in self.sema.type_defs.values() {
+        for (&idx, d) in &self.sema.type_defs {
             for b in d.bases.iter() {
                 self.graph
                     .inheritance_links
                     .push((d.name.clone(), b.clone()));
+            }
+            // An Error pattern projects the message of an Err implementation.
+            // Keep the concrete record intact for nested constructor patterns.
+            if d.name.as_ref() != "Error"
+                && d.type_params.is_empty()
+                && d.constructors.len() == 1
+                && !d.bases.iter().any(|base| base.as_ref() == "Error")
+                && self.sema.witness_table.implements("Err", crate::types::dynamic_type_id(idx))
+            {
+                let ctor = &d.constructors[0];
+                if ctor.field_names.iter().zip(&ctor.field_types).any(|(name, &ty)| {
+                    name.as_deref() == Some("message")
+                        && matches!(self.type_arena.get(self.type_arena.resolve(ty)), crate::types::Type::Str)
+                }) {
+                    self.graph.inheritance_links.push((d.name.clone(), "Error".into()));
+                }
             }
         }
 

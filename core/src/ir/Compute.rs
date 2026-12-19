@@ -2235,6 +2235,9 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
     }
     let type_name = graph.pattern_type_name(node.0 as usize);
     let matched = match val.as_record() {
+        Some(r) if ctor_name == CTOR_ERR && type_name == Some(CTOR_ERR) => {
+            type_inherits(graph, &r.shape().type_name, CTOR_ERR)
+        }
         // ADT: constructor name + owning type name (disambiguates
         // same-named constructors across types). M1 fast path: the engine
         // precomputed the acceptable discriminant set (the disc equivalent
@@ -2317,6 +2320,9 @@ pub fn compute_pattern_adt_field_get(frame: &mut Frame, node: NodeId, ctx: &Eval
         .expect("pattern adt field get node has no field index")
         as usize;
     if let Some(r) = val.as_record() {
+        if idx == 0 && graph.pattern_type_name(node.0 as usize) == Some(CTOR_ERR) {
+            return val.record_field_get("message").unwrap_or(Value::VOID);
+        }
         // Records/Adts/Newtypes share the single-block tail; Newtype's
         // single field is fields()[0].
         return if idx < r.field_count() { r.field(idx) } else { Value::VOID };

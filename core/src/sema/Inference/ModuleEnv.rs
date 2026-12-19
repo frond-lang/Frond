@@ -1094,9 +1094,9 @@ impl<'a> InferContext<'a> {
                     decl_span.line,
                     decl_span.column,
                 );
-                // @extern("C") function: register the signature but skip body type checking
-                // (the body is C code, not a Frond expression).
-                if extern_c_body.is_some_and(|body| !body.is_empty()) {
+                // Both external declarations and inline C bodies have a synthetic
+                // VoidLit in the AST. Only the declared signature has a Frond type.
+                if extern_c_body.is_some() {
                     if !type_params.is_empty() {
                         self.pop_type_bindings();
                     }

@@ -813,12 +813,12 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
         _ => {}
     }
 
-    // -- Absorb never or unknown by rewriting the original slot --
+    // Reachability analysis still needs the original type of a diverging
+    // expression after coercion. Check both operands before binding unknown.
+    if a_ty == TNever || b_ty == TNever {
+        return Ok(void)
+    }
     match a_ty {
-        TNever => {
-            a.types.set(t1 as usize, b_ty)
-            return Ok(void)
-        },
         TUnknown => {
             a.types.set(t1 as usize, b_ty)
             return Ok(void)
@@ -826,10 +826,6 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
         _ => {}
     }
     match b_ty {
-        TNever => {
-            a.types.set(t2 as usize, a_ty)
-            return Ok(void)
-        },
         TUnknown => {
             a.types.set(t2 as usize, a_ty)
             return Ok(void)

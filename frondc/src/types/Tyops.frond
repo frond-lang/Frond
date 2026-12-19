@@ -81,13 +81,17 @@ pub fun run(): str {
     val r0 = fresh_rigid_var(a)
     run_unify(a, r0, i32h, "unify rigid i32")
 
-    // After unifying never or unknown, the original handle should resolve to the resulting type.
+    // A coercion preserves the diverging expression's type in either position.
     val never = make(a, TNever)
     match unify(a, never, i32h) {
         Ok(_) => { line("unify never i32 -> ok display(never-slot)=" + display(a, never)) }
         Error(e) => { line("unify never i32 -> err " + unify_err_str(e)) }
     }
     val uk2 = make(a, TUnknown)
+    match unify(a, uk2, never) {
+        Ok(_) => { line("unify unknown never -> ok slots=" + display(a, uk2) + "," + display(a, never)) }
+        Error(e) => { line("unify unknown never -> err " + unify_err_str(e)) }
+    }
     match unify(a, i32h, uk2) {
         Ok(_) => { line("unify i32 unknown -> ok display(unknown-slot)=" + display(a, uk2)) }
         Error(e) => { line("unify i32 unknown -> err " + unify_err_str(e)) }

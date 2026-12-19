@@ -1434,7 +1434,7 @@ impl<'a> InferContext<'a> {
                     return self.make_builtin_generic(name.clone(), args_box);
                 }
                 // trait definition → Trait type (module-scoped canonical).
-                if self.sema_result.get_trait_def(name).is_some() {
+                if self.sema_result.is_trait_annotation(name) {
                     let canonical = self.sema_result.resolve_trait_key(name);
                     return self.arena.make_trait(canonical.into(), args_box);
                 }

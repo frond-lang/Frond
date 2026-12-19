@@ -234,7 +234,11 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
         slots.sort_unstable();
         let slots_str = slots
             .iter()
-            .map(|(n, v)| format!("{}=#{}", n, v))
+            .map(|(key, slot)| {
+                let (name, mode) = key.split_once('\0').unwrap_or((key, "sync"));
+                let prefix = if mode == "async" { "async " } else { "" };
+                format!("{prefix}{name}=#{slot}")
+            })
             .collect::<Vec<_>>()
             .join(" ");
         let _ = writeln!(out, "wit {} for {} : {}", w.trait_name, w.type_name, slots_str);
@@ -371,13 +375,17 @@ pub fn dump_tyops() {
         Err(e) => line!("unify rigid i32 -> err {}", ue(&e)),
     }
 
-    // §5 never / unknown absorb (in-place slot overwrite — display the ORIGINAL handle).
+    // A coercion preserves the diverging expression's type in either position.
     let never = a.make(Type::Never);
     match a.unify(never, i32h) {
         Ok(()) => line!("unify never i32 -> ok display(never-slot)={}", a.display(never)),
         Err(e) => line!("unify never i32 -> err {}", ue(&e)),
     }
     let uk2 = a.make(Type::Unknown);
+    match a.unify(uk2, never) {
+        Ok(()) => line!("unify unknown never -> ok slots={},{}", a.display(uk2), a.display(never)),
+        Err(e) => line!("unify unknown never -> err {}", ue(&e)),
+    }
     match a.unify(i32h, uk2) {
         Ok(()) => line!("unify i32 unknown -> ok display(unknown-slot)={}", a.display(uk2)),
         Err(e) => line!("unify i32 unknown -> err {}", ue(&e)),

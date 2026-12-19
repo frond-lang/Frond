@@ -802,6 +802,13 @@ impl<'a> IrBuilder<'a> {
                 compute_fn: CF_PATTERN_ADT_FIELD_GET, // pattern_adt_field_get
             });
             self.graph.set_pattern_field_index(field_get_node, i as u16);
+            // Error(message) is a named projection when a concrete error
+            // record is viewed through Error. Throw payloads remain positional.
+            if bare_ctor_name == crate::ir::Compute::CTOR_ERR
+                && self.graph.pattern_type_name(ctor_match_node.0 as usize) == Some("Error")
+            {
+                self.graph.set_pattern_type_name(field_get_node, "Error".into());
+            }
 
             // Recursively compile the sub-pattern (may bind variables). The
             // outer scrutinee's type does not describe this FIELD: drop it so

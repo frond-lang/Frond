@@ -1009,13 +1009,17 @@ pub fun witness_implements(s: SemaRes, trait_name: str, type_id: i64): bool {
     s.witness_index.has(witness_key(trait_name, type_id))
 }
 
-pub fun witness_resolve_method(s: SemaRes, trait_name: str, type_id: i64, method_name: str): i64? {
+pub fun witness_resolve_method(s: SemaRes, trait_name: str, type_id: i64,
+    method_name: str, asynchronous: bool): i64? {
     match s.witness_index.get(witness_key(trait_name, type_id)) {
         null => { null }
         id => {
             match s.witness_entries.get(id as usize) {
                 null => { null }
-                ent => { ent.method_slots.get(method_name) }
+                ent => {
+                    val mode = if asynchronous { "async" } else { "sync" }
+                    ent.method_slots.get("{method_name}\u{0}{mode}")
+                }
             }
         },
     }

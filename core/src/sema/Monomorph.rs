@@ -350,9 +350,8 @@ fn recv_path_segments<'a>(ast: &'a AstArena<'a>, mut recv: ExprId) -> Option<Vec
 /// AST traversal context: carries the module-qualified function tables and
 /// the cycle-detection table.
 ///
-/// Deliberately does not hold `sema_result`: all functions needing
-/// `&mut SemaResult` take it as a separate parameter, so `&mut ctx.in_progress`
-/// and `&mut sema_result` can coexist (split borrow).
+/// Stores instance-local nested call targets as well as the temporary state
+/// used to discover them. The caller owns SemaResult during the walk.
 struct WalkCtx<'a> {
     ast: &'a AstArena<'a>,
     /// Module-qualified function tables (see `FuncTables`).
@@ -363,6 +362,16 @@ struct WalkCtx<'a> {
     /// Current module name (used for argument `expr_types` lookup; arguments
     /// belong to the call-site module).
     module_name: &'a str,
+    nested_calls: Option<FxHashMap<u64, u32>>,
+}
+
+impl WalkCtx<'_> {
+    fn record_call(&mut self, sema: &mut SemaResult, key: u64, target: u32) {
+        sema.call_instantiations.insert(key, target);
+        if let Some(calls) = &mut self.nested_calls {
+            calls.insert(key, target);
+        }
+    }
 }
 
 /// Infer the type_args of a generic call.
@@ -456,7 +465,13 @@ fn infer_type_args<'a>(
         }
         let arg_key = module_expr_key(module_name, arg.0 as u64);
         if let Some(info) = sema_result.get_expr(arg_key) {
-            name_to_handle.insert(pname, info.ty);
+            // A generic caller can pass an unresolved parameter. Leave the
+            // binding open for later arguments or the named placeholder.
+            use crate::types::Type;
+            let ty = arena.resolve(info.ty);
+            if !matches!(arena.get(ty), Type::Unknown | Type::TypeVar(_) | Type::Void) {
+                name_to_handle.insert(pname, ty);
+            }
         }
     }
 
@@ -693,6 +708,7 @@ fn get_or_create_instance<'a>(
         return_type: return_handle,
         is_async: fd.is_async,
         expr_types: FxHashMap::default(),
+        call_targets: FxHashMap::default(),
         field_accesses: FxHashMap::default(),
     };
 
@@ -712,6 +728,7 @@ fn get_or_create_instance<'a>(
         return_type: return_handle,
         is_async: fd.is_async,
         expr_types: FxHashMap::default(),
+        call_targets: FxHashMap::default(),
         field_accesses: FxHashMap::default(),
     };
     debug_assert_eq!(sema_result.monomorph_instances.len() as u32, instance_id);
@@ -770,13 +787,11 @@ fn process_call<'a>(
     arguments: &[ExprId],
     type_args_hint: Option<&[AstTypeRef]>,
     call_expr: ExprId,
-    ast: &'a AstArena<'a>,
-    tables: &FuncTables<'a>,
-    in_progress: &mut FxHashMap<u64, u32>,
+    ctx: &mut WalkCtx<'a>,
     sema_result: &mut SemaResult,
-    module_name: &'a str,
     arena: &mut TypeArena,
 ) {
+    let (ast, tables, module_name) = (ctx.ast, &ctx.tables, ctx.module_name);
     // Only handle direct identifier calls: `foo(args)` or `foo<T>(args)`.
     let func_name = match &ast.expr(callee).node {
         Expr::Ident(name) => *name,
@@ -847,7 +862,7 @@ fn process_call<'a>(
         fd_decl,
         callee_ast,
         tables,
-        in_progress,
+        &mut ctx.in_progress,
         sema_result,
         callee_module_name,
         arena,
@@ -855,9 +870,7 @@ fn process_call<'a>(
 
     // Record the call-site → instance mapping (uses `module_expr_key` to avoid
     // cross-module ExprId collisions).
-    sema_result
-        .call_instantiations
-        .insert(call_key, instance_id);
+    ctx.record_call(sema_result, call_key, instance_id);
 }
 
 /// Process a method-call expression.
@@ -876,13 +889,11 @@ fn process_method_call<'a>(
     arguments: &[ExprId],
     type_args_hint: Option<&[AstTypeRef]>,
     call_expr: ExprId,
-    ast: &'a AstArena<'a>,
-    tables: &FuncTables<'a>,
-    in_progress: &mut FxHashMap<u64, u32>,
+    ctx: &mut WalkCtx<'a>,
     sema_result: &mut SemaResult,
-    module_name: &'a str,
     arena: &mut TypeArena,
 ) {
+    let (ast, tables, module_name) = (ctx.ast, &ctx.tables, ctx.module_name);
     // Resolve the callee's module. A pure-path receiver (`Hash`,
     // `std.core.hash.Hash`) qualifies the module by path-suffix match —
     // accepted only when that module actually defines the method (the
@@ -968,15 +979,12 @@ fn process_method_call<'a>(
         fd_decl,
         callee_ast,
         tables,
-        in_progress,
+        &mut ctx.in_progress,
         sema_result,
         callee_module_name,
         arena,
     );
-    let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
-    sema_result
-        .call_instantiations
-        .insert(call_key, instance_id);
+    ctx.record_call(sema_result, call_key, instance_id);
 
     // v3 phase 1: record method-dispatch metadata (best-effort match; full
     // trait resolution is deferred to a later phase).
@@ -1058,10 +1066,7 @@ fn walk_expr<'a>(
     sema_result: &mut SemaResult,
     arena: &mut TypeArena,
 ) {
-    // Copy the immutable-reference fields first, then use
-    // `&mut ctx.in_progress` (split borrow).
     let ast = ctx.ast;
-    let tables = &ctx.tables;
     let node = &ast.expr(expr).node;
     match node {
         // ── Call expressions: primary collection target ──
@@ -1076,11 +1081,8 @@ fn walk_expr<'a>(
                 args.as_slice(),
                 hint,
                 expr,
-                ast,
-                tables,
-                &mut ctx.in_progress,
+                ctx,
                 sema_result,
-                ctx.module_name,
                 arena,
             );
             walk_expr(*callee, ctx, sema_result, arena);
@@ -1101,11 +1103,8 @@ fn walk_expr<'a>(
                 args.as_slice(),
                 hint,
                 expr,
-                ast,
-                tables,
-                &mut ctx.in_progress,
+                ctx,
                 sema_result,
-                ctx.module_name,
                 arena,
             );
             walk_expr(*recv, ctx, sema_result, arena);
@@ -1126,11 +1125,8 @@ fn walk_expr<'a>(
                 args.as_slice(),
                 hint,
                 expr,
-                ast,
-                tables,
-                &mut ctx.in_progress,
+                ctx,
                 sema_result,
-                ctx.module_name,
                 arena,
             );
             walk_expr(*recv, ctx, sema_result, arena);
@@ -1321,6 +1317,7 @@ pub fn collect_monomorph_instances<'a>(
         },
         in_progress: FxHashMap::default(),
         module_name: module.name,
+        nested_calls: None,
     };
 
     // 1. Build the module-qualified function tables: top-level fun_decls of
@@ -1376,6 +1373,7 @@ pub fn collect_monomorph_instances<'a>(
                         return_type: return_handle,
                         is_async: *is_async,
                         expr_types: FxHashMap::default(),
+                        call_targets: FxHashMap::default(),
                         field_accesses: FxHashMap::default(),
                     };
                     let mono_idx = instance.instance_id;
@@ -1556,8 +1554,10 @@ fn resolve_instance_body_types<'a>(
         tables: tables.clone(),
         in_progress: in_progress.clone(),
         module_name,
+        nested_calls: Some(FxHashMap::default()),
     };
     walk_expr(fd.body, &mut walk_ctx, sema_result, arena);
+    instance.call_targets = walk_ctx.nested_calls.unwrap_or_default();
     *in_progress = walk_ctx.in_progress;
 }
 

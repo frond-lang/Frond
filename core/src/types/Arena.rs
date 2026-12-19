@@ -692,7 +692,7 @@ impl TypeArena {
         }
     }
 
-    /// Unify two types (in-place mutation of `type_var.bound` or overwriting `never`/`unknown` slots).
+    /// Unify two types by binding type variables and filling unknown slots.
     pub fn unify(&mut self, t1: TypeHandle, t2: TypeHandle) -> Result<(), UnifyError> {
         let a = self.resolve_mut(t1);
         let b = self.resolve_mut(t2);

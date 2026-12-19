@@ -813,7 +813,9 @@ pub fun populate_witness_table(ctx: ICtx, s: SemaRes, m: ModuleAst): void {
                             val slots = Map.empty<str, i64>()
                             var mi: usize = 0
                             while mi < methods.len() {
-                                slots.set(methods[mi].name, mi as i64)
+                                val method = methods[mi]
+                                val mode = if method.is_async { "async" } else { "sync" }
+                                slots.set("{method.name}\u{0}{mode}", mi as i64)
                                 mi = mi + 1
                             }
                             witness_register(s, trait_name, type_id, canonical, slots)

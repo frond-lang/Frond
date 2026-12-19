@@ -374,12 +374,18 @@ pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[
             } else {
                 match from_type_name_full(name) {
                     null => {
-                        val td = get_type_def(s, name)
+                        val canonical = resolve_type_key(s, name)
+                        val td = get_type_def(s, canonical)
                         if td != null {
-                            val alias = expand_type_alias(a, td, resolved)
-                            if alias != null { return alias! }
+                            if td.kind != TAlias && td.type_params.len() == resolved.len() {
+                                return make_adt(a, canonical, resolved)
+                            }
+                            if td.kind == TAlias {
+                                val alias = expand_type_alias(a, td, resolved)
+                                if alias != null { return alias! }
+                            }
                         }
-                        make_generic(a, name, resolved)
+                        make_generic(a, canonical, resolved)
                     }
                     t => { make(a, t) }
                 }

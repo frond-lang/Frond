@@ -237,6 +237,12 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         if nul >= 0 {
             module = Str.substring(key, 0, nul as usize)
             fname = Str.substring(key, (nul + 1) as usize, key.len())
+            // Execution mode is an index detail, not part of the public
+            // semantic signature. Rust's dump reports sync/async separately.
+            val mode_sep = Str.index_of(fname, "\u{0}")
+            if mode_sep >= 0 {
+                fname = Str.substring(fname, 0, mode_sep as usize)
+            }
         }
         var pir: str[] = []
         var k: usize = 0
@@ -311,7 +317,17 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
             if si > 0 {
                 slots_str = slots_str + " "
             }
-            slots_str = slots_str + k2 + "=#" + ((w.method_slots.get(k2) ?? 0) as str)
+            var slot_name = k2
+            var mode_prefix = ""
+            val mode_sep = Str.index_of(k2, "\u{0}")
+            if mode_sep >= 0 {
+                val mode = Str.substring(k2, (mode_sep + 1) as usize, k2.len())
+                slot_name = Str.substring(k2, 0, mode_sep as usize)
+                if mode == "async" {
+                    mode_prefix = "async "
+                }
+            }
+            slots_str = slots_str + mode_prefix + slot_name + "=#" + ((w.method_slots.get(k2) ?? 0) as str)
             si = si + 1
         }
         outl.push("wit {w.trait_name} for {w.type_name} : {slots_str}\n")

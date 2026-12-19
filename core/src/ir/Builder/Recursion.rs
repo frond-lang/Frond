@@ -1390,6 +1390,13 @@ fn expr_params_only_pure(
         | Ast::Expr::NullLit
         | Ast::Expr::VoidLit => true,
         Ast::Expr::Ident(n) => param_names.contains(n),
+        // The slot loop computes the next arguments even on its last
+        // iteration. A checked operation may trap there (e.g. gcd(b, a % b)
+        // when b is zero). Keep it inside the guarded recursive branch.
+        Ast::Expr::Binary {
+            op: Ast::BinaryOp::Div | Ast::BinaryOp::Mod | Ast::BinaryOp::Shl | Ast::BinaryOp::Shr,
+            ..
+        } => false,
         Ast::Expr::Binary { lhs, rhs, .. } => {
             expr_params_only_pure(arena, *lhs, param_names)
                 && expr_params_only_pure(arena, *rhs, param_names)

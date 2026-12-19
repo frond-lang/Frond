@@ -3,6 +3,16 @@
 use super::*;
 
 impl<'a> IrBuilder<'a> {
+    fn call_instance(&self, key: u64) -> Option<u32> {
+        if let Some(id) = self.current_instance_id {
+            let instance = self.sema.monomorph_instances.get(id as usize)?;
+            if !instance.type_args.is_empty() {
+                return instance.call_targets.get(&key).copied();
+            }
+        }
+        self.sema.call_instantiations.get(&key).copied()
+    }
+
     /// Create a sequence node: after `prev_effect` completes, returns `current_node`'s value.
     ///
     /// Used for statement-order chaining: ensures nodes depending on `current_node` execute only
@@ -182,7 +192,8 @@ impl<'a> IrBuilder<'a> {
             self.expr_key_module(),
             call_expr_id.0 as u64,
         );
-        let is_generic_call = self.sema.call_instantiations.contains_key(&call_inst_key);
+        let inst_id = self.call_instance(call_inst_key);
+        let is_generic_call = inst_id.is_some();
         let paired_target = self.sema.paired_call_targets.get(&call_inst_key).cloned();
 
         // -- Inline expansion: call sites flagged by the analyzer compile the callee body directly instead of launching a subgraph --
@@ -247,7 +258,17 @@ impl<'a> IrBuilder<'a> {
         // Lowered via the BUILTIN_CTORS registry lookup; missed error types fall through to the record construction path below
         if let crate::ast::Ast::Expr::Ident(name) = &callee_expr.node {
             if !self.func_subgraphs.contains_key(*name) {
-                if let Some(lower) = BUILTIN_CTORS.iter().find_map(|(n, l)| (*n == *name).then_some(l)) {
+                // A user constructor resolved by sema takes precedence over
+                // a built-in with the same spelling, such as Err.
+                if let Some(lower) = BUILTIN_CTORS.iter()
+                    .find_map(|(n, l)| (*n == *name).then_some(l))
+                    .filter(|_| {
+                        let key = crate::sema::Sema::module_expr_key(
+                            self.expr_key_module(), call_expr_id.0 as u64,
+                        );
+                        !self.sema.ctor_resolutions.contains_key(&key)
+                    })
+                {
                     return match lower {
                         // Ok(val) -> compute_throw_ok (idx 44), input = val
                         BuiltinCtorLower::Ok => {
@@ -779,10 +800,9 @@ impl<'a> IrBuilder<'a> {
         // `resolve_func`): current-module mangled → generic instance →
         // package key → bare (builtin/user only, collision-checked).
         if let crate::ast::Ast::Expr::Ident(name) = &callee_expr.node {
-            let inst_id = self.sema.call_instantiations.get(&call_inst_key);
             let paired_async = paired_target.as_ref().is_some_and(|target| target.ends_with("$async"));
             let mode_suffix = if paired_async { "$async" } else { "" };
-            let mangled = inst_id.map(|&id| format!("{}{}#{}", name, mode_suffix, id));
+            let mangled = inst_id.map(|id| format!("{}{}#{}", name, mode_suffix, id));
             // S2c: sema's selective-import ruling is AUTHORITATIVE for bare
             // calls — bind by the full mangled key (monomorph instance
             // preferred), bypassing the string-key families entirely: the
@@ -1521,11 +1541,11 @@ pub(super) fn compile_method_call(
                     self.expr_key_module(),
                     call_expr_id.0 as u64,
                 );
-                let inst_id = self.sema.call_instantiations.get(&call_inst_key);
+                let inst_id = self.call_instance(call_inst_key);
                 let paired_target = self.sema.paired_call_targets.get(&call_inst_key).cloned();
                 let paired_async = paired_target.as_ref().is_some_and(|target| target.ends_with("$async"));
                 let mode_suffix = if paired_async { "$async" } else { "" };
-                let mangled = inst_id.map(|&id| format!("{}{}#{}", method, mode_suffix, id));
+                let mangled = inst_id.map(|id| format!("{}{}#{}", method, mode_suffix, id));
                 // Qualified-first: Sema classified the receiver as a module
                 // namespace, so the qualifier it carries must reach
                 // resolve_func — including DOTTED receivers. A bare Ident
@@ -1865,8 +1885,8 @@ pub(super) fn compile_method_call(
             let paired_target = self.sema.paired_call_targets.get(&call_inst_key);
             let paired_async = paired_target.is_some_and(|target| target.ends_with("$async"));
             let mode_suffix = if paired_async { "$async" } else { "" };
-            let inst_mangled = self.sema.call_instantiations.get(&call_inst_key)
-                .map(|&id| format!("{}{}#{}", method, mode_suffix, id));
+            let inst_mangled = self.call_instance(call_inst_key)
+                .map(|id| format!("{}{}#{}", method, mode_suffix, id));
             let target = paired_target.and_then(|target| {
                 let key = inst_mangled.as_deref().unwrap_or(target.as_ref());
                 self.func_subgraphs.get(key).copied()

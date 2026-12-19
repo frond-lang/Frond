@@ -564,6 +564,9 @@ pub struct MonomorphInstance {
     /// Instance-local expression type table (key =
     /// `module_expr_key(module_name, expr_id)`).
     pub expr_types: FxHashMap<u64, ExprInfo>,
+    /// Nested generic calls share an AST across specializations, but their
+    /// targets depend on this instance's type arguments.
+    pub call_targets: FxHashMap<u64, u32>,
     /// Field-access metadata (key = AST `field_access` Expr handle address).
     pub field_accesses: FxHashMap<u64, FieldAccessInfo>,
 }
@@ -1553,6 +1556,19 @@ impl SemaResult {
 
     pub fn resolve_trait_key(&self, bare: &str) -> String {
         self.resolve_trait_key_in(&self.current_module_name, bare)
+    }
+
+    /// In a type annotation, a local type declaration shadows a bare trait
+    /// from the prelude, including before the local type has been populated.
+    pub(in crate::sema) fn is_trait_annotation(&self, name: &str) -> bool {
+        if self.get_trait_def(name).is_none() {
+            return false;
+        }
+        if name.contains('.') {
+            return true;
+        }
+        let own = canonical_type_key(&self.current_module_name, name);
+        own == name || (!self.type_def_has(&own) && !self.pending_own_types.contains(name))
     }
 
     /// Transitive parent-trait closure of `trait_name` (excluding itself),
@@ -4110,15 +4126,16 @@ pub(crate) fn concretize_type<'a>(
                         // Bare builtin generic name written without args.
                         arena.make(ty)
                     } else {
-                        // Source-qualified spellings canonicalize so the
-                        // signature identity matches the registered key; bare
-                        // names keep their raw spelling (status quo).
-                        let key: Box<str> = if name.contains('.') {
-                            sema_result.resolve_type_key(name).into()
+                        // Preserve arguments even for forward references whose
+                        // definitions have not been registered yet.
+                        let key = sema_result.resolve_type_key(name);
+                        if sema_result.get_type_def(&key).is_some_and(|def| {
+                            def.type_params.len() == resolved.len() && def.kind != TypeDefKind::Alias
+                        }) {
+                            arena.make_adt(key.into(), resolved.into_boxed_slice())
                         } else {
-                            (*name).into()
-                        };
-                        arena.make_generic(key, Box::new([]))
+                            arena.make_generic(key.into(), resolved.into_boxed_slice())
+                        }
                     }
                 }
             }

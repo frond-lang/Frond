@@ -131,6 +131,13 @@ runs:
         cp "$lib" "$dest/lib/"
         cp "$root"/bin/lld* "$dest/bin/"
         cp -R "$root/linkview" "$dest/"
+        # libgcc is supplied by the current Linux runner. Keeping it beside
+        # the packaged CRT lets the Linux probe link on both runner arches.
+        if [ "$RUNNER_OS" = Linux ]; then
+          gcc_runtime="$(gcc -print-file-name=libgcc.a)"
+          test -s "$gcc_runtime"
+          cp "$gcc_runtime" "$dest/linkview/libgcc.a"
+        fi
         # Releases preceding the bundled libSystem.tbd use the runner's SDK.
         if [ "$RUNNER_OS" = macOS ] && [ ! -f "$dest/linkview/libSystem.tbd" ]; then
           echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"

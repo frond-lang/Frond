@@ -1,7 +1,7 @@
 //! Engine-local wrappers promote to synchronized, snapshot-backed storage
 //! when first captured by a thread or placed in an already shared object.
 //! A local channel can still carry arbitrary Values and preserve aliases.
-use super::{value_equals, HeapObj, Scalar, Transfer::Snapshot, Value};
+use super::{record_tagged_ptr, value_equals, HeapObj, Registry, Scalar, Transfer::Snapshot, Value};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use rustc_hash::FxHashSet;
 use std::cell::RefCell;
@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+const CYCLIC_VALUE: &str = "cyclic shared value";
+
 /// channel send failure reason (runtime condition, not a programmer error).
 #[derive(Debug, Clone, Copy)]
 pub enum ChannelSendError {
     /// channel is closed
     Closed,
     Untransferable,
+    Cyclic,
     /// bounded channel is full
     Full {
         capacity: usize,
@@ -27,10 +30,49 @@ impl ChannelSendError {
     pub fn message(&self) -> &'static str {
         match self {
             ChannelSendError::Untransferable => "value cannot cross a shared channel",
+            ChannelSendError::Cyclic => CYCLIC_VALUE,
             ChannelSendError::Closed => "send on closed channel",
             ChannelSendError::Full { .. } => "channel full",
         }
     }
+}
+
+// Local storage retains aliases, so promoting an entire graph just to check a
+// write would change its semantics. Follow local edges only. Shared snapshots
+// cannot point back to an engine-local object.
+fn reaches_local(value: &Value, target: impl Fn(&HeapObj) -> bool) -> bool {
+    fn enqueue(work: &mut Vec<Value>, v: &Value) {
+        match v {
+            Value::Ref(_) => work.push(v.clone()),
+            Value::Record(r) if r.shape().value_region_bytes != 0 => work.push(v.clone()),
+            _ => {}
+        }
+    }
+
+    let mut work = Vec::new();
+    let mut visited = FxHashSet::default();
+    enqueue(&mut work, value);
+    while let Some(v) = work.pop() {
+        match v {
+            Value::Ref(obj) => {
+                if target(&obj) {
+                    return true;
+                }
+                if visited.insert(Arc::as_ptr(&obj) as usize) {
+                    Registry::for_each_child(&obj, &mut |child| enqueue(&mut work, child));
+                }
+            }
+            Value::Record(r) => {
+                if visited.insert(record_tagged_ptr(&r) | Registry::RECORD_TAG) {
+                    for i in 0..r.field_count() {
+                        enqueue(&mut work, &r.field(i));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    false
 }
 
 /// Sender end value
@@ -160,7 +202,7 @@ impl SharedRef {
         let mut visited = FxHashSet::default();
         while let Some(next) = pending.pop() {
             if next.address() == self.address() {
-                return Err("cyclic shared value".into());
+                return Err(CYCLIC_VALUE.into());
             }
             if !visited.insert(next.address()) {
                 continue;
@@ -334,9 +376,21 @@ impl AtomicValue {
         self.replace(value, true)
     }
 
+    fn check_local_write(&self, value: &Value) -> Result<(), String> {
+        if reaches_local(value, |obj| {
+            matches!(obj, HeapObj::AtomicVal(a) if std::ptr::eq(a, self))
+        }) {
+            return Err(CYCLIC_VALUE.into());
+        }
+        Ok(())
+    }
+
     fn replace(&self, value: Value, return_old: bool) -> Result<Value, String> {
         let shared = match &mut *self.data.borrow_mut() {
-            AtomicStorage::Local(v) => return Ok(std::mem::replace(v, value)),
+            AtomicStorage::Local(v) => {
+                self.check_local_write(&value)?;
+                return Ok(std::mem::replace(v, value));
+            }
             AtomicStorage::Shared(shared) => shared.clone(),
         };
         let mut changes = Promotions::default();
@@ -359,6 +413,7 @@ impl AtomicValue {
                 if !value_equals(v, expected) {
                     return Ok(false);
                 }
+                self.check_local_write(&new)?;
                 *v = new;
                 return Ok(true);
             }
@@ -610,16 +665,28 @@ impl ChannelValue {
 
     pub fn send(&self, value: Value) -> Result<(), ChannelSendError> {
         let shared = match &mut *self.storage.borrow_mut() {
-            ChannelStorage::Local(q) => return q.send(self.id, self.capacity, value),
+            ChannelStorage::Local(q) => {
+                if reaches_local(&value, |obj| {
+                    obj.channel().is_some_and(|ch| std::ptr::eq(ch.as_ref(), self))
+                }) {
+                    return Err(ChannelSendError::Cyclic);
+                }
+                return q.send(self.id, self.capacity, value);
+            }
             ChannelStorage::Shared(data) => data.clone(),
         };
         let mut changes = Promotions::default();
-        let message = Snapshot::payload(&value, &mut changes)
-            .map_err(|_| ChannelSendError::Untransferable)?;
+        let message = Snapshot::payload(&value, &mut changes).map_err(|error| {
+            if error == CYCLIC_VALUE {
+                ChannelSendError::Cyclic
+            } else {
+                ChannelSendError::Untransferable
+            }
+        })?;
         {
             let _links = SharedRef::Channel(shared.clone())
                 .check_links(&message)
-                .map_err(|_| ChannelSendError::Untransferable)?;
+                .map_err(|_| ChannelSendError::Cyclic)?;
             shared.queue.lock().send(self.id, self.capacity, message)?;
         }
         changes.commit();

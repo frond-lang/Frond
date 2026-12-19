@@ -70,7 +70,7 @@ jobs:
             msvc-arch: amd64_arm64
             llvm: ''
             native-backend: false
-            skip-functional: crypto_primitives llvm_bind llvm_probe
+            skip-functional: crypto_primitives ffi_lib llvm_bind llvm_probe llvm_smoke
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -132,6 +132,7 @@ jobs:
 
       - name: Self-hosting fixed point
         if: matrix.native-backend
+        shell: bash
         env:
           FROND: ${{ steps.setup.outputs.frond-bin }}
         run: |
