@@ -23,7 +23,7 @@ jobs:
   platform:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: ${{ matrix.timeout-minutes || 180 }}
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +51,8 @@ jobs:
             native-backend: true
           - name: macos-x64
             runner: macos-15-intel
+            # Leave time for all three compiler generations on slower Intel runners.
+            timeout-minutes: 210
             cc: clang
             cxx: clang++
             msvc-arch: x64
