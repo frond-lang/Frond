@@ -4,6 +4,8 @@
 // Use the lld flavor argument to select the target linker. The default linkview is bundled with the toolchain;
 // use --linkview to provide CRT and system-library directories for another target.
 import std.io.Console.{println}
+import std.io.Fs
+import std.io.Path
 import std.os.Env
 import std.os.Info
 import std.os.Proc
@@ -34,7 +36,7 @@ pub fun open_llvm(): Throw<Lib, FfiError> {
     Lib.open(toolchain_dir() + "/lib/" + file)
 }
 
-pub fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): str[] {
+async fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): Async<str[]> {
     val view = if linkview == "" { tc + "/linkview" } else { linkview }
     val os = if Str.contains(target, "windows") { "windows" }
         else if Str.contains(target, "apple") { "macos" } else { "linux" }
@@ -49,10 +51,16 @@ pub fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkview:
         // Older toolchain packages only contain a README in linkview.
         val sdk = Env.get("SDKROOT")
         val sdk_args: str[] = if sdk == "" { [] } else { ["-syslibroot", sdk] }
+        // LLVM lowers f128 operations to compiler builtins outside libSystem.
+        // SDK-only link views still work for programs that need no helpers.
+        val archive = view + "/libcompiler_builtins.a"
+        val builtins: str[] = match Fs.exists(Path.from(archive)).await() {
+            Ok(true) => [archive],
+            _ => [],
+        }
         return ["-flavor", "darwin", obj,
                 "-arch", a, "-platform_version", "macos", "11.0", "15.0"]
-                ++ sdk_args ++ ["-L", view, "-lSystem",
-                "-o", exe]
+                ++ sdk_args ++ ["-L", view, "-lSystem"] ++ builtins ++ ["-o", exe]
     }
     if os == "windows" {
         val sockets: str[] = if uses_network_runtime() { [view + "/libws2_32.a"] } else { [] }
@@ -85,8 +93,9 @@ pub fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkview:
 }
 
 // Print each lld diagnostic line after a link failure to help locate problems in the object file or linker arguments.
-pub fun link(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): Throw<i32, str> {
-    val out = match Proc.capture(tc + "/bin/lld", link_args(tc, target, arch, obj, exe, linkview)) {
+pub async fun link(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): Async<Throw<i32, str>> {
+    val args = link_args(tc, target, arch, obj, exe, linkview).await()
+    val out = match Proc.capture(tc + "/bin/lld", args) {
         Ok(o) => o,
         Error(e) => throw "spawn lld failed: {e.message}",
     }

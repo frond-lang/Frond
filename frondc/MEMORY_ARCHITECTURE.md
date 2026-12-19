@@ -123,13 +123,19 @@ python tests/scripts/native_memory.py Frond/frondc/out/memory/fronc.exe --host-f
 
 [Arena 契约](../../tests/fixtures/native_memory/ArenaContracts.frond) 检查对齐、页切换、超大对象、重复清空与复用。[Raw 契约](../../tests/fixtures/native_memory/RawContracts.frond) 在临时标准库中检查 UTF-8、缓冲区边界与输出。[回收器契约](../../tests/fixtures/native_memory/Contracts.frond) 覆盖跨行与大对象、字段合并、共享别名、饱和自环、10 万节点长链释放、60 万槽跨轮快照、并行增计数、双端迁移和随机图。随机图用整数 ID 独立计算可达性，逐轮检查对象内容与别名，完整追踪后核对准确存活字节数。[进程回归](../../tests/fixtures/native_memory/process/src/Main.frond) 在只有标准库的分离目录下验证参数、环境、工作目录、退出码和合并输出。[隔离测试](../../tests/fixtures/native_memory/isolation/src/Main.frond) 对照内置版本与工作树版本的 IR，检查同名函数、私有符号和单一目标文件。
 
+## 2026-12-20 跨平台复验
+
+Windows x86_64 的原生内存回归在八种优化和回收配置下分别运行了 104 个样例和 3 个带 IR 检查的程序。受限运行时无法分配托管清理栈，条件分支中的 `defer` 用函数入口初始化的标志记录登记状态。O0 与 O2 测试覆盖未进入分支、提前返回、分支合并以及多条清理的逆序执行。
+
+在 Windows 上使用 `fronc native --target … --linkview …`，分别为 Linux ARM64、macOS ARM64 和 macOS x86_64 编译并链接 104 个适用的功能项目。O0 和 O2 共 624 次链接全部成功。Linux ARM64 的 QEMU 运行验证覆盖进程路径、网络、TLS 握手和四倍精度。macOS 上的程序由对应架构的 CI 作业运行。自举固定点和复验命令见[自举计划](BOOTSTRAP_PLAN.md)。
+
 ## 2026-12-14 验证记录
 
 验证环境为 Windows x86_64。本轮发布种子连续自举三代，第二、三代 `Main.o` 的 SHA-256 均为 `897a816f8b418f8d0b75bdd944ed42167824f2d1ee0719c61d4d92e2eb40ccd0`，第三代检查编译器源码为零错误。当前 Rust 宿主从源码以 release 模式重建，并生成 O2 `frondc.fndo`。该种子的首代目标文件 SHA-256 为 `776928d55c42418247b00445529ce085c5a6751fe39789a8ef7fe661e6bea749`，第二、三代收敛到上述固定点，第三代检查源码为零错误。发布的 `fronc.exe` SHA-256 为 `6e0f9ab54db6968b8f02cf7bbea2777c0899442cde187f468ba853ed46a49162`，更新后的 `frondc.fndo` SHA-256 为 `1847de18109805dac6168be69333633fd96bcdb0e2bf1158d19a26de2bbc08db`。
 
 原生回归覆盖 87 个程序，每个程序运行默认 O0、O1、`O2` 和 `O2` 下的五种回收配置，共 696 次。编译器入口、99 个功能样例和 72 个负例的 `loadmany` 与 `checkmany` 均通过旧版迁移对照。对照还检查变化符号的签名和出现次数，以及两项旧版曾放行的私有函数调用现在会被拒绝。原生契约测试在 Windows 工作线程和线程创建失败的同步回退下均通过。
 
-历史验证曾用 Zig 驱动 Linux 与 macOS 的 x86_64、AArch64 目标，将进程、`Point` 和 LXR 契约程序的 12 个 LLVM 目标文件交叉链接。该记录不验证当前 `fronc native --linkview` 路径。当前环境的端到端交叉链接与运行仍待验证。
+当时使用 Zig 为 Linux 与 macOS 的 x86_64、AArch64 目标交叉链接了进程、`Point` 和 LXR 契约程序的 12 个 LLVM 目标文件。该次验证仅覆盖 Zig 驱动的链接路径。
 
 ### 引用日志、分配和释放
 

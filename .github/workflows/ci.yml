@@ -89,9 +89,8 @@ jobs:
           prefetch: ${{ matrix.native-backend }}
           prefetch-triple: ${{ matrix.llvm }}
 
-      - name: Set up Python
-        if: matrix.native-backend
-        uses: actions/setup-python@v5
+      - name: Set up Python for the TLS test server and native checks
+        uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
@@ -196,6 +195,11 @@ jobs:
 
       - name: Install musl toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Set up Python for the TLS test server
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
 
       - uses: dtolnay/rust-toolchain@stable
         with:

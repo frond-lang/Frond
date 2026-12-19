@@ -1,12 +1,14 @@
 # 自举计划(BOOTSTRAP_PLAN)
 
-> 2026-12-19 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
+> 2026-12-20 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
 
-## 当前状态（2026-12-19）
+## 当前状态（2026-12-20）
 
-Windows x86_64 本轮从 Rust 宿主种子连续完成三代自编。第二、三代 `Main.o` 的 SHA-256 均为 `5c2090912455b3413b79f50bb1279c38dc94008c21e4ec46d363a93cdaf7fedf`。第三代检查完整编译器源码报告零错误。随后的原生功能套件为 106/106 通过，零编译失败、零运行失败、零跳过。该结果覆盖了历史 BUG #105 曾触发的编译器语义路径；该问题的旧 workaround 已移除。
+Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。第二、三代 `Main.o` 的 SHA-256 均为 `f38e15b7d726e264c9a197a3887ae0bb5889d8b776dac6628e227fa6c12ea15b`。第三代自检完整编译器源码，报告零错误。Rust 宿主源码、字节码与原生程序通过 O0 和 O2 算术边界及 `Throw` 传播对照。第三代还通过了 4 个 O0 进程、网络和四倍精度回归项目，以及全部 106 个 O2 原生功能项目，零跳过。
 
-Linux ARM64 已在 QEMU Alpine guest 中使用官方 LLVM 21.1.8 和 lld 21.1.8 完成 O0/O2 算术、数组、异步和线程运行验证。ARM64 编译器完成启动、词法、语法和源码类型检查，O0、O2 两个优化级别均完成三代自举固定点，第二代与第三代 `Main` 和 `Main.o` 逐字节一致。当前主要待补的是 macOS x86_64 与 arm64 的原生执行和固定点验收。Stage 4 的 Rust 引擎退役仍未开始。
+Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与 O2 三代自举。两种优化级别下，第二、三代的 `Main` 和 `Main.o` 均逐字节一致。进程路径、网络、TLS 握手和四倍精度测试也在两个优化级别下运行通过。
+
+[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows x86_64、Linux x86_64/ARM64 和 macOS x86_64/ARM64 上分别验证自举固定点与原生功能。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows ARM64 目前只运行 Rust 宿主检查，尚缺原生目标和配套 LLVM 工具链。Stage 4 的 Rust 引擎退役尚未开始。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
@@ -34,7 +36,7 @@ Linux ARM64 已在 QEMU Alpine guest 中使用官方 LLVM 21.1.8 和 lld 21.1.8 
 | **Stage 0** | Rust 编译器+引擎(现状) | ✓ 存在 |
 | **Stage 1** | frondc 跑在 Rust 引擎上:词法+语法+全套 sema(含 monomorph)。**不碰 LLVM**——验证"Frond 语言表达力足以承载自己的语义系统" | ✓ **完成(2026-08-31:全节差分绿 + 终局验收三级)** |
 | **Stage 2** | frondc 的后端模块用 std.llvm(Frond 代码调 LLVM-C)lower AST→.obj,内嵌 lld 解出后 spawn 链接(零宿主工具链,见 四) | **切片 0/1/2 落地(2026-09-04~07):Back lowering 字面量/算术/main + 控制流 + 聚合(record/数组/str,bump arena);`native` 子命令端到端,退出码验收 16/16**;探针绿(2026-08-31 macOS 实证 + CI) |
-| **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | Windows x86_64 与 Linux x86_64/arm64 已验证原生运行和目标文件固定点。macOS x86_64/arm64 已交叉生成并链接，原生运行与固定点检查已加入五平台 `native-selfhost` CI，完成状态以该 CI 的运行结果为准，见附二十九 |
+| **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 五个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
 | **Stage 4** | (可选)Rust 引擎退役,fronc 为唯一编译器 | 未开始 |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
@@ -424,7 +426,7 @@ assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空�
 |---|---|---|
 | linux-gnu | manylinux_2_28 的 crt(Scrt1/crti/crtn)+ 真身 `libc/libm/libdl` 与 `libgcc.a`(仅链接期,tarball 内置) | glibc ≥ 2.28(RHEL8+/Ubuntu 20.04+/Debian 10+) |
 | windows-msvc | mingw-w64 crt + import 档案(crt2/dllcrt2/libmingwex + kernel32/ws2_32/msvcrt 等,tarball 内置;来源 = niXman 16.1.0 **msvcrt** 定版下载,GCC 运行库在其版本化目录) | 一切 x64 Windows(msvcrt.dll 冻结随系统) |
-| apple-darwin | 工具链的 `linkview/libSystem.tbd`；旧包通过 `SDKROOT` 读取 macOS SDK。链接参数 `-platform_version macos 11.0 …` 指定下限 | macOS ≥ 11 |
+| apple-darwin | 工具链的 `linkview/libSystem.tbd` 或 `SDKROOT` 指定的 macOS SDK。需要四倍精度辅助函数时还会链接目标架构的 `libcompiler_builtins.a`。链接参数 `-platform_version macos 11.0 …` 指定下限 | macOS ≥ 11 |
 
 - 符号版本绑定发生在**链接期** → C 层 `.obj` 版本中立,一套 `.obj`
   配不同链接视图即可(多版本全换不用重编)。
@@ -535,7 +537,7 @@ libc_nonshared.a(__libc_csu_init/fini 的家);② 目录名排序选目录必
 踩坑(16.1.0/ 与 lib/ 并存,sort -V 挑错),文件一律按名 find;
 ③ 链接失败必须透传诊断(探针 `FAIL: lld|` 前缀穿透 runner 的
 失败报告 grep——没有它这轮要多三趟盲改)。遗留:mem 计时断言按
-CI 并行负载放宽(意图不变);tls13 留 NOCI 待引擎修。
+CI 并行负载放宽(意图不变)；当时跳过的 TLS 握手测试现已恢复，见下文的复查记录。
 **下一步 = Stage 2 后端本体**:~~frondc/src/backend 已立(Toolchain
 资产解析序 + Llvm 绑定副本),下一片 = Back lowering(切片 0:
 字面量/算术/main)→ `native` 子命令端到端 → AST 全量~~(切片 0/1/2/3
@@ -1207,7 +1209,7 @@ warm cache)。疑引擎 async 调度偶发挂起,观察项:再遇即取 stack/�
 **引擎网络栈观察(2026-08-31 CI 首跑)**:llvmfetch(自研 TLS 1.3 客户端)
 在 runner 上不稳——macos 报 `tls: alert level 2 code 20`、linux-x64
 跑 fetch **段错误**、linux-arm64 则全成(132MB 校验过)——同代码三种
-命运,环境相关性大。CI 预取已改 curl 直拉(零依赖);std.tls 作为承重
+命运,环境相关性大。CI 预取已改用 curl。外部下载与本地握手分别验证。
 
 **引擎 UAF 双案(2026-09-01,ASAN -Zbuild-std 全插桩定位)**:
 **案一(已修)**:marshal 的 AoS 序列化臂序错误——u8-blob 兼容臂先于
@@ -1228,10 +1230,12 @@ ASAN 全插桩构建命令、审计日志法(chain_refs 流水+差分平衡分�
 set/drop 全走 set_chain_ptrs 单点 + acquire 重置账本(三者缺一
 不可,均已原型过),最后一步需吃透 complete_and_wake_caller 的
 所有权语义(引擎作者领域)。
-件(apps/llvmfetch 立身之本)的跨环境稳定性立案待查。**tls13_handshake
-在 CI 四平台全红**(localhost:47631 自建监听,`tcp connect failed`;本地
-同代码全绿)——引擎 async/网络在 runner 环境起不来,同族问题,暂以
-NOCI 标记跳过(tls13_handshake/NOCI,修好引擎后删)。
+
+**TLS 握手测试复查（2026-12-19）**。早期 CI 连接 `localhost:47631` 时出现
+`tcp connect failed`，一度通过 `NOCI` 跳过。旧测试用 Windows 命令等待 Python
+启动，在 Linux ARM64 上可复现客户端早于服务端监听的问题。现在测试直接探测回环
+端口，检查子进程退出状态，并在五秒内未就绪时报告失败。宿主与原生套件均执行
+握手、证书校验和回显断言，CI 预取外部资源仍使用 curl。
 
 **Stage 2 绑定层铁律(2026-08-31 CI 首跑教训)**:LLVM 的错误消息出参
 必须给真缓冲——`LLVMTargetMachineEmitToFile(..., 0u64)` 在失败路径
@@ -1963,24 +1967,29 @@ macOS x86_64 和 arm64 的完整编译器均已交叉发射目标文件。通过
 最低系统版本为 11.0，依赖 `/usr/lib/libSystem.B.dylib`。工具链
 打包流程使用 Zig 0.14.1 的合并 `libSystem.tbd` 并核验 SHA-256。
 现有发布包可设置 `SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"`。
-这两种架构的原生执行及固定点仍待 macOS runner 验证。
+macOS ARM64 已在 [CI 运行 50536571637](https://github.com/frond-lang/Frond/actions/runs/50536571637/job/155934708479) 中完成三代自编、目标文件固定点和源码自检。该次运行随后在功能套件中暴露了四倍精度链接、可执行文件路径和 TLS 服务启动问题。两个架构的原生执行结果分别记录在 `macos-arm64` 和 `macos-x64` 作业中。
 
 Windows x86_64 从 Rust 宿主构建的 O2 `.fndo` 重新生成首代原生编译器。
 本次二、三代目标文件的 SHA-256 均为
 `acef39a42a782c2e96a03fcc7fa463709bd98f96283b779b2a81f15c68321087`。
 三代完成源码自检；相同目标文件链接的本地编译器通过全部 66 个原生样例。
 
-五平台 CI 的 `native-selfhost` 作业从 Rust 宿主构建 O2 字节码，再以
+五个平台的 `Self-hosting fixed point` 步骤从 Rust 宿主构建 O2 字节码，再以
 该字节码生成首代原生编译器。可在含 `Frond/` 和 `tests/` 的工作区
 运行同样的检查。以下命令适用于 Linux 和 macOS，Windows 的宿主文件名为
 `frond.exe`。开发机的 LLVM 资产默认取工作区的 `.toolchain`，也可设置
 `FRONDC_TOOLCHAIN`。
 
 ```sh
-host="$PWD/Frond/core/target/release/frond"
-seed="$(mktemp -d)/frondc.fndo"
-(cd Frond/frondc && "$host" build -O 2 -o "$seed")
-python3 tests/scripts/native_selfhost.py "$seed" --host-frond "$host"
+(
+    set -eu
+    host="$PWD/Frond/core/target/release/frond"
+    seed_dir="$(mktemp -d)"
+    trap 'rm -rf "$seed_dir"' EXIT
+    seed="$seed_dir/frondc.fndo"
+    (cd Frond/frondc && "$host" build -O 2 -o "$seed")
+    python3 tests/scripts/native_selfhost.py "$seed" --host-frond "$host" --functional
+)
 ```
 
 ## 附三十　原生自编的内存与耗时（Windows x86_64，2026-12-11）

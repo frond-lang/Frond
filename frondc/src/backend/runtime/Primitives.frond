@@ -203,7 +203,7 @@ fun socket_signature(name: str): str {
     if name == "poll" { return "ipwi" }
     if name == "WSAPoll" { return "ipii" }
     if name == "getsockopt" { return "ihiipp" }
-    if name == "__errno_location" || name == "__error" { return "p" }
+    if name == "errno_location" { return "p" }
     if name == "getaddrinfo" { return "ipppp" }
     if name == "freeaddrinfo" { return "vp" }
     ""
@@ -222,6 +222,7 @@ fun signature(name: str): str {
     if name == "exit" { return "vi" }
     if name == "__instant_now_ns" { return "w" }
     if name == "GetModuleFileNameW" { return "ippi" }
+    if name == "_NSGetExecutablePath" { return "ipp" }
     if name == "GetComputerNameW" { return "ipp" }
     if name == "GetSystemInfo" { return "vp" }
     if name == "_isatty" || name == "isatty" { return "ii" }
@@ -336,6 +337,11 @@ fun native_call(lib: Lib, ctx: u64, module: u64, b: u64, r: usize, name: str): T
     val word = Llvm.i64_type(lib, ctx)?
     val int_ty = Llvm.i32_type(lib, ctx)?
     val v = Llvm.void_type(lib, ctx)?
+    // The shared POSIX module retains the Darwin branch without optimization.
+    // Do not create a dyld import when generating a Linux object.
+    if name == "_NSGetExecutablePath" && !target_macos() {
+        return Llvm.build_ret(lib, b, Llvm.const_int_str(lib, int_ty, "-1", 10u8)?)
+    }
     var types: u64[] = []
     var args: u64[] = []
     var ret = v
@@ -356,9 +362,13 @@ fun native_call(lib: Lib, ctx: u64, module: u64, b: u64, r: usize, name: str): T
         i = i + 1
     }
     val ft = if types.len() == 0 { Llvm.function_type0(lib, ret, false)? } else { Llvm.function_type(lib, ret, types, name == "fcntl" || name == "open" || name == "makecontext")? }
-    var f = Llvm.named_function(lib, module, name)?
-    if f == 0 { f = Llvm.add_function(lib, module, name, ft)? }
-    else if Llvm.global_type(lib, f)? != ft { throw FfiError(Other, "incompatible native declaration: " + name) }
+    // Bind only the target's thread-local errno accessor, even at O0.
+    val symbol = if name == "errno_location" {
+        if target_macos() { "__error" } else { "__errno_location" }
+    } else { name }
+    var f = Llvm.named_function(lib, module, symbol)?
+    if f == 0 { f = Llvm.add_function(lib, module, symbol, ft)? }
+    else if Llvm.global_type(lib, f)? != ft { throw FfiError(Other, "incompatible native declaration: " + symbol) }
     if name == "posix_spawn_file_actions_addchdir_np" || (Str.starts_with(name, "pthread_") && name != "pthread_self") {
         val linkage: ForeignFn<void> = lib.lookup("LLVMSetLinkage", "u64, u32")?
         linkage.call(f, 12u32)?

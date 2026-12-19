@@ -179,9 +179,8 @@ pub fun capture_with_options(program: str, args: str[], options: SpawnOptions): 
     Ok(CommandOutput(code, (out[0..out.len()]) as str))
 }
 
-// The absolute path of the current executable (Windows: GetModuleFileName;
-// Linux: /proc/self/exe; platforms without a lookup surface throw
-// Unsupported).
+// Resolve the running executable through GetModuleFileNameW on Windows,
+// _NSGetExecutablePath on macOS, or /proc/self/exe on Linux.
 pub fun executable(): Throw<Path, OsError> {
     val buf: u8[] = [0, ..4096]
     val len = __os_executable_into(buf)

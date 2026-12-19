@@ -18,7 +18,6 @@ fun raw_os_ioctlsocket(fd: i64, command: i32, value: u64): i32 { 0 }
 fun raw_os_poll(fds: u64, count: u64, timeout_ms: i32): i32 { 0 }
 fun raw_os_WSAPoll(fds: u64, count: i32, timeout_ms: i32): i32 { 0 }
 fun raw_os_getsockopt(fd: i64, level: i32, option: i32, value: u64, size: u64): i32 { 0 }
-fun raw_os___errno_location(): u64 { 0u64 }
-fun raw_os___error(): u64 { 0u64 }
+fun raw_os_errno_location(): u64 { 0u64 }
 fun raw_os_getaddrinfo(host: u64, service: u64, hints: u64, result: u64): i32 { 0 }
 fun raw_os_freeaddrinfo(result: u64): void {}

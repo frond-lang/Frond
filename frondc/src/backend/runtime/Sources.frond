@@ -74,7 +74,8 @@ fun components(region: bool, managed: bool, process: bool, windows: bool, bundle
     if process || io {
         files = files ++ ["std/os/internal/process/Process", "std/os/internal/process/Platform"]
     }
-    if io { files = files ++ ["builtin/filesystem/Raw", "std/io/internal/Platform"] }
+    if io || (process && !windows) { files = files ++ ["builtin/filesystem/Raw"] }
+    if io { files = files ++ ["std/io/internal/Platform"] }
     if net { files = files ++ ["builtin/socket/Raw", "std/net/internal/Platform", "std/net/internal/Poll", "std/net/internal/Sockets"] }
     files
 }

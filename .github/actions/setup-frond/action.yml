@@ -1,10 +1,5 @@
-# setup-frond — CI 复合步骤:三仓 checkout + 工具链 + 引擎构建(+可选交叉
-# target)+ 可选 LLVM 工具链资产预取。产出 frond-bin 供套件/差分步骤引用。
-#
-# 布局约定(与本地开发一致,scripts 以 ../../Frond/... 定位二进制):
-#   <workspace>/Frond   本仓库(checkout 默认)
-#   <workspace>/tests   frond-lang/tests
-#   <workspace>/apps    frond-lang/apps
+# Check out Frond before invoking this local action. The test scripts expect
+# Frond, tests and apps to be sibling directories under the workspace root.
 name: 'Setup Frond engine'
 description: 'Check out test data, set up the platform compiler, build Frond, and optionally fetch LLVM assets'
 
@@ -24,13 +19,9 @@ inputs:
 
 outputs:
   frond-bin:
-    description: 'Path to the built frond binary (relative to workspace)'
+    description: 'Absolute path to the built frond executable'
     value: ${{ steps.bin.outputs.frond-bin }}
 
-# NOTE: the calling job MUST check out the Frond repo (path: Frond) BEFORE
-# `uses: ./Frond/.github/actions/setup-frond` — the runner resolves a local
-# action's metadata before any of its own steps run, so this action cannot
-# bootstrap its own definition.
 runs:
   using: composite
   steps:
@@ -49,9 +40,7 @@ runs:
       with:
         arch: ${{ inputs.msvc-arch }}
 
-    # negative/run.sh 与 diff_ast/load/sema/tyops 直接使用 GNU timeout,
-    # macOS 裸机没有该命令(macOS 差分/负向全红的根因);run_functional.sh
-    # 自带兜底不受影响,其余脚本依赖此步。
+    # The negative, differential and native suites use GNU timeout.
     - name: Install GNU coreutils (macOS)
       if: runner.os == 'macOS'
       shell: bash
@@ -67,10 +56,7 @@ runs:
       with:
         workspaces: Frond/core
 
-    # build.rs 在此步把 std 的全部 @extern("C") C 原语编译进二进制——
-    # 平台分支(#if _WIN32 / __APPLE__)只有本步会真正编译到。
-    # Windows 必须走 pwsh:Git Bash 会把 /usr/bin/link.exe(coreutils!)
-    # 排在 MSVC link.exe 之前,rustc 链接 build script 时直接炸。
+    # Git Bash puts the coreutils link.exe ahead of the MSVC linker on PATH.
     - name: Build engine (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
@@ -98,14 +84,11 @@ runs:
         if [ -n "$TARGET" ]; then rel="$rel/$TARGET"; fi
         rel="$rel/release/frond"
         if [ "$RUNNER_OS" = "Windows" ]; then rel="$rel.exe"; fi
-        # ABSOLUTE path: the test/diff scripts cd into tests/scripts before
-        # resolving $FROND, so a workspace-relative path lands in the wrong
-        # directory (the first full-matrix red).
+        # The suites change directories before invoking the host.
         echo "frond-bin=$GITHUB_WORKSPACE/$rel" >> "$GITHUB_OUTPUT"
 
-    # 工具链资产预取:curl 直拉一次,喂 llvm_bind/llvm_probe/crypto_primitives。
-    # 不走 llvmfetch——自研 TLS 客户端对 github CDN 在部分 runner 上不稳,
-    # 且 Windows 的 RUNNER_TEMP 盘符路径会被 MSYS tar 误读;工作区相对路径无此问题。
+    # Fetch the release once for all probes. Keep its path in POSIX form
+    # because MSYS tar interprets a Windows drive prefix as a remote host.
     - name: Prefetch toolchain assets (llvm_bind + llvm_probe + crypto)
       if: inputs.prefetch == 'true'
       shell: bash
@@ -115,12 +98,12 @@ runs:
         set -euxo pipefail
         tmp="$(pwd)/.tmp-tc"
         rm -rf "$tmp" && mkdir -p "$tmp"
-        curl -sL --retry 3 -o "$tmp/tc.tar.gz" \
+        curl -fsSL --retry 3 -o "$tmp/tc.tar.gz" \
           "https://github.com/frond-lang/llvm/releases/download/llvm-static-21.1.8/llvm-static-$TRIPLE.tar.gz"
         tar -xzf "$tmp/tc.tar.gz" -C "$tmp"
         root="$(find "$tmp" -maxdepth 2 -type d -name "llvm-static-$TRIPLE" | head -1)"
         test -n "$root"
-        # crypto_primitives 读 <workspace>/.llvm-dist/llvm-static-<triple>.tar.gz
+        # Preserve the original archive for the checksum fixture.
         mkdir -p .llvm-dist
         cp "$tmp/tc.tar.gz" ".llvm-dist/llvm-static-$TRIPLE.tar.gz"
         lib="$(find "$root/lib" -maxdepth 1 -name 'llvm.*' ! -name '*.lib' | head -1)"
@@ -138,9 +121,20 @@ runs:
           test -s "$gcc_runtime"
           cp "$gcc_runtime" "$dest/linkview/libgcc.a"
         fi
-        # Releases preceding the bundled libSystem.tbd use the runner's SDK.
-        if [ "$RUNNER_OS" = macOS ] && [ ! -f "$dest/linkview/libSystem.tbd" ]; then
-          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+        if [ "$RUNNER_OS" = macOS ]; then
+          # Releases preceding the bundled libSystem.tbd use the runner's SDK.
+          if [ ! -f "$dest/linkview/libSystem.tbd" ]; then
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
+          # lld needs the target's quad-precision helpers for LLVM fp128.
+          # Use the static archive already installed with the Rust host.
+          if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
+            libdir="$(rustc --print target-libdir --target "$TRIPLE")"
+            builtins=("$libdir"/libcompiler_builtins-*.rlib)
+            test "${#builtins[@]}" -eq 1
+            test -s "${builtins[0]}"
+            cp "${builtins[0]}" "$dest/linkview/libcompiler_builtins.a"
+          fi
         fi
         cp "$root/VERSION" "$dest/"
         rm -rf "$tmp"

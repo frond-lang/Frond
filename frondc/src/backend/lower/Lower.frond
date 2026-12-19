@@ -145,7 +145,8 @@ fun cache_loop_arrays(lib: Lib, ctx: u64, builder: u64, fref: u64,
 
 // Save lexical bindings at registration, but read the slots at cleanup time.
 // Only the dynamic suffix of this list needs runtime frames and LLVM layouts.
-type DeferSite = DeferSite(pub body: i64, pub slots: Map<str, u64>, pub types: Map<str, u32>, pub fields: str[])
+type DeferSite = DeferSite(pub body: i64, pub slots: Map<str, u64>, pub types: Map<str, u32>,
+    pub fields: str[], pub active: u64)
 var defer_sites: List<DeferSite> = List.empty<DeferSite>()
 var lowering_cleanup: bool = false
 var unwind_exit: u64 = 0
@@ -621,6 +622,18 @@ fun lower_array_lit(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Ok(array)
 }
 
+// Initialize the slot at function entry, even when the first registration
+// occurs in a branch that this invocation never takes.
+fun init_defer_slot(lib: Lib, b: u64, slot: u64, ty: u64): Throw<void, FfiError> {
+    val block = Llvm.insert_block(lib, b)?
+    val next: ForeignFn<u64> = lib.lookup("LLVMGetNextInstruction", "u64")?
+    val before: ForeignFn<void> = lib.lookup("LLVMPositionBuilderBefore", "u64, u64")?
+    val after = next.call(slot)?
+    if after != 0 { before.call(b, after)? }
+    Llvm.build_store(lib, b, Llvm.const_null(lib, ty)?, slot)?
+    Llvm.position_builder_at_end(lib, b, block)
+}
+
 // Function exits drain the registered stack before the straight-line prefix.
 fun emit_pending_defers(lib: Lib, ctx: u64, b: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena, cache: Map<str, u64>, start: usize): Throw<void, FfiError> {
@@ -632,7 +645,20 @@ fun emit_pending_defers(lib: Lib, ctx: u64, b: u64, fref: u64,
     while k > start {
         k = k - 1
         val site = defer_sites.get(k)!
+        var skip = 0u64
+        if site.active != 0 {
+            val active = Llvm.build_load(lib, b, llty_for(lib, ctx, cache, TBool)?, site.active, "registered")?
+            val run = Llvm.append_block(lib, ctx, fref, "defer.run")?
+            skip = Llvm.append_block(lib, ctx, fref, "defer.skip")?
+            Llvm.build_cond_br(lib, b, active, run, skip)?
+            Llvm.position_builder_at_end(lib, b, run)?
+        }
         emit_cleanup(lib, ctx, b, fref, a, s, mname, ast, site.slots, site.types, cache, site.body)?
+        if skip != 0 {
+            if !flow_stopped { Llvm.build_br(lib, b, skip)? }
+            Llvm.position_builder_at_end(lib, b, skip)?
+            flow_stopped = false
+        }
     }
     Ok(void)
 }
@@ -4319,11 +4345,19 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
         DeferS(body) => {
             // Late loop exits must never run a later top-level defer.
             var fields: str[] = []
-            if !s.restricted &&
+            var active = 0u64
+            if s.restricted && nested {
+                // The private runtime cannot allocate managed defer frames.
+                // A stack flag protects locals bound only on the taken path.
+                val bit = llty_for(lib, ctx, cache, TBool)?
+                active = Llvm.build_alloca(lib, builder, bit, "defer.active")?
+                init_defer_slot(lib, builder, active, bit)?
+                Llvm.build_store(lib, builder, Llvm.const_int(lib, bit, 1u64, false)?, active)?
+            } else if !s.restricted &&
                 (uses_concurrency() || nested || defer_head != 0 || loop_exit != 0) {
                 fields = push_defer(lib, ctx, builder, a, s, slots, tyslots, cache)?
             }
-            defer_sites.push(DeferSite(body, slots.shallow_copy(), tyslots.shallow_copy(), fields))
+            defer_sites.push(DeferSite(body, slots.shallow_copy(), tyslots.shallow_copy(), fields, active))
             Ok(false)
         },
         ReturnS(opt) => {
@@ -4818,15 +4852,7 @@ fun push_defer(lib: Lib, ctx: u64, b: u64, a: TypeArena, s: SemaRes,
             // The GC prologue initializes indirect slots before any branch.
             root_slot(defer_head, p)
         } else {
-            // GC-off programs still need an empty stack on paths which
-            // skip the first registration, and only once per function.
-            val block = Llvm.insert_block(lib, b)?
-            val next: ForeignFn<u64> = lib.lookup("LLVMGetNextInstruction", "u64")?
-            val before: ForeignFn<void> = lib.lookup("LLVMPositionBuilderBefore", "u64, u64")?
-            val after = next.call(defer_head)?
-            if after != 0 { before.call(b, after)? }
-            Llvm.build_store(lib, b, Llvm.const_null(lib, p)?, defer_head)?
-            Llvm.position_builder_at_end(lib, b, block)?
+            init_defer_slot(lib, b, defer_head, p)?
         }
     }
     val prev = Llvm.build_load(lib, b, p, defer_head, "defer.prev")?

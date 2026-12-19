@@ -1,5 +1,5 @@
 import builtin.socket.Raw.{raw_os_setsockopt}
-import builtin.socket.Raw.{raw_os___errno_location, raw_os___error, raw_os_poll, raw_os_getsockopt}
+import builtin.socket.Raw.{raw_os_errno_location, raw_os_poll, raw_os_getsockopt}
 import builtin.process.Raw.{raw_os_close, raw_os_fcntl}
 import builtin.address.Raw.{raw_load, raw_load32, raw_store, raw_store32}
 import builtin.thread.Raw.{raw_darwin}
@@ -7,10 +7,7 @@ import builtin.thread.Raw.{raw_darwin}
 fun net_start(): bool { true }
 fun net_end(): void {}
 fun net_close(fd: i64): i32 { raw_os_close(fd as i32) }
-fun net_error(): i32 {
-    val location = if raw_darwin() != 0 { raw_os___error() } else { raw_os___errno_location() }
-    raw_load32(location) as i32
-}
+fun net_error(): i32 { raw_load32(raw_os_errno_location()) as i32 }
 fun interrupted(code: i32): bool { code == 4 }
 fun would_block(code: i32): bool {
     if interrupted(code) { return true }

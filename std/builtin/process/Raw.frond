@@ -45,5 +45,6 @@ fun raw_os_kill(pid: i32, signal: i32): i32 { 0 }
 fun raw_os_usleep(usec: i32): i32 { 0 }
 
 fun raw_os_GetModuleFileNameW(module: u64, buf: u64, size: i32): i32 { 0 }
+fun raw_os__NSGetExecutablePath(buf: u64, size: u64): i32 { 0 }
 fun raw_os_WideCharToMultiByte(page: i32, flags: i32, src: u64, len: i32, buf: u64, size: i32, fallback: u64, used: u64): i32 { 0 }
 fun raw_os_readlink(path: u64, buf: u64, size: u64): i64 { 0i64 }

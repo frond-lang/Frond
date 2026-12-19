@@ -2,7 +2,8 @@ import builtin.address.Raw.{raw_os___instant_now_ns, raw_copy, raw_load, raw_loa
 import builtin.process.Raw.{raw_os_strlen, raw_os_setenv, raw_os_unsetenv, raw_os_readlink, raw_os_system, raw_os_kill, raw_os_usleep, raw_environment, raw_os_close, raw_os_fcntl, raw_os_memchr, raw_os_pipe, raw_os_posix_spawn_file_actions_addchdir_np, raw_os_posix_spawn_file_actions_addclose, raw_os_posix_spawn_file_actions_adddup2, raw_os_posix_spawn_file_actions_addopen, raw_os_posix_spawn_file_actions_destroy, raw_os_posix_spawn_file_actions_init, raw_os_posix_spawnp, raw_os_read, raw_os_waitpid}
 import std.core.mem.internal.Storage.{reserve, zeroed}
 import builtin.thread.Raw.{raw_darwin}
-import builtin.process.Raw.{raw_os_gethostname, raw_os_isatty, raw_os_sysconf}
+import builtin.filesystem.Raw.{raw_os_realpath}
+import builtin.process.Raw.{raw_os__NSGetExecutablePath, raw_os_gethostname, raw_os_isatty, raw_os_sysconf}
 import std.os.internal.process.Process.{spawn_valid, valid_env_key}
 
 // LP64 POSIX process ABI.
@@ -175,6 +176,21 @@ fun rt_os_system(command: u64, len: u64): i32 {
 }
 
 fun rt_os_executable_into(buf: u64, len: u64): i64 {
+    if raw_darwin() != 0 {
+        // dyld takes a uint32_t capacity and includes the trailing NUL.
+        val capacity = reserve(4)
+        defer raw_os_free(capacity)
+        raw_store32(capacity, len as u32)
+        if raw_os__NSGetExecutablePath(buf, capacity) != 0 { return -2i64 }
+        // Keep dyld's path if the executable has since moved or been removed.
+        val resolved = raw_os_realpath(buf, 0)
+        if resolved == 0 { return raw_os_strlen(buf) as i64 }
+        defer raw_os_free(resolved)
+        val n = raw_os_strlen(resolved)
+        if n > len { return -2i64 }
+        raw_copy(buf, resolved, n)
+        return n as i64
+    }
     // /proc/self/exe, including its terminator, on little-endian targets.
     val path = reserve(16)
     defer raw_os_free(path)

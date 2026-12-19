@@ -668,7 +668,7 @@ async fun native_entry(entry_raw: str, std_root: str, do_run: bool, options: Bac
                                     println("native: {obj} emitted")
                                     if options.object_only { return 0 }
                                     stage = native_stage_start("link executable")
-                                    match link(toolchain_dir(), options.triple, arch, obj, exe, options.linkview) {
+                                    match link(toolchain_dir(), options.triple, arch, obj, exe, options.linkview).await() {
                                         Error(e) => {
                                             native_stage_finish("link executable", stage, "failed")
                                             eprintln("frondc: native: {e}")

@@ -2,7 +2,29 @@
 
 [标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md) 说明通用能力、目标策略与后端绑定的归属。[原生内存架构](MEMORY_ARCHITECTURE.md) 说明自举任务区域、普通程序的 LXR、共享资源管理和实测结果。
 
-`fronc native --std <std 目录> <入口.frond>` 在一次编译中生成用户代码和选中的目标模块，每个入口输出一个目标文件。一次命令编译多个入口时，同名产物会按出现顺序加 `_2`、`_3` 等后缀，避免互相覆盖。Windows 上，多入口命令若包含非 ASCII 基名，会为这次命令使用 `frondc_entry_N` 形式的 ASCII 基名，避免 Unicode 大小写折叠造成重名。普通程序使用 LXR，自举编译器使用 Region。当前版本在 Windows x86_64 上验证了两条三代自举链。Linux、macOS 的 x86_64 和 AArch64，以及 Windows MSVC 目标已验证目标文件生成。链接器可通过 `--linkview <目录>` 接收目标启动文件和运行库。Linux 目录需含 `Scrt1.o`、`crti.o`、`crtn.o`、`libc.so.6`、`libc_nonshared.a`、`libgcc.a` 和 `libdl.so.2`。Windows GNU 目录需含 MinGW CRT 与导入库。Windows MSVC 目录需含 `libcmt.lib`、`libvcruntime.lib`、`libucrt.lib` 和 `kernel32.lib`。macOS 链接使用 `SDKROOT` 选择 SDK，也可通过 linkview 提供 `libSystem`。Linux ARM64 的 QEMU 验证覆盖了 O0/O2 算术和数组功能样例，以及 ARM64 编译器的启动、词法、语法和完整源码类型检查。使用官方 LLVM 21.1.8 和 lld 21.1.8 在 O0、O2 两个优化级别完成了三代自举固定点，第二代与第三代 `Main` 和 `Main.o` 均逐字节一致。异步、线程、数组、模式、错误传播和清理回归在 O0/O2 均通过。交叉生成的程序不能用当前 `fronc native --run` 执行。较早版本的分平台自举记录见[自举计划](BOOTSTRAP_PLAN.md)。
+`fronc native --std <std 目录> <入口.frond>` 将用户代码和所需的目标模块编译到同一个目标文件。一次命令可以编译多个入口。同名产物按出现顺序加 `_2`、`_3` 等后缀。Windows 上，多入口命令若包含非 ASCII 基名，本次命令统一使用 `frondc_entry_N` 形式的 ASCII 基名，避免 Unicode 大小写折叠造成重名。普通程序使用 LXR，自举编译器使用 Region。
+
+## 原生目标和链接
+
+`--target <目标三元组>` 选择生成代码的平台。交叉链接时用 `--linkview <目录>` 指定目标启动文件和运行库。只需要目标文件时用 `--emit-obj`。`--run` 仅支持当前宿主目标。
+
+| 目标 | 链接所需文件 |
+|---|---|
+| Linux GNU | `Scrt1.o`、`crti.o`、`crtn.o`、`libc.so.6`、`libc_nonshared.a`、`libgcc.a` 和 `libdl.so.2` |
+| Windows GNU | MinGW CRT 和导入库，网络程序还需要 `libws2_32.a` |
+| Windows MSVC | `libcmt.lib`、`libvcruntime.lib`、`libucrt.lib` 和 `kernel32.lib` |
+| macOS | `libSystem.tbd` 或由 `SDKROOT` 指定的 macOS SDK。使用 `f128` 运行时运算的程序还需要对应架构的 `libcompiler_builtins.a` |
+
+macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。CI 从目标 Rust 工具链复制该静态库，生成的程序无需安装 Rust。旧版 LLVM 工具链缺少该文件时，可用以下命令补齐。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
+
+```bash
+target="$(rustc -vV | sed -n 's/^host: //p')"
+view="$FRONDC_TOOLCHAIN/linkview"
+libdir="$(rustc --print target-libdir --target "$target")"
+cp "$libdir"/libcompiler_builtins-*.rlib "$view/libcompiler_builtins.a"
+```
+
+Windows x86_64 已验证两条三代自举链。Linux ARM64 的 QEMU 验证覆盖了 O0/O2 算术、数组、异步、线程和错误传播，以及 ARM64 编译器的启动、词法、语法和完整源码类型检查。使用官方 LLVM 21.1.8 和 lld 21.1.8，在 O0、O2 两个优化级别完成三代自举固定点，第二代与第三代 `Main` 和 `Main.o` 均逐字节一致。各平台的自举记录见[自举计划](BOOTSTRAP_PLAN.md)。
 
 Rust 宿主负责初始种子和 `.fndo` 运行路径。计算函数表已增至 357 项，solidify schema 为 8，旧 `.fndo` 需重新构建。Frond 编写的编译器从 AST 直接生成 LLVM IR。
 
@@ -103,19 +125,25 @@ trait 默认实现。在子 trait 的默认实现中，`super` 从父 trait 查�
 在包含 `Frond` 和 `tests` 的目录中，可运行以下命令检查原生编译器。
 
 ```powershell
-python tests/scripts/native_selfhost.py Frond/frondc/out/fronc.exe --functional
+python tests/scripts/native_selfhost.py Frond/frondc/out/fronc.exe --host-frond Frond/core/target/release/frond.exe --functional
 python tests/scripts/native_memory.py Frond/frondc/out/fronc.exe --full --runtime --rounds 1
 python tests/scripts/native_functional.py Frond/frondc/out/fronc.exe --json results.json
 ```
 
-`native_selfhost.py` 检查三代自编固定点、运行整数除法和移位边界探针，再自检完整编译器源码。
-加上 `--functional` 会用第三代编译器逐项编译、链接并运行原生功能项目。单独运行
-`native_functional.py` 时，可在编译器路径后加项目名，
-例如 `patterns records super_delegate type_alias`。脚本会继续检查其余项目，汇总编译失败、
+`native_selfhost.py` 比较第二代和第三代目标文件的 SHA-256 摘要，再用第三代编译器检查自身源码并运行算术测试。
+传入 `--host-frond` 后，脚本还会用指定的 Rust 宿主在 `O0` 和 `O2` 下分别运行源码和
+`.fndo`，检查除零、移位越界和 `Throw` 传播。也可以用 `.fndo` 替代上例中的原生编译器，
+此时必须指定 `--host-frond` 来运行种子。
+加上 `--functional` 后，第三代编译器会先在 `O0` 下运行进程、网络和数值回归，再以
+`O2` 编译、链接并运行当前平台的完整功能套件。单独运行 `native_functional.py` 时，
+可在编译器路径后加项目名和优化级别，例如 `edge_os_proc net_basic cast_f128 std_types_ieee --opt 0`。
+脚本会继续检查其余项目，汇总编译失败、
 运行失败和平台跳过项。任一项目失败时退出码为 1。修改 Rust 宿主的模式匹配或优化规则后，
 请用新宿主重新执行 `frond build`，让 `.fndo` 包含更新后的计算图。
 
-整数溢出按操作数位宽环绕，包括最小有符号整数除以 `-1`。Rust 宿主和原生后端对整数除零、取模零及越界移位采用相同规则。非入口函数返回 `Throw<T, E>` 且 `E` 能接收 `ArithmeticError` 时，运算错误会运行已登记的 `defer`，再作为 `Throw` 返回。其他情况会触发进程 trap。`ArithmeticError` 作为普通错误值显式返回时，仍按普通控制流处理。
+运行 `bash Frond/.github/scripts/native-backend-suite.sh` 可复现 CI 的原生回归测试。
+将 `FROND` 设为 Rust 宿主的绝对路径，将 `FRONDC_TOOLCHAIN` 设为当前平台的 LLVM 工具链目录。
+各组用例在独立的临时目录编译和运行，测试结束后自动清理目标文件、可执行文件和语法树缓存。
 
 [Sources](src/backend/runtime/Sources.frond) 按平台和功能选择目标模块。自举时从编译器入口定位 `src/memory/target`，从 `--std` 定位所需的标准库文件，逐模块打包。`memory/target` 和标准库的 `internal` 模块只走受限清单，不能加入公共 pack。普通程序使用编译器内嵌的目标源码，和用户代码共用一个 LLVM 模块。
 
