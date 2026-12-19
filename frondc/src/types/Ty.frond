@@ -1,20 +1,20 @@
-// 语义类型、结构详情和 kind 的定义及其名称映射。
-// 句柄和详情编号使用 u32，类型变体使用 T 前缀以避开语言内建类型名。
-// LLVM 表示分类由后端根据类型定义和目标布局计算。
+// Semantic types, structural details, kinds, and their name mappings.
+// Handles and detail indices use u32. Type variants use the T prefix to avoid Frond built-in type names.
+// The backend derives LLVM representations from type definitions and target layout.
 
 import std.collections.List
 
-// ─── 字段与方法签名 ──────────────────────────────────────────
+// ── Field and method signatures ──
 
-// 字段名为 null 时，按位置访问该字段。
+// A null field name indicates positional access.
 pub type FT = FT(pub name: str?, pub ty: u32)
 
-// trait 方法签名保留参数数量、返回类型以及异步和默认实现标记。
+// Trait method signatures retain their arity, return type, async flag, and default-implementation flag.
 pub type TMS = TMS(pub name: str, pub param_count: i64, pub return_type: u32,
     pub is_async: bool, pub has_body: bool)
 
-// ─── 类型枚举 ────────────────────────────────────────────────
-// 复合类型的 u32 索引指向对应的详情表，TTypeVar 的索引指向 tvars 表。
+// ── Type variants ──
+// The u32 index of each compound type points to its detail table. TTypeVar indices point to the tvars table.
 pub type Ty =
     | TBool | TChar
     | TI8 | TI16 | TI32 | TI64 | TI128
@@ -48,7 +48,7 @@ pub type Ty =
     | TTypeVar(u32)
     | TUnknown
 
-// ─── 结构详情表(TypeDetail)───────────────────────────────────────
+// ── Structural detail tables (TypeDetail) ──
 pub type Detail =
     | DThrow(u32, u32)
     | DChannel(u32)
@@ -58,7 +58,7 @@ pub type Detail =
     | DSender(u32)
     | DReceiver(u32)
     | DForeignFn(u32)
-    | DArray(u32, i64?)
+    | DArray(u32, i64?, bool)
     | DRef(u32, bool)
     | DFn(u32[], u32)
     | DNullable(u32)
@@ -76,7 +76,7 @@ pub type SemKind =
     | SKArrow(SemKind, SemKind)
     | SKVar(u32)
 
-// 保持 resolve 操作的类型 kind 调试表示稳定。
+// Keep the debug representation of a type kind stable for resolve operations.
 pub fun kind_debug(k: SemKind): str {
     match k {
         SKStar => "Star"
@@ -121,8 +121,8 @@ pub fun unify_err_str(e: UnifyErr): str {
     }
 }
 
-// ─── 类型名称 ────────────────────────────────────────────────
-// ty_name 返回类型分类标签，供诊断和哈希使用。比较或显示源码中的类型名时使用 ty_source_name。
+// ── Type names ──
+// ty_name returns a type-category label for diagnostics and hashing. Use ty_source_name for source-level names.
 
 pub fun ty_name(t: Ty): str {
     match t {
@@ -173,9 +173,9 @@ pub fun ty_name(t: Ty): str {
     }
 }
 
-// 源码拼写:用户代码里怎么写。内置泛型与 Lib 保持 PascalCase(Channel/ForeignFn/…),
-// TypeVar 是 `_` 占位符,其余委托 ty_name(标量本就与源码一致)。
-// 返回源码中使用的类型名称拼写。
+// Source spelling: the name used in Frond code. Built-in generics and Lib retain PascalCase (Channel, ForeignFn, ...).
+// TypeVar is rendered as the `_` placeholder. Other names delegate to ty_name; scalar names already match their source spelling.
+// Return the spelling used for a type name in source code.
 pub fun ty_source_name(t: Ty): str {
     match t {
         TLib => "Lib"
@@ -193,8 +193,8 @@ pub fun ty_source_name(t: Ty): str {
     }
 }
 
-// 无载荷的单元变体族(标量 + Str/Null/Void/Lib + Never/Unknown):
-// unify 的 == 即等价路径。
+// Payload-free unit variants (scalars, Str, Null, Void, Lib, Never, and Unknown) use equality for unification.
+// The == arm in unify handles these types as equivalent.
 pub fun is_atomic_unit(t: Ty): bool {
     match t {
         TBool => true
@@ -374,7 +374,7 @@ pub fun ty_eq(a: Ty, b: Ty): bool {
     }
 }
 
-// from_type_name:名字 → 单元变体;未知名 → TUnknown。
+// Map a type name to its unit variant. Unknown names map to TUnknown.
 pub fun from_type_name(name: str): Ty {
     match name {
         "bool" => TBool
@@ -404,7 +404,7 @@ pub fun from_type_name(name: str): Ty {
 }
 
 
-// ─── parts 族返回记录(Frond 无元组)────────────────────────────────
+// ── Records returned by parts helpers (Frond has no tuples) ──
 pub type U2 = U2(pub a: u32, pub b: u32)
 pub type U2O = U2O(pub a: u32, pub b: i64?)
 pub type U2B = U2B(pub a: u32, pub b: bool)

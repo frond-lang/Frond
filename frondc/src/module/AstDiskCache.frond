@@ -1,11 +1,11 @@
-// 持久化语法分析后的标准库模块，快照格式由 AstCodec 定义。
+// Persist parsed standard-library modules. The snapshot format is defined by AstCodec.
 //
-// 快照头包含魔数、格式版本、源文件大小、修改时间、创建时间、解析器指纹
-// 和负载长度。负载是 AstCodec 流，使用小端 i64 编码。
+// The snapshot header stores a magic value, format version, source size, modification time, creation time, parser fingerprint,
+// and payload length. The payload is an AstCodec stream encoded as little-endian i64 values.
 //
-// 源文件元数据和解析器指纹均匹配时快照才有效。写入先创建临时文件，再通过
-// rename 替换目标文件。缓存失败时退回语法分析，不影响编译正确性。
-// FRONDC_NO_AST_CACHE 非空时禁用持久化缓存。
+// A snapshot is valid only when source metadata and the parser fingerprint match. Write to a temporary file, then replace
+// the destination with rename. Cache failures fall back to parsing and do not affect compilation correctness.
+// Set FRONDC_NO_AST_CACHE to a non-empty value to disable persistent caching.
 
 import std.os.Env
 import std.os.Os
@@ -25,17 +25,17 @@ fun snap_magic(): i64 { 5904678413261701 }
 
 fun snap_version(): i64 { 2 }
 
-// 将解析器源文件元数据混入缓存指纹。
+// Include parser source metadata in the cache fingerprint.
 fun mix(h: i64, v: i64): i64 {
     (h ^ v) * 1099511628211
 }
 
 pub type DCache = DCache(pub dir: str, pub parser_fp: i64)
 
-// 保存已解析模块和磁盘命中键，flush 会跳过这些键。
+// Store parsed modules and their disk-cache keys. flush skips these keys.
 pub type Warmed = Warmed(pub cache: Map<str, ModuleAst>, pub from_disk: Map<str, bool>)
 
-// 将标准库键解析为源文件路径。
+// Resolve a standard-library key to its source-file path.
 fun disk_path(std_root: str, key: str): str {
     if Str.starts_with(key, "builtin/") {
         std_root + "/" + key
@@ -48,7 +48,7 @@ fun snap_name(key: str): str {
     Str.replace(key, "/", ",") + ".astbin"
 }
 
-// 缓存被禁用或无法计算解析器指纹时返回 null。
+// Return null when caching is disabled or the parser fingerprint cannot be computed.
 async fun parser_fingerprint(): Async<i64?> {
     val files = [
         "src/syntax/Lex.frond",
@@ -89,7 +89,7 @@ pub async fun open(): Async<DCache?> {
     }
 }
 
-// 在小端 i64 词序列和字节数组之间转换。
+// Convert between little-endian i64 words and byte arrays.
 
 fun put_word(out: u8[], base: usize, v: i64): void {
     out[base] = (v & 255) as u8
@@ -107,7 +107,7 @@ fun unpack_words(bytes: u8[], off: usize, n: usize): i64[] {
     var base = off
     var i: usize = 0
     while i < n {
-        // 展开字节读取，避免在热路径中逐字节执行内层循环。
+        // Unroll byte reads to avoid an inner loop on the hot path.
         out[i] = (bytes[base] as i64)
             | ((bytes[base + 1] as i64) << 8)
             | ((bytes[base + 2] as i64) << 16)
@@ -122,7 +122,7 @@ fun unpack_words(bytes: u8[], off: usize, n: usize): i64[] {
     out
 }
 
-// 返回通过校验的快照头。格式错误或指纹过期时返回 null。
+// Return the validated snapshot header, or null when the format is invalid or its fingerprint is stale.
 fun header_words(c: DCache, bytes: u8[]): i64[]? {
     if bytes.len() < 56 {
         return null
@@ -138,7 +138,7 @@ fun header_words(c: DCache, bytes: u8[]): i64[]? {
     h
 }
 
-// 读取并校验一个快照。文件无效或不可用时视为缓存未命中。
+// Read and validate one snapshot. Treat invalid or unavailable files as cache misses.
 async fun read_snapshot(cc: DCache, std_root: str, key: str): Async<u8[]> {
     match File.stat_of(Path.from(disk_path(std_root, key))).await() {
         Error(_) => { [] }
@@ -162,7 +162,7 @@ async fun read_snapshot(cc: DCache, std_root: str, key: str): Async<u8[]> {
     }
 }
 
-// 将有效的标准库快照载入共享模块缓存。
+// Load a valid standard-library snapshot into the shared module cache.
 pub async fun warm(c: DCache?, std_root: str): Async<Warmed> {
     val cache = Map.empty<str, ModuleAst>()
     val fd = Map.empty<str, bool>()
@@ -189,7 +189,7 @@ pub async fun warm(c: DCache?, std_root: str): Async<Warmed> {
     }
 }
 
-// 为本次运行中新解析的模块写入快照。
+// Write snapshots for modules parsed during this run.
 
 fun pack_snapshot(c: DCache, size: i64, mtime: i64, ctime: i64, words: i64[]): u8[] {
     val out: u8[] = [0, ..((7 + words.len()) * 8)]
@@ -210,7 +210,7 @@ fun pack_snapshot(c: DCache, size: i64, mtime: i64, ctime: i64, words: i64[]): u
     out
 }
 
-// 先写入临时文件，再替换目标快照。写入失败时跳过缓存，下次运行重新解析模块。
+// Write to a temporary file before replacing the snapshot. On failure, skip caching and parse the module next time.
 async fun write_snapshot(c: DCache, key: str, size: i64, mtime: i64, ctime: i64,
     words: i64[]): Async<bool> {
     val final_path = Path.from(c.dir + "/" + snap_name(key))
@@ -235,13 +235,13 @@ async fun write_snapshot(c: DCache, key: str, size: i64, mtime: i64, ctime: i64,
     }
 }
 
-// 仅写入本次运行中未从磁盘加载的标准库模块。
+// Write only standard-library modules that were not loaded from disk during this run.
 pub async fun flush(c: DCache?, std_root: str, cache: Map<str, ModuleAst>,
     from_disk: Map<str, bool>): Async<void> {
     match c {
         null => {}
         cc => {
-            // 目录可能已存在。单个文件写入失败时跳过该文件。
+            // The directory may already exist. Skip an individual file if writing it fails.
             val _m = Dir.create(Path.from(cc.dir)).await()
             val keys = cache.keys()
             var i: usize = 0

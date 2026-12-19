@@ -8,7 +8,7 @@ import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import backend.instance.Generics.{args_resolvable, inst_param_ty, match_param_arg, match_rt_pattern, subst_ty}
-import backend.instance.Registry.{MFound, instance_row, attach_instance_body, find_method_decl, register_instance_fn, register_pending_instances, registered_modules, row_instance, row_method_key, row_receiver}
+import backend.instance.Registry.{MFound, instance_row, attach_instance_body, find_method_decl, find_method_decl_mode, register_instance_fn, register_pending_instances, registered_modules, row_instance, row_method_key, row_receiver}
 import backend.layout.Types.{sanitize_arg}
 import backend.lower.ExprTypes.{expr_ty, next_overlay_epoch}
 
@@ -21,13 +21,13 @@ var gu_expected_indices: usize[] = []
 var gu_target_eid: i64 = -1
 var cur_gargs: u32[] = []
 
-// 当前函数实例的类型参数绑定，由参数名映射到具体类型句柄。
-// 类型参数名称也用于未解析实例的名称替换。
+// Type-parameter bindings for the current function instance, keyed by parameter name.
+// Parameter names are also used to substitute names in unresolved instances.
 var cur_gtps: str[] = []
 
-// ── 根据工厂返回值的用途推断类型实参 ──────────────────────────
-// 先找出保存工厂调用结果的变量，再查找该变量上首个带实参的方法调用。
-// 例如 val out = List.empty() 之后的 out.push(x) 可以提供元素类型。
+// ── Infer type arguments from how a factory result is used ──
+// Find the variable that receives the factory call, then find the first method call on it with an explicit type argument.
+// For example, `out.push(x)` can infer the element type after `val out = List.empty()`.
 fun scan_stmt_uses(ast: AstArena, sid: i64, name: str): void {
     match ast.stmt(sid).node {
         ValDeclS(n2, _, init, _) | VarDeclS(n2, _, init, _) => {
@@ -291,9 +291,8 @@ fun collect_factory_args(a: TypeArena, s: SemaRes, names: str[],
 fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
     g: Data.Mono, ast: AstArena, caller_module: str,
     calls: i64[], indices: usize[]): u32[] {
-    val factory_key = "{g.module_name}\u{0}{g.func_name}"
-    val fd = ftab.decls.get(factory_key)
-    val factory_ast = ftab.arenas.get(factory_key)
+    val fd = Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+    val factory_ast = Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async)
     if fd == null || factory_ast == null { return [] }
     var factory_tps: str[] = []
     var factory_rt: i64? = null
@@ -317,9 +316,10 @@ fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
                 }
                 val owner = Mono.ftabs_resolve_owner(ftab, callee_name, caller_module)
                 if owner == null { ci = ci + 1; continue }
-                val call_key = "{owner!}\u{0}{callee_name}"
-                val call_sd = ftab.decls.get(call_key)
-                val call_ast = ftab.arenas.get(call_key)
+                val call_async = s.function_async_calls.get(
+                    Semares.module_expr_key(caller_module, calls[ci])) ?? false
+                val call_sd = Mono.ftabs_decl_mode(ftab, owner!, callee_name, call_async)
+                val call_ast = Mono.ftabs_arena_mode(ftab, owner!, callee_name, call_async)
                 if call_sd == null || call_ast == null { ci = ci + 1; continue }
                 var params: Prm[] = []
                 match call_sd!.decl {
@@ -375,21 +375,20 @@ fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
     []
 }
 
-// 零参泛型工厂可从调用点的期望返回类型推断类型实参。
+// A zero-argument generic factory can infer type arguments from the expected return type at the call site.
 fun derive_by_return_type(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
     g: Data.Mono, mname: str, eid: i64): u32[] {
-    val key = "{g.module_name}\u{0}{g.func_name}"
     var result_h = 0u32
     match expr_ty(a, s, mname, eid) {
         Error(_) => { return [] }
         Ok(h) => { result_h = h }
     }
-    match ftab.decls.get(key) {
+    match Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
         null => { return [] }
         sd0 => {
             match (sd0 ?? Mono.m_decls_dummy()).decl {
                 FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
-                    match ftab.arenas.get(key) {
+                    match Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
                         null => { return [] }
                         ast0 => {
                             var type_params: str[] = []
@@ -423,9 +422,9 @@ fun derive_by_return_type(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
     }
 }
 
-// 从实例化泛型体中的零参数工厂调用推导其具体类型实参。
-// 优先使用当前实例的类型参数替换占位类型，再根据返回类型或后续方法调用推导。
-// 推导成功后注册标准单态化实例；信息不足时返回 null。
+// Infer concrete type arguments for zero-argument factory calls inside an instantiated generic body.
+// First substitute the current instance’s type arguments, then infer from the return type or subsequent method calls.
+// Register the ordinary monomorphized instance when inference succeeds; return null when information is insufficient.
 pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, ftab: Mono.FTabs, ghost_id: i64, mname: str, eid: i64,
     caller_body: i64, caller_ast: AstArena?): i64? {
@@ -440,7 +439,7 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
                 return null
             }
             var dargs: u32[] = []
-            // 先用当前实例的类型实参替换同名的类型参数。
+            // Substitute type parameters from the current instance first.
             if cur_gargs.len() > 0 {
                 var i: usize = 0
                 while i < g.type_args.len() {
@@ -454,14 +453,14 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
             if dargs.len() == 0 {
                 dargs = derive_by_return_type(a, s, ftab, g, mname, eid)
             }
-            // 返回类型也无法确定实参时，从工厂返回值的使用方式推断。
+            // If the return type does not determine the arguments, infer them from uses of the factory result.
             if dargs.len() == 0 && caller_body != 0 {
                 match caller_ast {
                     null => {}
                     fa0 => {
                         val fa = fa0 ?? (registered_modules().get(0) ?? ModuleAst("", null,
                             AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), [])).arena
-                        // 第一次扫描找到绑定名，第二次扫描查找该变量上的方法调用。
+                        // The first scan finds the binding name; the second finds method calls on that variable.
                         gu_target_eid = eid
                         gu_bind_name = ""
                         gu_use_found = false
@@ -508,7 +507,7 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
                     TAdt(_) | TGeneric(_) => {
                         val result = sanitize_arg(a, s, rh)
                         val parts = Arena.adt_parts(a, result)
-                        val decl = ftab.decls.get("{g.module_name}\u{0}{g.func_name}")
+                        val decl = Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
                         if decl != null && parts.b.len() == 1 &&
                             Arena.get(a, Arena.resolve(a, parts.b[0])) == TVoid {
                             match decl!.decl {
@@ -530,14 +529,14 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
             }
             // Ordinary recursive calls can be revisited during replay. Share
             // one instance for each concrete signature, including derived ones.
-            val cache_key = Mono.mono_cache_key(a, g.module_name, g.func_name, dargs)
+            val cache_key = Mono.mono_cache_key(a, g.module_name, g.func_name, dargs, g.is_async)
             val previous = s.monomorph_index.get(cache_key)
             if previous != null && instance_row("{previous!}") != null { return previous }
             // A shared placeholder such as empty<T> may have differently
             // constrained uses in this same body. Keep its row unregistered.
             val vid = if previous != null { previous! } else { s.monomorph_instances.len() as i64 }
             if previous == null {
-                s.monomorph_instances.push(Data.Mono(vid, g.func_name, g.module_name, dargs, 0u32, false, 0i64))
+                s.monomorph_instances.push(Data.Mono(vid, g.func_name, g.module_name, dargs, 0u32, g.is_async, 0i64))
             }
             match register_instance_fn(lib, ctx, module, a, s, cache, ftab,
                 s.monomorph_instances.get(vid as usize) ?? Data.Mono(0, "", "", [], 0, false, 0)) {
@@ -555,8 +554,8 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
                     match dmast {
                         null => null
                         dma => {
-                            val dkey = "{g.module_name}\u{0}{g.func_name}"
-                            match (ftab.decls.get(dkey) ?? Mono.m_decls_dummy()).decl {
+                            match (Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+                                ?? Mono.m_decls_dummy()).decl {
                                 FunDeclD(_, _, _, ips, _, ibody, _, _, _, _) => {
                                     attach_instance_body(ips, ibody, g.module_name, dma ?? (registered_modules().get(0) ?? ModuleAst("", null,
                                         AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), [])), vid)
@@ -573,15 +572,14 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
     }
 }
 
-// 根据方法实参类型推导接收者类型参数，再匹配工厂返回类型以得到工厂实参。
+// Infer receiver type parameters from method arguments, then match the factory return type to infer factory arguments.
 fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
     use_method: str, use_args: i64[], mname: str): u32[] {
-    val dkey = "{g.module_name}\u{0}{g.func_name}"
-    // 工厂声明:rt 节点 + 类型参名 + arena。
+    // Factory declaration: return-type AST node, type-parameter names, and arena.
     var f_rt: i64? = null
     var f_tps: str[] = []
     var f_ast: AstArena? = null
-    match ftab.decls.get(dkey) {
+    match Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
         null => { return [] }
         fd0 => {
             match (fd0 ?? Mono.m_decls_dummy()).decl {
@@ -597,13 +595,13 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
             }
         },
     }
-    match ftab.arenas.get(dkey) {
+    match Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
         null => {}
         fa1 => { f_ast = if true { fa1 } else { null } }
     }
     val fav = f_ast ?? (registered_modules().get(0) ?? ModuleAst("", null,
         AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), [])).arena
-    // 工厂 rt 头型(canonical)——使用方法所在类型。
+    // Canonical return type of the factory, using the type that declares the method.
     val head_canon = match f_rt {
         null => { return [] }
         r0 => {
@@ -614,7 +612,7 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
             }
         },
     }
-    // 根据方法实参类型推导声明类型参数的具体绑定。
+    // Infer concrete bindings for the declared type parameters from method argument types.
     match find_method_decl(s, head_canon, use_method) {
         null => []
         mf0 => {
@@ -627,7 +625,7 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
                 closed = closed ++ [0u32]
                 ck = ck + 1
             }
-            // 参数 0 是接收者，方法实参从参数 1 开始对应。
+            // Parameter 0 is the receiver. Method arguments correspond to parameters starting at index 1.
             var pj: usize = 1
             while pj < mf.md.params.len() {
                 if (pj - 1) < use_args.len() {
@@ -660,7 +658,7 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
                 }
                 zi = zi + 1
             }
-            // 将具体接收者类型与工厂返回类型匹配，以绑定工厂类型参数。
+            // Match the concrete receiver type against the factory return type to bind factory type parameters.
             val recv_h = Arena.make_adt(a, head_canon, closed)
             val bmap = Map.empty<str, u32>()
             if !match_rt_pattern(a, s, fav, f_rt, recv_h,
@@ -681,7 +679,7 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
     }
 }
 
-// 先重放具体实例的推断结果，再登记重放过程中发现的嵌套调用。
+// Replay inference for the concrete instance before registering nested calls discovered during replay.
 pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
     ftab: Mono.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>, mono_inprog: Map<str, i64>, r: usize): void {
     cur_gtps = []
@@ -694,7 +692,8 @@ pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, ca
             m2 => {
                 val mi2 = m2 ?? Data.Mono(0, "", "", [], 0, false, 0)
                 Mono.replay_instance_types(a, s, mi2, ftab, mono_inprog)
-                match (ftab.decls.get("{mi2.module_name}\u{0}{mi2.func_name}") ?? Mono.m_decls_dummy()).decl {
+                match (Mono.ftabs_decl_mode(ftab, mi2.module_name, mi2.func_name, mi2.is_async)
+                    ?? Mono.m_decls_dummy()).decl {
                     FunDeclD(_, _, gtps2, _, _, _, _, _, _, _) => {
                         var gn: str[] = []
                         var gk: usize = 0
@@ -723,18 +722,21 @@ pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, ca
             null => {}
             mk0 => {
                 val mk = mk0 ?? ""
-                val pos = Semares.find_last_sub(mk, "\u{0}")
-                if pos >= 0 {
-                    val mcanon = Str.substring(mk, 0, pos as usize)
-                    val mname2 = Str.substring(mk, (pos + 1) as usize, mk.len())
+                val mode_pos = Semares.find_last_sub(mk, "\u{0}")
+                if mode_pos >= 0 {
+                    val mode = Str.substring(mk, (mode_pos + 1) as usize, mk.len())
+                    val prefix = Str.substring(mk, 0, mode_pos as usize)
+                    val method_pos = Semares.find_last_sub(prefix, "\u{0}")
+                    val mcanon = Str.substring(prefix, 0, method_pos as usize)
+                    val mname2 = Str.substring(prefix, (method_pos + 1) as usize, prefix.len())
                     val mrecv = row_receiver(r)
                     val margs = Arena.adt_parts(a, Arena.resolve(a, mrecv)).b
-                    match find_method_decl(s, mcanon, mname2) {
+                    match find_method_decl_mode(s, mcanon, mname2, mode == "async") {
                         null => {}
                         mf0 => {
                             val mf = mf0 ?? MFound([], Md("", [], [], null, 0i64, false, null, Priv, false),
                                 registered_modules().get(0) ?? ModuleAst("", null, AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []), "")
-                            Mono.replay_method_body(a, s, mf.tps, mf.md.params, mf.md.rt,
+                            Mono.replay_method_body(a, s, mf.tps, mf.md.params, mf.md.rt, mf.md.is_async,
                                 mf.md.body ?? 0, margs, mrecv, mf.mast.arena, ftab, mono_inprog, mf.mname)
                             cur_gtps = mf.tps
                             cur_gargs = margs

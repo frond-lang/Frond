@@ -1,4 +1,4 @@
-// 模块加载、工程清单解析和标准库路径定义。
+// Module loading, project-manifest parsing, and standard-library path definitions.
 pub pack StdPaths
 pub pack Toml
 pub pack Loader

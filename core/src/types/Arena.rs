@@ -121,7 +121,11 @@ impl TypeArena {
         self.make(Type::ForeignFn(id))
     }
     pub fn make_array(&mut self, elem: TypeHandle, size: Option<u64>) -> TypeHandle {
-        let id = self.make_detail(TypeDetail::Array { elem, size });
+        let id = self.make_detail(TypeDetail::Array { elem, size, fixed_length: false });
+        self.make(Type::Array(id))
+    }
+    pub fn make_fixed_array(&mut self, elem: TypeHandle, size: Option<u64>) -> TypeHandle {
+        let id = self.make_detail(TypeDetail::Array { elem, size, fixed_length: size.is_some() });
         self.make(Type::Array(id))
     }
     pub fn make_ref(&mut self, inner: TypeHandle, is_raw: bool) -> TypeHandle {
@@ -294,8 +298,15 @@ impl TypeArena {
     #[inline]
     pub fn array_parts(&self, h: TypeHandle) -> (TypeHandle, Option<u64>) {
         match self.detail(self.detail_id_of(self.get(h))) {
-            TypeDetail::Array { elem, size } => (*elem, *size),
+            TypeDetail::Array { elem, size, .. } => (*elem, *size),
             _ => unreachable!(),
+        }
+    }
+    #[inline]
+    pub fn array_is_fixed(&self, h: TypeHandle) -> bool {
+        match self.detail(self.detail_id_of(self.get(h))) {
+            TypeDetail::Array { fixed_length, .. } => *fixed_length,
+            _ => false,
         }
     }
     /// The `(inner, is_raw)` of a `Ref`.

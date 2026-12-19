@@ -20,6 +20,22 @@ use crate::ast::Ast::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[derive(Clone, Copy)]
+enum PropagationReturnRequirement {
+    Nullable,
+    Throw(TypeHandle),
+    ThrowStatement(TypeHandle),
+}
+
+type DeferredPropagation = (
+    TypeHandle,
+    TypeHandle,
+    Option<TypeHandle>,
+    bool,
+    u32,
+    u32,
+);
+
 /// Generates the match arm for numeric literal inference (shared structure for IntLit/FloatLit).
 /// `$suffix_fn` is the suffix→TypeHandle method, `$predicate` is the expected-type predicate, and `$fallback` is the default Type variant.
 macro_rules! numeric_lit {

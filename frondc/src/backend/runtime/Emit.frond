@@ -10,13 +10,13 @@ import backend.runtime.System.{emit_rt_os_cwd_into, emit_rt_os_env_get_into, emi
 import backend.runtime.Utf8.{emit_rt_str_join_packed, emit_rt_str_utf8}
 import std.ffi.FfiError
 
-// 按固定顺序声明运行时函数，随后由调用点按名称查找。
+// Declare runtime functions in a fixed order, then look them up by name at each call site.
 pub fun emit_runtime(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena, triple: str): Throw<void, FfiError> {
-    // 生成运行时分配器包装函数。未使用聚合分配时，LLVM 优化会删除该函数。
+    // Emit a wrapper for the runtime allocator. LLVM removes it when no aggregate allocation uses it.
     emit_arena(lib, ctx, module, cache, a)?
     emit_record_allocator(lib, ctx, module, cache)?
-    // 生成标准库所需的内存复制、哈希、字符串和系统访问运行时原语。
+    // Emit runtime primitives for memory copying, hashing, strings, and system access used by the standard library.
     emit_rt_hash_key_str(lib, ctx, module, cache, a)?
     emit_rt_fnv1a_bytes(lib, ctx, module, cache, a)?
     emit_rt_find_bytes(lib, ctx, module, cache, a)?

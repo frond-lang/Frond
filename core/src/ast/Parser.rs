@@ -2601,6 +2601,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             None
         };
         Ok(MethodDecl {
+            span: token_span(&name_tok),
             name: name_tok.lexeme,
             type_params,
             params,

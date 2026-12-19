@@ -10,7 +10,7 @@ var cur_is_aarch64: bool = false
 var cur_td: u64 = 0
 var cur_module: u64 = 0
 
-// 当前 LLVM 函数句柄，供需要创建控制流的转换逻辑复用。
+// Current LLVM function handle, reused by conversion logic that creates control flow.
 var cur_fn_ref: u64 = 0
 var invariant_kind: u32 = 0
 var invariant_node: u64 = 0
@@ -68,7 +68,7 @@ pub fun array_length(lib: Lib, builder: u64, i64ty: u64, arr: u64): Throw<u64, F
     Ok(len)
 }
 
-// 每次创建目标机都要刷新布局和元数据。LLVM 句柄直接保存在模块槽中。
+// Refresh layout and metadata whenever a target machine is created. Store LLVM handles directly in module slots.
 pub fun init_target(lib: Lib, ctx: u64, module: u64, tm: u64, triple: str): Throw<void, FfiError> {
     cur_module = module
     cur_is_windows = Str.contains(triple, "windows")

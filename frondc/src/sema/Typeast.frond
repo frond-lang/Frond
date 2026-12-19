@@ -1,10 +1,10 @@
-// 将类型 AST 解析为类型句柄，并按作用域解析类型参数、内建类型、trait 和别名。
+// Convert type AST nodes to type handles, resolving type parameters, builtins, traits, and aliases by scope.
 
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import syntax.Ast
-import types.Arena.{make, make_adt, make_array, make_fn, make_generic, make_nullable, make_record, make_ref, make_trait}
+import types.Arena.{make, make_adt, make_fixed_array, make_fn, make_generic, make_nullable, make_record, make_ref, make_trait}
 import types.Ty
 
 import sema.Data
@@ -12,25 +12,25 @@ import sema.Semares.{get_type_def, is_trait_annotation, list_has_str, list_remov
 import sema.Ictx.{current_this_type, is_builtin_generic_type, lookup_type_binding, make_builtin_generic}
 import sema.Populate.{expand_type_alias, from_type_name_full}
 
-// 解析命名类型并展开别名。visiting 用于检测别名循环。
+// Resolve a named type and expand aliases. Track visiting names to detect alias cycles.
 pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
     param_map: Map<str, u32>, visiting: List<str>): u32 {
-    // 类型形参优先于外层名称解析。
+    // Resolve type parameters before looking up names in outer scopes.
     match param_map.get(name) {
         null => {}
         ty => { return ty }
     }
-    // 查找当前泛型作用域中的绑定。
+    // Look up a binding in the current generic scope.
     match lookup_type_binding(ctx, name) {
         null => {}
         ty => { return ty }
     }
-    // 解析内建类型名称。
+    // Resolve builtin type names.
     match from_type_name_full(name) {
         null => {}
         t => { return make(a, t) }
     }
-    // 解析 trait 名称。
+    // Resolve trait names.
     if is_trait_annotation(s, name) {
         val canonical = resolve_trait_key(s, name)
         return make_trait(a, canonical, [])
@@ -40,7 +40,7 @@ pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
         return make_adt(a, canonical, [])
     }
     visiting.push(canonical)
-    // 展开别名，优先使用已解析的目标类型。
+    // Expand an alias, preferring its already-resolved target type.
     var alias_target_ty: u32? = null
     var alias_target_name: str? = null
     var param_count: i64 = 0
@@ -78,11 +78,11 @@ pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
         }
     }
     list_remove_str(visiting, canonical)
-    // 其余名称作为规范化后的用户类型处理。
+    // Treat other names as user types after canonicalization.
     make_adt(a, canonical, [])
 }
 
-// type_from_ast(无 param_map 便捷形态)。
+// Convenience form of type_from_ast without a param_map.
 pub fun type_from_ast(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref: i64, ast: AstArena): u32 {
     type_from_ast_with_params(ctx, a, s, type_ref, ast, Map.empty<str, u32>())
 }
@@ -112,18 +112,18 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
                 new_args = new_args ++ [type_from_ast_with_params(ctx, a, s, args[i], ast, param_map)]
                 i = i + 1
             }
-            // 类型参数优先使用 param_map 中的绑定句柄。
+            // For a type parameter, use its bound handle from param_map first.
             match param_map.get(name) {
                 null => {}
                 param_handle => {
                     return make_generic(a, name, new_args)
                 },
             }
-            // 内建泛型(Throw/Async 族)构造专属变体。
+            // Construct dedicated variants for builtin generic types such as Throw and Async.
             if is_builtin_generic_type(name) {
                 return make_builtin_generic(a, name, new_args)
             }
-            // trait 定义 → Trait(canonical)。
+            // Convert a trait definition to Trait(canonical).
             if is_trait_annotation(s, name) {
                 val canonical = resolve_trait_key(s, name)
                 return make_trait(a, canonical, new_args)
@@ -141,11 +141,11 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
                 }
                 if td!.type_params.len() > 0 { return make_adt(a, canonical, new_args) }
             }
-            // 保留未定义或前向引用的名称，供后续类型检查报告错误。
+            // Preserve undefined and forward-referenced names so later type checking can report an error.
             make_generic(a, name, new_args)
         },
         TNullable(inner) => {
-            // T?? 双重 nullable 拒绝(字面形态;实例化模式豁免)。
+            // Reject a nested nullable spelling T??. This syntactic check is skipped during instantiation.
             if ctx.inst == null {
                 match ast.ty(inner).node {
                     TNullable(_) => {
@@ -186,7 +186,7 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
             make_record(a, fs, null)
         },
         TArray(elem, size) => {
-            make_array(a, type_from_ast_with_params(ctx, a, s, elem, ast, param_map), size)
+            make_fixed_array(a, type_from_ast_with_params(ctx, a, s, elem, ast, param_map), size)
         },
         TKindAnn(inner, _) => {
             type_from_ast_with_params(ctx, a, s, inner, ast, param_map)

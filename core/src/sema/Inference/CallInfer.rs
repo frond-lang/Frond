@@ -2,7 +2,35 @@
 
 use super::*;
 
+fn select_trait_method<'a>(
+    methods: impl Iterator<Item = &'a crate::types::TraitMethodSig>,
+    method: &str,
+    prefer_async: bool,
+) -> Option<&'a crate::types::TraitMethodSig> {
+    let candidates: Vec<_> = methods.filter(|sig| sig.name.as_ref() == method).collect();
+    if candidates.len() <= 1 {
+        candidates.first().copied()
+    } else {
+        candidates.into_iter().find(|sig| sig.is_async == prefer_async)
+    }
+}
+
 impl<'a> InferContext<'a> {
+    fn select_function_pair(&mut self, expr: ExprId, scheme: TypeHandle) -> TypeHandle {
+        let Some((async_ty, target)) = self.sema_result.function_pairs.get(&scheme).cloned() else {
+            return scheme;
+        };
+        let key = module_expr_key(&self.current_module_name, expr.0 as u64);
+        if self.async_call_target == Some(expr) {
+            self.sema_result.paired_call_targets.insert(key, target);
+            async_ty
+        } else {
+            let sync_target = target.strip_suffix("$async").unwrap_or(&target).to_owned().into_boxed_str();
+            self.sema_result.paired_call_targets.insert(key, sync_target);
+            scheme
+        }
+    }
+
     /// Arity-mismatch diagnostic (Bug #160): call sites used to silently skip
     /// (`==` guards) or min()-truncate their argument unification, so
     /// wrong-arity calls compiled and the runtime garbage-filled the missing
@@ -227,7 +255,10 @@ impl<'a> InferContext<'a> {
                         // falling through to infer_expr (which would report undefined).
                         if let Some(this_ty) = self.current_this_type() {
                             let call_span = ast.expr(expr).span;
+                            let old_prefer_async = self.prefer_async_method;
+                            self.prefer_async_method = self.async_call_target == Some(expr);
                             if let Some(fn_ty) = self.lookup_method_type(this_ty, name, call_span.line, call_span.column) {
+                                self.prefer_async_method = old_prefer_async;
                                 let inst_fn = self.instantiate_fn_type(fn_ty);
                                 if let Type::Fn(_) = self.arena.get(inst_fn) {
                                     let (params, return_type) = self.arena.fn_parts(inst_fn);
@@ -244,6 +275,9 @@ impl<'a> InferContext<'a> {
                                     // Without this, the marker is lost because we bypass
                                     // infer_expr(callee) on this fast path.
                                     self.store_expr_info(*callee, fn_ty);
+                                    let selected_async = matches!(self.arena.get(self.arena.resolve(return_type)), Type::Async(_));
+                                    let method_key = crate::sema::Sema::module_expr_key(&self.current_module_name, expr.0 as u64);
+                                    self.sema_result.method_async_calls.insert(method_key, selected_async);
                                     self.pending_implicit_this = Some((
                                         *callee,
                                         crate::sema::Sema::ImplicitThisAccess::Method((*name).to_string().into_boxed_str()),
@@ -271,11 +305,17 @@ impl<'a> InferContext<'a> {
                                         let (tn, _) = self.arena.adt_parts(self.arena.resolve(this_ty));
                                         if let Some(tidx) = self.sema_result.type_def_idx(tn) {
                                             if let Some(def) = self.sema_result.type_defs.get(&tidx) {
-                                                if let Some(midx) = def
-                                                    .methods
-                                                    .iter()
-                                                    .position(|m| m.name.as_ref() == *name)
-                                                {
+                                                let candidates: Vec<_> = def.methods.iter().enumerate()
+                                                    .filter(|(_, m)| m.name.as_ref() == *name)
+                                                    .collect();
+                                                let selected = if candidates.len() <= 1 {
+                                                    candidates.first().map(|(i, _)| *i)
+                                                } else {
+                                                    candidates.iter()
+                                                        .find(|(_, m)| m.is_async == self.prefer_async_method)
+                                                        .map(|(i, _)| *i)
+                                                };
+                                                if let Some(midx) = selected {
                                                     let rec_mod = self
                                                         .instantiation_ctx
                                                         .as_ref()
@@ -294,6 +334,7 @@ impl<'a> InferContext<'a> {
                                     return return_type;
                                 }
                             }
+                            self.prefer_async_method = old_prefer_async;
                         }
                         // ── S2c: bare free-function call precedence ──
                         // (a) selective-import item (explicit binding) is
@@ -353,7 +394,17 @@ impl<'a> InferContext<'a> {
                                 }
                             }
                         }
-                        let t = self.infer_expr(*callee, ast, env, None);
+                        let t = if let Expr::Ident(name) = &ast.expr(*callee).node {
+                            match self.sema_result.env.lookup(env, name)
+                                .filter(|ty| self.sema_result.function_pairs.contains_key(ty))
+                            {
+                                Some(scheme) => self.select_function_pair(expr, scheme),
+                                None => self.infer_expr(*callee, ast, env, None),
+                            }
+                        } else {
+                            self.infer_expr(*callee, ast, env, None)
+                        };
+                        self.store_expr_info(*callee, t);
                         // S2: 单构造器带参调用经 predeclared 绑定推理——callee 类型
                         // 是 Fn(参)->Adt(或零字段值绑定直接是 Adt);名字确是
                         // 构造器时,取其 Adt 目标记录规范类型名(唯一裁决点)。
@@ -792,7 +843,12 @@ impl<'a> InferContext<'a> {
 
                 let saved_recv_pos = self.in_recv_position;
                 self.in_recv_position = true;
+                let saved_async_target = self.async_call_target;
+                if *method == "await" && args.is_empty() {
+                    self.async_call_target = Some(*recv);
+                }
                 let recv_ty = self.infer_expr(*recv, ast, env, None);
+                self.async_call_target = saved_async_target;
                 self.in_recv_position = saved_recv_pos;
                 // Case #1 root cure (deferred method dispatch): a bare
                 // TypeVar/Unknown receiver supports no type-driven dispatch,
@@ -834,6 +890,7 @@ impl<'a> InferContext<'a> {
                         self.lookup_sibling_module_fn(mod_path, module_env, method)
                     });
                     if let Some(fn_ty) = found {
+                        let fn_ty = self.select_function_pair(expr, fn_ty);
                         let inst_fn = self.consume_turbofish_hints(fn_ty, type_args, ast);
                         if let Type::Fn(_) = self.arena.get(inst_fn) {
                             let (params, return_type) = self.arena.fn_parts(inst_fn);
@@ -952,13 +1009,13 @@ impl<'a> InferContext<'a> {
                     let (_, ret_ty) = self.arena.fn_parts(recv_resolved_0a);
                     let ret_resolved = self.arena.resolve(ret_ty);
                     if let Type::Adt(_) = self.arena.get(ret_resolved) {
-                        let (type_name, _) = self.arena.adt_parts(ret_resolved);
+                        let type_name = self.arena.adt_parts(ret_resolved).0.to_string();
                         // ctor_module_envs is keyed by the BARE ctor name —
                         // a canonical (module-qualified) type name matches by
                         // tail segment.
                         let mod_env = self
                             .ctor_module_envs
-                            .get(type_name)
+                            .get(&type_name)
                             .or_else(|| {
                                 type_name
                                     .rsplit('.')
@@ -967,6 +1024,7 @@ impl<'a> InferContext<'a> {
                             });
                         if let Some(&mod_env) = mod_env {
                             if let Some(fn_ty) = self.sema_result.env.lookup_local(mod_env, method) {
+                                let fn_ty = self.select_function_pair(expr, fn_ty);
                                 // Guard: `TypeName.method(args)` must not dispatch to a TYPE
                                 // method. Type methods carry an implicit `this` at param slot 0
                                 // while this call site passes no receiver, so the IR would land
@@ -974,14 +1032,14 @@ impl<'a> InferContext<'a> {
                                 // Type methods are callable via an instance `x.m(args)` or the
                                 // bare form `m(recv, args)`; factories belong at module level
                                 // (e.g. Instant.now()).
-                                let is_type_method = self.sema_result.get_type_def(type_name)
+                                let is_type_method = self.sema_result.get_type_def(&type_name)
                                     .map(|def| def.methods.iter().any(|m| m.name.as_ref() == *method))
                                     .unwrap_or(false);                                if is_type_method {
                                     let span = ast.expr(expr).span;
                                     self.add_error_at(
                                         &format!(
                                             "method '{}.{}' cannot be called through the type name; call it on an instance (x.{}(..)) or via the bare form {}(instance, ..), or move the factory to module level",
-                                            display_type_name(type_name), method, method, method
+                                            display_type_name(&type_name), method, method, method
                                         ),
                                         span.line,
                                         span.column,
@@ -1013,7 +1071,26 @@ impl<'a> InferContext<'a> {
 
                 // Language-level intrinsic tagging: await/recv are recognized uniformly by sema
                 // and registered into method_dispatches for IR consumption (eliminates IR-side string guards).
-                // await is a general suspend semantic (for all types); recv is tagged only for Channel/Receiver types.
+                // Await accepts async results and the event sources supported by the runtime.
+                if *method == "await" && args.is_empty() {
+                    let nominal_timer = self
+                        .arena
+                        .type_name_concrete(recv_resolved_0a)
+                        .is_some_and(|name| name.rsplit('.').next() == Some("Timer"));
+                    let awaitable = nominal_timer || matches!(
+                        self.arena.get(recv_resolved_0a),
+                        Type::Async(_) | Type::Channel(_) | Type::Receiver(_) | Type::Timer(_)
+                    );
+                    if !awaitable {
+                        let span = ast.expr(expr).span;
+                        self.add_error_at(
+                            "await() requires an Async<T>, Timer, Channel<T>, or Receiver<T> value",
+                            span.line,
+                            span.column,
+                        );
+                        return self.make_builtin(Type::Void);
+                    }
+                }
                 {
                     let intrinsic = if *method == "await" && args.is_empty() {
                         Some(crate::sema::Sema::IntrinsicKind::Await)
@@ -1048,13 +1125,32 @@ impl<'a> InferContext<'a> {
                 // Path 1 (preferred): type-aware method lookup.
                 // lookup_method_type looks up the receiver's type against witness_table / func_sigs / builtin methods,
                 // ensuring same-named methods (e.g. Instant.add_duration vs DateTime.add_duration) dispatch to the correct signature.
+                let prefer_async_method = self.async_call_target == Some(expr);
+                let old_prefer_async = self.prefer_async_method;
+                self.prefer_async_method = prefer_async_method;
                 let method_fn_ty = {
                     let call_span = ast.expr(expr).span;
                     self.lookup_method_type(recv_ty, method, call_span.line, call_span.column)
                 };
+                self.prefer_async_method = old_prefer_async;
                 if let Some(fn_ty) = method_fn_ty {
                     let inst_fn = self.instantiate_fn_type(fn_ty);
                     if let Type::Fn(_) = self.arena.get(inst_fn) {
+                        if let Type::Trait(_) | Type::TraitObject(_) = self.arena.get(self.arena.resolve(recv_ty)) {
+                            let trait_name = match self.arena.get(self.arena.resolve(recv_ty)) {
+                                Type::Trait(_) => self.arena.trait_parts(self.arena.resolve(recv_ty)).0.to_string(),
+                                _ => self.arena.trait_object_parts(self.arena.resolve(recv_ty)).0.to_string(),
+                            };
+                            if let (Some(trait_idx), Some(method_idx)) = (
+                                self.sema_result.trait_def_idx(&trait_name),
+                                self.sema_result.get_trait_def(&trait_name).and_then(|td| {
+                                    td.methods.iter().position(|m| m.name.as_ref() == *method && m.is_async == prefer_async_method)
+                                }),
+                            ) {
+                                let key = crate::sema::Sema::module_expr_key(&self.current_module_name, expr.0 as u64);
+                                self.sema_result.trait_dispatch_targets.insert(key, (trait_idx, method_idx as u16));
+                            }
+                        }
                         // S4: record the resolved dispatch target — the recv's
                         // Adt name → type_def_idx, then the method's position
                         // in its method table. IR path-2 consumes this first.
@@ -1063,11 +1159,17 @@ impl<'a> InferContext<'a> {
                             let (recv_type_name, _) = self.arena.adt_parts(recv_resolved);
                             if let Some(tidx) = self.sema_result.type_def_idx(recv_type_name) {
                                 if let Some(def) = self.sema_result.type_defs.get(&tidx) {
-                                    if let Some(midx) = def
-                                        .methods
-                                        .iter()
-                                        .position(|m| m.name.as_ref() == *method)
-                                    {
+                                    let candidates: Vec<_> = def.methods.iter().enumerate()
+                                        .filter(|(_, m)| m.name.as_ref() == *method)
+                                        .collect();
+                                    let selected = if candidates.len() <= 1 {
+                                        candidates.first().map(|(i, _)| *i)
+                                    } else {
+                                        candidates.iter()
+                                            .find(|(_, m)| m.is_async == prefer_async_method)
+                                            .map(|(i, _)| *i)
+                                    };
+                                    if let Some(midx) = selected {
                                         let rec_mod = self
                                             .instantiation_ctx
                                             .as_ref()
@@ -1084,6 +1186,9 @@ impl<'a> InferContext<'a> {
                             }
                         }
                         let (params, return_type) = self.arena.fn_parts(inst_fn);
+                        let selected_async = matches!(self.arena.get(self.arena.resolve(return_type)), Type::Async(_));
+                        let method_key = crate::sema::Sema::module_expr_key(&self.current_module_name, expr.0 as u64);
+                        self.sema_result.method_async_calls.insert(method_key, selected_async);
                         let params: Vec<TypeHandle> = params.to_vec();
                         // Bind the signature's type parameters from the RECEIVER
                         // (this occupies param slot 0). Without this, wits.get(i)
@@ -1116,6 +1221,7 @@ impl<'a> InferContext<'a> {
                     let r = self.arena.resolve(ty);
                     matches!(self.arena.get(r), Type::Fn(_))
                 }) {
+                    let fn_ty = self.select_function_pair(expr, fn_ty);
                     let inst_fn = self.consume_turbofish_hints(fn_ty, type_args, ast);
                     if let Type::Fn(_) = self.arena.get(inst_fn) {
                         let (params, return_type) = self.arena.fn_parts(inst_fn);
@@ -1362,9 +1468,9 @@ impl<'a> InferContext<'a> {
                 let r = self.type_repr_to_handle(return_type);
                 self.arena.make_fn(p.into_boxed_slice(), r)
             }
-            TypeRepr::Array(elem, _) => {
+            TypeRepr::Array(elem, size) => {
                 let elem_ty = self.type_repr_to_handle(elem);
-                self.arena.make_array(elem_ty, None)
+                self.arena.make_fixed_array(elem_ty, *size)
             }
         }
     }
@@ -1391,6 +1497,7 @@ impl<'a> InferContext<'a> {
     ) -> TypeHandle {
         use crate::sema::Sema::MethodBinding;
         let span = ast.expr(expr).span;
+        let is_async = self.async_call_target == Some(expr);
 
         // ── Base-type super (inheritance): when the enclosing type has
         // concrete bases and the method lives on one of them, super.m targets
@@ -1418,7 +1525,7 @@ impl<'a> InferContext<'a> {
                     .unwrap_or_default();
                 let mut hits: Vec<(&Box<str>, u16)> = Vec::new();
                 for b in &bases {
-                    if let Some(mi) = self.sema_result.lookup_method_idx(b.as_ref(), method) {
+                    if let Some(mi) = self.sema_result.lookup_method_idx_mode(b.as_ref(), method, is_async) {
                         hits.push((b, mi));
                     }
                 }
@@ -1469,7 +1576,7 @@ impl<'a> InferContext<'a> {
                             let key = module_expr_key(&self.current_module_name, expr.0 as u64);
                             self.sema_result
                                 .super_base_dispatches
-                                .insert(key, (b.clone(), method.into()));
+                                .insert(key, (b.clone(), method.into(), is_async));
                             return return_type;
                         }
                     }
@@ -1491,7 +1598,7 @@ impl<'a> InferContext<'a> {
                     self.sema_result
                         .get_trait_def(p.as_ref())
                         .map(|td| {
-                            td.methods.iter().any(|m| m.name.as_ref() == method && m.has_body)
+                            td.methods.iter().any(|m| m.name.as_ref() == method && m.is_async == is_async && m.has_body)
                         })
                         .unwrap_or(false)
                 })
@@ -1537,7 +1644,7 @@ impl<'a> InferContext<'a> {
                         td.methods
                             .iter()
                             .enumerate()
-                            .find(|(_, m)| m.name.as_ref() == method)
+                            .find(|(_, m)| m.name.as_ref() == method && m.is_async == is_async)
                             .map(|(i, m)| (i as u16, m.param_count, m.return_type, m.has_body))
                     });
                     let Some((method_idx, param_count, return_type, has_body)) = sig else {
@@ -1623,7 +1730,7 @@ impl<'a> InferContext<'a> {
 
         let binding = self
             .sema_result
-            .resolve_method_binding(&traits, &type_name, method);
+            .resolve_method_binding(&traits, &type_name, method, is_async);
         let trait_name: Box<str> = match binding {
             MethodBinding::Bound { trait_name, .. } => trait_name,
             MethodBinding::Ambiguous(list) => {
@@ -1658,7 +1765,7 @@ impl<'a> InferContext<'a> {
             td.methods
                 .iter()
                 .enumerate()
-                .find(|(_, m)| m.name.as_ref() == method)
+                .find(|(_, m)| m.name.as_ref() == method && m.is_async == is_async)
                 .map(|(i, m)| (i as u16, m.param_count, m.return_type, m.has_body))
         });
         let (trait_idx, method_idx, param_count, return_type, has_body) =
@@ -1716,6 +1823,7 @@ impl<'a> InferContext<'a> {
                 type_name.clone(),
                 trait_name.clone(),
                 method.into(),
+                is_async,
             ));
             return ret_ty;
         }
@@ -1852,7 +1960,7 @@ impl<'a> InferContext<'a> {
             }
         }
 
-        let result = self.lookup_method_type_inner(resolved, method);
+                let result = self.lookup_method_type_inner(resolved, method);
         if pushed_bindings {
             self.pop_type_bindings();
         }
@@ -1871,7 +1979,11 @@ impl<'a> InferContext<'a> {
                 // For a trait type (e.g. l: Logger), look up trait_def.methods directly to restore the method signature;
                 // parameters use fresh_type_var (a trait method's exact parameter types are determined by the implementing type).
                 if let Some(td) = self.sema_result.get_trait_def(name) {
-                    if let Some(sig) = td.methods.iter().find(|m| m.name.as_ref() == method) {
+                    if let Some(sig) = select_trait_method(
+                        td.methods.iter(),
+                        method,
+                        self.prefer_async_method,
+                    ) {
                         // params[0] is self, bound to the receiver type (resolved) to avoid producing an orphan TypeVar;
                         // the remaining parameters still use fresh_type_var (exact types are determined by the implementing type).
                         let params: Vec<TypeHandle> = (0..sig.param_count)
@@ -1895,13 +2007,18 @@ impl<'a> InferContext<'a> {
                         let sig = self
                             .sema_result
                             .get_trait_def(trait_name)
-                            .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == method))
+                            .and_then(|td| select_trait_method(
+                                td.methods.iter(),
+                                method,
+                                self.prefer_async_method,
+                            ))
                             .or_else(|| {
-                                self.sema_result
-                                    .trait_effective_methods(trait_name)
-                                    .into_iter()
-                                    .find(|(_, m)| m.name.as_ref() == method)
-                                    .map(|(_, m)| m)
+                                let methods = self.sema_result.trait_effective_methods(trait_name);
+                                select_trait_method(
+                                    methods.into_iter().map(|(_, sig)| sig),
+                                    method,
+                                    self.prefer_async_method,
+                                )
                             });
                         if let Some(sig) = sig {
                             let params: Vec<TypeHandle> = (0..sig.param_count)
@@ -1940,11 +2057,15 @@ impl<'a> InferContext<'a> {
                     // Extract owned data to release the sema_result borrow.
                     let sig_data: Option<(Vec<TypeRepr>, Option<TypeRepr>)> =
                         if let Some(type_idx) = self.sema_result.type_def_idx(name.as_str()) {
-                            self.sema_result.type_defs[&type_idx]
-                                .methods
-                                .iter()
-                                .find(|m| m.name.as_ref() == method)
-                                .map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
+                                    let candidates: Vec<_> = self.sema_result.type_defs[&type_idx]
+                                        .methods.iter().filter(|m| m.name.as_ref() == method).collect();
+                            let selected = if candidates.len() <= 1 {
+                                candidates.first().copied()
+                            } else {
+                                candidates.iter().copied()
+                                    .find(|sig| sig.is_async == self.prefer_async_method)
+                            };
+                            selected.map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
                         } else {
                             None
                         };
@@ -1957,12 +2078,12 @@ impl<'a> InferContext<'a> {
                     let trait_sig_data: Option<(u8, TypeHandle)> =
                         self.sema_result
                             .get_trait_def(entry.trait_name.as_ref())
-                            .and_then(|td| {
-                                td.methods
-                                    .iter()
-                                    .find(|m| m.name.as_ref() == method)
-                                    .map(|m| (m.param_count, m.return_type))
-                            });
+                            .and_then(|td| select_trait_method(
+                                td.methods.iter(),
+                                method,
+                                self.prefer_async_method,
+                            ))
+                            .map(|m| (m.param_count, m.return_type));
                     if let Some((param_count, return_type)) = trait_sig_data {
                         // params[0] is self, bound to the receiver type (resolved) to avoid producing an orphan TypeVar;
                         // the remaining parameters use fresh_type_var (exact types are determined by the implementing type).
@@ -1982,10 +2103,12 @@ impl<'a> InferContext<'a> {
         let trait_sig_data: Option<(u8, TypeHandle)> =
             if let Type::TraitObject(_) = self.arena.get(resolved) {
                 let (_, method_sigs) = self.arena.trait_object_parts(resolved);
-                method_sigs
-                    .iter()
-                    .find(|m| m.name.as_ref() == method)
-                    .map(|sig| (sig.param_count, sig.return_type))
+                select_trait_method(
+                    method_sigs.iter(),
+                    method,
+                    self.prefer_async_method,
+                )
+                .map(|sig| (sig.param_count, sig.return_type))
             } else {
                 None
             };
@@ -2002,11 +2125,15 @@ impl<'a> InferContext<'a> {
         if let Some(ref name) = type_name {
             let sig_data: Option<(Vec<TypeRepr>, Option<TypeRepr>)> =
                 if let Some(type_idx) = self.sema_result.type_def_idx(name.as_str()) {
-                    self.sema_result.type_defs[&type_idx]
-                        .methods
-                        .iter()
-                        .find(|m| m.name.as_ref() == method)
-                        .map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
+                    let candidates: Vec<_> = self.sema_result.type_defs[&type_idx]
+                        .methods.iter().filter(|m| m.name.as_ref() == method).collect();
+                    let selected = if candidates.len() <= 1 {
+                        candidates.first().copied()
+                    } else {
+                        candidates.iter().copied()
+                            .find(|sig| sig.is_async == self.prefer_async_method)
+                    };
+                    selected.map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
                 } else {
                     None
                 };

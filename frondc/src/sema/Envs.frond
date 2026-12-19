@@ -1,10 +1,10 @@
-// 类型环境由递增分配的句柄索引。每个节点保存局部绑定和可选父环境。
-// 同一环境中的同名绑定只接受首次定义。
+// Type environments use monotonically allocated handles. Each node stores local bindings and an optional parent environment.
+// For duplicate names in one environment, accept only the first definition.
 
 import std.collections.List
 import std.collections.Map
 
-// 空作用域仅保存父环境，首次定义名称时才分配绑定表。
+// An empty scope stores only its parent. Allocate a binding table when the first name is defined.
 pub type ENode = ENode(pub bindings: Map<str, u32>?, pub parent: u32?)
 
 pub type EnvA = EnvA(pub envs: List<ENode>, pub root_id: u32?)
@@ -13,7 +13,7 @@ pub fun new_enva(): EnvA {
     EnvA(List.empty<ENode>(), null)
 }
 
-// 顶层环境(get-or-create:跨 pass 共享一个 root)。
+// Get or create the top-level environment. All passes share the same root.
 pub fun root(e: EnvA): u32 {
     match e.root_id {
         null => {
@@ -26,7 +26,7 @@ pub fun root(e: EnvA): u32 {
     }
 }
 
-// 创建 parent 的子环境。
+// Create a child environment of parent.
 pub fun child(e: EnvA, parent: u32): u32 {
     val id = e.envs.len() as u32
     e.envs.push(ENode(null, parent))
@@ -55,7 +55,7 @@ pub fun node_binding(node: ENode, name: str): u32? {
     }
 }
 
-// 定义局部绑定。名称已存在时返回 false。
+// Define a local binding and return false if the name already exists.
 pub fun define(e: EnvA, env: u32, name: str, ty: u32): bool {
     val bindings = writable_bindings(node_of(e, env))
     if bindings.has(name) {
@@ -65,12 +65,12 @@ pub fun define(e: EnvA, env: u32, name: str, ty: u32): bool {
     true
 }
 
-// 强制定义(覆盖同名;构造器注册压制模块别名用)。
+// Define unconditionally, replacing a same-named entry. Constructor registration uses this to suppress module aliases.
 pub fun redefine(e: EnvA, env: u32, name: str, ty: u32): void {
     writable_bindings(node_of(e, env)).set(name, ty)
 }
 
-// 从 env 沿父链查找。
+// Look up a name by walking the parent chain.
 pub fun lookup(e: EnvA, env: u32, name: str): u32? {
     var cur = env
     var guard: i64 = 0
@@ -89,7 +89,7 @@ pub fun lookup(e: EnvA, env: u32, name: str): u32? {
     null
 }
 
-// 返回首次命中的作用域，供推断区分局部值与多态类型方案。
+// Return the first scope containing the name so inference can distinguish local values from polymorphic type schemes.
 pub fun binding_scope(e: EnvA, env: u32, name: str): u32? {
     var cur = env
     loop {
@@ -102,12 +102,12 @@ pub fun binding_scope(e: EnvA, env: u32, name: str): u32? {
     }
 }
 
-// 只查本层(模块限定访问:防 std.io.File.println 落到全局 println)。
+// Look up only in this environment. Qualified access must not resolve std.io.File.println to a global println.
 pub fun lookup_local(e: EnvA, env: u32, name: str): u32? {
     node_binding(node_of(e, env), name)
 }
 
-// 沿父链查找 root 环境中的绑定。更内层的局部定义和显式导入不参与此查询。
+// Look up a binding in the root environment through the parent chain. Ignore inner local definitions and explicit imports.
 pub fun lookup_at_root(e: EnvA, env: u32, name: str): u32? {
     var cur = env
     var guard: i64 = 0
@@ -131,7 +131,7 @@ pub fun lookup_at_root(e: EnvA, env: u32, name: str): u32? {
     null
 }
 
-// 本层已定义的名字集合(快照;predeclare origin 清单用)。
+// Snapshot the names defined in this scope, used to record the predeclared origin set.
 pub fun snapshot_names(e: EnvA, env: u32): List<str> {
     val out = List.empty<str>()
     val node = node_of(e, env)

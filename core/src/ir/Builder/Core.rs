@@ -903,6 +903,8 @@ impl<'a> IrBuilder<'a> {
             entry_node: NodeId(0),
             return_node: NodeId(0),
             has_suspend: is_async,
+            cancel_on_no_waiters: false,
+            arithmetic_error_return: false,
             event_source_decls: Vec::new(),
             defer_table: Vec::new(),
             loop_kind: LoopKind::None,
@@ -1641,6 +1643,8 @@ impl<'a> IrBuilder<'a> {
             let module_path = crate::sema::Sema::module_logical_path(m.name);
             for d in &m.declarations {
                 if let crate::ast::Ast::Decl::FunDecl { name, params, is_async, attributes, visibility, .. } = &d.node {
+                    let paired = self.sema.has_function_pair(m.name, name);
+                    let mode_suffix = if paired && *is_async { "$async" } else { "" };
                     // @internal registry: bare names of stdlib implementation
                     // primitives, consulted by `internal_access_blocked` in
                     // BOTH resolution paths (externs are skipped as subgraph
@@ -1670,7 +1674,7 @@ impl<'a> IrBuilder<'a> {
                     // the never-compiled first placeholder.
                     let mangled_key = module_path
                         .as_ref()
-                        .map(|mp| format!("{}.{}", mp, name));
+                        .map(|mp| format!("{}.{}{}", mp, name, mode_suffix));
                     let sg_id = match mangled_key.as_deref().and_then(|k| self.func_subgraphs.get(k)) {
                         Some(&existing) => existing,
                         None => self.register_subgraph_placeholder(name, params.len() as u8, *is_async),
@@ -1693,8 +1697,8 @@ impl<'a> IrBuilder<'a> {
                         .as_deref()
                         .map(|mp| mp.starts_with("std."))
                         .unwrap_or(false);
-                    if !is_std || (crate::module::StdlibEmbed::is_default(m.name)
-                        && attributes.iter().any(|a| a.name == "export")) {
+                    if (!paired || !*is_async) && (!is_std || (crate::module::StdlibEmbed::is_default(m.name)
+                        && attributes.iter().any(|a| a.name == "export"))) {
                         if let Some(&prev_sg) = self.func_subgraphs.get(&**name) {
                             if prev_sg != sg_id {
                                 self.record_key_conflict(name, sg_id, prev_sg);
@@ -1707,6 +1711,9 @@ impl<'a> IrBuilder<'a> {
                     // to a globally-unique name binds even without a bare
                     // slot. Contested names go to the tripwire; first
                     // registrant stays indexed.
+                    if paired && *is_async {
+                        continue;
+                    }
                     match self.global_bare_index.get(&**name) {
                         Some(&prev_sg) => {
                             if prev_sg != sg_id {
@@ -2206,9 +2213,14 @@ impl<'a> IrBuilder<'a> {
         //     Without this, call_target is never set -> compute_call_launch returns VOID at runtime.
         //     (Previously this ran as step 2d after step 1, causing cross-module generic calls to fail silently.)
         for inst in self.sema.monomorph_instances.iter().filter(|inst| !inst.type_args.is_empty()) {
-            let mangled = format!("{}#{}", inst.func_name, inst.instance_id);
+            let mode_suffix = if self.sema.has_function_pair(&inst.module_name, &inst.func_name) && inst.is_async {
+                "$async"
+            } else {
+                ""
+            };
+            let mangled = format!("{}{}#{}", inst.func_name, mode_suffix, inst.instance_id);
             if !self.func_subgraphs.contains_key(mangled.as_str()) {
-                let param_count = self.sema.get_func_sig_in(&inst.module_name, &inst.func_name)
+                let param_count = self.sema.get_func_sig_in_mode(&inst.module_name, &inst.func_name, inst.is_async)
                     .map(|sig| sig.param_is_ref.len() as u8)
                     .unwrap_or(0);
                 let sg_id = self.register_subgraph_placeholder(&mangled, param_count, inst.is_async);
@@ -2217,16 +2229,16 @@ impl<'a> IrBuilder<'a> {
         }
 
         // 1. Compile builtin module functions first (register into func_subgraphs for user code to call)
-        let builtin_fun_names: Vec<(Box<str>, usize)> = self
+        let builtin_fun_names: Vec<(Box<str>, usize, bool)> = self
             .builtin_modules
             .iter()
             .enumerate()
             .flat_map(|(i, m)| {
                 m.declarations.iter().filter_map(move |d| match &d.node {
-                    crate::ast::Ast::Decl::FunDecl { name, extern_c_body, .. } => {
+                    crate::ast::Ast::Decl::FunDecl { name, is_async, extern_c_body, .. } => {
                         // Skip @extern("C") functions
                         if extern_c_body.is_some() { return None; }
-                        Some((name.to_string().into_boxed_str(), i))
+                        Some((name.to_string().into_boxed_str(), i, *is_async))
                     }
                     _ => None,
                 })
@@ -2237,8 +2249,8 @@ impl<'a> IrBuilder<'a> {
         // (File.chmod / Fs.chmod) each get THEIR body compiled. A bare-name
         // re-resolution here would compile the first match twice and leave
         // the other's qualified keys pointing at an empty placeholder.
-        for (name, mod_idx) in &builtin_fun_names {
-            self.compile_function_in(Some(*mod_idx), name);
+        for (name, mod_idx, is_async) in &builtin_fun_names {
+            self.compile_function_in_mode(Some(*mod_idx), name, *is_async);
         }
 
         // 1b. Compile TypeDecl methods in builtin modules (indexed by method_idx).
@@ -2271,19 +2283,19 @@ impl<'a> IrBuilder<'a> {
 
         // 2. Collect user module function names (skip @extern("C") functions + analyzer-flagged dead functions)
         //    Dead functions are not compiled into subgraphs: the analyzer has confirmed no call path reaches them (single-module analysis)
-        let fun_names: Vec<Box<str>> = self
+        let fun_names: Vec<(Box<str>, bool)> = self
             .module
             .declarations
             .iter()
             .enumerate()
             .filter_map(|(idx, d)| match &d.node {
-                crate::ast::Ast::Decl::FunDecl { name, extern_c_body, is_entry, .. } => {
+                crate::ast::Ast::Decl::FunDecl { name, is_async, extern_c_body, is_entry, .. } => {
                     if extern_c_body.is_some() { return None; }
                     // Entry functions are never eliminated (the analyzer already excludes them; this is a double check)
-                    if *is_entry { return Some(name.to_string().into_boxed_str()); }
+                    if *is_entry { return Some((name.to_string().into_boxed_str(), *is_async)); }
                     // Skip analyzer-flagged dead functions
                     if self.is_dead_func(idx) { return None; }
-                    Some(name.to_string().into_boxed_str())
+                    Some((name.to_string().into_boxed_str(), *is_async))
                 }
                 _ => None,
             })
@@ -2337,8 +2349,8 @@ impl<'a> IrBuilder<'a> {
         }
 
         // 3. Compile user module functions (declaring module = the entry module)
-        for name in &fun_names {
-            self.compile_function_in(None, name);
+        for (name, is_async) in &fun_names {
+            self.compile_function_in_mode(None, name, *is_async);
         }
 
         // 3a. Compile monomorphization instances: consumes Sema's monomorph_instances,

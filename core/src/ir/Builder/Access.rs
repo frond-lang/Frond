@@ -87,21 +87,6 @@ impl<'a> IrBuilder<'a> {
         EventSourceKind::AsyncJoin
     }
 
-    /// Check if an expression's inferred type is `Async<T>` (Bug #79: auto-await forwarding).
-    /// Returns false when the type is unknown or not Async, unlike `infer_event_source_kind`
-    /// which defaults to AsyncJoin.
-    pub(super) fn expr_type_is_async(&self, expr_id: crate::ast::Ast::ExprId) -> bool {
-        let key = crate::sema::Sema::module_expr_key(self.expr_key_module(), expr_id.0 as u64);
-        if let Some(info) = self.sema.expr_types.get(&key) {
-            if let Some(ref tn) = info.type_name {
-                if let Some(ty) = crate::types::Type::from_type_name(tn.as_ref()) {
-                    return ty.family() == crate::types::TypeFamily::Async;
-                }
-            }
-        }
-        false
-    }
-
     /// Check if an expression's inferred type is a VALUE scalar (numeric /
     /// bool / char) — the family for which `&x` boxes a Cell and name
     /// rebinding applies. Str/arrays/records share an Arc (`*r = v` is not a

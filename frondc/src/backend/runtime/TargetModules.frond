@@ -139,7 +139,12 @@ pub fun bind_modules(infer: ICtx, a: TypeArena, s: SemaRes, env: u32,
                                     !Envs.define(s.env, scope, local, ty ?? 0) {
                                     throw FfiError(Other, "{m.name}: missing or conflicting import {owner}.{name}")
                                 }
-                                s.import_alias_targets.set(fn_key(m.name, local), fn_key(owner, name))
+                                val target_key = if Semares.func_sig_idx_of(s, owner, name) != null {
+                                    Semares.func_sig_binding_key(s, owner, name)
+                                } else {
+                                    fn_key(owner, name)
+                                }
+                                s.import_alias_targets.set(fn_key(m.name, local), target_key)
                                 k = k + 1
                             }
                         },

@@ -8,6 +8,7 @@
 // letters only.
 
 import std.core.mem.Mem
+import std.collections.List
 
 // Byte offset of the first occurrence of needle in hay at or after `from`;
 // -1 when absent. Empty needle matches at `from`.
@@ -63,17 +64,20 @@ pub fun ends_with(s: str, suffix: str): bool {
 pub fun split(s: str, sep: str): str[] {
     val sb = s.bytes()
     val pb = sep.bytes()
-    var out: str[] = []
-    if pb.len() == 0 { return out ++ [s] }
+    val out = List.empty<str>()
+    if pb.len() == 0 {
+        out.push(s)
+        return out.as_array()
+    }
     var start = 0 as usize
     while true {
         val hit = find_bytes(sb, pb, start)
         if hit < 0 { break }
-        out = out ++ [(sb[start..(hit as usize)]) as str]
+        out.push((sb[start..(hit as usize)]) as str)
         start = (hit as usize) + pb.len()
     }
-    out = out ++ [(sb[start..sb.len()]) as str]
-    out
+    out.push((sb[start..sb.len()]) as str)
+    out.as_array()
 }
 
 fun is_space_byte(b: u8): bool {

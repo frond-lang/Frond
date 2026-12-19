@@ -445,6 +445,8 @@ impl<'a> IrBuilder<'a> {
             entry_node: NodeId(node_start),
             return_node,
             has_suspend: false,
+            cancel_on_no_waiters: false,
+            arithmetic_error_return: false,
             event_source_decls: Vec::new(),
             defer_table: Vec::new(),
             loop_kind: crate::ir::Ir::LoopKind::None,

@@ -1,5 +1,5 @@
-// 提供类型相等、子类型和公共父类型判断，以及类型节点遍历和 kind 检查。
-// 模块结构匹配由声明检查处理，数值提升规则由表达式推断调用。
+// Provide type equality, subtyping, common-parent checks, type-node traversal, and kind validation.
+// Declaration checking handles module-shape compatibility; expression inference applies numeric promotion rules.
 
 import std.collections.List
 import std.core.types.Str
@@ -10,7 +10,7 @@ import types.Ty.{ty_source_name}
 import sema.Data
 import sema.Semares
 
-// ─── Ty 谓词(int/float/numeric)────────────────────────────────────
+// ── Type predicates for integers, floats, and numeric types ─────────────────
 
 pub fun ty_is_int(t: Ty): bool {
     match t {
@@ -56,7 +56,7 @@ pub fun ty_is_signed(t: Ty): bool {
     }
 }
 
-// 整数位宽(rank 比较;非整数 = 0)。
+// Integer-width rank comparison. Non-integer types have rank 0.
 pub fun ty_int_bits(t: Ty): i64 {
     match t {
         TI8 => 8
@@ -85,7 +85,7 @@ pub fun ty_float_bits(t: Ty): i64 {
     }
 }
 
-// ─── 复合类型的子节点枚举 ───────────────────────────────────────
+// ── Enumerate child types in compound types ──────────────────────────────────
 
 pub fun children(a: TypeArena, h: u32): u32[] {
     match Arena.get(a, h) {
@@ -198,7 +198,7 @@ pub fun match_type_param(a: TypeArena, name: str, pattern: u32, actual: u32): u3
     null
 }
 
-// 递归检查类型内部是否仍有未绑定的类型变量或未知类型。
+// Recursively check whether a type still contains an unbound variable or unknown type.
 pub fun type_contains_typevar(a: TypeArena, h: u32): bool {
     val resolved = Arena.resolve(a, h)
     match Arena.get(a, resolved) {
@@ -219,7 +219,7 @@ pub fun type_contains_typevar(a: TypeArena, h: u32): bool {
     }
 }
 
-// 约束求解时，仍有未绑定类型变量的约束可以留待重试。
+// An equality constraint with unbound variables can remain queued for another solving pass.
 pub fun resolve_has_typevar(a: TypeArena, h: u32): bool {
     val resolved = Arena.resolve(a, h)
     match Arena.get(a, resolved) {
@@ -239,10 +239,10 @@ pub fun resolve_has_typevar(a: TypeArena, h: u32): bool {
     }
 }
 
-// ─── type_name / type_name_concrete(ExprInfo.type_name 语义)───────
+// ── type_name and type_name_concrete follow ExprInfo.type_name semantics ────
 
-// 标量/内建泛型返静态名;adt/generic/trait/trait_object 返注册名;
-// ref/nullable 递归取内名;其余 null。
+// Scalars and builtin generics return static names; ADTs, generics, traits, and trait objects return registered names;
+// Ref and nullable types return their inner type name recursively; other types return null.
 pub fun type_name(a: TypeArena, h: u32): str? {
     val t = Arena.get(a, h)
     match t {
@@ -285,7 +285,7 @@ pub fun type_name(a: TypeArena, h: u32): str? {
     }
 }
 
-// 结构感知名:Array 按元素具体化("u8[]"),其余委托 type_name。
+// For structural names, render arrays with their concrete element type, such as "u8[]". Delegate other types to type_name.
 pub fun type_name_concrete(a: TypeArena, h: u32): str? {
     match Arena.get(a, h) {
         TArray(_) => {
@@ -301,7 +301,7 @@ pub fun type_name_concrete(a: TypeArena, h: u32): str? {
     }
 }
 
-// ─── types_equal(resolve 后的结构相等)────────────────────────────
+// ── Structural equality after resolution ────────────────────────────────────
 
 pub fun types_equal(a: TypeArena, x: u32, y: u32): bool {
     val ra = Arena.resolve(a, x)
@@ -311,7 +311,7 @@ pub fun types_equal(a: TypeArena, x: u32, y: u32): bool {
     }
     val ta = Arena.get(a, ra)
     val tb = Arena.get(a, rb)
-    // 判别式不等 → false(用 ty_eq 做单元变体的相等;载荷变体按位判别)。
+    // Different variants are unequal. Use ty_eq for unit variants and compare tags for variants with payloads.
     if !same_family(ta, tb) {
         return false
     }
@@ -430,12 +430,12 @@ pub fun types_equal(a: TypeArena, x: u32, y: u32): bool {
             val pb = Arena.ref_parts(a, rb)
             pa.b == pb.b && types_equal(a, pa.a, pb.a)
         },
-        // 标量单元族 + Never/Unknown/Null/Void:判别式相同即相等。
+        // Scalar unit variants and Never, Unknown, Null, and Void are equal when their tags match.
         _ => true,
     }
 }
 
-// 比较两个类型的顶层变体，不检查变体载荷。
+// Compare the top-level variants of two types without inspecting payloads.
 fun same_family(x: Ty, y: Ty): bool {
     ty_family(x) == ty_family(y)
 }
@@ -503,34 +503,34 @@ fun named_args_equal(a: TypeArena, pa: SU, pb: SU): bool {
     true
 }
 
-// ─── 子类型判定 ──────────────────────────────────────────────
+// ── Subtyping ────────────────────────────────────────────────────────────────
 
 pub fun is_subtype(a: TypeArena, sub: u32, sup: u32): bool {
-    // 同一类型可能有多个句柄，因此还需比较类型本身。
+    // A type can have multiple handles, so compare the resolved types as well.
     val rs = Arena.resolve(a, sub)
     val rp = Arena.resolve(a, sup)
     if rs == rp || types_equal(a, rs, rp) {
         return true
     }
-    // null 可以赋给任意可空类型。
+    // Null is assignable to any nullable type.
     if Arena.get(a, rs) == TNull && is_nullable_ct(Arena.get(a, rp)) {
         return true
     }
-    // 其余情况递归检查可空类型的内部类型。
+    // Otherwise, recursively check the inner nullable types.
     if is_nullable_ct(Arena.get(a, rp)) {
         return is_subtype(a, sub, Arena.nullable_inner(a, rp))
     }
-    // 记录可以多出字段，但必须满足目标类型对每个字段的要求。
+    // A record may have additional fields, but every field required by the target type must match.
     val cs = Arena.get(a, rs)
     val cp = Arena.get(a, rp)
     if is_record_pair(cs, cp) {
         return is_record_subtype(a, Arena.record_fields(a, rs), Arena.record_fields(a, rp))
     }
-    // ADT 按名称判断。
+    // Compare ADTs by name.
     if is_adt_pair(cs, cp) {
         return Arena.adt_parts(a, rs).a == Arena.adt_parts(a, rp).a
     }
-    // Throw 的返回值和错误类型都必须分别满足子类型关系。
+    // For Throw, the value and error types must each satisfy their own subtype relation.
     if is_throw_pair(cs, cp) {
         val ps = Arena.thr_parts(a, rs)
         val pp = Arena.thr_parts(a, rp)
@@ -582,7 +582,7 @@ fun is_throw_pair(x: Ty, y: Ty): bool {
     }
 }
 
-// 按字段名配对，递归检查每个必需字段的类型。
+// Match fields by name and recursively check the type of every required field.
 pub fun is_record_subtype(a: TypeArena, sub_fields: FT[], sup_fields: FT[]): bool {
     var i: usize = 0
     while i < sup_fields.len() {
@@ -622,7 +622,7 @@ pub fun is_record_subtype(a: TypeArena, sub_fields: FT[], sup_fields: FT[]): boo
     true
 }
 
-// ─── peer_type(N 类型公共类型/join)────────────────────────────────
+// ── Common peer type for N-way join ──────────────────────────────────────────
 
 pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     if types.len() == 0 {
@@ -631,7 +631,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     if types.len() == 1 {
         return types[0]
     }
-    // 过滤 Never/Void(发散/无值分支不贡献值)。
+    // Exclude Never and Void because divergent and valueless branches contribute no value.
     var non_trivial: u32[] = []
     var has_void = false
     var i: usize = 0
@@ -644,7 +644,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
         i = i + 1
     }
     if non_trivial.len() == 0 {
-        // 全 Never → Never;有 Void 混入 → Void(存在贯通路径)。
+        // If every branch is Never, return Never. If any branch is Void, return Void because a path completes without a value.
         var all_never = true
         i = 0
         while i < types.len() {
@@ -662,7 +662,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     if non_trivial.len() == 1 {
         return non_trivial[0]
     }
-    // 全等(结构)→ 首个。
+    // When all types are structurally equal, return the first type.
     val first = non_trivial[0]
     var all_same = true
     i = 1
@@ -675,7 +675,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     if all_same {
         return first
     }
-    // 全数值 → 最宽。
+    // When all types are numeric, return the widest type.
     var all_numeric = true
     i = 0
     while i < non_trivial.len() && all_numeric {
@@ -688,7 +688,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     if all_numeric {
         return peer_numeric(a, non_trivial)
     }
-    // null 字面量带来可空性，其尚未绑定的内型由其他分支确定。
+    // A null literal makes the result nullable. Other branches determine the still-unbound inner type.
     var has_nullable = false
     i = 0
     while i < non_trivial.len() && !has_nullable {
@@ -733,7 +733,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
         }
         return Arena.make_nullable(a, inner)
     }
-    // 全 throw → Throw<peer(values), peer(errors)>。
+    // For all-Throw inputs, return Throw<peer(values), peer(errors)>.
     var all_throw = true
     i = 0
     while i < non_trivial.len() && all_throw {
@@ -754,7 +754,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
         }
         return Arena.make_throw(a, peer_type(a, vals), peer_type(a, errs))
     }
-    // 全 array → Array<首个具体元素>(混合空字面量数组按元素 join)。
+    // For all-array inputs, join element types. Empty array literals use the first concrete element type when available.
     var all_array = true
     i = 0
     while i < non_trivial.len() && all_array {
@@ -790,7 +790,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
             fc => { return Arena.make_array(a, fc, null) },
         }
     }
-    // 不相容 → Unknown。
+    // Return Unknown when the types are incompatible.
     Arena.make(a, TUnknown)
 }
 
@@ -801,7 +801,7 @@ fun is_throw_single(t: Ty): bool {
     }
 }
 
-// 二元 peer(字面量提升规则内联)。
+// Compute the peer type for two operands with literal-promotion rules included.
 pub fun peer_type_binary(a: TypeArena, left: u32, right: u32,
     left_is_literal: bool, right_is_literal: bool): u32 {
     if left_is_literal && !right_is_literal {
@@ -813,7 +813,7 @@ pub fun peer_type_binary(a: TypeArena, left: u32, right: u32,
     peer_type(a, [left, right])
 }
 
-// 数值 peer:有 float 取最宽 float;全 int 取最宽。
+// For numeric peers, choose the widest float when any operand is floating-point, otherwise the widest integer.
 fun peer_numeric(a: TypeArena, types: u32[]): u32 {
     var has_float = false
     var i: usize = 0
@@ -853,9 +853,9 @@ fun peer_numeric(a: TypeArena, types: u32[]): u32 {
     Arena.make(a, widest_i)
 }
 
-// ─── 类型 kind 检查 ──────────────────────────────────────────────
+// ── Type kind checks ─────────────────────────────────────────────────────────
 
-// 内建泛型类型名的 kind 元数。
+// Kind arities for builtin generic type names.
 pub fun generic_type_arity(name: str): i64? {
     match name {
         "Throw" => { 2 }
@@ -885,7 +885,7 @@ fun is_type_param(name: str, tp_names: List<str>): bool {
     Semares.list_has_str(tp_names, name)
 }
 
-// 类型注解树逐节点检查 kind 元数;错进 errors(List<SErr>,发生序)。
+// Check kind arity at every node in a type annotation tree. Add errors to List<SErr> in source order.
 pub fun check_type_node(s: SemaRes, ast: AstArena, node: i64,
     type_param_names: List<str>, errors: List<SErr>): void {
     val st = ast.ty(node)

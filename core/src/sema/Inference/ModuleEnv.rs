@@ -8,6 +8,48 @@ pub fn is_ambient_exported(attributes: &[crate::ast::Ast::Attribute<'_>]) -> boo
     attributes.iter().any(|a| a.name == "export")
 }
 
+fn function_pair_signature_matches<'a>(
+    left_type_params: &[crate::ast::Ast::TypeParam<'a>],
+    left_params: &[crate::ast::Ast::Param<'a>],
+    right_type_params: &[crate::ast::Ast::TypeParam<'a>],
+    right_params: &[crate::ast::Ast::Param<'a>],
+    ast: &crate::ast::Ast::AstArena<'a>,
+) -> bool {
+    if left_type_params.len() != right_type_params.len() || left_params.len() != right_params.len() {
+        return false;
+    }
+    for (left, right) in left_type_params.iter().zip(right_type_params) {
+        if left.name != right.name
+            || left.kind != right.kind
+            || left.bounds.len() != right.bounds.len()
+        {
+            return false;
+        }
+        for (lb, rb) in left.bounds.iter().zip(&right.bounds) {
+            if lb.trait_name != rb.trait_name || lb.type_args.len() != rb.type_args.len() {
+                return false;
+            }
+            for (&la, &ra) in lb.type_args.iter().zip(&rb.type_args) {
+                let lrepr = crate::sema::Sema::type_node_to_repr(&ast.ty(la).node, ast);
+                let rrepr = crate::sema::Sema::type_node_to_repr(&ast.ty(ra).node, ast);
+                if lrepr != rrepr {
+                    return false;
+                }
+            }
+        }
+    }
+    left_params.iter().zip(right_params).all(|(left, right)| {
+        match (left.type_annotation, right.type_annotation) {
+            (None, None) => true,
+            (Some(lt), Some(rt)) => {
+                crate::sema::Sema::type_node_to_repr(&ast.ty(lt).node, ast)
+                    == crate::sema::Sema::type_node_to_repr(&ast.ty(rt).node, ast)
+            }
+            _ => false,
+        }
+    })
+}
+
 use super::*;
 
 impl<'a> InferContext<'a> {
@@ -486,7 +528,10 @@ impl<'a> InferContext<'a> {
                         let method_slots: Vec<(String, u16)> = methods
                             .iter()
                             .enumerate()
-                            .map(|(i, m)| (m.name.to_string(), i as u16))
+                            .map(|(i, m)| {
+                                let mode = if m.is_async { "async" } else { "sync" };
+                                (format!("{}\0{}", m.name, mode), i as u16)
+                            })
                             .collect();
                         impls.push((trait_name.clone(), name.to_string(), method_slots.clone()));
                         // Witness transitivity (trait inheritance): implementing
@@ -595,6 +640,12 @@ impl<'a> InferContext<'a> {
     }
 
     pub fn predeclare_declarations(&mut self, module: &Module<'_>, root_env: EnvId) {
+        self.predeclare_module(module, root_env, false);
+    }
+
+    // Preparation populates bindings for all modules. Only the per-module
+    // check has the right diagnostic context and runs once per declaration.
+    pub(super) fn predeclare_module(&mut self, module: &Module<'_>, root_env: EnvId, checking: bool) {
         // Module context for name canonicalization (mirrors populate_module).
         // The pipeline-level predeclare rounds run BEFORE any populate, so
         // without this the type-ctor pre-binding resolves against a stale/
@@ -623,11 +674,54 @@ impl<'a> InferContext<'a> {
         };
         // Record the current module env for use by check_decl (e.g. let-bindings).
         self.current_module_env = Some(module_env);
-        // Same-module duplicate function definitions: `define` is first-wins and
-        // silently ignores the second registration, so a redefinition used to
-        // compile quietly with confusing resolution (Bug #94). Track names within
-        // this predeclare pass (immune to any module being processed twice).
-        let mut seen_fns: FxHashSet<&str> = FxHashSet::default();
+        // Top-level functions may pair one sync and one async declaration.
+        // Same-mode duplicates remain errors, and paired declarations must
+        // agree on every parameter and generic constraint.
+        let mut seen_fns: FxHashMap<&str, (Option<usize>, Option<usize>)> = FxHashMap::default();
+        for (decl_idx, decl) in module.declarations.iter().enumerate() {
+            if let Decl::FunDecl { name, type_params, params, is_async, .. } = &decl.node {
+                let modes = seen_fns.entry(name).or_insert((None, None));
+                let already_defined = if *is_async { modes.1.is_some() } else { modes.0.is_some() };
+                if already_defined {
+                    if checking {
+                        self.add_error_at(
+                            &format!("duplicate definition of function '{}' in this module", name),
+                            decl.span.line,
+                            decl.span.column,
+                        );
+                    }
+                } else {
+                    let other_idx = if *is_async { modes.0 } else { modes.1 };
+                    if let Some(other_idx) = other_idx.filter(|_| checking) {
+                        let other_decl = &module.declarations[other_idx].node;
+                        if let Decl::FunDecl { type_params: other_tps, params: other_params, .. } = other_decl {
+                            if !function_pair_signature_matches(
+                                type_params, params, other_tps, other_params, &module.arena,
+                            ) {
+                                self.add_error_at(
+                                    &format!("sync and async overloads of function '{name}' must have matching parameter and generic signatures"),
+                                    decl.span.line,
+                                    decl.span.column,
+                                );
+                            }
+                        }
+                        if *name == "main" {
+                            self.add_error_at(
+                                "entry function 'main' cannot have sync and async overloads",
+                                decl.span.line,
+                                decl.span.column,
+                            );
+                        }
+                    }
+                    if *is_async {
+                        modes.1 = Some(decl_idx);
+                    } else {
+                        modes.0 = Some(decl_idx);
+                    }
+                }
+            }
+        }
+        let mut async_members: Vec<(&str, TypeHandle)> = Vec::new();
         for decl in module.declarations.iter() {
             match &decl.node {
                 Decl::FunDecl { name, type_params, params, return_type, is_async, attributes, visibility, .. } => {
@@ -636,13 +730,6 @@ impl<'a> InferContext<'a> {
                     {
                         self.sema_result.private_std_functions.entry(module_env)
                             .or_default().insert(name.to_string());
-                    }
-                    if !seen_fns.insert(name) {
-                        self.add_error_at(
-                            &format!("duplicate definition of function '{}' in this module", name),
-                            decl.span.line,
-                            decl.span.column,
-                        );
                     }
                     // Top-level functions disallow a self parameter (detected via the ThisType
                     // type node, not by parameter name).
@@ -686,11 +773,16 @@ impl<'a> InferContext<'a> {
                         param_types.into_boxed_slice(),
                         ret_ty,
                     );
-                    // Register into the module-dedicated env (bare name); ModuleRef lookup uses
-                    // lookup_local in this env.
-                    // Register into the module-dedicated env (bare name); ModuleRef lookup
-                    // uses lookup_local in this env.
-                    self.sema_result.env.define(module_env, name, fn_ty);
+                    let paired = seen_fns.get(name)
+                        .is_some_and(|(sync, asynchronous)| sync.is_some() && asynchronous.is_some());
+                    if paired && *is_async {
+                        async_members.push((name, fn_ty));
+                    } else {
+                        // A pair's visible bare binding always uses its sync member,
+                        // independent of declaration order. Async-only functions keep
+                        // their existing cold-handle binding.
+                        self.sema_result.env.define(module_env, name, fn_ty);
+                    }
                     // Raw declarations stay on the std layer. Applications
                     // receive only the exported prelude bindings at the root.
                     if is_ambient_exported(attributes) && crate::module::StdlibEmbed::is_default(module.name) {
@@ -699,7 +791,9 @@ impl<'a> InferContext<'a> {
                         } else {
                             root_env
                         };
-                        self.sema_result.env.define(target, name, fn_ty);
+                        if !(paired && *is_async) {
+                            self.sema_result.env.define(target, name, fn_ty);
+                        }
                     }
                     // Generic function: pop type_bindings (symmetric with check_decl).
                     if !type_params.is_empty() {
@@ -842,6 +936,21 @@ impl<'a> InferContext<'a> {
                 _ => {}
             }
         }
+        let async_prefix = module_path.as_deref().map(|path| format!("{}.", path));
+        if let Some(prefix) = async_prefix.as_deref() {
+            self.sema_result.function_pairs.retain(|_, (_, target)| !target.starts_with(prefix));
+        }
+        for (name, async_ty) in async_members {
+            if let Some(sync_ty) = self.sema_result.env.lookup_local(module_env, name) {
+                let target = module_path.as_deref()
+                    .map(|path| format!("{}.{}$async", path, name))
+                    .unwrap_or_else(|| format!("{}$async", name));
+                self.sema_result.function_pairs.insert(
+                    sync_ty,
+                    (async_ty, target.into_boxed_str()),
+                );
+            }
+        }
     }
 
     /// Check for cyclic type aliases (Bug #80).
@@ -892,6 +1001,30 @@ impl<'a> InferContext<'a> {
                 self.sema_result.add_error(crate::sema::Sema::SemaError::new_with_path(
                     &message, module, 0, 0,
                 ));
+            }
+        }
+    }
+
+    // Type and trait registration can run several times, including before
+    // module diagnostics are collected. Validate each pair here in source order.
+    fn check_method_pairs(
+        &mut self,
+        kind: &str,
+        methods: &[crate::ast::Ast::MethodDecl<'_>],
+        ast: &AstArena<'_>,
+    ) {
+        for (i, method) in methods.iter().enumerate() {
+            let Some(other) = methods[..i].iter().find(|m| {
+                m.name == method.name && m.is_async != method.is_async
+            }) else { continue };
+            if !function_pair_signature_matches(
+                &method.type_params, &method.params, &other.type_params, &other.params, ast,
+            ) {
+                self.add_error_at(
+                    &format!("sync and async overloads of {kind} '{}' must have matching parameter and generic signatures", method.name),
+                    method.span.line,
+                    method.span.column,
+                );
             }
         }
     }
@@ -953,6 +1086,14 @@ impl<'a> InferContext<'a> {
                         }).collect::<Vec<_>>(),
                     );
                 }
+                self.check_async_return_annotation(
+                    &format!("function '{}'", name),
+                    *is_async,
+                    *return_type,
+                    ast,
+                    decl_span.line,
+                    decl_span.column,
+                );
                 // @extern("C") function: register the signature but skip body type checking
                 // (the body is C code, not a Frond expression).
                 if extern_c_body.is_some_and(|body| !body.is_empty()) {
@@ -989,25 +1130,35 @@ impl<'a> InferContext<'a> {
                     param_types.into_boxed_slice(),
                     ret_ty,
                 );
-                self.sema_result.env.define(fn_env, *name, fn_ty);
+                let recursive_binding = self.sema_result.env.lookup_local(env, name)
+                    .filter(|ty| self.sema_result.function_pairs.contains_key(ty))
+                    .unwrap_or(fn_ty);
+                self.sema_result.env.define(fn_env, *name, recursive_binding);
                 self.sema_result.env.define(env, *name, fn_ty);
                 // Set the expected return type.
                 let prev_return = self.expected_return;
-                self.expected_return = Some(ret_ty);
+                // The callable's signature stores Async<T>, while expressions
+                // inside its body produce T. Keep a nested Async<T> intact.
+                let body_return_ty = self.return_body_type(ret_ty, *is_async);
+                self.expected_return = Some(body_return_ty);
                 // Infer the function body.
                 let body_ty = self.infer_expr(*body, ast, fn_env, self.expected_return);
+                self.check_async_body_task_result(
+                    &format!("function '{}'", name), ret_ty, body_ty, *is_async,
+                    decl_span.line, decl_span.column,
+                );
                 // Restore.
                 self.expected_return = prev_return;
                 // Unify the return type with the body type:
                 // - Unannotated return type: ret_ty is a fresh TypeVar; bind via unify_or_constrain.
-                // - Annotated return type: unify via unify_return_type, handling async unfolding
-                //   (declared Async<Throw<T, E>>, body returns Throw<T', E'> directly; must unfold
-                //   the Async layer to unify the inner Throw so TypeVars in E' get solved).
+                // - Annotated return type: unify via unify_return_type. A deferred
+                //   constraint retries against the async body result, not its signature wrapper.
                 //   On failure, register an Equality constraint for the solver to retry later.
                 if return_type.is_none() {
                     self.unify_or_constrain(ret_ty, body_ty);
                 } else if self.unify_return_type(ret_ty, body_ty, decl_span.line, decl_span.column).is_err() {
-                    self.solver.add_equality(ret_ty, body_ty);
+                    let body_result_ty = self.return_body_type(ret_ty, *is_async);
+                    self.solver.add_equality(body_result_ty, body_ty);
                 }
                 // Non-void declared return type with no trailing expression and no
                 // return/throw would silently return garbage at runtime — reject it.
@@ -1033,17 +1184,17 @@ impl<'a> InferContext<'a> {
                         decl_span.line,
                         decl_span.column,
                     );
-                    if !is_async {
-                        self.check_sync_fun_async_return(
-                            &format!("function '{}'", name),
-                            ret_ty,
-                            body_ty,
-                            *body,
-                            ast,
-                            decl_span.line,
-                            decl_span.column,
-                        );
-                    }
+                }
+                if !is_async {
+                    self.check_sync_fun_async_return(
+                        &format!("function '{}'", name),
+                        ret_ty,
+                        body_ty,
+                        *body,
+                        ast,
+                        decl_span.line,
+                        decl_span.column,
+                    );
                 }
                 if !type_params.is_empty() {
                     self.pop_type_bindings();
@@ -1064,6 +1215,7 @@ impl<'a> InferContext<'a> {
                 // Register methods into TypeDefInfo.methods (indexed by method_idx).
                 // This mirrors what `populate_module` does for top-level TypeDecls. Without this,
                 // `lookup_method_idx` cannot find local-type methods and IR dispatch returns void.
+                self.check_method_pairs("method", methods, ast);
                 for method in methods.iter() {
                     crate::sema::Sema::ast_method_to_func_sig_pub(self.arena, self.sema_result, *name, method, ast);
                 }
@@ -1178,6 +1330,14 @@ impl<'a> InferContext<'a> {
                 // call syntax `method(recv, args)`), then check method bodies (avoids
                 // forward-reference issues).
                 for method in methods.iter() {
+                    self.check_async_return_annotation(
+                        &format!("method '{}'", method.name),
+                        method.is_async,
+                        method.return_type,
+                        ast,
+                        decl_span.line,
+                        decl_span.column,
+                    );
                     let m_param_types: Vec<TypeHandle> = method.params.iter().map(|p| {
                         if self.is_this_param(p.type_annotation, ast) {
                             self_ty
@@ -1221,8 +1381,15 @@ impl<'a> InferContext<'a> {
                         // root cause D); unify_return_type unfolds the Async layer to unify the
                         // inner type with the body type.
                         let ret_ty = ret_ty_raw.map(|t| self.wrap_async_return(t, method.is_async));
-                        self.expected_return = ret_ty;
-                        let body_ty = self.infer_expr(body, ast, method_env, ret_ty);
+                        let body_return_ty = ret_ty.map(|t| self.return_body_type(t, method.is_async));
+                        self.expected_return = body_return_ty;
+                        let body_ty = self.infer_expr(body, ast, method_env, body_return_ty);
+                        if let Some(ret) = ret_ty {
+                            self.check_async_body_task_result(
+                                &format!("method '{}'", method.name), ret, body_ty,
+                                method.is_async, decl_span.line, decl_span.column,
+                            );
+                        }
                         self.expected_return = prev_return;
                         // Non-void declared return type with no trailing expression and no
                         // return/throw would silently return garbage at runtime — reject it.
@@ -1251,28 +1418,29 @@ impl<'a> InferContext<'a> {
                         if method.return_type.is_none() {
                             self.unify_or_constrain(ret, body_ty);
                         } else if self.unify_return_type(ret, body_ty, decl_span.line, decl_span.column).is_err() {
-                            self.solver.add_equality(ret, body_ty);
+                            let body_result_ty = self.return_body_type(ret, method.is_async);
+                            self.solver.add_equality(body_result_ty, body_ty);
                         }
                         // Sync Throw-returning method with a bare non-Throw tail
                         // (the from_datetime_utc/scanln leak class). ret_ty arrives
                         // Async-wrapped for async methods, which the helper filters.
                         if let Some(r) = ret_ty {
-                            if !method.is_async {
-                                self.check_sync_fun_async_return(
-                                    &format!("method '{}'", method.name),
-                                    r,
-                                    body_ty,
-                                    body,
-                                    ast,
-                                    decl_span.line,
-                                    decl_span.column,
-                                );
-                            }
                             self.check_throw_tail_wrapped(
                                 &format!("method '{}'", method.name),
                                 r,
                                 body,
                                 body_ty,
+                                ast,
+                                decl_span.line,
+                                decl_span.column,
+                            );
+                        }
+                        if !method.is_async {
+                            self.check_sync_fun_async_return(
+                                &format!("method '{}'", method.name),
+                                ret,
+                                body_ty,
+                                body,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,
@@ -1289,6 +1457,7 @@ impl<'a> InferContext<'a> {
             Decl::TraitDecl { name, type_params, parents, methods, .. } => {
                 // Register the nested trait definition into sema_result (so trait type
                 // annotations are recognized).
+                self.check_method_pairs("trait method", methods, ast);
                 ast_trait_decl_to_trait_def(self.arena, self.sema_result, name, parents, methods, ast, &self.current_module_name);
                 // Type parameter bindings (including kind registration): so references to
                 // generic parameters inside the trait block can be resolved from
@@ -1307,6 +1476,14 @@ impl<'a> InferContext<'a> {
                     self.sema_result.resolve_trait_key(name).into_boxed_str(),
                 );
                 for method in methods.iter() {
+                    self.check_async_return_annotation(
+                        &format!("trait method '{}'", method.name),
+                        method.is_async,
+                        method.return_type,
+                        ast,
+                        decl_span.line,
+                        decl_span.column,
+                    );
                     if let Some(body) = method.body {
                         let method_env = self.sema_result.env.child(env);
                         for param in method.params.iter() {
@@ -1326,8 +1503,15 @@ impl<'a> InferContext<'a> {
                         // FunDecl; root cause D); unify_return_type unfolds the Async layer to
                         // unify the inner type with the body type.
                         let ret_ty = ret_ty_raw.map(|t| self.wrap_async_return(t, method.is_async));
-                        self.expected_return = ret_ty;
-                        let body_ty = self.infer_expr(body, ast, method_env, ret_ty);
+                        let body_return_ty = ret_ty.map(|t| self.return_body_type(t, method.is_async));
+                        self.expected_return = body_return_ty;
+                        let body_ty = self.infer_expr(body, ast, method_env, body_return_ty);
+                        if let Some(ret) = ret_ty {
+                            self.check_async_body_task_result(
+                                &format!("trait method '{}'", method.name), ret, body_ty,
+                                method.is_async, decl_span.line, decl_span.column,
+                            );
+                        }
                         self.expected_return = prev_return;
                         // Non-void declared return type with no trailing expression and no
                         // return/throw would silently return garbage at runtime — reject it.
@@ -1356,28 +1540,29 @@ impl<'a> InferContext<'a> {
                         if method.return_type.is_none() {
                             self.unify_or_constrain(ret, body_ty);
                         } else if self.unify_return_type(ret, body_ty, decl_span.line, decl_span.column).is_err() {
-                            self.solver.add_equality(ret, body_ty);
+                            let body_result_ty = self.return_body_type(ret, method.is_async);
+                            self.solver.add_equality(body_result_ty, body_ty);
                         }
                         // Sync Throw-returning method with a bare non-Throw tail
                         // (the from_datetime_utc/scanln leak class). ret_ty arrives
                         // Async-wrapped for async methods, which the helper filters.
                         if let Some(r) = ret_ty {
-                            if !method.is_async {
-                                self.check_sync_fun_async_return(
-                                    &format!("method '{}'", method.name),
-                                    r,
-                                    body_ty,
-                                    body,
-                                    ast,
-                                    decl_span.line,
-                                    decl_span.column,
-                                );
-                            }
                             self.check_throw_tail_wrapped(
                                 &format!("method '{}'", method.name),
                                 r,
                                 body,
                                 body_ty,
+                                ast,
+                                decl_span.line,
+                                decl_span.column,
+                            );
+                        }
+                        if !method.is_async {
+                            self.check_sync_fun_async_return(
+                                &format!("method '{}'", method.name),
+                                ret,
+                                body_ty,
+                                body,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,

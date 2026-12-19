@@ -1,8 +1,8 @@
-// 将词法单元解析为 Frond 语法树。
+// Parse lexical tokens into a Frond syntax tree.
 //
-// 表达式使用 Pratt 解析器。类型闭合符支持虚拟拆分，负数字面量在解析时折叠。
-// 括号表达式、记录字面量和记录扩展通过回溯消歧。字符串插值独立词法分析和
-// 解析，并在返回后恢复外层解析状态。语法错误通过同步点恢复。
+// Expressions use a Pratt parser. Virtual token splitting handles nested type closers, and negative literals are folded during parsing.
+// Backtracking disambiguates parenthesized expressions, record literals, and record updates. String interpolation is lexed and parsed separately, then restores the outer parser state.
+// Syntax errors recover at synchronization points.
 
 import std.collections.List
 import memory.Region.{tokens_begin, tokens_ready, tokens_end}
@@ -17,7 +17,7 @@ fun int_to_key(idx: i64): str {
     "{idx}"
 }
 
-// ── 解析器本体 ──
+// ── Parser state ──
 
 pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, errors: List<PErr>,
     pending_eq: bool, pending_gt: bool, pending_gt_eq: bool) {
@@ -30,7 +30,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         (src[t.start as usize..t.end as usize]) as str
     }
 
-    // ── token 导航 ──
+    // ── Token navigation ──
 
     fun base_token(): Tk {
         if current > 0 {
@@ -155,7 +155,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         Ok(void)
     }
 
-    // ── 错误处理 ──
+    // ── Error recovery ──
 
     fun &report_error_at(line: i64, column: i64, message: str): Throw<void, PErr> {
         errors.push(PErr(line, column, message))
@@ -196,7 +196,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
                     if lookup_binary_op(nk) != null {
                         return false
                     }
-                    // 后缀续接(字段/索引/as)=接收者分组,非条件包裹。
+                    // Postfix access (field, index, or `as`) groups the receiver; it is not a conditional wrapper.
                     return !(nk == Dot || nk == LBracket || nk == KwAs)
                 }
             } else if k == Eof {
@@ -222,7 +222,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         }
     }
 
-    // ── 模块解析 ──
+    // ── Module parsing ──
 
     pub fun &parse_module(module_name: str): Throw<ModuleAst, PErr> {
         val decls = List.empty()
@@ -407,7 +407,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         null
     }
 
-    // ── 声明解析 ──
+    // ── Declaration parsing ──
 
     fun &parse_fun_decl(visibility: Vis, is_async: bool, attributes: Attr[]): Throw<Sd, PErr> {
         val fun_tok = advance()
@@ -771,7 +771,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         } else {
             ast.alloc_type(nspan, TThis)
         }
-        // 将隐式 this 参数放在显式参数之前。
+        // Place the implicit `this` parameter before explicit parameters.
         val params_all: Prm[] = [Prm("this", this_type)] ++ params.as_array()
         val return_type = if match_token(Colon) {
             parse_type()?
@@ -851,7 +851,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         Ok(Sd(Span(pack_tok.line, pack_tok.column), PackDeclD(visibility, lexeme_of(name_tok))))
     }
 
-    // ── 类型参数/参数/约束 ──
+    // ── Type parameters, parameters, and bounds ──
 
     fun &parse_type_param_list(items: List<Tp>): Throw<void, PErr> {
         items.push(parse_type_param()?)
@@ -960,8 +960,8 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         Ok(void)
     }
 
-    // 限定名路径:first 已消费,续吃 ('.' Ident)*;单段零拼接直接返回,
-    // 多段拼成 "A.Point" 形(类型注解位/trait 名位/构造器模式)。
+    // The first segment of a qualified path has already been consumed. Read the remaining `.Ident` segments.
+    // Return a single segment unchanged. Join multiple segments as `A.Point` for type annotations, trait names, and constructor patterns.
     fun &parse_name_path_tail(first: Tk, err_msg: str): Throw<str, PErr> {
         if !check(Dot) {
             return Ok(lexeme_of(first))
@@ -1003,7 +1003,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         Ok(void)
     }
 
-    // ── 类型解析 ──
+    // ── Type parsing ──
 
     fun &parse_type(): Throw<i64, PErr> {
         if match_token(Ampersand) {
@@ -1238,7 +1238,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         Ok(ast.alloc_type(span, TRecord(fields.as_array())))
     }
 
-    // ── 表达式解析 ──
+    // ── Expression parsing ──
 
     pub fun &parse_expr(): Throw<i64, PErr> {
         parse_binary(min_precedence())
@@ -1246,7 +1246,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
 
     fun &parse_binary(min_prec: i64): Throw<i64, PErr> {
         var left = parse_as_cast()?
-        // 块/if/match 后跟 - 或 &(:换行边界歧义)
+        // A block, if, or match followed by `-` or `&` is ambiguous across a newline boundary.
         val ln = ast.expr(left).node
         val is_blocky = match ln {
             BlockE(_, _) => true
@@ -1500,7 +1500,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
                     return i + 1 < n() && tok_at(i + 1).kind == LParen
                 }
             } else if k == GtGt {
-                // 虚拟拆分 >>:一个 token 两个闭合(嵌套泛型 A<B<C>>)。
+                // Virtually split `>>` into two closing tokens for nested generics such as A<B<C>>.
                 depth = depth - 2
                 if depth <= 0 {
                     return i + 1 < n() && tok_at(i + 1).kind == LParen
@@ -1559,7 +1559,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         Ok(ArgsRes(args.as_array(), []))
     }
 
-    // ── 主表达式 ──
+    // ── Primary expressions ──
 
     fun &parse_primary(): Throw<i64, PErr> {
         if match_token(IntLiteral) {
@@ -1666,7 +1666,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         Ok(0)
     }
 
-    // ── 字面量解析 ──
+    // ── Literal expressions ──
 
     fun &parse_int_literal(tok: Tk): i64 {
         val r = split_int_suffix(lexeme_of(tok))
@@ -1813,7 +1813,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         result
     }
 
-    // ── 特殊表达式 ──
+    // ── Special expressions ──
 
     fun &parse_lambda_fun(is_async: bool): Throw<i64, PErr> {
         val fun_tok = advance()
@@ -2104,7 +2104,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         }
     }
 
-    // ── 语句解析 ──
+    // ── Statement parsing ──
 
     fun is_stmt_start(): bool {
         val k = peek().kind
@@ -2330,7 +2330,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         null
     }
 
-    // ── 模式解析 ──
+    // ── Pattern parsing ──
 
     fun &parse_pattern(): Throw<i64, PErr> {
         parse_or_pattern()
@@ -2394,8 +2394,8 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         if check(Identifier) {
             val name_tok = advance()
             if check(Dot) {
-                // 限定构造器路径 A.TEf(...):点分链只能是构造器(变量名无点)
-                // —— 带 '(' 为带参形态,否则空参形态。
+                // A qualified constructor path such as A.Tag(...) can only be a constructor; variable names cannot contain dots.
+                // A following `(` selects the payload form. Without it, parse a unit constructor.
                 val span = Span(name_tok.line, name_tok.column)
                 val name = parse_name_path_tail(name_tok, "expected pattern name after '.'")?
                 if check(LParen) {
@@ -2477,7 +2477,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
 
 type ArgsRes = ArgsRes(args: i64[], type_args: i64[])
 
-// 入口:源文本 → 模块。
+// Entry point: source text to module.
 pub fun parse_module_text(source: str, module_name: str): Throw<ModuleAst, PErr> {
     // Only offsets and copied lexemes reach the AST. Parser state and all
     // errors live in the surrounding region, including on early returns.

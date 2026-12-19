@@ -6,13 +6,13 @@ import backend.layout.Scalar.{llty_for, opaque_ptr}
 import backend.runtime.Externals.{register_external}
 import std.ffi.FfiError
 
-// rt 写原语单件:define <name>(ptr %d, i64 %len) -> i32 {
+// Emit one runtime write primitive as define <name>(ptr %d, i64 %len) -> i32.
 // %f = load @<stream>; %w = call fwrite(d, 1, len, f);
 // %ok = icmp eq w, len; ret (ok ? 0 : -1) }
 pub fun emit_rt_write(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena, cname: str, stream: str): Throw<void, FfiError> {
-    // Windows:kernel32 GetStdHandle + WriteFile(已链接;免 CRT 流符号
-    // 不对称);Unix:write(fd)。rc:成功 0 / 失败 -1。
+    // Windows uses the linked kernel32 GetStdHandle and WriteFile APIs, avoiding CRT stream symbols.
+    // Unix uses write(fd). Return 0 on success and -1 on failure.
     val is_win = target_windows()
     val ptrty = opaque_ptr(lib, ctx, cache)?
     val i64ty = llty_for(lib, ctx, cache, TI64)?

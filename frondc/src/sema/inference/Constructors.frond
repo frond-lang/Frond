@@ -6,9 +6,9 @@ import sema.Data
 import sema.Semares.{SemaRes, cached_tail_seg, ctor_defs_of, find_last_sub, resolve_module_qualifier, resolve_type_key, type_def_idx}
 import sema.Ictx.{ICtx}
 
-// 按限定名和期望类型解析构造器。
+// Resolve a constructor from its qualified name and expected type.
 
-// 限定构造器访问裁决:Type.Ctor → (ctor 拥有类型, 字段 reprs)。
+// Resolve Type.Ctor to the constructor’s owning type and field representations.
 pub fun check_qualified_ctor(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: str): QC? {
     val canonical = resolve_type_key(s, type_name)
     match type_def_idx(s, canonical) {
@@ -34,7 +34,7 @@ pub fun check_qualified_ctor(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: s
 
 pub type QC = QC(pub type_name: str, pub field_reprs: TR[])
 
-// 按名 + 期望类型消歧构造器(限定拼写走模块限定词锚定)。
+// Disambiguate constructors by name and expected type. For qualified names, anchor lookup to the module qualifier.
 pub fun find_ctor_def(ctx: ICtx, a: TypeArena, s: SemaRes, ctor_name: str, expected_ty: u32): Ctor? {
     if Str.contains(ctor_name, ".") {
         val bare = cached_tail_seg(s, ctor_name)
@@ -97,7 +97,7 @@ pub fun find_ctor_def(ctx: ICtx, a: TypeArena, s: SemaRes, ctor_name: str, expec
         }
         return null
     }
-    // 期望类型定向消歧。
+    // Disambiguate using the expected type.
     val exp_resolved = resolve(a, expected_ty)
     match Arena.get(a, exp_resolved) {
         TAdt(_) => {
@@ -130,7 +130,7 @@ pub fun is_upper_name(name: str): bool {
     b[0] >= 65 && b[0] <= 90
 }
 
-// 位置模式将字段下标存为十进制字符串。空串或含非数字的字段名没有对应下标。
+// Positional patterns store field indexes as decimal strings. Empty or non-numeric field names have no positional index.
 pub fun dec_idx_local(name: str): i64? {
     val b = name.bytes()
     if b.len() == 0 {
@@ -149,7 +149,7 @@ pub fun dec_idx_local(name: str): i64? {
     v
 }
 
-// 零参构造器没有实参可供推断，泛型参数由上下文期望的 ADT 类型提供。
+// A zero-argument constructor has no arguments from which to infer generic parameters. Use the expected ADT type.
 pub fun infer_nullary_ctor_with_expected(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
     name: str, expected: u32): u32? {
     val ctors = ctor_defs_of(s, name)
@@ -184,7 +184,7 @@ pub fun infer_nullary_ctor_with_expected(ctx: ICtx, a: TypeArena, s: SemaRes, ex
         },
         _ => { return null }
     }
-    // 同名消歧:期望类型名匹配的零参构造器。
+    // For same-named constructors, prefer a zero-argument constructor whose type matches the expected type.
     var type_name = ""
     var matched = false
     ci = 0

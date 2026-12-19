@@ -10,10 +10,8 @@ use crate::value::{
     Transfer::{Promotions, Snapshot},
     Value,
 };
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -29,12 +27,18 @@ pub(crate) fn current_id() -> u64 {
 // final reference drops Rust's join handle (detach, never block in Drop).
 type Worker = thread::JoinHandle<Result<Snapshot, String>>;
 
+#[derive(Debug)]
+struct HandleInner {
+    worker: Mutex<Option<Worker>>,
+    finished: Arc<AtomicBool>,
+}
+
 #[derive(Debug, Clone)]
-pub struct Handle(Rc<RefCell<Option<Worker>>>);
+pub struct Handle(Arc<HandleInner>);
 
 impl Handle {
     pub(crate) fn same_handle(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -44,7 +48,9 @@ pub(crate) fn join(handle: &Value) -> Result<Value, String> {
     };
     let worker = handle
         .0
-        .borrow_mut()
+        .worker
+        .lock()
+        .map_err(|_| "thread handle lock poisoned")?
         .take()
         .ok_or("thread already joined")?;
     let result = worker.join().map_err(|panic| {
@@ -56,6 +62,13 @@ pub(crate) fn join(handle: &Value) -> Result<Value, String> {
         format!("worker panicked: {message}")
     })??;
     Ok(result.restore().0)
+}
+
+pub(crate) fn is_finished(handle: &Value) -> Result<Value, String> {
+    let Some(HeapObj::ThreadHandle(handle)) = handle.heap_obj() else {
+        return Err("invalid thread handle".into());
+    };
+    Ok(Value::bool_val(handle.0.finished.load(Ordering::Acquire)))
 }
 
 pub(crate) fn spawn(graph: &DataFlowGraph, task: &Value) -> Result<Value, String> {
@@ -89,8 +102,17 @@ pub(crate) fn spawn(graph: &DataFlowGraph, task: &Value) -> Result<Value, String
             })
             .clone()?,
     };
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker_finished = finished.clone();
     let worker = thread::Builder::new()
         .spawn(move || {
+            struct Finished(Arc<AtomicBool>);
+            impl Drop for Finished {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _finished = Finished(worker_finished);
             // Drop the worker graph and all local Values before sweeping,
             // including during panic unwinding. join() reports the panic.
             struct WorkerHeap;
@@ -104,7 +126,10 @@ pub(crate) fn spawn(graph: &DataFlowGraph, task: &Value) -> Result<Value, String
         })
         .map_err(|e| format!("cannot start thread: {e}"))?;
     changes.commit();
-    let handle = Handle(Rc::new(RefCell::new(Some(worker))));
+    let handle = Handle(Arc::new(HandleInner {
+        worker: Mutex::new(Some(worker)),
+        finished,
+    }));
     Ok(Value::ref_val(HeapObj::ThreadHandle(handle)))
 }
 
@@ -142,4 +167,112 @@ fn run_worker(
         .map_err(|e| format!("cannot return thread result: {e}"))?;
     changes.commit();
     Ok(output)
+}
+
+#[cfg(test)]
+mod handle_lifetime_tests {
+    use super::*;
+    use crate::engine::{Engine, Multi, QueueHandle};
+    use crate::ir::{Builder::IrBuilder, Ir::RuntimeEvent};
+    use crate::tooling::Common::Pipeline;
+    use crate::value::AsyncStatus;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Use the real stdlib join loop, including its timer and the cancellation
+    // policy set by lowering. The second entry shares its pending task handle.
+    fn join_engine() -> Arc<Engine<Multi>> {
+        let arena = bumpalo::Bump::new();
+        let path = "JoinTest.frond";
+        let source = "import std.os.Thread
+            fun observe_join(task: Async<Throw<i32, ThreadError>>): void { val _ = task.await() }
+            fun main(worker: JoinHandle<i32>): void { val _ = worker.join().await() }";
+        let parsed = Pipeline::parse_entry_module_lsp(&arena, source, path);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let module = &parsed.module;
+        let (loader, std, deps) = Pipeline::load_all_modules(module, path, None);
+        let (types, sema, _) = Pipeline::check_modules(&loader, &std, &deps, module, path);
+        assert!(sema.errors.is_empty(), "{:?}", sema.errors);
+        let modules = loader.builtin_modules().map(|(_, m)| m)
+            .chain(std.iter().filter_map(|key| loader.get_module_by_key(key)))
+            .collect();
+        let graph = IrBuilder::new(&sema, &types, module).with_builtins(modules).build();
+        assert!(graph.ir_errors.is_empty(), "{:?}", graph.ir_errors);
+        let EngineRef::Multi(engine) = EngineRef::new(graph) else { panic!("expected async join") };
+        engine
+    }
+
+    fn cancel_join(keep_alias: bool) {
+        let engine = join_engine();
+        let ready = engine.ready_frames.as_ref().unwrap();
+        let queue = QueueHandle::Single(ready);
+        let (release, gate) = mpsc::channel();
+        let (done, completion) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let finished = Arc::new(AtomicBool::new(false));
+        let signal = finished.clone();
+        let worker = thread::spawn(move || {
+            gate.recv_timeout(timeout).map_err(|err| err.to_string())?;
+            let result = Snapshot::capture(&Value::i32(42), None, &mut Promotions::default());
+            signal.store(true, Ordering::Release);
+            done.send(()).unwrap();
+            result
+        });
+        let owner = Handle(Arc::new(HandleInner { worker: Mutex::new(Some(worker)), finished }));
+        let weak = Arc::downgrade(&owner.0);
+        let alias = keep_alias.then(|| Value::ref_val(HeapObj::ThreadHandle(owner.clone())));
+        let argument = Value::ref_val(HeapObj::ThreadHandle(owner));
+        let first = engine.init_entry_frame(engine.graph.entry_subgraph.unwrap(), Some(vec![argument]));
+        engine.process_frame(first, &queue);
+        let event = engine.frames.borrow()[&first].suspend_event.unwrap();
+        let RuntimeEvent::AsyncJoin(id) = event else { panic!("expected a pending join") };
+        let root = crate::ir::Ir::FrameId(id.0);
+        let handle = engine.async_join_runtime.borrow().active_handle(root).unwrap();
+        let Some(HeapObj::AsyncVal(task)) = handle.heap_obj() else { unreachable!() };
+        let observer = engine.graph.sg_names.iter().position(|n| n.ends_with("observe_join")).unwrap();
+        let second = engine.init_entry_frame(SubGraphId(observer as u32), Some(vec![handle.clone()]));
+        engine.process_frame(second, &queue);
+        assert_eq!(engine.event_waiters.borrow()[&event], [first, second]);
+
+        // Drive the wrapper until it polls the blocked worker and parks.
+        for _ in 0..32 {
+            if engine.timer_runtime.borrow().next_deadline().is_some() { break; }
+            let id = ready.borrow_mut().pop_front().expect("join failed to suspend");
+            engine.process_frame(id, &queue);
+        }
+        assert!(engine.timer_runtime.borrow().next_deadline().is_some());
+        engine.cancel_frame(first, &queue);
+        assert_eq!(engine.event_waiters.borrow()[&event], [second]);
+        assert_eq!(task.status(), AsyncStatus::Running);
+        engine.cancel_frame(second, &queue);
+        assert_eq!(task.status(), AsyncStatus::Cancelling);
+        for _ in 0..32 {
+            let Some(id) = ready.borrow_mut().pop_front() else { break };
+            engine.process_frame(id, &queue);
+        }
+        assert_eq!(task.status(), AsyncStatus::Cancelled);
+        assert!(engine.async_join_runtime.borrow().is_empty());
+        assert!(engine.event_waiters.borrow().is_empty());
+        assert!(engine.timer_runtime.borrow().next_deadline().is_none());
+        assert_eq!(weak.strong_count(), usize::from(keep_alias));
+
+        // The worker can only finish after cancellation released the captured
+        // handle. Even the detached worker must still execute this step.
+        release.send(()).unwrap();
+        completion.recv_timeout(timeout).unwrap();
+        if let Some(alias) = alias {
+            assert_eq!(join(&alias).unwrap().as_i32(), 42);
+            assert_eq!(join(&alias).unwrap_err(), "thread already joined");
+        }
+    }
+
+    #[test]
+    fn cancelled_join_preserves_another_handle() {
+        cancel_join(true);
+    }
+
+    #[test]
+    fn cancelled_join_releases_the_last_handle_and_detaches_the_worker() {
+        cancel_join(false);
+    }
 }

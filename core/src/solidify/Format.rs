@@ -111,11 +111,13 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
 
         for sg in &graph.subgraphs {
             let loop_kind = loop_kind_to_u8(sg.loop_kind);
-            debug_assert!(loop_kind <= 0b1111);
+            debug_assert!(loop_kind <= 0b111);
             let mut flags: u8 = sg.has_suspend as u8;
             flags |= (sg.reset_plan.is_some() as u8) << 1;
             flags |= (sg.converter_generated as u8) << 2;
-            flags |= loop_kind << 4;
+            flags |= (sg.cancel_on_no_waiters as u8) << 3;
+            flags |= (loop_kind & 0b111) << 4;
+            flags |= (sg.arithmetic_error_return as u8) << 7;
 
             write_u32(&mut sg_buf, sg.node_range.0.0);
             write_u32(&mut sg_buf, sg.node_range.1.0);
@@ -868,8 +870,10 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             let flags = read_u8(&mut sr_r);
             let has_suspend = flags & 1 != 0;
             let has_rp = flags & 0b10 != 0;
-            let loop_kind = u8_to_loop_kind(flags >> 4);
+            let loop_kind = u8_to_loop_kind((flags >> 4) & 0b111);
             let converter_generated = flags & 0b100 != 0;
+            let cancel_on_no_waiters = flags & 0b1000 != 0;
+            let arithmetic_error_return = flags & 0b1000_0000 != 0;
             let upvalue_count = read_u8(&mut sr_r);
             let loop_parent_sg = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(SubGraphId(v)) } };
             let cond_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
@@ -920,7 +924,8 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             subgraphs.push(SubGraph {
                 converter_generated,
                 id: SubGraphId(i as u32),
-                node_range, param_count, entry_node, return_node, has_suspend,
+                node_range, param_count, entry_node, return_node, has_suspend, cancel_on_no_waiters,
+                arithmetic_error_return,
                 event_source_decls, defer_table, loop_kind, loop_parent_sg, cond_node,
                 function_id, iter_next_node, upvalue_count, upvalue_outer_nodes,
                 nested_ranges: Vec::new(), // derived post-assembly (v3)
@@ -1395,8 +1400,10 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
             let flags = read_u8(&mut sr_r);
             let has_suspend = flags & 1 != 0;
             let has_rp = flags & 0b10 != 0;
-            let loop_kind = u8_to_loop_kind(flags >> 4);
+            let loop_kind = u8_to_loop_kind((flags >> 4) & 0b111);
             let converter_generated = flags & 0b100 != 0;
+            let cancel_on_no_waiters = flags & 0b1000 != 0;
+            let arithmetic_error_return = flags & 0b1000_0000 != 0;
             let upvalue_count = read_u8(&mut sr_r);
             let loop_parent_sg = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(SubGraphId(v)) } };
             let cond_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
@@ -1443,7 +1450,8 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
             subgraphs.push(SubGraph {
                 converter_generated,
                 id: SubGraphId(i as u32),
-                node_range, param_count, entry_node, return_node, has_suspend,
+                node_range, param_count, entry_node, return_node, has_suspend, cancel_on_no_waiters,
+                arithmetic_error_return,
                 event_source_decls, defer_table, loop_kind, loop_parent_sg, cond_node,
                 function_id, iter_next_node, upvalue_count, upvalue_outer_nodes,
                 nested_ranges: Vec::new(), // derived post-assembly (v3)

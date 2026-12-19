@@ -7,11 +7,11 @@ import backend.runtime.Externals.{external_fn, has_external, register_external}
 import backend.Target.{current_module, target_windows}
 import std.ffi.FfiError
 
-// ── 命令行 rt(argv 通道)──────────────────────
-// 发射 main(i32 argc, ptr argv) ABI;入口把 argc/argv 存入私有全局;
-// __os_arg_count 返回不含程序名的参数数量；__os_arg_get_into
-// 按 builtin/os/Raw 合同(越界 -1 / 超 buf 容量 -2 / 拷贝 n 返回 n;
-// buf 按 C ABI 展开为数据指针与元素数)。
+// ── Runtime command-line argument channel ──────────────────────────────
+// Emit the main(i32 argc, ptr argv) ABI and store argc and argv in private globals at entry.
+// __os_arg_count returns the number of arguments excluding the program name. __os_arg_get_into
+// follows the builtin/os/Raw contract: -1 for an out-of-range index, -2 when the buffer is too small, and n after copying n bytes.
+// The C ABI expands the buffer into a data pointer and element count.
 var rt_argc_g: u64 = 0
 var rt_argv_g: u64 = 0
 
@@ -64,7 +64,7 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
         val one64 = Llvm.const_int(lib, i64ty, 1u64, false)?
         val m1 = Llvm.const_int(lib, i64ty, 18446744073709551615u64, true)?
         val m2 = Llvm.const_int(lib, i64ty, 18446744073709551614u64, true)?
-        // 越界:i < 0 || i >= argc-1 → -1。
+        // Return -1 when i < 0 or i >= argc - 1.
         val ac32 = Llvm.build_load(lib, builder, i32ty, rt_argc_g, "ac")?
         val fwd = Llvm.build_sub(lib, builder, ac32, one32, "fwd")?
         val iv64 = Llvm.build_sext(lib, builder, iv, i64ty, "iv64")?
@@ -79,10 +79,10 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
         Llvm.position_builder_at_end(lib, builder, oob_blk)?
         Llvm.build_ret(lib, builder, m1)?
         Llvm.position_builder_at_end(lib, builder, ok_blk)?
-        // argp = argv[i + 1](char*);n = 字节长(NUL 终止扫描)。
+        // argp is argv[i + 1]. Scan the C string to find its byte length before the NUL terminator.
         val argvp = Llvm.build_load(lib, builder, ptrty, rt_argv_g, "argvp")?
         val idx64 = Llvm.build_add(lib, builder, iv64, one64, "idx")?
-        // char** 元素 = 8 字节:i8 基型 gep 须按字节偏移(×8)。
+        // Each char* entry occupies 8 bytes. GEP on the i8 base type therefore uses a byte offset of index times 8.
         val c8i = Llvm.const_int(lib, i64ty, 8u64, false)?
         val byteoff = Llvm.build_mul(lib, builder, idx64, c8i, "bo")?
         val argvp8 = Llvm.build_inbounds_gep2(lib, builder, i8ty, argvp, [byteoff], "av8")?
@@ -145,7 +145,7 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     Ok(void)
 }
 
-// main 入口序:argc/argv 落全局(发射于 main 行体首)。
+// Store argc and argv in globals at the start of the main function body.
 pub fun emit_main_prologue(lib: Lib, ctx: u64, builder: u64, fref: u64,
     cache: Map<str, u64>): Throw<void, FfiError> {
     if rt_argc_g == 0 {

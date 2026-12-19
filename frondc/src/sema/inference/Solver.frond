@@ -12,13 +12,13 @@ pub fun unify_ok(a: TypeArena, x: u32, y: u32): bool {
     }
 }
 
-// ─── Solver：等式约束定点求解与候选歧义检查 ──────────────────────
+// ── Constraint solver: equality fixed points and candidate ambiguity checks ──
 
 pub fun solver_add_equality(ctx: ICtx, t1: u32, t2: u32): void {
     ctx.solver.pending.push(CEq(t1, t2))
 }
 
-// 候选多值记录(unify 前调用;rigid 不参与 —— get 原样返回 TypeVar)。
+// Record multiple candidates before unification. Rigid variables are excluded; get returns TypeVar unchanged.
 pub fun solver_record_candidate(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): void {
     val c1 = Arena.get(a, t1)
     val c2 = Arena.get(a, t2)
@@ -60,8 +60,8 @@ pub fun solver_record_candidate(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): void
     }
 }
 
-// 重复处理未解等式约束，直到无法继续统一类型。含未绑定变量的约束留待重试，
-// 已确定的类型冲突记录为错误。
+// Retry unresolved equality constraints until no further unification is possible. Keep constraints with unbound variables
+// for another pass and record conflicts between fully determined types as errors.
 pub fun solver_solve(ctx: ICtx, a: TypeArena): void {
     var pending = ctx.solver.pending
     ctx.solver.pending = List.empty<CEq>()
@@ -80,7 +80,7 @@ pub fun solver_solve(ctx: ICtx, a: TypeArena): void {
                 val r1 = resolve(a, c.t1)
                 val r2 = resolve(a, c.t2)
                 if r1 == r2 {
-                // 两个类型句柄已解析为同一类型，无需继续处理。
+                // Both handles resolve to the same type, so no further work is needed.
                 } else {
                     if unify_ok(a, r1, r2) {
                         changed = true
@@ -99,7 +99,7 @@ pub fun solver_solve(ctx: ICtx, a: TypeArena): void {
             }
         }
     }
-    // 求解结束后，对候选类型去重并绑定唯一类型；多个候选按 nullable 规则合并或报告歧义。
+    // After solving, deduplicate candidate types and bind a unique candidate. Merge multiple candidates under nullable rules or report ambiguity.
     solver_finalize(ctx, a)
 }
 
@@ -110,7 +110,7 @@ fun solver_finalize(ctx: ICtx, a: TypeArena): void {
         val key = keys[ki]
         val cands = ctx.solver.cands.get(key) ?? List.empty<u32>()
         val idx = parse_i64_dec(key) as u32
-        // 类型句柄不驻留，因此按结构相等去重候选类型。
+        // Type handles are not interned, so deduplicate candidates by structural equality.
         val unique = List.empty<u32>()
         var i: usize = 0
         while i < cands.len() {
@@ -133,7 +133,7 @@ fun solver_finalize(ctx: ICtx, a: TypeArena): void {
             bind_var(a, idx, resolved)
         } else {
             if unique.len() == 2 {
-                // null-join:候选含 nullish(Null 或 Nullable<var>)与具体 X → X?。
+                // Nullable join: if candidates include a nullish type (Null or Nullable<var>) and a concrete X, merge them as X?.
                 val u0 = unique.get(0) ?? 0u32
                 val u1 = unique.get(1) ?? 0u32
                 val n0 = is_nullish(a, u0)
@@ -172,7 +172,7 @@ fun solver_ambiguous(ctx: ICtx, a: TypeArena, idx: u32, unique: List<u32>, cands
         "ambiguous inference for TypeVar{idx}: {unique.len()} distinct candidates"))
 }
 
-// nullish:Null 或内型未绑的 Nullable。
+// A nullish type is Null or Nullable with an unbound inner type.
 fun is_nullish(a: TypeArena, h: u32): bool {
     val r = resolve(a, h)
     match Arena.get(a, r) {

@@ -13,8 +13,8 @@ import backend.runtime.Alloc.{alloc_record, alloc_variant}
 import backend.runtime.Tracing.{root_stack_object}
 import std.ffi.FfiError
 
-// null 全局常量块(每 nullable 类型一个:私有 zeroinit {i64, T};
-// tag@0=0 即 null,payload 零值永不被读——判 null 后短路)。
+// A private zero-initialized {i64, T} global block for each nullable type.
+// Tag 0 means null; the zeroed payload is never read because null checks short-circuit.
 var nuln: i64 = 0
 
 pub fun nullable_null_global(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
@@ -34,7 +34,7 @@ pub fun nullable_null_global(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeAr
     Ok(g)
 }
 
-// nullable tag 读取(i64 在 offset 0,ptr 直 load 免 gep)。
+// Read the nullable tag at offset 0. Load the i64 directly without a GEP.
 pub fun nullable_tag(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, p: u64): Throw<u64, FfiError> {
     val i64ty = llty_for(lib, ctx, cache, TI64)?
     Llvm.build_load(lib, builder, i64ty, p, "ntag")
@@ -58,7 +58,7 @@ pub fun adt_positional_fields(lib: Lib, ctx: u64, builder: u64, cache: Map<str, 
     Llvm.build_icmp(lib, builder, flag, Llvm.const_null(lib, ty)?, 33u32, "adt.positional")
 }
 
-// Some 的 tag 和载荷布局在栈上与堆上完全相同。
+// Some uses the same tag and payload layout on the stack and on the heap.
 pub fun nullable_box_val(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, v: u64, inner_h: u32): Throw<u64, FfiError> {
     val lt = nullable_layout(lib, ctx, cache, a, s, inner_h)?
@@ -78,7 +78,7 @@ pub fun write_some(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Ok(p)
 }
 
-// unbox:payload@1 装载(inner 类型;窄化路径调用方保证非 null)。
+// Load the payload at offset 1 using the inner type. Callers guarantee non-null on flow-narrowed paths.
 pub fun nullable_unbox_val(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, p: u64, inner_h: u32): Throw<u64, FfiError> {
     val lt = nullable_layout(lib, ctx, cache, a, s, inner_h)?
@@ -86,7 +86,7 @@ pub fun nullable_unbox_val(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64
     load_at(lib, ctx, builder, cache, a, s, f_at, inner_h)
 }
 
-// 同名构造器可以有不同的 tag 和字段类型。优先使用 sema 给出的结果类型。
+// Same-named constructors can have different tags and field types. Prefer the result type from semantic analysis.
 pub fun value_ctor_def(a: TypeArena, s: SemaRes, result_h: u32, name: str): Ctor? {
     match record_name_of(a, result_h) {
         null => {}
@@ -103,11 +103,11 @@ pub fun value_ctor_def(a: TypeArena, s: SemaRes, result_h: u32, name: str): Ctor
     Semares.get_ctor_def(s, name)
 }
 
-// ─── Throw 两态值直落 ───
-// Throw 值使用独立的 Ok 和 Err 载荷布局，标签 0 表示 Ok，标签 1 表示 Err。
-// 值以不透明指针表示；Err 由 throw 语句构造，Ok 可通过构造器创建。
+// ── Lower two-state Throw values ──
+// Throw values use separate Ok and Err payload layouts. Tag 0 means Ok and tag 1 means Err.
+// Values use opaque pointers. A throw statement constructs Err; Ok can be created through a constructor.
 
-// 每个 Throw 分支按载荷类型分别缓存布局，Ok 和 Err 可具有不同的载荷类型。
+// Cache each Throw arm’s layout by payload type because Ok and Err payloads can differ.
 pub fun throw_arm_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
     payload_h: u32, is_err: bool): Throw<u64, FfiError> {
     val arm = if is_err { "e" } else { "o" }
@@ -116,7 +116,7 @@ pub fun throw_arm_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
         null => {}
         h => { return Ok(h ?? 0) }
     }
-    // Throw<void, E> 的 Ok 载荷及未解析载荷使用 i64 占位类型；这些载荷不会被读取。
+    // Use i64 as the placeholder payload for Throw<void, E> and unresolved payload types. These payloads are never read.
     val pk0r = Arena.get(a, Arena.resolve(a, payload_h))
     val pk0open = match pk0r { TTypeVar(_) => true, TUnknown => true, _ => false }
     if ty_kind(pk0r) == 4 || pk0open {
@@ -132,8 +132,8 @@ pub fun throw_arm_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
     Ok(lt)
 }
 
-// 两态包装:{i64, T} → store tag → store payload;返回块
-// 地址(= Throw 值)。v 已是 payload 类型值(调用方 conv 保证)。
+// Box a two-state value into {i64, T} by storing the tag and payload, then return the block
+// address as the Throw value. The caller has already converted v to the payload type.
 pub fun throw_box_val(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, v: u64, payload_h: u32, is_err: bool): Throw<u64, FfiError> {
     return build_throw(lib, ctx, builder, cache, a, s, v, payload_h, is_err, false, 0u64)
@@ -163,7 +163,7 @@ pub fun build_throw(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Ok(p)
 }
 
-// payload 装载(臂已由 tag 检查确定;窄化路径调用方保证臂正确)。
+// Load the payload after the tag has selected the arm. Callers on flow-narrowed paths guarantee the correct arm.
 pub fun throw_unbox_val(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, p: u64, payload_h: u32, is_err: bool): Throw<u64, FfiError> {
     val lt = throw_arm_layout(lib, ctx, cache, a, s, payload_h, is_err)?
@@ -171,8 +171,8 @@ pub fun throw_unbox_val(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     load_at(lib, ctx, builder, cache, a, s, f_at, payload_h)
 }
 
-// 为多构造器 ADT 分配对应布局，写入构造器标签和已转换的负载字段。
-// 聚合字段以指针形式保存，返回值是该布局的地址。
+// Allocate the selected layout for a multi-constructor ADT, then write its constructor tag and converted payload fields.
+// Aggregate fields are stored as pointers. Return the address of the layout.
 pub fun adt_ctor_build(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, type_name: str, ctor_idx: i64, vals: u64[]): Throw<u64, FfiError> {
     build_adt(lib, ctx, builder, cache, a, s, Arena.make_adt(a, type_name, []),
@@ -205,8 +205,8 @@ pub fun build_adt(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Ok(p)
 }
 
-// 裸 null 字面量共享零初始化的 {i64, i64} 全局块。标签为 0 时不读取载荷，
-// 因此占位载荷类型与具体 nullable 类型无关。
+// Bare null literals share a zero-initialized {i64, i64} global block. The payload is never read when the tag is 0,
+// so its placeholder type is independent of the concrete nullable type.
 pub fun null_global_canon(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<u64, FfiError> {
     match cache.get("literal:null") {
         null => {}

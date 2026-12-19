@@ -14,14 +14,14 @@ import backend.layout.Types.{llty_for_h}
 import backend.lower.Literals.{int_digits, int_radix}
 import std.ffi.FfiError
 
-// 查找结果写入 gv_ptr 和 gv_key，供调用方读取槽位及其类型。
+// Store the lookup result in gv_ptr and gv_key so callers can read the slot and its type.
 var restricted_globals: bool = false
 var gv_ptr: u64 = 0
 var gv_key: str = ""
 
-// ── 模块级 var/val(全局槽)──────────────────────────────
-// 模块级 var/val 使用 LLVM private 全局槽，并在 main 中按模块初始化顺序赋值。
-// 槽位按模块名和变量名索引，类型注解优先，无注解变量在初始化时确定类型。
+// ── Module-level var and val globals ─────────────────────────────────
+// Module-level var and val declarations use private LLVM global slots initialized in module order from main.
+// Index slots by module and variable name. Prefer an explicit type annotation; otherwise infer the type during initialization.
 var gvar_slots: Map<str, u64> = Map.empty<str, u64>()
 var gvar_tys: Map<str, u32> = Map.empty<str, u32>()
 var gvar_n: i64 = 0
@@ -214,7 +214,7 @@ fun runtime_initializer(lib: Lib, a: TypeArena, name: str, th: u32, lt: u64, ini
 
 fun collect_one_gvar(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, m: ModuleAst, name: str, ta: i64?, init: i64, runtime: bool): Throw<void, FfiError> {
-    // 未注解的全局变量先使用 i128 占位槽，初始化时再确定实际类型。
+    // Use an i128 placeholder slot for an unannotated global until initialization determines its actual type.
     var th = 0u32
     match ta {
         null => {}

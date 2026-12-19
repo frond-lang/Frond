@@ -1,21 +1,21 @@
-// 将语法声明转换为语义定义，并注册类型、函数、trait 和继承信息。
-// 重复填充保持幂等。类型继承合并字段和方法，别名与 newtype 展开时检查循环。
+// Convert syntax declarations into semantic definitions and register types, functions, traits, and inheritance metadata.
+// Repeated population is idempotent. Type inheritance merges fields and methods; alias and newtype expansion checks for cycles.
 
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import syntax.Ast
-import types.Arena.{adt_parts, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, generic_parts, lazy_value, make, make_adt, make_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_parts}
+import types.Arena.{adt_parts, array_is_fixed, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, generic_parts, lazy_value, make, make_adt, make_array, make_fixed_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_parts}
 import std.os.Proc
 import types.Ty.{ty_source_name}
 
 import sema.Data.{new_err, new_err_path}
 import sema.Semares.{cached_tail_seg, canonical_type_key, dynamic_type_id, get_trait_def, get_type_def, list_has_str, list_remove_str, put_func_sig, put_trait_def, put_type_def, record_module_import, resolve_trait_key, resolve_trait_key_in, resolve_type_key, resolve_type_key_in, set_pending_own_names, tail_seg, trait_parent_closure, type_def_has, type_def_idx}
 
-// ─── 名字工具 ─────────────────────────────────────────────────────
+// ── Name utilities ──────────────────────────────────────────────────────────
 
-// 解析标量、Lib 和未指定实参的内建泛型名称。占位 detail 使用 u32::MAX，
-// 包括 Timer 在内的内建泛型均遵循此表示。
+// Resolve scalar, Lib, and builtin generic names without explicit arguments. Use u32::MAX as the placeholder detail ID;
+// builtin generics, including Timer, use this representation.
 pub fun from_type_name_full(name: str): Ty? {
     val base = first_seg_before_lt(name)
     val t = from_type_name(base)
@@ -48,8 +48,8 @@ fun first_seg_before_lt(s: str): str {
     s
 }
 
-// type_handle_name_matches:Adt/Generic/Trait 查 detail 名,其余 ty_source_name
-// (被匹配的是用户书写名,须走源码拼写)。
+// For Adt, Generic, and Trait, compare the name stored in the detail. For other types, use ty_source_name
+// because the matched name comes from source code and must retain source spelling.
 pub fun type_handle_name_matches(a: TypeArena, h: u32, name: str): bool {
     val t = Arena.get(a, h)
     match t {
@@ -60,7 +60,7 @@ pub fun type_handle_name_matches(a: TypeArena, h: u32, name: str): bool {
     }
 }
 
-// type_name_from_node:剥 &/* 壳后的名字(Named/Generic;其余 null)。
+// Extract a type name from a node after removing & and * wrappers. Accept Named and Generic nodes; otherwise return null.
 pub fun type_name_from_node(ast: AstArena, type_ref: i64?): str? {
     match type_ref {
         null => { return null }
@@ -86,7 +86,7 @@ pub fun type_name_from_node(ast: AstArena, type_ref: i64?): str? {
     }
 }
 
-// 是否 Throw<T, E>(Generic 名 = "Throw")。
+// Check whether the type is Throw<T, E>, whose Generic name is "Throw".
 fun is_throw_type(tn: TypeN): bool {
     match tn {
         TGeneric(name, _) => { name == "Throw" }
@@ -129,7 +129,7 @@ pub fun type_node_to_repr(ast: AstArena, tn: TypeN): TR {
     }
 }
 
-// 将继承方法签名中的基类类型参数按名称替换为实参。
+// Substitute base-type parameters by name in inherited method signatures.
 pub fun substitute_type_repr(ty: TR, pairs: List<PairStrTR>): TR {
     if pairs.len() == 0 {
         return ty
@@ -189,7 +189,7 @@ pub fun expand_type_alias(a: TypeArena, td: TDef, args: u32[]): u32? {
     substitute_named_adts_free(a, td.target_type!, pairs)
 }
 
-// ─── 名键结构替换(注册期 substitute_named_adts_free)──────────────
+// ── Replace named type keys during registration with substitute_named_adts_free ──
 
 pub fun substitute_named_adts_free(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
     if pairs.len() == 0 {
@@ -257,7 +257,11 @@ fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
         },
         TArray(_) => {
             val parts = array_parts(a, resolved)
-            make_array(a, subst_inner(a, parts.a, pairs), parts.b)
+            if array_is_fixed(a, resolved) {
+                make_fixed_array(a, subst_inner(a, parts.a, pairs), parts.b)
+            } else {
+                make_array(a, subst_inner(a, parts.a, pairs), parts.b)
+            }
         },
         TThrow(_) => {
             val parts = thr_parts(a, resolved)
@@ -298,7 +302,7 @@ fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
         TForeignFn(_) => {
             make_foreign_fn(a, subst_inner(a, foreign_fn_ret(a, resolved), pairs))
         },
-        // 标量/Never/Unknown/Void/Null/TraitObject/ModuleRef 无子节点 → 原样。
+        // Scalar, Never, Unknown, Void, Null, TraitObject, and ModuleRef have no child types and pass through unchanged.
         _ => { resolved }
     }
 }
@@ -335,7 +339,7 @@ fun detail_id_of_ty(t: Ty): u32 {
     }
 }
 
-// ─── concretize_type(注册期单点)───────────────────────────────────
+// ── Resolve one concrete type during registration ────────────────────────────
 
 pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[], ast: AstArena): u32 {
     val tn = (ast.ty(type_ref)).node
@@ -403,10 +407,10 @@ pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[
             make_fn(a, ps, concretize_type(a, s, rt, type_args, ast))
         },
         TArray(elem, size) => {
-            make_array(a, concretize_type(a, s, elem, type_args, ast), size)
+            make_fixed_array(a, concretize_type(a, s, elem, type_args, ast), size)
         },
         TThis => {
-            // This 存储在 ADT 的详情中。只比较类型标签会漏掉这个名称。
+            // This is stored in the ADT detail. Comparing only the type tag would lose this name.
             var i: usize = 0
             while i < type_args.len() {
                 if type_handle_name_matches(a, type_args[i], "This") {
@@ -424,7 +428,7 @@ pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[
 
 fun resolve_named_type_resolved(a: TypeArena, name: str, type_args: u32[], s: SemaRes, visiting: List<str>): u32 {
 
-    // 当前作用域的类型参数优先于同名的内建类型和用户类型。
+    // Type parameters in the current scope take precedence over same-named builtin and user types.
     var i: usize = 0
     while i < type_args.len() {
         if type_handle_name_matches(a, type_args[i], name) {
@@ -432,7 +436,7 @@ fun resolve_named_type_resolved(a: TypeArena, name: str, type_args: u32[], s: Se
         }
         i = i + 1
     }
-    // 先识别内建类型，再按模块作用域解析其余名称。
+    // Resolve builtin types first, then resolve other names in the module scope.
     match from_type_name_full(name) {
         null => {}
         t => {
@@ -480,7 +484,7 @@ fun resolve_named_type_resolved(a: TypeArena, name: str, type_args: u32[], s: Se
     make_adt(a, canonical, [])
 }
 
-// ─── 参数解析(resolve_param_type)──────────────────────────────────
+// ── Resolve parameter types ─────────────────────────────────────────────────
 
 pub type ParamInfo = ParamInfo(pub ty: u32, pub is_ref: bool, pub name: str?, pub repr: TR)
 
@@ -581,7 +585,7 @@ pub fun build_method_sig_info(a: TypeArena, s: SemaRes, m: Md, ast: AstArena): M
     MSig(m.name, pir, return_is_ref, m.is_async, throwing, ptrs, rtr, null, m.body != null, delegate, pubness)
 }
 
-// 方法入 TDef.methods(按名幂等追加)。
+// Store methods in TDef.methods. Same-named synchronous and asynchronous methods form a pair; other duplicates are reported by declaration checking.
 pub fun ast_method_to_func_sig(a: TypeArena, s: SemaRes, type_name: str, m: Md, ast: AstArena): bool {
     val sig = build_method_sig_info(a, s, m, ast)
     val canonical = resolve_type_key(s, type_name)
@@ -593,7 +597,8 @@ pub fun ast_method_to_func_sig(a: TypeArena, s: SemaRes, type_name: str, m: Md, 
                 type_def => {
                     var k: usize = 0
                     while k < type_def.methods.len() {
-                        if type_def.methods[k].name == sig.name {
+                        if type_def.methods[k].name == sig.name &&
+                            type_def.methods[k].is_async == sig.is_async {
                             return true
                         }
                         k = k + 1
@@ -671,7 +676,7 @@ pub fun ast_trait_decl_to_trait_def(a: TypeArena, s: SemaRes, name: str, parents
             args = args ++ [ph]
             pi = pi + 1
         }
-        s.trait_methods.set(Semares.trait_method_key(canonical_name, m.name), Semares.TraitMethod(def_module, ast, m, args))
+        s.trait_methods.set(Semares.trait_method_key(canonical_name, m.name, m.is_async), Semares.TraitMethod(def_module, ast, m, args))
         var rt: u32 = make(a, TVoid)
         match m.rt {
             null => {}
@@ -683,7 +688,7 @@ pub fun ast_trait_decl_to_trait_def(a: TypeArena, s: SemaRes, name: str, parents
     put_trait_def(s, TTDef(canonical_name, parent_names, msigs))
 }
 
-// ─── ctor 转换 ────────────────────────────────────────────────────
+// ── Convert constructors ────────────────────────────────────────────────────
 
 fun ctor_def_to_ctor_info(a: TypeArena, c: Cd, type_name: str, ast: AstArena,
     s: SemaRes, def_span: Span, def_module: str): Ctor {
@@ -721,7 +726,7 @@ fun record_fields_to_ctor_info(a: TypeArena, fields: Rft[], type_name: str, ast:
     Ctor(type_name, type_name, names, types, pubs, false, null, null, reprs, def_span, def_module)
 }
 
-// 继承字段前缀合并(重名跨 base+own = 硬错)。
+// Merge inherited field prefixes. Duplicate names across a base and the current type are errors.
 fun merge_base_fields_into_ctor(ctor: Ctor, base_fields: List<BaseField>, s: SemaRes,
     def_span: Span, def_module: str): void {
     val seen = List.empty<str>()
@@ -758,7 +763,7 @@ fun merge_base_fields_into_ctor(ctor: Ctor, base_fields: List<BaseField>, s: Sem
     i = 0
     while i < base_fields.len() {
         val bf = base_fields.get(i) ?? BaseField("", 0, false, TRNamed(""))
-        // 每名只留一份(冲突已报过;重复会触发 ctor 重名检查)。
+        // Keep one entry per name. Conflicts have already been reported; duplicates would also trigger constructor-field checks.
         var dup = false
         var k: usize = 0
         while k < names.len() {
@@ -808,9 +813,9 @@ fun merge_base_fields_into_ctor(ctor: Ctor, base_fields: List<BaseField>, s: Sem
 
 pub type BaseField = BaseField(pub name: str, pub ty: u32, pub is_pub: bool, pub repr: TR)
 
-// 扁平化:base ctor 顺序拼接 + 每 base 的长度表(multi-ctor 判定用)。
+// Flatten base constructors in order and record each base’s length for multi-constructor detection.
 
-// 传递祖先名(含直接;自体排除;环安全)。
+// Collect all ancestor names, including direct parents, but excluding the type itself. Guard against cycles.
 fun collect_ancestor_names(s: SemaRes, type_name: str, out: List<str>): void {
     match get_type_def(s, type_name) {
         null => {}
@@ -828,7 +833,7 @@ fun collect_ancestor_names(s: SemaRes, type_name: str, out: List<str>): void {
     }
 }
 
-// ─── type_decl → type_def(继承合并)───────────────────────────────
+// ── Convert type_decl to type_def with merged inheritance ───────────────────
 
 pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[],
     base_types: Tb[], def: TypeD, ast: AstArena, def_span: Span, def_module: str): bool {
@@ -840,7 +845,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
         i = i + 1
     }
 
-    // ── 继承:base 校验 + 字段合并数据准备 ──
+    // ── Validate bases and prepare inherited-field merging ──
     var base_names: str[] = []
     val base_fields = List.empty<BaseField>()
     val base_all_flat = List.empty<Ctor>()
@@ -888,7 +893,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
             bidx = bidx + 1
             continue
         }
-        // 菱形检查。
+        // Check for a diamond-shaped inheritance graph.
         val chain = List.empty<str>()
         collect_ancestor_names(s, bname, chain)
         val earlier_chain = List.empty<str>()
@@ -912,7 +917,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
                 def_module, def_span.line, def_span.column))
         }
         base_names = base_names ++ [bname]
-        // 替换对:base 声明形参 → bound 实参。
+        // Substitute base declaration parameters with their bound arguments.
         var arg_handles: u32[] = []
         k = 0
         while k < b.type_args.len() {
@@ -931,7 +936,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
             }
             k = k + 1
         }
-        // 替换 base 全 ctor 集。
+        // Substitute the full set of base constructors.
         val sub_ctors = List.empty<Ctor>()
         var ci: usize = 0
         while ci < base_all_ctors.len() {
@@ -957,7 +962,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
             sci = sci + 1
         }
         base_set_lens.push(sub_ctors.len() as i64)
-        // 单 ctor base 的字段喂 base_fields。
+        // Add fields from a single-constructor base to base_fields.
         if base_all_ctors.len() > 0 {
             val base_ctor = base_all_ctors[0]
             var fi: usize = 0
@@ -1050,32 +1055,9 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
     }
 }
 
-// ─── 单声明填充 ───────────────────────────────────────────────────
+// ── Populate one declaration ────────────────────────────────────────────────
 
 pub fun populate_decl(a: TypeArena, s: SemaRes, decl: Decl, ast: AstArena, module_name: str, span: Span): bool {
-    // 避免当前内联路径误处理多参数 ADT 模式绑定；下方不可达代码用于维持此约束。
-    if false {
-        var z0: i64 = 0
-        while z0 < 3 { z0 = z0 + 1 }
-        var z1: i64 = 0
-        while z1 < 3 { z1 = z1 + 1 }
-        var z2: i64 = 0
-        while z2 < 3 { z2 = z2 + 1 }
-        var z3: i64 = 0
-        while z3 < 3 { z3 = z3 + 1 }
-        var z4: i64 = 0
-        while z4 < 3 { z4 = z4 + 1 }
-        var z5: i64 = 0
-        while z5 < 3 { z5 = z5 + 1 }
-        var z6: i64 = 0
-        while z6 < 3 { z6 = z6 + 1 }
-        var z7: i64 = 0
-        while z7 < 3 { z7 = z7 + 1 }
-        var z8: i64 = 0
-        while z8 < 3 { z8 = z8 + 1 }
-        var z9: i64 = 0
-        while z9 < 3 { z9 = z9 + 1 }
-    }
     match decl {
         FunDeclD(_, name, tps, params, rt, _, is_async, _, _, _) => {
             if ast_fun_decl_to_func_sig(a, s, name, tps, params, rt, is_async, ast, module_name) {
@@ -1104,9 +1086,9 @@ pub fun populate_decl(a: TypeArena, s: SemaRes, decl: Decl, ast: AstArena, modul
     }
 }
 
-// ─── 模块级收集 ───────────────────────────────────────────────────
+// ── Collect module-level declarations ───────────────────────────────────────
 
-// 模块顶层类型名。局部类型由 Infer 在进入声明所在的块时单独收集。
+// Top-level type names for this module. Infer collects local types when entering the block that declares them.
 pub fun collect_module_type_names(m: ModuleAst): List<str> {
     val out = List.empty<str>()
     var i: usize = 0
@@ -1141,12 +1123,12 @@ pub fun collect_module_trait_names(m: ModuleAst): List<str> {
     out
 }
 
-// ─── 继承方法表扩展(expand_inherited_methods)─────────────────────
+// ── Extend inherited method tables ──────────────────────────────────────────
 
-// present 条目:name + 来源(own = null;继承 = base canonical 名)。
-pub type PresentEntry = PresentEntry(pub name: str, pub own: bool, pub src: str?)
+// Present-entry record: method name and owner. Null means declared here; an inherited entry stores its base canonical name.
+pub type PresentEntry = PresentEntry(pub name: str, pub is_async: bool, pub own: bool, pub src: str?)
 
-// 继承 bound 的 REPR 替换对(base 形参名 → 实参 repr,在子模块 arena 读)。
+// Substitute representations for bound inherited types. Map base parameter names to argument representations in the child module arena.
 fun inheritance_bound_repr_pairs(b: Tb, base_params: str[], child_ast: AstArena): List<PairStrTR> {
     val out = List.empty<PairStrTR>()
     var i: usize = 0
@@ -1160,7 +1142,7 @@ fun inheritance_bound_repr_pairs(b: Tb, base_params: str[], child_ast: AstArena)
     out
 }
 
-// 在候选模块里按裸名找类型声明,取 methods[src_idx]。
+// Find a type declaration by bare name in the candidate module and select methods[src_idx].
 fun find_method_decl(s: SemaRes, mods: List<ModuleAst>, src_type: str, src_idx: i64): MethodDeclHit? {
     val bare = cached_tail_seg(s, src_type)
     var i: usize = 0
@@ -1185,8 +1167,8 @@ fun find_method_decl(s: SemaRes, mods: List<ModuleAst>, src_type: str, src_idx: 
 
 pub type MethodDeclHit = MethodDeclHit(pub method: Md, pub module: ModuleAst)
 
-// 将基类方法追加到子类方法表。方法体从子类声明或继承链解析；无法解析或存在歧义时跳过或报告错误。
-// 对同一类型重复填充时复用已有 InhI，保持此操作幂等。
+// Append base methods to the child method table. Resolve bodies from the child declaration or inheritance chain; skip or report unresolved and ambiguous cases.
+// Reuse existing InhI entries when populating the same type again to keep the operation idempotent.
 pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: TypeArena, s: SemaRes): void {
     var di: usize = 0
     while di < m.decls.len() {
@@ -1221,7 +1203,7 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
         match type_def_idx(s, canonical_name) {
             null => { di = di + 1; continue }
             child_idx => {
-                // 本类型声明自身的有体方法数(own 前缀判定)。
+                // Count methods with bodies declared on this type. This prefix identifies own methods.
                 var own_method_count: i64 = 0
                 var k: usize = 0
                 while k < m.decls.len() {
@@ -1244,22 +1226,22 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                 match s.type_defs.get(child_idx as usize) {
                     null => {}
                     child_def => {
-                        // present 初始化:own 位 = own 标记,其余 pending。
+                        // Initialize present entries with own methods marked as own and all others pending.
                         val present = List.empty<PresentEntry>()
                         var mi: usize = 0
                         while mi < child_def.methods.len() {
                             val mname = child_def.methods[mi].name
                             if (mi as i64) < own_method_count {
-                                present.push(PresentEntry(mname, true, null))
+                                present.push(PresentEntry(mname, child_def.methods[mi].is_async, true, null))
                             } else {
-                                present.push(PresentEntry(mname, false, "__pending__"))
+                                present.push(PresentEntry(mname, child_def.methods[mi].is_async, false, "__pending__"))
                             }
                             mi = mi + 1
                         }
                         var bi: usize = 0
                         while bi < base_types.len() {
                             val b = base_types[bi]
-                            // base 方法 AST:同模块先,再全模块(裸名精确)。
+                            // Look for the base method AST in the same module first, then across all modules by exact bare name.
                             var base_methods: Md[] = []
                             var base_mod_name = ""
                             var found = false
@@ -1312,11 +1294,13 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                             var table_idx: usize = 0
                             while table_idx < base_table_len {
                                 var m_name = ""
+                                var method_async = false
                                 match get_type_def(s, bname) {
                                     null => {}
                                     d => {
                                         if table_idx < d.methods.len() {
                                             m_name = d.methods[table_idx].name
+                                            method_async = d.methods[table_idx].is_async
                                         }
                                     },
                                 }
@@ -1324,7 +1308,7 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                                     table_idx = table_idx + 1
                                     continue
                                 }
-                                // body 来源:own AST(有体)/ base 自己的继承链。
+                                // Resolve the body from the child AST when declared here, or from the base type’s inherited chain.
                                 var src_module = ""
                                 var src_type = ""
                                 var src_idx: i64 = -1
@@ -1354,18 +1338,18 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                                     table_idx = table_idx + 1
                                     continue
                                 }
-                                // 子类声明的方法优先。同一基类的方法只继承一次，不同基类提供同名方法时报告歧义。
+                                // Methods declared by the child take precedence. Inherit a base method only once; report ambiguity when different bases provide the same name.
                                 var hit: i64 = -1
                                 var pi: usize = 0
                                 while pi < present.len() {
-                                    val pe_probe = present.get(pi) ?? PresentEntry("", true, null)
-                                    if pe_probe.name == m_name {
+                                    val pe_probe = present.get(pi) ?? PresentEntry("", false, true, null)
+                                    if pe_probe.name == m_name && pe_probe.is_async == method_async {
                                         hit = pi as i64
                                     }
                                     pi = pi + 1
                                 }
                                 if hit >= 0 {
-                                    val pe = present.get(hit) ?? PresentEntry("", true, null)
+                                    val pe = present.get(hit) ?? PresentEntry("", false, true, null)
                                     if !pe.own {
                                         match pe.src {
                                             null => {}
@@ -1381,8 +1365,8 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                                     table_idx = table_idx + 1
                                     continue
                                 }
-                                present.push(PresentEntry(m_name, false, bname))
-                                // 声明类型的 AST 方法(可能跨模块 = base 的 base)。
+                                present.push(PresentEntry(m_name, method_async, false, bname))
+                                // AST method for the declaring type, which may belong to a base of the base in another module.
                                 val here = List.empty<ModuleAst>()
                 here.push(m)
                                 var hit_decl = find_method_decl(s, here, src_type, src_idx)
@@ -1397,8 +1381,8 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
                                             null => {}
                                             child_now => {
                                                 val method_idx = child_now.methods.len() as i64 - 1
-                                                // pinned-arg 替换:子绑定的 base 形参
-                                                // → 实参 repr。
+                                                // Substitute the bound child arguments for the pinned base parameters:
+                                                // use the corresponding argument representations.
                                                 var base_sig_params: str[] = []
                                                 match get_type_def(s, bname) {
                                                     null => {}
@@ -1436,7 +1420,7 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
     }
 }
 
-// ─── populate_module(模块级)───────────────────────────────────────
+// ── Populate a module ───────────────────────────────────────────────────────
 
 pub fun populate_module(a: TypeArena, s: SemaRes, m: ModuleAst, all_modules: List<ModuleAst>): bool {
     s.current_module_name = m.name

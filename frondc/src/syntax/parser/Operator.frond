@@ -1,7 +1,7 @@
 import syntax.Ast
 import syntax.Lex
 
-// ── 运算符优先级 ────────────────────────────────────────────────
+// ── Operator precedence ──
 
 val ELVIS_PREC: i64 = 1
 val OR_PREC: i64 = 2

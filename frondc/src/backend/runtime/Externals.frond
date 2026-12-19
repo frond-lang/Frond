@@ -6,7 +6,7 @@ var extern_llvm: Map<str, u64> = Map.empty<str, u64>()
 var extern_fts: Map<str, u64> = Map.empty<str, u64>()
 var extern_params: Map<str, u32[]> = Map.empty<str, u32[]>()
 
-// 记录 LLVM 返回类型为 void 的 extern 函数。
+// Track extern functions whose LLVM return type is void.
 var extern_voids: Map<str, bool> = Map.empty<str, bool>()
 
 // Only declarations explicitly requested by the application lowering may
@@ -63,7 +63,7 @@ pub fun external_fn(lib: Lib, module: u64, cache: Map<str, u64>, name: str,
     Ok(fnh)
 }
 
-// LLVM 句柄属于当前模块，参数类型属于本轮编译的 TypeArena。
+// LLVM handles belong to the current module. Parameter types belong to this compilation’s TypeArena.
 pub fun reset_externals(): void {
     extern_llvm = Map.empty<str, u64>()
     extern_fts = Map.empty<str, u64>()
@@ -71,7 +71,7 @@ pub fun reset_externals(): void {
     extern_voids = Map.empty<str, bool>()
 }
 
-// 参数表保留 Frond 类型，调用时才将 str 和数组展开为 C ABI 的指针和长度。
+// Keep Frond parameter types in the table and expand strings and arrays to C ABI pointer-and-length pairs at the call site.
 pub fun register_external(name: str, handle: u64, ft: u64, params: u32[], returns_void: bool): void {
     extern_llvm.set(name, handle)
     extern_fts.set(name, ft)

@@ -1,14 +1,14 @@
 import std.collections.List
 import syntax.Ast
-import types.Arena.{TypeArena, adt_parts, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, fresh_type_var, generic_parts, lazy_value, make_adt, make_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, make_trait_object, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_object_parts, trait_parts, tvar_is_rigid}
+import types.Arena.{TypeArena, adt_parts, array_is_fixed, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, fresh_type_var, generic_parts, lazy_value, make_adt, make_array, make_fixed_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, make_trait_object, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_object_parts, trait_parts, tvar_is_rigid}
 import sema.Semares.{SemaRes}
 import sema.Ictx.{ICtx}
 import sema.Typeast.{type_from_ast}
 import sema.Relate.{children}
 
-// ─── Subst:类型变量替换与实例化 ───────────────────────────────────
+// ── Type-variable substitution and instantiation ─────────────────────────────
 
-// (var_idx → 句柄) 对;小规模线性查表。
+// Pairs of variable indexes and handles, stored in a small linear lookup table.
 type TypeSubstitution = TypeSubstitution(idx: u32, h: u32)
 
 fun sub_get(subst: List<TypeSubstitution>, idx: u32): u32? {
@@ -23,7 +23,7 @@ fun sub_get(subst: List<TypeSubstitution>, idx: u32): u32? {
     null
 }
 
-// 递归收集类型内全部未绑 TypeVar idx(去重)。
+// Recursively collect every unbound TypeVar index in a type, without duplicates.
 fun collect_type_vars(a: TypeArena, ty: u32, out: List<u32>): void {
     val resolved = resolve(a, ty)
     match Arena.get(a, resolved) {
@@ -51,7 +51,7 @@ fun collect_type_vars(a: TypeArena, ty: u32, out: List<u32>): void {
     }
 }
 
-// 每次调用独立实例化。显式实参按签名中类型变量的首次出现顺序绑定。
+// Instantiate independently at each call. Bind explicit arguments in the order type variables first appear in the signature.
 pub fun instantiate_fn_type(a: TypeArena, fn_ty: u32): u32 {
     instantiate_fn_with_args(a, fn_ty, [])
 }
@@ -91,7 +91,7 @@ fun instantiate_fn_with_args(a: TypeArena, fn_ty: u32, args: u32[]): u32 {
     }
 }
 
-// 按替换表重建类型(命中的 TypeVar 换新;其余臂按结构重建)。
+// Rebuild a type from the substitution table, replacing matched TypeVars and rebuilding other variants structurally.
 fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
     val resolved = resolve(a, ty)
     match Arena.get(a, resolved) {
@@ -146,7 +146,11 @@ fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
         },
         TArray(_) => {
             val p = array_parts(a, resolved)
-            make_array(a, substitute_type(a, p.a, subst), p.b)
+            if array_is_fixed(a, resolved) {
+                make_fixed_array(a, substitute_type(a, p.a, subst), p.b)
+            } else {
+                make_array(a, substitute_type(a, p.a, subst), p.b)
+            }
         },
         TThrow(_) => {
             val p = thr_parts(a, resolved)
@@ -191,7 +195,7 @@ fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
         TForeignFn(_) => {
             make_foreign_fn(a, substitute_type(a, foreign_fn_ret(a, resolved), subst))
         },
-        // 标量/Never/Unknown/Void/Null/ModuleRef/Timer:无子节点。
+        // Scalar, Never, Unknown, Void, Null, ModuleRef, and Timer have no child types.
         _ => { resolved },
     }
 }
@@ -227,8 +231,8 @@ fun detail_id_of_ty_local(a: TypeArena, h: u32): u32 {
     }
 }
 
-// freshen:未绑非 rigid TypeVar → 全新 var(Fn 内部不收集,调用点由
-// instantiate_fn_type 统一实例化)。
+// Freshen each unbound, non-rigid TypeVar. Do not collect variables inside Fn here;
+// instantiate_fn_type handles them uniformly at the call site.
 pub fun freshen_type(a: TypeArena, ty: u32): u32 {
     val free_vars = List.empty<u32>()
     collect_free_vars(a, ty, free_vars)

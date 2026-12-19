@@ -136,6 +136,8 @@ pub enum ReachableReason {
     // -- Definite entry points (always reachable, never eliminated) --
     /// is_entry=true
     Entry,
+    /// Called during startup from a top-level global initializer.
+    GlobalInitializer,
     /// extern_c_body is not None
     ExternC,
     /// @extern attribute
@@ -159,7 +161,7 @@ pub enum ReachableReason {
 impl ReachableReason {
     /// Definite entry: never eliminated by reachability analysis.
     pub fn is_definite(&self) -> bool {
-        matches!(self, Self::Entry | Self::ExternC | Self::ExternAttr)
+        matches!(self, Self::Entry | Self::GlobalInitializer | Self::ExternC | Self::ExternAttr)
     }
     /// Conservative entry: not eliminated during single-module analysis; may be downgraded by cross-module analysis.
     pub fn is_conservative(&self) -> bool {
@@ -496,7 +498,9 @@ pub fn classify_side_effect(
                 // sema MethodSigInfo lookup: async/throwing methods are always impure
                 if let Some(dot) = name.rfind('.') {
                     let type_name = &name[..dot];
-                    if let Some(method_idx) = sema.lookup_method_idx(type_name, method) {
+                    let call_key = crate::sema::Sema::module_expr_key(module_name, expr_id.0 as u64);
+                    let is_async = sema.method_async_calls.get(&call_key).copied().unwrap_or(false);
+                    if let Some(method_idx) = sema.lookup_method_idx_mode(type_name, method, is_async) {
                         let type_idx = sema.type_def_idx(type_name)?;
                         let type_def = &sema.type_defs[&type_idx];
                         let method_sig = type_def.methods.get(method_idx as usize)?;
@@ -1022,6 +1026,37 @@ pub fn build_call_graph(module: &Module, arena: &AstArena, sema: &SemaResult) ->
             }
         }
     }
+
+    // Global variable initializers are emitted into the entry function at
+    // build time, but they are not part of any function body in the source
+    // call graph. Treat direct calls from those initializers as additional
+    // roots so private functions used to create global values are compiled.
+    // This matters for cold Async values too. Their body is only run later,
+    // but the placeholder must still contain the function's IR when awaited.
+    let initializer_caller = FuncId(u32::MAX);
+    for decl in &module.declarations {
+        let Decl::ExprDecl { stmt: Some(stmt_id), .. } = &decl.node else { continue };
+        let value = match &arena.stmt(*stmt_id).node {
+            Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => *value,
+            _ => continue,
+        };
+        collect_call_edges(
+            value,
+            arena,
+            initializer_caller,
+            "<global initializer>",
+            module_name,
+            sema,
+            &mut cg,
+        );
+    }
+    if let Some(callees) = cg.edges.remove(&initializer_caller) {
+        for callee in callees {
+            cg.entry_reasons
+                .entry(callee)
+                .or_insert(ReachableReason::GlobalInitializer);
+        }
+    }
     detect_recursion(&mut cg);
     cg
 }
@@ -1058,7 +1093,10 @@ fn mark_entry_reason(
         if let Some(type_idx) = sema.type_def_idx(type_name) {
             let type_id = dynamic_type_id(type_idx);
             for entry in sema.witness_table.entries() {
-                if entry.type_id == type_id && entry.method_slots.contains_key(method_name) {
+                if entry.type_id == type_id
+                    && (entry.method_slots.contains_key(format!("{method_name}\0sync").as_str())
+                        || entry.method_slots.contains_key(format!("{method_name}\0async").as_str()))
+                {
                     cg.entry_reasons.insert(func, ReachableReason::TraitMethod);
                     return;
                 }

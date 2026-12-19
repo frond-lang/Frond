@@ -27,7 +27,7 @@ var environments: Map<i64, Environment> = Map.empty<i64, Environment>()
 var lexical_owner: usize = 0
 var cells: Map<i64, bool> = Map.empty<i64, bool>()
 var local_rows: Map<i64, i64> = Map.empty<i64, i64>()
-type Replay = Replay(pub module_name: str, pub ast: AstArena, pub body: i64, pub rt: i64?,
+type Replay = Replay(pub module_name: str, pub ast: AstArena, pub body: i64, pub rt: i64?, pub is_async: bool,
     pub params: Prm[], pub tps: str[], pub args: u32[], pub receiver: u32,
     pub names: str[], pub types: u32[])
 var replays: Map<i64, Replay> = Map.empty<i64, Replay>()
@@ -43,7 +43,8 @@ pub fun replay_closure(a: TypeArena, s: SemaRes, ri: usize, tables: Mono.FTabs, 
     val pending = replays.get(ri as i64)
     if pending == null { return false }
     val spec = pending!
-    Mono.replay_lexical_body(a, s, spec.tps, spec.params, spec.rt, spec.body, spec.args, spec.receiver,
+    Mono.replay_lexical_body(a, s, spec.tps, spec.params, spec.rt, spec.is_async,
+        spec.body, spec.args, spec.receiver,
         spec.ast, tables, progress, spec.module_name, spec.names, spec.types)
     true
 }
@@ -166,7 +167,8 @@ pub fun lexical_closure(lib: Lib, ctx: u64, b: u64, a: TypeArena, s: SemaRes, ow
         [Prm(name, null)] ++ params, [signature] ++ parts.ps, ret, asynchronous, receiver)?
     environments.set(ri as i64, Environment(lexical_owner, captures))
     if key == "" && receiver != 0 {
-        replays.set(ri as i64, Replay(owner, ast, body, null, params, [], [], receiver, [], []))
+        replays.set(ri as i64, Replay(owner, ast, body, null, asynchronous,
+            params, [], [], receiver, [], []))
     }
     val closure = make_closure(lib, ctx, b, cache, a, s, ri, env, true)?
     if name != "" {
@@ -192,7 +194,7 @@ pub fun specialize_local(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Ma
     if types.len() != spec.names.len() || !args_resolvable(a, s, types) {
         throw FfiError(Other, "cannot infer type arguments for local function '{name}'")
     }
-    val key = Mono.mono_cache_key(a, spec.owner, "{name}.{id}", types)
+    val key = Mono.mono_cache_key(a, spec.owner, "{name}.{id}", types, spec.async_body)
     val known = specializations.get(key)
     if known != null { return Ok((known ?? 0) as usize) }
     var ph: u32[] = []
@@ -217,8 +219,8 @@ pub fun specialize_local(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Ma
         bindings = bindings ++ [spec.fields[i].ty]
         i = i + 1
     }
-    replays.set(row as i64, Replay(spec.owner, spec.ast, spec.body, spec.rt, spec.params, spec.names,
-        types, spec.receiver, names, bindings))
+    replays.set(row as i64, Replay(spec.owner, spec.ast, spec.body, spec.rt, spec.async_body,
+        spec.params, spec.names, types, spec.receiver, names, bindings))
     Ok(row)
 }
 

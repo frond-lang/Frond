@@ -1,6 +1,12 @@
 # 自举计划(BOOTSTRAP_PLAN)
 
-> 2026-12-16 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
+> 2026-12-19 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
+
+## 当前状态（2026-12-19）
+
+Windows x86_64 本轮从 Rust 宿主种子连续完成三代自编。第二、三代 `Main.o` 的 SHA-256 均为 `5c2090912455b3413b79f50bb1279c38dc94008c21e4ec46d363a93cdaf7fedf`。第三代检查完整编译器源码报告零错误。随后的原生功能套件为 106/106 通过，零编译失败、零运行失败、零跳过。该结果覆盖了历史 BUG #105 曾触发的编译器语义路径；该问题的旧 workaround 已移除。
+
+Linux ARM64 已在 QEMU Alpine guest 中使用官方 LLVM 21.1.8 和 lld 21.1.8 完成 O0/O2 算术、数组、异步和线程运行验证。ARM64 编译器完成启动、词法、语法和源码类型检查，O0、O2 两个优化级别均完成三代自举固定点，第二代与第三代 `Main` 和 `Main.o` 逐字节一致。当前主要待补的是 macOS x86_64 与 arm64 的原生执行和固定点验收。Stage 4 的 Rust 引擎退役仍未开始。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
@@ -416,7 +422,7 @@ assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空�
 
 | 平台 | 链接视图 | 产物下限 |
 |---|---|---|
-| linux-gnu | manylinux_2_28 的 crt(Scrt1/crti/crtn)+ 真身 `libc/libm/libdl`(仅链接期,tarball 内置) | glibc ≥ 2.28(RHEL8+/Ubuntu 20.04+/Debian 10+) |
+| linux-gnu | manylinux_2_28 的 crt(Scrt1/crti/crtn)+ 真身 `libc/libm/libdl` 与 `libgcc.a`(仅链接期,tarball 内置) | glibc ≥ 2.28(RHEL8+/Ubuntu 20.04+/Debian 10+) |
 | windows-msvc | mingw-w64 crt + import 档案(crt2/dllcrt2/libmingwex + kernel32/ws2_32/msvcrt 等,tarball 内置;来源 = niXman 16.1.0 **msvcrt** 定版下载,GCC 运行库在其版本化目录) | 一切 x64 Windows(msvcrt.dll 冻结随系统) |
 | apple-darwin | 工具链的 `linkview/libSystem.tbd`；旧包通过 `SDKROOT` 读取 macOS SDK。链接参数 `-platform_version macos 11.0 …` 指定下限 | macOS ≥ 11 |
 
@@ -436,7 +442,7 @@ assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空�
   macos-latest SDK 默认值 = macOS 版 glibc 事故);③ Windows `libLLVM.dll`
   已 /MT 零 CRT 依赖。
   ④ Linux 链接细节:glibc 2.34 之前 dl/m 未并入 libc → linkview 带真身
-  `libc.so.6/libm.so.6/libdl.so.2`(libdl 的 soname 历来是 .so.2;
+  `libc.so.6/libm.so.6/libdl.so.2` 与 `libgcc.a`(libdl 的 soname 历来是 .so.2;
   frondc 自身 dlopen libLLVM 要 libdl),
   链接期按绝对路径直接吃 `libc.so.6` 真身,绕开用户机无 glibc-dev 时缺失
   的 libc.so 链接脚本。
@@ -1948,12 +1954,9 @@ manylinux_2_28 链接视图生成 PIE。Ubuntu 24.04 x86_64 虚拟机随后用
 退出码全部符合 `EXPECT-EXIT`。Linux 链接命令增加了 `--as-needed`
 与 `libdl.so.2`，供编译器在 glibc 2.28 上解析动态加载函数。
 
-Linux arm64 用同样的交叉种子方法，在 QEMU 模拟的 Ubuntu 24.04 arm64
-系统中使用该架构的 LLVM 和 lld 完成二、三代自编。`cmp` 确认了固定点，
-目标文件的 SHA-256 为
-`e6ecb0f7e0d39cbd181c76c3b1ce43b088cd222b732f5ac09999cae127db3cb0`。
-第三代完整源码自检同样报告零错误，并通过全部 66 个原生样例。
-两个 Linux 目标均统计到 147577 项表达式类型。
+Linux arm64 已在 QEMU Alpine 3.24 guest 中使用官方 LLVM 21.1.8 和 lld 21.1.8 完成二、三代自编。O0 的二、三代 `Main.o` SHA-256 均为
+`b3f7390e25cc9d28a41c67fc340f092b55a1a0e80fdf4a452a8d1a972f897360`，O2 的二、三代 `Main.o` SHA-256 均为
+`e191f50a8497267bed97f454ed65837191bae2229879ebb957b516a8f3c6f81a`。两个优化级别的可执行文件和目标文件均经 `cmp` 确认固定点，第三代完整源码自检报告 97 modules、0 errors、0 warnings。算术、数组、异步、线程、模式、错误传播和清理项目在 O0/O2 各通过 395 项检查，固定数组负例和算术边界负例也均按预期失败或陷阱退出。
 
 macOS x86_64 和 arm64 的完整编译器均已交叉发射目标文件。通过
 `Toolchain.link` 调用项目 lld，两个 Mach-O 可执行文件都含入口，

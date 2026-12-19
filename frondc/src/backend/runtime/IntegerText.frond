@@ -6,7 +6,7 @@ import backend.layout.Scalar.{llty_for, opaque_ptr, tmp, ty_bits, ty_signed}
 import backend.runtime.Alloc.{call_alloc_dyn}
 import std.ffi.FfiError
 
-// 十进制转换保留源整数的符号和位宽。窄整数扩展到 64 位，共用同一个运行时函数。
+// Decimal conversion preserves the source integer’s sign and width. Widen narrow integers to 64 bits and use the same runtime function.
 pub fun integer_string_ir(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     v: u64, source: Ty): Throw<u64, FfiError> {
     val wide = ty_bits(source) == 128

@@ -4,7 +4,7 @@ import sema.Semares.{SemaRes}
 import sema.Ictx.{ICtx}
 import sema.inference.Diagnostics.{add_error_at}
 
-// ─── 检查非 void 函数是否缺少返回值 ───────────────────────────
+// ── Check that non-void functions return a value ─────────────────────────────
 
 fun body_stmt_has_exit(ast: AstArena, stmt: i64): bool {
     match ast.stmt(stmt).node {
@@ -129,7 +129,7 @@ fun stmt_tree_has_break(ast: AstArena, expr: i64): bool {
     }
 }
 
-// 非声明非 void 返回 + 块体无尾表达式且无 return/throw → 报错。
+// Report an error when a non-declaration, non-void block has no tail expression and no return or throw.
 pub fun check_missing_return_value(ctx: ICtx, a: TypeArena, s: SemaRes, what: str, ret_ty0: u32,
     body: i64, ast: AstArena, line: i64, column: i64): void {
     var ret_ty = ret_ty0
@@ -166,7 +166,7 @@ pub fun check_missing_return_value(ctx: ICtx, a: TypeArena, s: SemaRes, what: st
         line, column)
 }
 
-// 同步函数声明 Throw 但尾部裸值(from_datetime_utc/scanln 泄漏类)。
+// A synchronous function declares Throw but returns a bare tail value, as in a payload-leak case such as from_datetime_utc or scanln.
 pub fun check_throw_tail_wrapped(ctx: ICtx, a: TypeArena, s: SemaRes, what: str, ret_ty: u32,
     body: i64, body_ty: u32, ast: AstArena, line: i64, column: i64): void {
     match Arena.get(a, resolve(a, ret_ty)) {

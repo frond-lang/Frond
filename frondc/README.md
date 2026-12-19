@@ -2,23 +2,27 @@
 
 [标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md) 说明通用能力、目标策略与后端绑定的归属。[原生内存架构](MEMORY_ARCHITECTURE.md) 说明自举任务区域、普通程序的 LXR、共享资源管理和实测结果。
 
-`fronc native --std <std 目录> <入口.frond>` 在一次编译中生成用户代码和选中的目标模块，每个入口输出一个目标文件。一次命令编译多个入口时，同名产物会按出现顺序加 `_2`、`_3` 等后缀，避免互相覆盖。Windows 上，多入口命令若包含非 ASCII 基名，会为这次命令使用 `frondc_entry_N` 形式的 ASCII 基名，避免 Unicode 大小写折叠造成重名。普通程序使用 LXR，自举编译器使用 Region。当前版本在 Windows x86_64 上验证了两条三代自举链。Linux 与 macOS 的 x86_64 和 AArch64 目标完成交叉链接验证。较早版本的分平台自举记录见[自举计划](BOOTSTRAP_PLAN.md)。
+`fronc native --std <std 目录> <入口.frond>` 在一次编译中生成用户代码和选中的目标模块，每个入口输出一个目标文件。一次命令编译多个入口时，同名产物会按出现顺序加 `_2`、`_3` 等后缀，避免互相覆盖。Windows 上，多入口命令若包含非 ASCII 基名，会为这次命令使用 `frondc_entry_N` 形式的 ASCII 基名，避免 Unicode 大小写折叠造成重名。普通程序使用 LXR，自举编译器使用 Region。当前版本在 Windows x86_64 上验证了两条三代自举链。Linux、macOS 的 x86_64 和 AArch64，以及 Windows MSVC 目标已验证目标文件生成。链接器可通过 `--linkview <目录>` 接收目标启动文件和运行库。Linux 目录需含 `Scrt1.o`、`crti.o`、`crtn.o`、`libc.so.6`、`libc_nonshared.a`、`libgcc.a` 和 `libdl.so.2`。Windows GNU 目录需含 MinGW CRT 与导入库。Windows MSVC 目录需含 `libcmt.lib`、`libvcruntime.lib`、`libucrt.lib` 和 `kernel32.lib`。macOS 链接使用 `SDKROOT` 选择 SDK，也可通过 linkview 提供 `libSystem`。Linux ARM64 的 QEMU 验证覆盖了 O0/O2 算术和数组功能样例，以及 ARM64 编译器的启动、词法、语法和完整源码类型检查。使用官方 LLVM 21.1.8 和 lld 21.1.8 在 O0、O2 两个优化级别完成了三代自举固定点，第二代与第三代 `Main` 和 `Main.o` 均逐字节一致。异步、线程、数组、模式、错误传播和清理回归在 O0/O2 均通过。交叉生成的程序不能用当前 `fronc native --run` 执行。较早版本的分平台自举记录见[自举计划](BOOTSTRAP_PLAN.md)。
 
-Rust 宿主负责初始种子和 `.fndo` 运行路径。计算函数表已增至 356 项，旧 `.fndo` 需重新构建。Frond 编写的编译器从 AST 直接生成 LLVM IR。
+Rust 宿主负责初始种子和 `.fndo` 运行路径。计算函数表已增至 357 项，solidify schema 为 8，旧 `.fndo` 需重新构建。Frond 编写的编译器从 AST 直接生成 LLVM IR。
 
 ## 进程、线程和协程
 
 用 `fronc native --std std Main.frond` 编译[并发示例](../README.md#os-threads)。生成的程序直接调用目标系统，调度器和跨线程数据传递代码随程序一起链接。
 
 - `std.os.Proc` 支持启动子进程、捕获输出、读取 PID、等待、超时和终止。Windows 使用宽字符命令行，POSIX 使用 `posix_spawnp`。
-- `std.os.Thread` 提供 `spawn`、`current_id`、`yield_now` 和 `JoinHandle<T>.join()`。每个线程拥有独立的堆、全局变量快照和协程调度器。普通对象按图复制并保留别名与循环引用，深度由显式工作栈处理。Channel、Sender、Receiver 和 Atomic 共享状态，嵌套共享状态也用工作队列遍历，没有固定层数上限。含任务句柄、JoinHandle、其他线程的连接句柄或原生资源的快照会被拒绝。AcceptResult 携带刚接受的套接字句柄，也不能跨线程传递。
-- 调用 `async fun` 会把任务放入当前线程的队列。`task.await()` 可重复等待，`task.cancel()` 请求协作取消。挂起、循环检查点和函数返回路径会处理取消，已注册的 `defer` 逆序运行并可继续等待异步清理。阻塞式 `join()` 和进程等待会暂停当前线程上的调度。
+- `std.os.Thread` 提供 `spawn`、`current_id`、`yield_now`、`JoinHandle<T>.join()` 和 `is_finished()`。裸写 `join()` 会阻塞当前 OS 线程，`join().await()` 会挂起当前协程等待线程完成，同线程的其他协程仍可运行。每个线程拥有独立的堆、全局变量快照和协程调度器。普通对象按图复制并保留别名与循环引用，深度由显式工作栈处理。Channel、Sender、Receiver 和 Atomic 共享状态，嵌套共享状态也用工作队列遍历，没有固定层数上限。`JoinHandle` 可跨线程传递，所有副本共享一次 join。取消 `join().await()` 会释放等待者持有的句柄副本；丢弃最后一个句柄会让 worker 脱离管理并继续运行。Async 任务句柄及具有线程亲和性或原生所有权的资源句柄不能跨线程传递。AcceptResult 携带刚接受的套接字句柄，也不能跨线程传递。Rust 宿主会把 worker panic 转成 `ThreadError`，原生 fatal trap 会终止整个进程。
+- 调用 `async fun` 会立即求值参数并返回冷 `Async<T>` 任务。任务体在首次 `.await()` 时启动，后续等待共享同一结果。异步函数体内的另一个异步调用也保持冷态，必须显式 `.await()` 才会启动；要返回任务句柄，结果类型需写成 `Async<Async<T>>`。async 函数必须把返回类型写成 `Async<T>`，普通 `fun` 不能返回 `Async<T>`。`task.cancel()` 请求协作取消。挂起、循环检查点和函数返回路径会处理取消，已登记的 `defer` 逆序运行并可继续等待异步清理。显式使用阻塞 join 和进程等待会暂停当前线程上的调度。
+
+整数溢出按操作数位宽环绕，包括最小有符号整数除以 `-1`。Rust 宿主和原生后端对整数除零、取模零及越界移位采用相同规则。非入口函数返回 `Throw<T, E>` 且 `E` 能接收 `ArithmeticError` 时，运算错误会运行已登记的 `defer`，再作为 `Throw` 返回。其他情况会触发进程 trap。`ArithmeticError` 作为普通错误值显式返回时，仍按普通控制流处理。
+
+固定数组注解 `T[N]` 要求值的长度已知且等于 `N`。静态长度不符会在类型检查时报错，动态数组不能传入固定长度参数或注解。固定数组可以传给动态数组参数或注解。
 
 原生调度器在 Windows 上使用 Fiber，在 Linux 和 macOS 上使用 `ucontext`。编译器自身的 Region 自举路径保留同步调用约定。实现细节见[原生内存架构](MEMORY_ARCHITECTURE.md#并发程序的所有权与调度)。
 
 ## 错误传播和清理
 
-对 `Throw<T, E>` 使用 `?` 时，成功路径取出 `T`。失败时，返回 `Throw` 的函数转发原错误，`void` 和 `Async<void>` 函数提前结束。这同样适用于 `task.await()?`。无返回值的 `main` 完成清理后以退出码 0 结束。需要报告失败时，可用 `match` 处理错误并在返回整数的 `main` 中指定退出码。
+对 `Throw<T, E>` 使用 `?` 时，成功路径取出 `T`。失败时，返回 `Throw` 的函数转发原错误，`void` 和 `Async<void>` 函数提前结束。这同样适用于 `task.await()?`。`throw e` 只允许出现在返回 `Throw<T, E>` 的函数体内，且 `e` 必须兼容错误类型 `E`。无返回值的 `main` 完成清理后以退出码 0 结束。需要报告失败时，可用 `match` 处理错误并在返回整数的 `main` 中指定退出码。
 
 只有执行到的 `defer` 才会登记。循环内逐轮登记的清理在退出该循环时逆序执行，函数级清理在函数退出时执行。`defer` 内的 `?` 失败只会跳过本条清理剩余的语句，已登记的其他清理仍会执行，原返回值或错误保持不变。
 
@@ -111,10 +115,7 @@ python tests/scripts/native_functional.py Frond/frondc/out/fronc.exe --json resu
 运行失败和平台跳过项。任一项目失败时退出码为 1。修改 Rust 宿主的模式匹配或优化规则后，
 请用新宿主重新执行 `frond build`，让 `.fndo` 包含更新后的计算图。
 
-整数溢出按位宽环绕。在返回 `Throw<T, E>` 且 `E` 能接收 `ArithmeticError` 的原生函数中，整数除零、取模零和
-移位量越界会构造 `ArithmeticError`，运行已登记的 `defer`，再按 `Throw` 返回。若声明的 `E` 不能接收该类型，
-或函数没有错误返回通道，这些输入会触发 `llvm.trap`，防止 LLVM 对除零和越界移位产生未定义结果。
-Rust 引擎目前会在任意返回类型的运算结果中携带 `ArithmeticError`，两种后端对无法表达该错误的函数仍有语义差异。
+整数溢出按操作数位宽环绕，包括最小有符号整数除以 `-1`。Rust 宿主和原生后端对整数除零、取模零及越界移位采用相同规则。非入口函数返回 `Throw<T, E>` 且 `E` 能接收 `ArithmeticError` 时，运算错误会运行已登记的 `defer`，再作为 `Throw` 返回。其他情况会触发进程 trap。`ArithmeticError` 作为普通错误值显式返回时，仍按普通控制流处理。
 
 [Sources](src/backend/runtime/Sources.frond) 按平台和功能选择目标模块。自举时从编译器入口定位 `src/memory/target`，从 `--std` 定位所需的标准库文件，逐模块打包。`memory/target` 和标准库的 `internal` 模块只走受限清单，不能加入公共 pack。普通程序使用编译器内嵌的目标源码，和用户代码共用一个 LLVM 模块。
 

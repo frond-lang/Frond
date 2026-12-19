@@ -1,4 +1,4 @@
-// 输出 token 列表和语法树的稳定调试表示。
+// Print stable debug representations of token lists and syntax trees.
 
 import syntax.Lex.{lexeme, tokenize_bytes}
 import syntax.AstPrinter.{print_module}
@@ -13,7 +13,7 @@ val spaces: str[] = [
     "                   ", "                    ",
 ]
 
-// 将行号按指定宽度右对齐。
+// Right-align a line number to the requested width.
 fun pad_left(s: str, width: i64): str {
     val n = s.len() as i64
     if n >= width {
@@ -23,7 +23,7 @@ fun pad_left(s: str, width: i64): str {
     }
 }
 
-// 将列号和 token 名称按指定宽度左对齐。
+// Left-align a column number and token name to the requested width.
 fun pad_right(s: str, width: i64): str {
     val n = s.len() as i64
     if n >= width {
@@ -33,7 +33,7 @@ fun pad_right(s: str, width: i64): str {
     }
 }
 
-// 输出行号、列号、token 名称和源码词素。
+// Print the line number, column number, token name, and source lexeme.
 fun format_line(sb: u8[], t: Tk): str {
     val lex = lexeme(sb, t)
     pad_left("{t.line}", 4) + ":" + pad_right("{t.column}", 3) + " " +

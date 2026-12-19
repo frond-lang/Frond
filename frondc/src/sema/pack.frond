@@ -1,4 +1,4 @@
-// 语义分析包。声明注册、类型关系、表达式推断、单态化和报告生成由各模块协作完成。
+// Semantic-analysis package. Declaration registration, type relations, expression inference, monomorphization, and report generation are coordinated by separate modules.
 pub pack Data
 pub pack Envs
 pub pack Semares

@@ -1,7 +1,7 @@
 import std.collections.List
 import std.collections.Map
 import syntax.Ast
-import types.Arena.{TypeArena, fresh_type_var, make_adt, make_array, make_fn, make_generic, make_nullable, make_ref, make_trait}
+import types.Arena.{TypeArena, fresh_type_var, make_adt, make_array, make_fixed_array, make_fn, make_generic, make_nullable, make_ref, make_trait}
 import sema.Data
 import sema.Populate.{expand_type_alias}
 import sema.Semares.{SemaRes, get_type_def, is_trait_annotation, resolve_trait_key, resolve_type_key}
@@ -9,7 +9,7 @@ import sema.Ictx.{ICtx, current_this_type, is_builtin_generic_type, make_builtin
 import sema.Typeast.{resolve_name_to_type}
 import sema.inference.Diagnostics.{add_error_at}
 
-// ─── TypeRepr → TypeHandle(签名恢复;ctx 感知 this/解析链)────────
+// ── Reconstruct a type handle from TypeRepr with context for this and name resolution ──
 
 pub fun type_repr_to_handle_ctx(ctx: ICtx, a: TypeArena, s: SemaRes, r: TR): u32 {
     match r {
@@ -71,14 +71,14 @@ pub fun type_repr_to_handle_ctx(ctx: ICtx, a: TypeArena, s: SemaRes, r: TR): u32
             }
             make_fn(a, hs, type_repr_to_handle_ctx(ctx, a, s, ret))
         },
-        TRArray(elem, _) => {
-            make_array(a, type_repr_to_handle_ctx(ctx, a, s, elem), null)
+        TRArray(elem, size) => {
+            make_fixed_array(a, type_repr_to_handle_ctx(ctx, a, s, elem), size)
         },
     }
 }
 
 pub fun ctor_field_type_sub(ctx: ICtx, a: TypeArena, s: SemaRes, r0: TR, params: str[], args: u32[]): u32 {
-    // 参数即席重绑:match 会窄化 var,尾部调用须用未窄化句柄。
+    // Rebind narrowed variables locally. Match may narrow a variable, but the final call must use the original handle.
     val r = r0
     match r {
         TRNamed(name) => {
@@ -97,9 +97,9 @@ pub fun ctor_field_type_sub(ctx: ICtx, a: TypeArena, s: SemaRes, r0: TR, params:
     }
 }
 
-// ─── this 参数 ────────────────────────────────────────────────────
+// ── this parameter ──────────────────────────────────────────────────────────
 
-// this 参数接受 ThisType 或 RefType<ThisType>。
+// Accept ThisType or RefType<ThisType> as a this parameter.
 pub fun is_this_param_full(ta: i64?, ast: AstArena): bool {
     match ta {
         null => { false }
@@ -118,8 +118,8 @@ pub fun is_this_param_full(ta: i64?, ast: AstArena): bool {
     }
 }
 
-// this 参数类型:ThisType → 域类型;RefType<ThisType> → Ref<域类型>;
-// 显式注解 → 报错 + 新 var。
+// For a this parameter, ThisType resolves to the domain type and RefType<ThisType> to Ref<domain type>.
+// An explicit annotation is an error and produces a fresh type variable for recovery.
 pub fun infer_this_param(ctx: ICtx, a: TypeArena, s: SemaRes, ta: i64?, ast: AstArena): u32 {
     val this_ty = current_this_type(ctx)
     if this_ty == null {

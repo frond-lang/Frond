@@ -1,6 +1,6 @@
-// 按声明顺序完成模块注册、导入处理、类型推断和约束求解。
-// 检查前注册构造器、函数签名和 trait 见证，随后检查声明体并收集
-// 单态化实例。诊断只包含当前模块新增的错误和警告。
+// Analyze a module in declaration order by registering imports, inferring types, and solving constraints.
+// Register constructors, function signatures, and trait witnesses before checking declaration bodies and collecting
+// monomorphized instances. Report only errors and warnings added by the current module.
 
 import std.collections.List
 import std.collections.Map
@@ -18,6 +18,7 @@ import sema.Modenv.{populate_witness_table, predeclare_declarations, process_imp
 import sema.Relate.{check_type_node}
 import sema.Infer.{check_decl, infer_expr}
 import sema.inference.Solver.{solver_solve}
+import sema.inference.Unify.{resolve_concrete_return_requirements, validate_return_requirements}
 import sema.Mono.{collect_monomorph_instances, collect_trait_default_instances, validate_trait_inheritance, validate_trait_method_bindings}
 
 fun bound_type_var_count(a: TypeArena): usize {
@@ -36,7 +37,7 @@ fun bound_type_var_count(a: TypeArena): usize {
 // ─── check_alias_cycles────────────────────────────────────
 
 pub fun check_alias_cycles(s: SemaRes): void {
-    // 已报环的去重(跨模块累积表)。
+    // Deduplicate cycle diagnostics across the accumulated module table.
     val reported = List.empty<str>()
     var i: usize = 0
     while i < s.errors.len() {
@@ -47,7 +48,7 @@ pub fun check_alias_cycles(s: SemaRes): void {
         i = i + 1
     }
     val to_report = List.empty<str>()
-    // 只检查本模块新增的别名。环中最后一个别名注册后，就能从它找到整个环。
+    // Check only aliases added by this module. Once the last alias in a cycle is registered, it can reveal the entire cycle.
     i = s.checks_scan_base
     while i < s.type_defs.len() {
         val td = s.type_defs.get(i) ?? TDef("", TAlias, [], [], null, null, [], [])
@@ -64,7 +65,7 @@ pub fun check_alias_cycles(s: SemaRes): void {
                     target_name => {
                         if list_has_str(visiting, target_name) {
                             chain.push(target_name)
-                            // 环起点 = 链中该名首现。
+                            // The cycle begins at the first occurrence of this name in the chain.
                             var start: usize = 0
                             var k: usize = 0
                             while k < chain.len() {
@@ -95,7 +96,7 @@ pub fun check_alias_cycles(s: SemaRes): void {
                                         chain.push(target_name)
                                         current = t.target_type_name
                                     } else {
-                                        // 非 alias:无环。
+                                        // This declaration is not an alias, so the chain contains no cycle.
                                         go = false
                                     }
                                 },
@@ -119,7 +120,7 @@ pub fun check_alias_cycles(s: SemaRes): void {
 pub fun check_duplicate_ctor_fields(s: SemaRes): void {
     val reported = List.empty<str>()
     val new_errors = List.empty<str>()
-    // 增量:重复字段只可能来自新类型的构造器。
+    // For incremental checking, duplicate fields can only come from constructors of newly added types.
     var i: usize = s.checks_scan_base
     while i < s.type_defs.len() {
         val td = s.type_defs.get(i) ?? TDef("", TAlias, [], [], null, null, [], [])
@@ -156,9 +157,9 @@ pub fun check_duplicate_ctor_fields(s: SemaRes): void {
     }
 }
 
-// ─── builtin 合成类型注册(define_builtin_types 的数据)────────────
+// ── Register synthesized builtin types from define_builtin_types ─────────────
 
-// sig 构造便捷。
+// Helper for constructing signatures.
 fun bsig(name: str, param_reprs: TR[], return_repr: TR?, intrinsic: IK?): MSig {
     var pir: bool[] = []
     var i: usize = 0
@@ -224,7 +225,7 @@ pub fun register_builtin_method_sigs(s: SemaRes): void {
     ])
 }
 
-// ─── kind 检查 ───────────────────────────────────────────────────
+// ── Kind checking ───────────────────────────────────────────────────────────
 
 pub fun run_kind_checks(s: SemaRes, m: ModuleAst): void {
     val errors = List.empty<SErr>()
@@ -273,17 +274,17 @@ pub fun run_kind_checks(s: SemaRes, m: ModuleAst): void {
     }
 }
 
-// ─── 模块语义分析入口 ────────────────────────────────────────────
+// ── Module semantic-analysis entry point ────────────────────────────────────
 
 pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
     m: ModuleAst, root_env: u32, all_modules: List<ModuleAst>, tables: Mono.FTabs): void {
-    // 注册当前模块中的类型和方法信息。
+    // Register the types and method metadata in the current module.
     populate_module(a, s, m, all_modules)
-    // 检查别名循环和构造器字段重名。
+    // Check alias cycles and duplicate constructor fields.
     check_alias_cycles(s)
     check_duplicate_ctor_fields(s)
     s.checks_scan_base = s.type_defs.len()
-    // 初始化本模块的推断上下文，并记录本轮新增类型变量的起点。
+    // Initialize the inference context for this module and record the first type-variable index allocated this pass.
     reset_state(ctx)
     ctx.current_module_env = null
     ctx.current_module_logical_path = module_logical_path(m.name)
@@ -291,13 +292,13 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
     s.current_module_name = m.name
     val type_vars_baseline = tvars_len(a)
     process_import_decls(ctx, a, s, m, root_env)
-    // 预声明符号，以支持声明体中的前向引用。
+    // Predeclare symbols so declaration bodies can use forward references.
     predeclare_declarations(ctx, a, s, m, root_env)
-    // 构造 trait 见证表。
+    // Build the trait witness table.
     populate_witness_table(ctx, s, m)
-    // 注册内建合成类型，供类型检查和单态化收集使用。
+    // Register synthesized builtin types for type checking and monomorphization collection.
     register_builtin_method_sigs(s)
-    // 在模块环境中推断声明体。
+    // Infer declaration bodies in the module environment.
     val check_env = ctx.current_module_env ?? root_env
     var di: usize = 0
     while di < m.decls.len() {
@@ -305,11 +306,11 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
         check_decl(ctx, a, s, sd.decl, sd.span, m.arena, check_env, -1)
         di = di + 1
     }
-    // 检查类型构造器的 kind 约束。
+    // Check kind constraints on type constructors.
     run_kind_checks(s, m)
-    // 收集泛型调用点并推断对应实例的类型。
+    // Collect generic call sites and infer the types of their instances.
     collect_monomorph_instances(a, s, m, tables)
-    // 求解约束并报告歧义。
+    // Solve constraints and report ambiguous results.
     solver_solve(ctx, a)
     {
         var ei: usize = 0
@@ -325,7 +326,7 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
             ei = ei + 1
         }
     }
-    // 约束求解后重试接收者类型尚未确定的方法调用。
+    // After solving constraints, retry method calls whose receiver types were unresolved.
     {
         var rounds: i64 = 0
         var go = true
@@ -363,7 +364,9 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
         }
         ctx.deferred_calls = List.empty<DCall>()
     }
-    // 未约束的非刚性类型变量默认解析为 void。
+    // First constrain error types from resolved return types so defaulting cannot bind E to void prematurely.
+    resolve_concrete_return_requirements(ctx, a, s)
+    // Default unconstrained, non-rigid type variables to void.
     {
         val void_ty = make(a, TVoid)
         var i: usize = type_vars_baseline
@@ -379,7 +382,9 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
             i = i + 1
         }
     }
-    // 报告默认化后仍未解析的类型变量。
+    // Validate the constraints on ? and throw that depend on final return types.
+    validate_return_requirements(ctx, a, s)
+    // Report type variables that remain unresolved after defaulting.
     {
         var count: i64 = 0
         var i: usize = type_vars_baseline
@@ -398,7 +403,7 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
             Semares.add_error(s, new_err("{count} unresolved type variable(s) after constraint solving", 0, 0))
         }
     }
-    // 验证 trait 方法绑定与继承关系，并收集默认方法实例。
+    // Validate trait method bindings and inheritance, then collect default-method instances.
     validate_trait_method_bindings(a, s, m)
     validate_trait_inheritance(a, s, m)
     collect_trait_default_instances(a, s, m)

@@ -8,7 +8,8 @@ import std.core.mem.internal.WordBuffer.{buffer_free, buffer_get, buffer_len, bu
 import memory.target.heap.Immix.{extent, owner, publish_blocks, rt_frond_gc_alloc}
 import memory.target.lxr.Trace.{edge, edges}
 import memory.target.Resources.{foreign_holder, watch}
-import memory.target.concurrent.Shared.{retain_shared, drop_shared}
+import memory.target.concurrent.Shared.{retain_shared, drop_shared, set_transfer_error}
+import memory.target.concurrent.Threads.{retain_join, drop_join}
 
 fun transfer_kind(obj: u64): u64 {
     val desc = raw_load(obj - 16)
@@ -96,7 +97,9 @@ fun free_packet(packet: u64): void {
     var node = packet
     while node != 0 {
         val next = raw_load(node)
-        if transfer_kind(node + 64) == 3 { drop_shared(raw_load(node + 64)) }
+        val kind = transfer_kind(node + 64)
+        if kind == 2 { drop_join(raw_load(node + 64)) }
+        else if kind == 3 { drop_shared(raw_load(node + 64)) }
         raw_os_free(node)
         node = next
     }
@@ -115,20 +118,31 @@ fun new_node(table: u64, parent: u64, obj: u64): u64 {
     raw_store(node + 40, raw_load(bucket))
     raw_store(bucket, node)
     raw_copy(node + 48, obj - 16, size)
-    if transfer_kind(obj) == 3 { retain_shared(raw_load(obj)) }
+    if transfer_kind(obj) == 2 { retain_join(raw_load(obj)) }
+    else if transfer_kind(obj) == 3 { retain_shared(raw_load(obj)) }
     node
 }
 
 fun transferable(obj: u64): bool {
     val kind = transfer_kind(obj)
-    kind != 1 && kind != 2 && !foreign_holder(obj)
+    kind != 1 && kind != 5 && !foreign_holder(obj)
+}
+
+fun report_untransferable(obj: u64): void {
+    if transfer_kind(obj) == 1 { set_transfer_error(3) }
+    else if transfer_kind(obj) == 5 || foreign_holder(obj) { set_transfer_error(5) }
+    else { set_transfer_error(1) }
 }
 
 // An explicit DFS stack preserves aliases and cycles, and works for deep
 // lists without consuming the caller's native call stack.
 fun copy_graph(root: u64): u64 {
     publish_blocks()
-    if root == 0 || owner(root) == 0 || !transferable(root) { return 0u64 }
+    if root == 0 || owner(root) == 0 { return 0u64 }
+    if !transferable(root) {
+        report_untransferable(root)
+        return 0u64
+    }
     val table = zeroed(2048)
     defer raw_os_free(table)
     val first = new_node(table, 0, root)
@@ -149,6 +163,7 @@ fun copy_graph(root: u64): u64 {
                 val relocation = node + 48 + extent(obj) + index * 8
                 if target == 0 {
                     if !transferable(child) {
+                        report_untransferable(child)
                         free_packet(first)
                         return 0u64
                     }
@@ -172,7 +187,10 @@ fun thaw(packet: u64): u64 {
         val size = extent(node + 64) - 16
         val obj = rt_frond_gc_alloc(size, raw_load(node + 48))
         raw_copy(obj, node + 64, size)
-        if transfer_kind(obj) == 3 {
+        if transfer_kind(obj) == 2 {
+            retain_join(raw_load(obj))
+            watch(obj, raw_load(obj), 2)
+        } else if transfer_kind(obj) == 3 {
             retain_shared(raw_load(obj))
             watch(obj, raw_load(obj), 3)
         }

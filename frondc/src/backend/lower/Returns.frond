@@ -13,7 +13,7 @@ import backend.runtime.Tracing.{tracing, root_stack_object}
 import memory.Escape.{has_result_slot}
 import std.ffi.FfiError
 
-// 函数返回类型、入口状态和控制流目标块。
+// Function return type, entry state, and control-flow destination blocks.
 var cur_ret_h: u32 = 0
 var cur_is_main: bool = false
 var cur_nullable_slot: u64 = 0
@@ -32,8 +32,8 @@ pub fun return_value_ir(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     if ty_kind(Arena.get(a, Arena.resolve(a, cur_ret_h))) == 4 {
         return Ok(value)
     }
-    // 已有的 nullable 和 null 常量直接转发。仅在值提升到 Some 时
-    // 选择存储位置，调用方的临时槽不会进入普通装箱或嵌套调用。
+    // Forward existing nullable values and null constants directly. Choose a storage slot only when promoting a value to Some
+    // so the caller’s temporary slot is not reused for ordinary boxing or nested calls.
     if cur_nullable_slot != 0 {
         val k = ty_kind(Arena.get(a, Arena.resolve(a, value_h)))
         val inner = Arena.nullable_inner(a, Arena.resolve(a, cur_ret_h))
@@ -57,7 +57,7 @@ pub fun emit_value_return(lib: Lib, builder: u64, a: TypeArena, value: u64): Thr
     Ok(void)
 }
 
-// 隐式返回(main → i32 0;void → ret void;值类型 → 零值兜底)。
+// Implicit return: main returns i32 0, void returns void, and value types use a zero-value fallback.
 pub fun emit_implicit_ret(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, ret_h: u32, is_main: bool): Throw<void, FfiError> {
     if is_main {
@@ -75,8 +75,8 @@ pub fun emit_implicit_ret(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>
         return Ok(void)
     }
     val raw = Arena.get(a, rt)
-    // 聚合隐式返回 = null ptr 兜底(控制流完整性优先,语义
-    // 上"漏 return 的聚合值"本就是残缺程序)。
+    // Use a null pointer as the fallback for an implicit aggregate return to keep control flow complete. Semantically,
+    // an aggregate function that falls through without returning is already incomplete.
     if is_agg_kind(agg_kind(a, s, rt)) {
         val lt = opaque_ptr(lib, ctx, cache)?
         val z = Llvm.const_null(lib, lt)?
@@ -99,7 +99,7 @@ pub fun emit_implicit_ret(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>
     Ok(void)
 }
 
-// main 尾值族判定:void / Throw(async void main 的尾/return 族)。
+// Classify valid main tail values: void or Throw, including the tail and return forms of async void main.
 pub fun main_tail_nonint(a: TypeArena, h: u32): bool {
     val raw = Arena.get(a, Arena.resolve(a, h))
     if ty_kind(raw) == 4 {

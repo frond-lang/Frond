@@ -483,6 +483,7 @@ compute_fn_ids! {
     353 => CF_THREAD_JOIN,
     354 => CF_THREAD_CURRENT_ID,
     355 => CF_THREAD_YIELD_NOW,
+    356 => CF_THREAD_IS_FINISHED,
 }
 
 /// Number of entries in `build_compute_fn_table()`.
@@ -492,7 +493,7 @@ compute_fn_ids! {
 /// by a binary with a different table length is rejected at load instead of
 /// silently mis-dispatching node compute fns. `build_compute_fn_table()`
 /// asserts equality so this constant cannot drift silently.
-pub const COMPUTE_FN_TABLE_LEN: u32 = 356;
+pub const COMPUTE_FN_TABLE_LEN: u32 = 357;
 
 // =========================================================================
 // NodeKind — node category (not an op; 9 variants for readiness checks)
@@ -1176,7 +1177,8 @@ pub enum ControlSignal {
     Continue,
 }
 
-/// Checks whether a node is a control-flow node (Return/Break/Continue/Throw).
+/// Checks whether a node can produce a non-local exit (return, break,
+/// continue, propagated throw, checked arithmetic failure).
 ///
 /// Replaces the old control_signal_nodes table check: control-flow semantics are now
 /// expressed directly via compute_fn (CF_RETURN/CF_BREAK/CF_CONTINUE/CF_THROW_WRAP_ERR)
@@ -1187,7 +1189,11 @@ pub enum ControlSignal {
 /// in `effect_class` (whose ControlFlow class additionally contains Gate launch
 /// and match fallback).
 pub fn is_control_flow_compute_fn(cf: ComputeFnId) -> bool {
-    cf == CF_RETURN || cf == CF_BREAK || cf == CF_CONTINUE || cf == CF_THROW_WRAP_ERR
+    cf == CF_RETURN
+        || cf == CF_BREAK
+        || cf == CF_CONTINUE
+        || cf == CF_THROW_WRAP_ERR
+        || is_checked_integer_arithmetic(cf)
 }
 
 /// Control-signal propagation matrix (single source of truth).
@@ -1994,6 +2000,13 @@ pub struct SubGraph {
     pub return_node: NodeId,
     /// Whether there are suspend points (async=true).
     pub has_suspend: bool,
+    /// Invalid integer arithmetic returns an ArithmeticError from this
+    /// function. Meaningful on function roots and closure roots only.
+    pub arithmetic_error_return: bool,
+    /// Cancel this task when its final waiter is cancelled. Used by async
+    /// operations that only keep a temporary capability alive while awaited,
+    /// such as `JoinHandle.join().await()`.
+    pub cancel_on_no_waiters: bool,
     /// Declared event sources (channel/timer, etc.).
     pub event_source_decls: Vec<EventSourceDecl>,
     /// Defer block subgraph definitions.
@@ -2123,6 +2136,74 @@ fn compute_ready_batch(frame: &Frame, node: NodeId, ctx: &EvalContext, info: Bat
     super::Compute::do_simd_batch(frame, &locals, info, ctx.node_start)
 }
 
+#[inline]
+fn is_checked_integer_arithmetic(cf: ComputeFnId) -> bool {
+    matches!(
+        cf,
+        CF_DIV_I32 | CF_MOD_I32 | CF_DIV_I64 | CF_MOD_I64 | CF_DIV_I128 | CF_MOD_I128
+            | CF_SHL_I32 | CF_SHR_I32 | CF_SHL_I64 | CF_SHR_I64 | CF_SHL_I128 | CF_SHR_I128
+            | CF_DIV_I8 | CF_MOD_I8 | CF_SHL_I8 | CF_SHR_I8
+            | CF_DIV_I16 | CF_MOD_I16 | CF_SHL_I16 | CF_SHR_I16
+            | CF_DIV_I32_FULL | CF_MOD_I32_FULL | CF_SHL_I32_FULL | CF_SHR_I32_FULL
+            | CF_DIV_I64_FULL | CF_MOD_I64_FULL | CF_SHL_I64_FULL | CF_SHR_I64_FULL
+            | CF_DIV_I128_FULL | CF_MOD_I128_FULL | CF_SHL_I128_FULL | CF_SHR_I128_FULL
+            | CF_DIV_U8 | CF_MOD_U8 | CF_SHL_U8 | CF_SHR_U8
+            | CF_DIV_U16 | CF_MOD_U16 | CF_SHL_U16 | CF_SHR_U16
+            | CF_DIV_U32 | CF_MOD_U32 | CF_SHL_U32 | CF_SHR_U32
+            | CF_DIV_U64 | CF_MOD_U64 | CF_SHL_U64 | CF_SHR_U64
+            | CF_DIV_U128 | CF_MOD_U128 | CF_SHL_U128 | CF_SHR_U128
+            | CF_DIV_ISIZE | CF_MOD_ISIZE | CF_SHL_ISIZE | CF_SHR_ISIZE
+            | CF_DIV_USIZE | CF_MOD_USIZE | CF_SHL_USIZE | CF_SHR_USIZE
+    )
+}
+
+fn is_arithmetic_error_throw(value: &Value) -> bool {
+    use crate::value::{HeapObj, ThrowPayload};
+    let Some(HeapObj::ThrowVal(throw)) = value.heap_obj() else {
+        return false;
+    };
+    let ThrowPayload::Err(payload) = &throw.payload else {
+        return false;
+    };
+    matches!(payload.heap_obj(), Some(HeapObj::ErrorVal(error)) if error.type_name == "ArithmeticError")
+}
+
+fn current_function_returns_arithmetic_error(
+    frame: &Frame,
+    node: NodeId,
+    graph: &DataFlowGraph,
+) -> bool {
+    // A closure has its own return boundary even when it shares its parent's
+    // function_id for captured-variable access. Select the innermost closure
+    // range containing this node before consulting the enclosing function.
+    let mut nearest_closure = None;
+    let mut nearest_width = u32::MAX;
+    for info in graph.closure_infos.iter().flatten() {
+        let Some(sg) = graph.subgraphs.get(info.subgraph_id.0 as usize) else {
+            continue;
+        };
+        let (start, end) = sg.node_range;
+        if node.0 >= start.0 && node.0 < end.0 {
+            let width = end.0 - start.0;
+            if width < nearest_width {
+                nearest_width = width;
+                nearest_closure = Some(info.subgraph_id);
+            }
+        }
+    }
+    if let Some(sg_id) = nearest_closure {
+        return graph.subgraphs[sg_id.0 as usize].arithmetic_error_return;
+    }
+
+    let Some(current) = graph.subgraphs.get(frame.subgraph_id.0 as usize) else {
+        return false;
+    };
+    graph
+        .subgraphs
+        .get(current.function_id as usize)
+        .is_some_and(|function| function.arithmetic_error_return)
+}
+
 /// Wrapper macro: wraps the old signature `fn(&mut Frame, NodeId) -> Value` into the new signature
 /// `fn(&mut Frame, NodeId, &EvalContext) -> NodeResult`.
 ///
@@ -2146,15 +2227,26 @@ macro_rules! wrap_fn {
                     }
                 }
             }
-            // SIMD batch decision: check batch_infos; if there are same-type ready nodes, compute in batch
-            if !frame.ready_queue.is_empty() {
+            let checked_arithmetic = is_checked_integer_arithmetic(
+                ctx.graph.node(node.0 as usize).compute_fn,
+            );
+            // Checked operations run alone so a failure exits before another
+            // arithmetic node can be evaluated.
+            if !checked_arithmetic && !frame.ready_queue.is_empty() {
                 if let Some(info) = ctx.graph.batch_info(node.0 as usize) {
                     if let Some(batch) = compute_ready_batch(frame, node, ctx, info) {
                         return NodeResult::Batch(batch);
                     }
                 }
             }
-            NodeResult::Value($f(frame, node, ctx))
+            let value = $f(frame, node, ctx);
+            if checked_arithmetic && is_arithmetic_error_throw(&value) {
+                if current_function_returns_arithmetic_error(frame, node, ctx.graph) {
+                    return NodeResult::Return(value);
+                }
+                std::process::abort();
+            }
+            NodeResult::Value(value)
         }
         wrapper as ComputeFn
     }};
@@ -2597,6 +2689,7 @@ pub fn build_compute_fn_table() -> Vec<ComputeFn> {
         353 => super::Compute::compute_thread_join,
         354 => super::Compute::compute_thread_current_id,
         355 => super::Compute::compute_thread_yield_now,
+        356 => super::Compute::compute_thread_is_finished,
     };
     // Replace index 0 with compute_const (unwrapped, uses the new signature directly)
     // Const nodes use CF_NOOP(0); compute_const materializes the value from const_values
@@ -2698,8 +2791,14 @@ pub enum EffectClass {
 pub fn effect_class(cf: ComputeFnId) -> EffectClass {
     use EffectClass::*;
     match cf.0 {
-        // ── Pure: legacy arithmetic/comparison ranges (equivalence-tested) ──
-        1..=27 | 48..=89 | 90..=257 => Pure,
+        // ── Pure: arithmetic/comparison ranges, excluding checked integer
+        // operations whose failure exits the current function ──
+        1..=5 | 8..=27 | 48..=50 | 53..=64 | 67..=83 | 90..=92
+            | 95..=97 | 100..=104 | 107..=109 | 112..=116 | 119..=121
+            | 124..=128 | 131..=133 | 136..=140 | 143..=145 | 148..=152
+            | 155..=157 | 160..=164 | 167..=169 | 172..=176 | 179..=181
+            | 184..=188 | 191..=193 | 196..=200 | 203..=205 | 208..=212
+            | 215..=217 | 220..=224 | 227..=229 | 232..=257 => Pure,
         34 | 258 | 259 | 263 | 272 | 274 | 276 | 285 | 340 => Pure, // reads/queries
         341..=346 => Pure, // u128 comparisons (pure reads)
         290..=298 | 300..=305 => Pure, // string/obj/bool/f128 comparison
@@ -2713,7 +2812,12 @@ pub fn effect_class(cf: ComputeFnId) -> EffectClass {
         // ── Control flow / dispatch ──
         // A non-null assertion can panic. Hoisting it out of a guarded loop
         // would evaluate it even when the assertion's branch never runs.
-        28 | 37 | 46 | 277 | 308 | 309 | 310 | 311 => ControlFlow,
+        6 | 7 | 51 | 52 | 65 | 66 | 84..=89 | 93 | 94 | 98 | 99 | 105 | 106
+            | 110 | 111 | 117 | 118 | 122 | 123 | 129 | 130 | 134 | 135
+            | 141 | 142 | 146 | 147 | 153 | 154 | 158 | 159 | 165 | 166
+            | 170 | 171 | 177 | 178 | 182 | 183 | 189 | 190 | 194 | 195
+            | 201 | 202 | 206 | 207 | 213 | 214 | 218 | 219 | 225 | 226
+            | 230 | 231 | 28 | 37 | 46 | 277 | 308 | 309 | 310 | 311 => ControlFlow,
         // ── Ordering ──
         47 => Seq, // CF_SEQ
         // ── Async runtime ──
@@ -2723,7 +2827,7 @@ pub fn effect_class(cf: ComputeFnId) -> EffectClass {
         // ── FFI ──
         322 | 334..=339 | 350 => Ffi,
         // ── Engine/frame effects ──
-        352..=355 => Runtime, // std.os.Thread
+        352..=356 => Runtime, // std.os.Thread
         319 | 320 | 321 => Runtime, // defer register/run/block-register
         // ── Allocation (distinct object per run) ──
         29 | 31 | 40 | 44 | 45 | 260 | 261 | 262 | 264 | 265 | 266 | 267 | 270 | 271

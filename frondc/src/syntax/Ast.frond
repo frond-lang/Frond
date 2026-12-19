@@ -1,9 +1,9 @@
-// 模块语法树与节点存储。
-// AST 节点存放在 arena 中，节点编号使用 i64，变体字段按位置保存。
+// Module syntax tree and node storage.
+// AST nodes are stored in an arena and indexed by i64. Variant fields are stored positionally.
 
 import std.collections.List
 
-// ── 基础 ──
+// ── Core nodes ──
 
 pub type Span = Span(pub line: i64, pub column: i64)
 
@@ -11,7 +11,7 @@ pub type Vis = | Priv | Pub
 
 pub type Kind = | KStar | KArrow(Kind, Kind)
 
-// ── 表达式节点（字段按节点布局顺序保存）──
+// ── Expression nodes (fields follow the node layout) ──
 
 pub type Ip = | IpLit(str) | IpExpr(i64)
 
@@ -66,13 +66,13 @@ pub type ExprN =
     | SelectE(SelArm[])
     | InlineTraitE(Md[])
 
-// ArrayLitE(elements, fill_value, fill_count, has_fill):Option<(v, c)> 拍平。
+// ArrayLitE stores (elements, fill_value, fill_count, has_fill); the optional (value, count) pair is flattened.
 
 pub type Rfe = Rfe(pub name: str, pub value: i64)
 pub type Marm = Marm(pub pattern: i64, pub guard: i64?, pub body: i64)
 pub type SelArm = | SelRecv(i64, str?, i64) | SelTimeout(i64, i64)
 
-// ── 语句节点 ──
+// ── Statement nodes ──
 
 pub type StmtN =
     | ValDeclS(str, i64?, i64, Vis)
@@ -91,7 +91,7 @@ pub type StmtN =
     | LoopS(i64)
     | LocalDeclS(Decl)
 
-// ── 类型节点 ──
+// ── Type nodes ──
 
 pub type Rft = Rft(pub name: str, pub ty: i64, pub is_pub: bool)
 
@@ -107,7 +107,7 @@ pub type TypeN =
     | TArray(i64, i64?)
     | TKindAnn(i64, Kind)
 
-// ── 模式节点 ──
+// ── Pattern nodes ──
 
 pub type Plit =
     | PLInt(str) | PLFloat(str) | PLBool(bool) | PLChar(i64) | PLStr(str) | PLNull
@@ -123,7 +123,7 @@ pub type PatN =
     | POr(i64, i64)
     | PGuard(i64, i64)
 
-// ── 声明节点 ──
+// ── Declaration nodes ──
 
 pub type Attr = Attr(pub name: str, pub args: str[])
 pub type Prm = Prm(pub name: str, pub ta: i64?)
@@ -152,7 +152,7 @@ pub type Decl =
 
 pub type Sd = Sd(pub span: Span, pub decl: Decl)
 
-// ── AstArena(Module 内嵌)──
+// ── AstArena (embedded in Module) ──
 
 pub type Se = Se(pub span: Span, pub node: ExprN)
 pub type Ss = Ss(pub span: Span, pub node: StmtN)

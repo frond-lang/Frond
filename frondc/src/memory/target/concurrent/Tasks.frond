@@ -1,5 +1,6 @@
 // Cooperative stackful tasks. Only the owning OS thread touches these lists.
-// A task handle contains [argument pack, result box, control, outcome].
+// A cold task handle contains [argument pack, result box, control, outcome,
+// entry, cancel on last waiter, waiter count].
 // A control contains [next, prev, fiber, entry, deadline, dependency,
 // cancellation, cleanup depth, GC frame (one direct handle root)].
 import builtin.address.Raw.{raw_load, raw_store, raw_os_free, raw_os___instant_now_ns, raw_trap}
@@ -32,20 +33,31 @@ fun unlink_task(control: u64): void {
     if next == 0 { tls_last = prev } else { raw_store(next + 8, prev) }
 }
 
-fun rt_frond_task_start(handle: u64, entry: u64): void {
+fun start_task(handle: u64): void {
+    if raw_load(handle + 24) != 0 || raw_load(handle + 16) != 0 { return }
     // +136 points to a pending I/O completion word while suspended.
     val control = zeroed(144)
-    raw_store(control + 24, entry)
+    raw_store(control + 24, raw_load(handle + 32))
     raw_store(control + 88, handle)
     raw_store(handle + 16, control)
-    raw_store(handle + 24, 0)
+    raw_store(handle + 24, 3)
     rt_frond_gc_push(control + 64, 0, 1)
     enqueue(control)
 }
 
 fun rt_frond_task_cancel(handle: u64): void {
     val control = raw_load(handle + 16)
-    if control == 0 || raw_load(control + 48) != 0 { return }
+    if control == 0 {
+        if raw_load(handle + 24) == 0 {
+            // A cold task has not copied its arguments into a fiber frame.
+            // Release the captured environment as part of cancellation so
+            // resources held by its arguments are dropped promptly.
+            rt_frond_gc_write(handle, handle, 0)
+            raw_store(handle + 24, 2)
+        }
+        return
+    }
+    if raw_load(control + 48) != 0 { return }
     raw_store(control + 48, 1)
     if control != tls_active && control != tls_first {
         unlink_task(control)
@@ -95,6 +107,8 @@ fun rt_frond_task_cleanup(delta: u64): void {
 
 fun finish_task(control: u64, result: u64): void {
     val handle = raw_load(control + 88)
+    // The environment is only needed until the task body returns. Clear it
+    // for both completion and cancellation, including captured JoinHandles.
     rt_frond_gc_write(handle, handle, 0)
     raw_store(handle + 16, 0)
     if raw_load(control + 48) == 0 {
@@ -119,7 +133,7 @@ fun now_ns(): u64 { raw_os___instant_now_ns() as u64 }
 fun ready(control: u64): bool {
     if raw_load(control + 48) != 0 && raw_load(control + 56) == 0 { return true }
     val dep = raw_load(control + 40)
-    if dep != 0 && raw_load(dep + 24) == 0 { return false }
+    if dep != 0 && (raw_load(dep + 24) == 0 || raw_load(dep + 24) == 3) { return false }
     val deadline = raw_load(control + 32)
     val io = raw_load(control + 136)
     if io != 0 { return raw_load(io) != 0 || (deadline != 0 && deadline <= now_ns()) }
@@ -154,7 +168,9 @@ fun dispatch(): bool {
         fiber_switch(tls_scheduler, fiber)
         tls_active = 0
     }
-    if raw_load(handle + 24) == 0 {
+    val outcome = raw_load(handle + 24)
+    // 3 marks a live task. It stays queued while its fiber waits for an event.
+    if outcome == 0 || outcome == 3 {
         enqueue(control)
     } else {
         if fiber != 0 { fiber_drop(fiber) }
@@ -234,10 +250,23 @@ fun wait_io(signal: u64, deadline: u64): i64 {
 }
 
 fun rt_frond_task_wait(handle: u64): u64 {
-    while raw_load(handle + 24) == 0 {
-        if rt_frond_task_cancelled() != 0 { return 0u64 }
+    start_task(handle)
+    if raw_load(handle + 40) != 0 {
+        raw_store(handle + 48, raw_load(handle + 48) + 1)
+    }
+    while raw_load(handle + 24) == 0 || raw_load(handle + 24) == 3 {
+        if rt_frond_task_cancelled() != 0 { break }
         suspend_task(0, handle)
     }
+    val caller_cancelled = rt_frond_task_cancelled() != 0
+    if raw_load(handle + 40) != 0 {
+        val waiters = raw_load(handle + 48)
+        if waiters != 0 {
+            raw_store(handle + 48, waiters - 1)
+            if caller_cancelled && waiters == 1 { rt_frond_task_cancel(handle) }
+        }
+    }
+    if caller_cancelled { return 0u64 }
     if raw_load(handle + 24) == 2 { cancel_current() }
     raw_load(handle + 8)
 }

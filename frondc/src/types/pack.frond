@@ -1,6 +1,6 @@
-// 类型系统包声明。
+// Package declaration for the type system.
 //
-// `import types` 可导入类型定义、类型竞技场和差分操作工具。
+// `import types` exposes type definitions, the type arena, and differential-testing helpers.
 pub pack Ty
 pub pack Arena
 pub pack Tyops

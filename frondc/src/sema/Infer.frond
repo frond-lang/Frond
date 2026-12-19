@@ -1,8 +1,8 @@
-// 表达式、语句、调用和模式推断相互递归。求解、类型代换和流敏感收窄等独立规则见 inference/。
-// 上下文、类型竞技场和语义结果均通过参数显式传入。
+// Expression, statement, call, and pattern inference recurse into one another. Independent rules for solving, type substitution, and flow-sensitive narrowing live in inference/.
+// Pass the context, type arena, and semantic results explicitly.
 //
-// 泛型实例化由 Mono.frond 驱动。expr_types 按模块和表达式编号保存解析后的类型句柄。
-// 语义转储不包含后端专用元数据，method_dispatches 仅记录内建分派标记。
+// Mono.frond drives generic instantiation. expr_types stores resolved type handles by module and expression ID.
+// Semantic dumps omit backend-only metadata. method_dispatches stores only builtin dispatch markers.
 
 import module.StdPaths.{is_primitive_module}
 import std.collections.List
@@ -13,9 +13,9 @@ import types.Arena.{TypeArena, adt_parts, array_parts, channel_elem, display, fn
 import types.Ty.{ty_source_name}
 import sema.Data
 import sema.Envs.{define, lookup, lookup_local, redefine}
-import sema.Semares.{SemaRes, cached_tail_seg, ctor_defs_of, dynamic_type_id, get_ctor_def, get_trait_def, get_type_def, list_has_str, lookup_method_idx, module_expr_key, put_dispatch, put_expr, resolve_method_binding, resolve_trait_key, resolve_type_key, trait_parent_closure, type_def_idx, witness_implements}
+import sema.Semares.{SemaRes, cached_tail_seg, ctor_defs_of, dynamic_type_id, get_ctor_def, get_trait_def, get_type_def, list_has_str, lookup_method_idx, lookup_method_idx_mode, module_expr_key, put_dispatch, put_expr, resolve_method_binding, resolve_trait_key, resolve_type_key, trait_parent_closure, type_def_idx, witness_implements}
 import sema.Ictx.{ICtx, current_this_type, insert_top, lookup_type_binding, pop_frame, pop_this_type, push_frame, push_this_type, push_type_bindings}
-import sema.Populate.{ast_method_to_func_sig, ast_trait_decl_to_trait_def, ast_type_decl_to_type_def}
+import sema.Populate.{ast_method_to_func_sig, ast_trait_decl_to_trait_def, ast_type_decl_to_type_def, type_node_to_repr}
 import sema.Typeast.{type_from_ast}
 import sema.Relate.{peer_type, peer_type_binary, ty_is_float, ty_is_int, ty_is_numeric, type_contains_typevar, type_name_concrete}
 import sema.inference.BuiltinMethods.{ffi_error_ty, lib_method_return_type, reflect_method_return_type}
@@ -23,17 +23,17 @@ import sema.inference.Constructors.{QC, check_qualified_ctor, dec_idx_local, fin
 import sema.inference.Diagnostics.{add_error_at, add_warning_at, report_error}
 import sema.inference.Exhaustiveness.{check_match_exhaustive}
 import sema.inference.FlowNarrow.{PairCV, apply_condition_facts, expr_path, extract_constructor_pattern, flow_add_fact, flow_lookup_narrowed, flow_pop_scope, flow_push_scope}
-import sema.inference.Members.{lookup_field_type, lookup_method_type}
+import sema.inference.Members.{lookup_field_type, lookup_method_type, lookup_method_type_mode}
 import sema.inference.Names.{capture_ident, env_lookup_with_pred, has_module_tail, infer_ident_expr, lookup_sibling_module_fn}
 import sema.inference.Operands.{check_int_literal_range, check_numeric_binop_compat, display_type_annotation, expr_is_literal, extract_iterator_element, float_suffix_to_type, int_suffix_to_type, is_numeric_ctor_name, range_side_is_int, unwrap_ref}
 import sema.inference.Privacy.{ctor_privacy_error, private_std_function}
 import sema.inference.ReturnCheck.{check_missing_return_value, check_throw_tail_wrapped}
-import sema.inference.Signatures.{infer_this_param, is_this_param_full, type_repr_to_handle_ctx}
+import sema.inference.Signatures.{ctor_field_type_sub, infer_this_param, is_this_param_full, type_repr_to_handle_ctx}
 import sema.inference.Solver.{solver_add_equality, unify_ok}
 import sema.inference.Subst.{instantiate_fn_type, instantiate_fn_type_with_hints, record_name_local}
-import sema.inference.Unify.{TWErr, TWOk, check_propagate, check_throw_stmt, try_widen_unify, unify_call_arg, unify_or_constrain, unify_return_type, unwrap_leak_kind}
+import sema.inference.Unify.{TWErr, TWOk, check_propagate, check_throw_stmt, fixed_array_length_mismatch, return_body_type, try_widen_unify, unify_body_return_type, unify_call_arg, unify_or_constrain, unify_return_type, unwrap_leak_kind}
 
-// ─── 表达式类型存储 ───────────────────────────────────────────────
+// ── Expression type storage ──────────────────────────────────────────────────
 
 fun store_expr_info(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ty: u32, ast: AstArena): void {
     val resolved = resolve(a, ty)
@@ -51,8 +51,8 @@ fun store_expr_info(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ty: u32, ast
     }
 }
 
-// 构造器模式 GADT 细化:Throw 变体绑定值/错臂;注册 ctor 统一返回
-// 类型与期望;子模式按字段类型绑定。
+// GADT refinement for constructor patterns. Bind values and error arms of Throw variants; all constructors share the
+// same return type and expected type, while subpatterns use the corresponding field types.
 fun pattern_type_inherits(s: SemaRes, child_name: str, parent_name: str, depth: i64): bool {
     if child_name == parent_name {
         return true
@@ -79,8 +79,8 @@ fun refine_constructor_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, ctor_name: s
     sub_patterns: i64[], expected_ty: u32, ast: AstArena, env: u32): bool {
     val resolved_expected = resolve(a, expected_ty)
     val ctor_info = find_ctor_def(ctx, a, s, ctor_name, expected_ty)
-    // Throw 内建变体:Ok → 值臂;"Error"/"Err" → 整个错误载荷。
-    // 具体错误类型构造器则继续按其字段匹配载荷，和后端模式测试一致。
+    // Builtin Throw variants: Ok selects the value arm; Error and Err select the entire error payload.
+    // A specific error-type constructor continues matching its payload fields, as in backend pattern tests.
     match Arena.get(a, resolved_expected) {
         TThrow(_) => {
             val p = thr_parts(a, resolved_expected)
@@ -123,12 +123,12 @@ fun refine_constructor_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, ctor_name: s
         return false
     }
     val ctor = ctor_info ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
-    // 构造器返回类型:GADT return_type_node → type_from_ast;常规 → Adt。
+    // Constructor return type: use type_from_ast for a GADT return_type_node and Adt otherwise.
     val ctor_return_ty = match ctor.return_type_node {
         null => { make_adt(a, ctor.type_name, []) }
         rtn => { type_from_ast(ctx, a, s, rtn, ast) }
     }
-    // 兼容统一(nullable 剥壳后 unify;失败入约束)。
+    // Unify with a compatibility constraint. Nullable types are unwrapped first; failed unification is added to the solver.
     var unify_target = expected_ty
     val r = resolve(a, expected_ty)
     match Arena.get(a, r) {
@@ -212,7 +212,7 @@ fun refine_constructor_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, ctor_name: s
     true
 }
 
-// 模式推断 + 绑定变量入 env。
+// Infer a pattern and add its bound variables to the environment.
 fun infer_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, pat: i64, ast: AstArena,
     expected_ty: u32, env: u32): void {
     val st = ast.pat(pat)
@@ -260,7 +260,7 @@ fun infer_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, pat: i64, ast: AstArena,
         },
         PCtor(name, patterns) => {
             if !refine_constructor_pattern(ctx, a, s, name, patterns, expected_ty, ast, env) {
-                // 未注册构造器回退:reprs 取自首个同名 ctor。
+                // For an unregistered constructor, recover reprs from the first constructor with the same name.
                 var reprs: TR[] = []
                 match get_ctor_def(s, name) {
                     null => {
@@ -282,20 +282,79 @@ fun infer_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, pat: i64, ast: AstArena,
             }
         },
         PRecord(fields) => {
-            // PRecord 子模式按期望 record 的实际字段类型绑定。位置字段使用十进制
-            // 索引，具名字段通过记录字段名称查找。类型或字段无法解析时创建新类型变量。
-            var rn: str = ""
+            // Positional and named record patterns accept only anonymous records and record declarations. For ADTs and
+            // newtypes, use a constructor pattern such as Pair(a, b).
             var fts: u32[]? = null
+            var fns: str?[] = []
             val prec_resolved = resolve(a, expected_ty)
+            var is_record = false
             match Arena.get(a, prec_resolved) {
+                TRecord(_) => {
+                    is_record = true
+                    val actual = record_fields(a, prec_resolved)
+                    var tys: u32[] = []
+                    var fi: usize = 0
+                    while fi < actual.len() {
+                        fns = fns ++ [actual[fi].name]
+                        tys = tys ++ [actual[fi].ty]
+                        fi = fi + 1
+                    }
+                    fts = if true { tys } else { null }
+                },
                 TAdt(_) => {
                     val p = adt_parts(a, prec_resolved)
-                    if p.b.len() == 0 {
-                        rn = p.a
-                        fts = Semares.record_shape(s, p.a)
+                    match get_type_def(s, p.a) {
+                        null => {}
+                        def => {
+                            if def.kind == Data.TRecord && def.constructors.len() == 1 {
+                                is_record = true
+                                val ctor = def.constructors[0]
+                                var tys: u32[] = []
+                                var fi: usize = 0
+                                while fi < ctor.field_type_reprs.len() {
+                                    fns = fns ++ [ctor.field_names[fi]]
+                                    tys = tys ++ [ctor_field_type_sub(ctx, a, s,
+                                        ctor.field_type_reprs[fi], def.type_params, p.b)]
+                                    fi = fi + 1
+                                }
+                                fts = if true { tys } else { null }
+                            }
+                        },
                     }
                 },
                 _ => {},
+            }
+            var pending = false
+            match Arena.get(a, prec_resolved) {
+                TTypeVar(_) | TUnknown | TNever => { pending = true }
+                _ => {},
+            }
+            var unit_pattern = false
+            match Arena.get(a, prec_resolved) {
+                TVoid => { unit_pattern = fields.len() == 0 }
+                _ => {},
+            }
+            if !is_record && !pending && !unit_pattern {
+                add_error_at(s,
+                    "record pattern requires a record type, found '{display(a, prec_resolved)}'",
+                    st.span.line, st.span.column)
+            }
+            var positional = true
+            var pi: usize = 0
+            while pi < fields.len() {
+                if dec_idx_local(fields[pi].name) == null { positional = false }
+                pi = pi + 1
+            }
+            match fts {
+                null => {}
+                field_types => {
+                    val expected_count = (field_types ?? []).len()
+                    if positional && is_record && fields.len() != expected_count {
+                        add_error_at(s,
+                            "positional record pattern expects {expected_count} field(s), found {fields.len()}",
+                            st.span.line, st.span.column)
+                    }
+                },
             }
             var i: usize = 0
             while i < fields.len() {
@@ -305,12 +364,27 @@ fun infer_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, pat: i64, ast: AstArena,
                     fts0 => {
                         val ftsv = fts0 ?? []
                         val f = fields[i]
-                        val fid = match dec_idx_local(f.name) {
-                            null => Semares.record_field_idx(s, rn, f.name)
-                            d => d ?? 0,
+                        var fid: i64 = -1
+                        match dec_idx_local(f.name) {
+                            null => {
+                                var fi: usize = 0
+                                while fi < fns.len() && fid < 0 {
+                                    if fns[fi] == f.name { fid = fi as i64 }
+                                    fi = fi + 1
+                                }
+                            }
+                            d => { fid = d ?? -1 },
                         }
                         if fid >= 0 && (fid as usize) < ftsv.len() {
                             field_ty = ftsv[fid as usize]
+                        } else {
+                            val label = if dec_idx_local(f.name) != null {
+                                "position '{f.name}'"
+                            } else {
+                                "field '{f.name}'"
+                            }
+                            add_error_at(s, "record pattern has no {label}",
+                                st.span.line, st.span.column)
                         }
                     },
                 }
@@ -331,15 +405,15 @@ fun infer_pattern(ctx: ICtx, a: TypeArena, s: SemaRes, pat: i64, ast: AstArena,
     }
 }
 
-// match 表达式推断(scrutinee → Throw 扩宽 → 臂模式/guard/体 → peer
-// join → 期望约束 → 穷尽性)。
+// Infer a match expression by widening the scrutinee to Throw when needed, then infer arm patterns, guards, and bodies;
+// join peer types, constrain the expected type, and check exhaustiveness.
 fun infer_match_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?): u32 {
     match ast.expr(expr).node {
         MatchE(scrutinee, arms) => {
             val scrutinee_ty = infer_expr(ctx, a, s, scrutinee, ast, env, null)
             var resolved_scrutinee = resolve(a, scrutinee_ty)
-            // Throw 扩宽:含 Ok 臂而 scrutinee 非 Throw → Throw<..., scrutinee>。
+            // Widen a non-Throw scrutinee to Throw<..., scrutinee> when a match includes an Ok arm.
             var is_throw = false
             match Arena.get(a, resolved_scrutinee) {
                 TThrow(_) => { is_throw = true }
@@ -398,7 +472,7 @@ fun infer_match_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             }
             val scrutinee_path = expr_path(ast, scrutinee)
             val arm_tys = List.empty<u32>()
-            // nullable 臂窄化:null 臂后的绑定臂取内型。
+            // For nullable patterns, narrow bindings after the null arm to the inner type.
             var scrutinee_nullable = false
             match Arena.get(a, resolved_scrutinee) {
                 TNullable(_) => { scrutinee_nullable = true }
@@ -430,7 +504,7 @@ fun infer_match_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                             null => {}
                             cv => {
                                 val hit = cv ?? PairCV("", List.empty<str>())
-                                // 普通变体仍使用被匹配值的 ADT 和泛型实参。
+                                // Ordinary variants continue to use the matched value’s ADT and generic arguments.
                                 val owner = match Arena.get(a, arm_pattern_ty) {
                                     TAdt(_) => adt_parts(a, arm_pattern_ty).a
                                     TGeneric(_) => generic_parts(a, arm_pattern_ty).a
@@ -485,18 +559,18 @@ fun infer_match_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
     }
 }
 
-// ─── Stm tinfer:局部声明 + 语句推断 ─────────────────────────────────
+// ── Statement inference: local declarations and statements ───────────────────
 
-// val/var 局部声明:注解 kind 检查 + 值推断 + 注解统一(unwrap 泄漏
-// 守卫 + 字面量 nullable 再推断)+ 遮蔽检测 + 绑定。
+// For a local val or var, check annotation kinds, infer the value, unify with the annotation, guard against wrapper leaks,
+// retry nullable literals, check shadowing, and add the binding.
 fun check_local_decl(ctx: ICtx, a: TypeArena, s: SemaRes, name: str, type_annotation: i64?,
     value: i64, is_mutable: bool, ast: AstArena, env: u32, stmt: i64): u32 {
     var expected_ty: u32? = null
     match type_annotation {
         null => {}
         ta => {
-            // 局部类型注解必须指向内建类型、当前可见类型或 trait。签名预声明
-            // 仍允许跨模块前向引用，因此此检查仅应用于局部声明。
+            // A local type annotation must name a builtin type, a visible type, or a trait. Signature predeclaration still permits
+            // cross-module forward references, so this check applies only to local declarations.
             match ast.ty(ta).node {
                 TNamed(tn) => {
                     if !Str.contains(tn, ".") {
@@ -538,6 +612,13 @@ fun check_local_decl(ctx: ICtx, a: TypeArena, s: SemaRes, name: str, type_annota
         null => {}
         ta => {
             val annot_ty = expected_ty ?? 0
+            match fixed_array_length_mismatch(a, annot_ty, val_ty) {
+                null => {}
+                mismatch => {
+                    val sp = ast.ty(ta).span
+                    add_error_at(s, "type annotation mismatch: {mismatch}", sp.line, sp.column)
+                },
+            }
             match unwrap_leak_kind(a, annot_ty, val_ty) {
                 null => {}
                 kind => {
@@ -554,7 +635,7 @@ fun check_local_decl(ctx: ICtx, a: TypeArena, s: SemaRes, name: str, type_annota
                 TWErr(_) => { ok = false }
             }
             if !ok {
-                // 字面量 → nullable 注解:按内型重推再试。
+                // For a literal assigned to a nullable annotation, retry inference using the inner type.
                 if expr_is_literal(ast, value) {
                     val annot_resolved = resolve(a, annot_ty)
                     match Arena.get(a, annot_resolved) {
@@ -584,7 +665,7 @@ fun check_local_decl(ctx: ICtx, a: TypeArena, s: SemaRes, name: str, type_annota
         null => {}
         inst => { if inst.reusable { inst.locals.push(stmt) } }
     }
-    // 可变性变更遮蔽检测。
+    // Check whether a mutability change shadows an existing binding.
     val key = "{env}\u{0}{name}"
     match ctx.local_bindings.get(key) {
         null => {}
@@ -603,14 +684,14 @@ fun check_local_decl(ctx: ICtx, a: TypeArena, s: SemaRes, name: str, type_annota
     // Keep the declaration id also for immutable bindings whose address escapes.
     ctx.local_bindings.set(key, if is_mutable { stmt } else { -stmt - 2i64 })
     if define(s.env, env, name, bind_ty) {
-    // 新绑定。
+    // Add the new binding.
     } else {
         redefine(s.env, env, name, bind_ty)
     }
     val_ty
 }
 
-// 语句推断:产值语句返 Some(类型),其余 null。
+// Infer a statement. Return Some(type) for value-producing statements and null otherwise.
 fun infer_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, stmt: i64, ast: AstArena, env: u32): u32? {
     val st = ast.stmt(stmt)
     match st.node {
@@ -631,6 +712,12 @@ fun infer_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, stmt: i64, ast: AstArena, en
         AssignS(target, value) => {
             val target_ty = infer_expr(ctx, a, s, target, ast, env, null)
             val val_ty = infer_expr(ctx, a, s, value, ast, env, target_ty)
+            match fixed_array_length_mismatch(a, target_ty, val_ty) {
+                null => {}
+                mismatch => {
+                    add_error_at(s, "assignment type mismatch: {mismatch}", st.span.line, st.span.column)
+                },
+            }
             if !unify_ok(a, target_ty, val_ty) {
                 add_error_at(s,
                     "assignment type mismatch: cannot assign '{display(a, val_ty)}' to '{display(a, target_ty)}'",
@@ -677,12 +764,12 @@ fun infer_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, stmt: i64, ast: AstArena, en
                     match ctx.expected_return {
                         null => {}
                         fn_ret => {
-                            if !unify_return_type(ctx, a, s, fn_ret ?? 0, val_ty, st.span.line, st.span.column) {
+                            if !unify_body_return_type(ctx, a, s, fn_ret ?? 0, val_ty, st.span.line, st.span.column) {
                                 add_error_at(s,
                                     "return type mismatch: expected '{display(a, fn_ret ?? 0)}', found '{display(a, val_ty)}'",
                                     st.span.line, st.span.column)
                             }
-                            // 同步 Throw 返回须返 Throw 值(payload 泄漏类)。
+                            // A synchronous Throw function must return a Throw value, including payload-leak cases.
                             match Arena.get(a, resolve(a, fn_ret ?? 0)) {
                                 TThrow(_) => {
                                     match Arena.get(a, resolve(a, val_ty)) {
@@ -706,12 +793,15 @@ fun infer_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, stmt: i64, ast: AstArena, en
             }
         },
         DeferS(body) => {
+            val prev_in_defer = ctx.in_defer
+            ctx.in_defer = true
             val _bt = infer_expr(ctx, a, s, body, ast, env, null)
+            ctx.in_defer = prev_in_defer
             null
         },
         ThrowS(x) => {
             val thrown_ty = infer_expr(ctx, a, s, x, ast, env, null)
-            check_throw_stmt(ctx, a, s, thrown_ty, st.span.line, st.span.column)
+            check_throw_stmt(ctx, a, s, thrown_ty, ctx.expected_return, st.span.line, st.span.column)
             null
         },
         BreakS => { null }
@@ -721,7 +811,7 @@ fun infer_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, stmt: i64, ast: AstArena, en
             val child_env = Envs.child(s.env, env)
             val resolved = resolve(a, iterable_ty)
             val ct = Arena.get(a, resolved)
-            // 非迭代器类型(数组/str/标量)→ 报错。
+            // Report an error for non-iterable types such as arrays, strings, and scalars.
             var is_non_iterator = false
             match ct {
                 TArray(_) => { is_non_iterator = true }
@@ -795,7 +885,7 @@ fun infer_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, stmt: i64, ast: AstArena, en
                     },
                 }
             }
-            // 元素 nullable 拒绝(null 终止协议)。
+            // Reject nullable elements because null terminates the iteration protocol.
             match item_ty {
                 null => {}
                 elem => {
@@ -835,7 +925,10 @@ fun infer_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, stmt: i64, ast: AstArena, en
             null
         },
         LocalDeclS(d) => {
+            val prev_in_defer = ctx.in_defer
+            ctx.in_defer = false
             check_decl(ctx, a, s, d, st.span, ast, env, stmt)
+            ctx.in_defer = prev_in_defer
             null
         },
     }
@@ -868,9 +961,9 @@ fun local_type_names(s: SemaRes, ast: AstArena, stmts: i64[], start: usize): Map
     names
 }
 
-// ─── Exprinfer:表达式推断 ─────────────────────────────────────────
+// ── Expression inference ─────────────────────────────────────────────────────
 
-// 顶层入口:推断 + 存表(每次调用恰好存一次)。
+// Top-level entry point. Infer the expression and store its type exactly once per call.
 pub fun infer_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?): u32 {
     val ty = infer_expr_inner(ctx, a, s, expr, ast, env, expected)
@@ -882,7 +975,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
     env: u32, expected: u32?): u32 {
     val e = ast.expr(expr)
     match e.node {
-        // ── 字面量 ──
+        // ── Literals ──
         IntLit(raw, suffix) => {
             match suffix {
                 null => {}
@@ -981,7 +1074,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             ty
         },
         VoidLit => { make(a, TVoid) },
-        // ── 标识符 ──
+        // ── Identifiers ──
         Ident(name) => {
             if !s.lambda_scopes.is_empty() { capture_ident(ctx, s, env, name) }
             match expected {
@@ -995,10 +1088,17 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             }
             infer_ident_expr(ctx, a, s, expr, ast, env)
         },
-        // ── 赋值 ──
+        // ── Assignment ──
         AssignE(target, value) => {
             val target_ty = infer_expr(ctx, a, s, target, ast, env, null)
             val val_ty = infer_expr(ctx, a, s, value, ast, env, target_ty)
+            match fixed_array_length_mismatch(a, target_ty, val_ty) {
+                null => {}
+                mismatch => {
+                    val sp = ast.expr(expr).span
+                    add_error_at(s, "assignment type mismatch: {mismatch}", sp.line, sp.column)
+                },
+            }
             unify_or_constrain(ctx, a, target_ty, val_ty)
             make(a, TVoid)
         },
@@ -1008,13 +1108,13 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             unify_or_constrain(ctx, a, target_ty, val_ty)
             target_ty
         },
-        // ── 二元/一元 ──
+        // ── Binary and unary operators ──
         BinaryE(_, _, _) => { infer_binary_expr(ctx, a, s, expr, ast, env) },
         UnaryE(op, operand) => {
             val opnd_ty = infer_expr(ctx, a, s, operand, ast, env, null)
             match op {
                 Not => {
-                    // `!` 是逻辑非:仅 bool(软类型宽容)。
+                    // Logical not accepts only bool, with the usual permissive treatment of soft types.
                     val r = resolve(a, opnd_ty)
                     var non_bool = true
                     match Arena.get(a, r) {
@@ -1039,7 +1139,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 _ => { opnd_ty }
             }
         },
-        // ── as 转换 ──
+        // ── as conversions ──
         AsCast(src, target) => {
             val target_ty = type_from_ast(ctx, a, s, target, ast)
             val _st = infer_expr(ctx, a, s, src, ast, env, null)
@@ -1062,7 +1162,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             }
             target_ty
         },
-        // ── 引用/解引用 ──
+        // ── References and dereferences ──
         RefOfE(operand) => {
             val node = ast.expr(operand).node
             val sp = e.span
@@ -1134,13 +1234,13 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 _ => { operand_ty }
             }
         },
-        // ── 调用 ──
+        // ── Calls ──
         CallE(_, _, _) => { infer_call_expr(ctx, a, s, expr, ast, env, expected) },
         MethodCallE(_, _, _, _) => { infer_method_call_expr(ctx, a, s, expr, ast, env, expected) }
         SafeMethodCallE(_, _, _, _) => { infer_method_call_expr(ctx, a, s, expr, ast, env, expected) },
-        // ── 字段访问 ──
+        // ── Field access ──
         FieldAccessE(recv, field) => {
-            // 限定零参构造器 Type.Ctor。
+            // Qualified zero-argument constructor, Type.Ctor.
             match ast.expr(recv).node {
                 Ident(type_name) => {
                     match check_qualified_ctor(ctx, s, type_name, field) {
@@ -1188,7 +1288,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 field_ty
             }
         },
-        // ── 索引/切片 ──
+        // ── Indexing and slicing ──
         IndexE(recv, index) => {
             val recv_ty = infer_expr(ctx, a, s, recv, ast, env, null)
             val _it = infer_expr(ctx, a, s, index, ast, env, null)
@@ -1205,7 +1305,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             val _s2 = infer_expr(ctx, a, s, end, ast, env, null)
             recv_ty
         },
-        // ── 传播/断言/合并 ──
+        // ── Propagation, assertions, and coalescing ──
         PropagateE(operand) => {
             val inner_ty = infer_expr(ctx, a, s, operand, ast, env, null)
             val resolved = resolve(a, inner_ty)
@@ -1271,7 +1371,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 },
             }
         },
-        // ── 数组字面量 ──
+        // ── Array literals ──
         ArrayLitE(elements, fill_v, fill_c, has_fill) => {
             var expected_elem: u32? = null
             match expected {
@@ -1312,7 +1412,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 elem_tys = elem_tys ++ [elem_ty]
                 i = i + 1
             }
-            // 元素级 null 提升(T?[] 字面量)。
+            // Promote each element to nullable for a T?[] literal.
             var has_null_elem = false
             var base_ty: u32? = null
             i = 0
@@ -1356,7 +1456,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 match expected_elem {
                     null => {}
                     exp2 => {
-                        // 注解 nullable → 元素升 nullable。
+                        // Promote elements to nullable when the annotation is nullable.
                         val r = resolve(a, exp2 ?? 0)
                         match Arena.get(a, r) {
                             TNullable(_) => { final_elem = make_nullable(a, first_ty) }
@@ -1367,7 +1467,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             }
             make_array(a, final_elem, elements.len() as i64)
         },
-        // ── record 字面量 ──
+        // ── Record literals ──
         RecordLitE(fields) => {
             var fs: FT[] = []
             var i: usize = 0
@@ -1420,6 +1520,8 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             if return_type == null {
                 report_error(s, "lambda requires an explicit return type annotation: fun(params): T \{ ... \}")
             }
+            val declared_async = check_async_return_annotation(ctx, a, s, "lambda",
+                is_async, return_type, ast, e.span.line, e.span.column)
             val child_env = Envs.child(s.env, env)
             var param_types: u32[] = []
             var pi: usize = 0
@@ -1434,9 +1536,16 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 pi = pi + 1
             }
             val saved_expected_return = ctx.expected_return
+            val saved_in_defer = ctx.in_defer
+            ctx.expected_return = null
+            ctx.in_defer = false
             match return_type {
                 null => {}
-                rt => { ctx.expected_return = type_from_ast(ctx, a, s, rt, ast) }
+                rt => {
+                    val signature_ty = wrap_async_return_l(
+                        a, type_from_ast(ctx, a, s, rt, ast), is_async)
+                    ctx.expected_return = return_body_type(a, signature_ty, is_async)
+                },
             }
             val key = module_expr_key(ctx.current_module_name, expr)
             s.lambda_scopes.set(child_env as i64, key)
@@ -1446,20 +1555,29 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 LBlock(b) => { body_ty = infer_expr(ctx, a, s, b, ast, child_env, null) }
                 LExpr(x) => { body_ty = infer_expr(ctx, a, s, x, ast, child_env, null) }
             }
+            match return_type {
+                null => {}
+                rt => {
+                    val declared = wrap_async_return_l(a, type_from_ast(ctx, a, s, rt, ast), is_async)
+                    check_async_body_task_result(a, s, "lambda", declared, body_ty,
+                        is_async, e.span.line, e.span.column)
+                },
+            }
+            check_sync_body_async_return(a, s, "lambda", is_async,
+                declared_async, body_ty, e.span.line, e.span.column)
             s.lambda_scopes.remove(child_env as i64)
             ctx.expected_return = saved_expected_return
+            ctx.in_defer = saved_in_defer
             var effective_body_ty = body_ty
             match return_type {
                 null => {}
                 rt => {
                     val annot_ty = type_from_ast(ctx, a, s, rt, ast)
-                    match try_widen_unify(ctx, a, annot_ty, body_ty) {
-                        TWOk(_) => {}
-                        TWErr(msg) => {
+                    if !unify_return_type(ctx, a, s, annot_ty, body_ty,
+                        e.span.line, e.span.column) {
                             add_error_at(s,
-                                "lambda body type incompatible with declared return type: {msg}",
+                                "lambda body type incompatible with declared return type",
                                 e.span.line, e.span.column)
-                        }
                     }
                     match body {
                         LBlock(b) => {
@@ -1487,7 +1605,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             }
             make_fn(a, param_types, ret_ty)
         },
-        // ── if 表达式 ──
+        // ── if expressions ──
         IfE(cond, then_branch, else_branch) => {
             val cond_ty = infer_expr(ctx, a, s, cond, ast, env, null)
             val bool_ty = make(a, TBool)
@@ -1512,7 +1630,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
                 },
             }
         },
-        // ── 块表达式 ──
+        // ── Block expressions ──
         BlockE(stmts, trailing) => {
             val child_env = Envs.child(s.env, env)
             val outer_names = s.pending_own_type_index
@@ -1648,7 +1766,7 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
     }
 }
 
-// 二元表达式推断。
+// Infer a binary expression.
 fun infer_binary_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32): u32 {
     match ast.expr(expr).node {
@@ -1681,7 +1799,7 @@ fun infer_binary_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAr
             val left_is_lit = expr_is_literal(ast, lhs)
             val right_is_lit = expr_is_literal(ast, rhs)
             val sp = ast.expr(expr).span
-            // Lazy 子sume。
+            // Infer the lazy right operand separately.
             var left_unwrapped = left_ty
             val rl0 = resolve(a, left_ty)
             match Arena.get(a, rl0) {
@@ -1719,7 +1837,7 @@ fun infer_binary_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAr
                     if ty_is_numeric(Arena.get(a, rl)) && ty_is_numeric(Arena.get(a, rr)) {
                         check_numeric_binop_compat(ctx, a, s, ast, lhs, rhs, rl, rr, sp.line, sp.column)
                         val peer_ty = peer_type_binary(a, left_unwrapped, right_unwrapped, left_is_lit, right_is_lit)
-                        // 字面量侧重打类型(IR 常量按 ExprInfo 读宽)。
+                        // Recheck the literal side’s type. IR constants use the width recorded in ExprInfo.
                         if right_is_lit {
                             store_expr_info(ctx, a, s, rhs, peer_ty, ast)
                         }
@@ -1734,7 +1852,7 @@ fun infer_binary_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAr
                 Eq | Neq | RefEq | RefNeq | Lt | Gt | LtEq | GtEq => {
                     val rl = resolve(a, left_unwrapped)
                     val rr = resolve(a, right_unwrapped)
-                    // nullable 剥壳取内层数值比较。
+                    // Unwrap nullable operands before comparing their inner numeric values.
                     var l_cmp = rl
                     match Arena.get(a, rl) {
                         TNullable(_) => { l_cmp = resolve(a, nullable_inner(a, rl)) }
@@ -1782,7 +1900,7 @@ fun infer_binary_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAr
                     make_array(a, left_elem, null)
                 },
                 Range | RangeIncl => {
-                    // 操作数须整型(运行期 i64 包裹)。
+                    // Require integer operands. Runtime values are represented as wrapped i64 values.
                     if !range_side_is_int(a, left_unwrapped) {
                         val rs = resolve(a, left_unwrapped)
                         add_error_at(s,
@@ -1802,7 +1920,7 @@ fun infer_binary_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAr
                     match Arena.get(a, rl) {
                         TNullable(_) => {
                             val inner = nullable_inner(a, rl)
-                            // 默认值类型约束 nullable 内部类型，供后续推断使用。
+                            // Constrain the default value to the nullable inner type for later inference.
                             val rr = resolve(a, right_ty)
                             var rr_pending = false
                             match Arena.get(a, rr) {
@@ -1839,8 +1957,8 @@ fun infer_binary_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAr
     }
 }
 
-// inline_trait:期望类型取 trait 名 → 方法完整性检查 + 方法体推断 →
-// TraitObject。
+// For inline_trait, take the expected type from the trait name, check method completeness, infer method bodies, then
+// validate trait bindings.
 fun infer_inline_trait_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?): u32 {
     match ast.expr(expr).node {
@@ -1857,7 +1975,7 @@ fun infer_inline_trait_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
                     }
                 },
             }
-            // 方法签名收集。
+            // Collect method signatures.
             val sigs = List.empty<TMS>()
             var mi: usize = 0
             while mi < methods.len() {
@@ -1885,14 +2003,15 @@ fun infer_inline_trait_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
                     while ri < required.len() {
                         val entry = required.get(ri)!
                         val req = entry.m
-                        val key = Semares.trait_method_key(entry.origin, req.name)
+                        val key = Semares.trait_method_key(entry.origin, req.name, req.is_async)
                         val decl = s.trait_methods.get(key)
-                        if decl != null { declared.set(req.name, decl!) }
+                        val mode_name = if req.is_async { "async" } else { "sync" }
+                        if decl != null { declared.set("{req.name}\u{0}{mode_name}", decl!) }
                         var found = false
                         var si: usize = 0
                         while si < sigs.len() {
                             val sig = sigs.get(si)!
-                            if sig.name == req.name {
+                            if sig.name == req.name && sig.is_async == req.is_async {
                                 if found { add_error_at(s, "duplicate inline method {req.name}", site.line, site.column) }
                                 found = true
                                 if sig.param_count != req.param_count || sig.is_async != req.is_async || methods[si].body == null {
@@ -1920,7 +2039,8 @@ fun infer_inline_trait_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
                             null => {}
                             body => {
                                 val method_env = Envs.child(s.env, env)
-                                val declared_method = declared.get(m.name)
+                                val method_mode_name = if m.is_async { "async" } else { "sync" }
+                                val declared_method = declared.get("{m.name}\u{0}{method_mode_name}")
                                 if declared_method == null {
                                     add_error_at(s, "unknown inline method {tname}.{m.name}", site.line, site.column)
                                 }
@@ -1940,14 +2060,19 @@ fun infer_inline_trait_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
                                     pi = pi + 1
                                 }
                                 val prev_return = ctx.expected_return
+                                val prev_in_defer = ctx.in_defer
                                 ctx.expected_return = null
+                                ctx.in_defer = false
                                 var di: usize = 0
                                 while di < required.len() {
                                     val req = required.get(di)!.m
-                                    if req.name == m.name { ctx.expected_return = req.return_type }
+                                    if req.name == m.name && req.is_async == m.is_async {
+                                        ctx.expected_return = return_body_type(a, req.return_type, m.is_async)
+                                    }
                                     di = di + 1
                                 }
-                                val key = Semares.inline_method_key(ctx.current_module_name, expr, m.name)
+                                val key = Semares.inline_method_key(ctx.current_module_name, expr,
+                                    m.name, m.is_async)
                                 s.lambda_scopes.set(method_env as i64, key)
                                 s.lambda_captures.set(key, Map.empty<str, bool>())
                                 val bt = infer_expr(ctx, a, s, body ?? 0, ast, method_env, ctx.expected_return)
@@ -1955,10 +2080,12 @@ fun infer_inline_trait_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
                                 if ctx.expected_return != null {
                                     val sp = ast.expr(body ?? 0).span
                                     if !unify_return_type(ctx, a, s, ctx.expected_return!, bt, sp.line, sp.column) {
-                                        solver_add_equality(ctx, ctx.expected_return!, bt)
+                                        solver_add_equality(ctx,
+                                            return_body_type(a, ctx.expected_return!, m.is_async), bt)
                                     }
                                 }
                                 ctx.expected_return = prev_return
+                                ctx.in_defer = prev_in_defer
                             },
                         }
                         mi = mi + 1
@@ -1972,7 +2099,7 @@ fun infer_inline_trait_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
     }
 }
 
-// ─── Callinfer:调用/方法调用/成员查找 ─────────────────────────────
+// ── Call inference: calls, method calls, and member lookup ───────────────────
 
 // A literal null and another argument sharing a fresh T infer T = X?.
 // Do this before checking either position, without lifting nullable variables
@@ -2022,12 +2149,24 @@ fun infer_call_arguments(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena, env
     }
 }
 
-// 推断函数与构造器调用，并检查实参和返回类型。
+fun select_top_function_pair(ctx: ICtx, s: SemaRes, expr: i64, sync_type: u32): u32 {
+    match Semares.function_pair_async_type(s, sync_type) {
+        null => sync_type
+        async_type => {
+            val key = module_expr_key(ctx.current_module_name, expr)
+            val choose_async = s.async_await_targets.has(key)
+            s.function_async_calls.set(key, choose_async)
+            if choose_async { async_type ?? sync_type } else { sync_type }
+        }
+    }
+}
+
+// Infer function and constructor calls, checking arguments and return types.
 fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?): u32 {
     match ast.expr(expr).node {
         CallE(callee, args, type_args) => {
-            // 未解析的裸名若不属于函数、构造器或模块，则报告未知函数。
+            // Report an unknown function when an unresolved bare name is not a function, constructor, or module.
             match ast.expr(callee).node {
                 Ident(cname) => {
                     if current_this_type(ctx) == null && Envs.lookup(s.env, env, cname) == null
@@ -2046,7 +2185,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                 _ => {},
             }
             val e = ast.expr(expr)
-            // 标量类型名作构造调用 → 报错(u64(x) 须写 as)。
+            // A scalar type name cannot be called as a constructor. For example, write x as u64 instead of u64(x).
             match ast.expr(callee).node {
                 Ident(name) => {
                     if is_numeric_ctor_name(name) {
@@ -2063,7 +2202,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                 },
                 _ => {},
             }
-            // callee 类型解析。
+            // Resolve the callee type.
             var callee_ty: u32 = 0
             var resolved_directly = false
             match ast.expr(callee).node {
@@ -2080,7 +2219,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                         }
                     }
                     if ctors.len() > 1 {
-                        // 消歧:期望类型定向 → 元数。
+                        // Disambiguate by expected type first, then by arity.
                         var found: Ctor? = null
                         match expected {
                             null => {}
@@ -2165,7 +2304,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                         if ctors.len() == 1 && args.len() == 0 {
                             val c = ctors.get(0) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
                             if c.field_type_reprs.len() == 0 {
-                                // 零参构造器 `` 调用 = 裸值。
+                                // A zero-argument constructor call is equivalent to a bare value reference.
                                 val ret_ty = make_adt(a, c.type_name, [])
                                 match expected {
                                     null => {}
@@ -2174,12 +2313,15 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                                 return ret_ty
                             }
                         }
-                        // 隐式 this:this.method(args) 快路径。
+                        // Fast path for implicit this.method(args).
                         var handled = false
                         match current_this_type(ctx) {
                             null => {}
                             this_ty => {
-                                match lookup_method_type(ctx, a, s, this_ty ?? 0, name, e.span.line, e.span.column) {
+                                val prefer_async = s.async_await_targets.has(
+                                    module_expr_key(ctx.current_module_name, expr))
+                                match lookup_method_type_mode(ctx, a, s, this_ty ?? 0, name,
+                                    e.span.line, e.span.column, prefer_async) {
                                     null => {}
                                     fn_ty => {
                                         val inst_fn = instantiate_fn_type(a, fn_ty ?? 0)
@@ -2188,7 +2330,13 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                                                 val f = fn_parts(a, inst_fn)
                                                 infer_call_arguments(ctx, a, s, ast, env, args, f.ps, 1)
                                                 store_expr_info(ctx, a, s, callee, fn_ty ?? 0, ast)
-                                                s.implicit_method_calls.set(module_expr_key(ctx.current_module_name, expr), true)
+                                                val method_key = module_expr_key(ctx.current_module_name, expr)
+                                                val is_async_method = match Arena.get(a, resolve(a, f.ret)) {
+                                                    TAsync(_) => true
+                                                    _ => false
+                                                }
+                                                s.method_async_calls.set(method_key, is_async_method)
+                                                s.implicit_method_calls.set(method_key, true)
                                                 if !s.lambda_scopes.is_empty() { capture_ident(ctx, s, env, "this") }
                                                 handled = true
                                                 return f.ret
@@ -2200,8 +2348,8 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                             },
                         }
                         if !handled {
-                            // 裸名自由调用若在 root 环境中对应多个定义，则报告歧义。
-                            // 当前模块定义和显式导入具有更高的解析优先级。
+                            // If a bare function name has multiple definitions in the root environment, report an ambiguity.
+                            // Definitions in the current module and explicit imports take precedence.
                             match Envs.lookup_at_root(s.env, env, name) {
                                 null => {}
                                 _ => {
@@ -2222,7 +2370,19 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                                     }
                                 },
                             }
-                            callee_ty = infer_expr(ctx, a, s, callee, ast, env, null)
+                            match Envs.lookup(s.env, env, name) {
+                                null => { callee_ty = infer_expr(ctx, a, s, callee, ast, env, null) }
+                                binding => {
+                                    val scheme = binding ?? 0
+                                    val selected = select_top_function_pair(ctx, s, expr, scheme)
+                                    if Semares.function_pair_async_type(s, scheme) != null {
+                                        callee_ty = selected
+                                        store_expr_info(ctx, a, s, callee, selected, ast)
+                                    } else {
+                                        callee_ty = infer_expr(ctx, a, s, callee, ast, env, null)
+                                    }
+                                }
+                            }
                             resolved_directly = true
                         }
                     }
@@ -2233,7 +2393,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                 },
             }
             val resolved_callee = resolve(a, callee_ty)
-            // 泛型实例化的函数体约束已由实例重放处理，此处只推断调用实参。
+            // Instance replay has already handled constraints from the generic function body. Infer only the call arguments here.
             if ctx.inst != null {
                 match Arena.get(a, resolved_callee) {
                     TModuleRef(_) => {
@@ -2242,11 +2402,12 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                         match lookup_local(s.env, p.b, func_name0) {
                             null => {}
                             fn_ty0 => {
-                                val inst_fn0 = instantiate_fn_type(a, fn_ty0 ?? 0)
+                                val selected = select_top_function_pair(ctx, s, expr, fn_ty0 ?? 0)
+                                val inst_fn0 = instantiate_fn_type(a, selected)
                                 match Arena.get(a, inst_fn0) {
                                     TFn(_) => {
                                         val f0 = fn_parts(a, inst_fn0)
-                                        // 模块限定调用要求实参数量与形参数量一致。
+                                        // A module-qualified call requires the argument count to match the parameter count.
                                         if f0.ps.len() != args.len() {
                                             add_error_at(s,
                                                 "function '{p.a}' expects {f0.ps.len()} argument(s) but got {args.len()}",
@@ -2270,7 +2431,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                 match Arena.get(a, inst_callee0) {
                     TFn(_) => {
                         val f0 = fn_parts(a, inst_callee0)
-                        // 构造器允许省略字段参数，由默认构造规则补齐。
+                        // Constructors may omit field arguments; the default-construction rules supply them.
                         var ctor0 = false
                         match ast.expr(callee).node {
                             Ident(n0) => {
@@ -2283,7 +2444,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                             },
                             _ => {},
                         }
-                        // 非构造器调用要求实参数量与形参数量一致。
+                        // A non-constructor call requires the argument count to match the parameter count.
                         if f0.ps.len() != args.len() && !ctor0 {
                             var desc0 = "function"
                             match ast.expr(callee).node {
@@ -2313,7 +2474,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                 }
                 return make(a, TUnknown)
             }
-            // ModuleRef 调用:模块 env 按尾段名查签名。
+            // For a ModuleRef call, look up the signature by its final name in the module environment.
             match Arena.get(a, resolved_callee) {
                 TModuleRef(_) => {
                     val p = module_ref_parts(a, resolved_callee)
@@ -2321,12 +2482,13 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                     match lookup_local(s.env, p.b, func_name) {
                         null => {}
                         fn_ty => {
-                            val inst_fn = instantiate_fn_type(a, fn_ty ?? 0)
+                            val selected = select_top_function_pair(ctx, s, expr, fn_ty ?? 0)
+                            val inst_fn = instantiate_fn_type(a, selected)
                             match Arena.get(a, inst_fn) {
                                 TFn(_) => {
                                     val f = fn_parts(a, inst_fn)
                                     if f.ps.len() != args.len() {
-                                        // 模块限定调用要求实参数量与形参数量一致。
+                                        // A module-qualified call requires the argument count to match the parameter count.
                                         add_error_at(s,
                                             "function '{p.a}' expects {f.ps.len()} argument(s) but got {args.len()}",
                                             e.span.line, e.span.column)
@@ -2371,12 +2533,12 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                 },
                 _ => {},
             }
-            // 通用调用:签名实例化 + 逐参统一。
+            // General call path: instantiate the signature and unify each argument.
             val inst_callee = instantiate_fn_type_with_hints(ctx, a, s, resolved_callee, type_args, ast)
             match Arena.get(a, inst_callee) {
                 TFn(_) => {
                     val f = fn_parts(a, inst_callee)
-                    // 构造器允许省略字段参数，由默认构造规则补齐。
+                    // Constructors may omit field arguments; the default-construction rules supply them.
                     var callee_is_ctor = false
                     match ast.expr(callee).node {
                         Ident(n1) => {
@@ -2390,7 +2552,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                         _ => {},
                     }
                     if f.ps.len() != args.len() && !callee_is_ctor {
-                        // 非构造器调用要求实参数量与形参数量一致。
+                        // A non-constructor call requires the argument count to match the parameter count.
                         var desc1 = "function"
                         match ast.expr(callee).node {
                             Ident(n1) => { desc1 = "function '" + n1 + "'" }
@@ -2417,8 +2579,8 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                 },
                 _ => {},
             }
-            // 已确定为非函数的值不能作为调用目标。未解析类型、Never、ModuleRef
-            // 和零参数构造器仍按各自的调用规则处理。
+            // A value known to be non-callable cannot be used as a call target. Unresolved types, Never, ModuleRef,
+            // and zero-argument constructors are handled by their own call rules.
             var adt_ident_callee = false
             match ast.expr(callee).node {
                 Ident(_) => {
@@ -2448,7 +2610,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                     }
                 },
             }
-            // 回退:推断实参 + 与 (args -> ret) 约束。
+            // Fallback: infer the arguments and constrain the callee to (args -> ret).
             val ret_ty = fresh_type_var(a)
             var arg_types: u32[] = []
             var k: usize = 0
@@ -2464,7 +2626,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
     }
 }
 
-// SafeMethodCall 的方法签名按接收者内型解析，结果类型再传播可空性。
+// Resolve a SafeMethodCall signature from the receiver’s inner type, then propagate the receiver’s nullability to the result.
 fun infer_method_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?): u32 {
     var recv: i64 = -1
@@ -2516,7 +2678,7 @@ fun infer_method_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: 
     result
 }
 
-// MethodCall/SafeMethodCall 推断主体。SafeMethodCall 的包装由上层统一处理。
+// Inference body for MethodCall and SafeMethodCall. The outer layer handles SafeMethodCall wrapping.
 fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?): u32 {
     val e = ast.expr(expr)
@@ -2539,14 +2701,17 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
         },
         _ => { return fresh_type_var(a) }
     }
-    // super.method(...):静态分派到绑定 trait 默认层。
+    if method == "await" && args.len() == 0 {
+        s.async_await_targets.set(module_expr_key(ctx.current_module_name, recv), true)
+    }
+    // Statically dispatch super.method(...) to the bound trait default method.
     match ast.expr(recv).node {
         Ident("super") => {
             return infer_super_method_call(ctx, a, s, expr, ast, env, expected, method, args)
         },
         _ => {},
     }
-    // Lib.open/Lib.embed 内建构造(未被局部绑定遮蔽)。
+    // Builtin Lib.open and Lib.embed constructors, unless shadowed by a local binding.
     match ast.expr(recv).node {
         Ident("Lib") => {
             var shadowed = false
@@ -2578,7 +2743,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
         },
         _ => {},
     }
-    // 限定构造器调用 Type.Ctor(args)。
+    // Qualified constructor call Type.Ctor(args).
     match ast.expr(recv).node {
         Ident(type_name) => {
             match check_qualified_ctor(ctx, s, type_name, method) {
@@ -2617,7 +2782,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
                         s.module_func_recv_exprs.set(module_expr_key(ctx.current_module_name, recv), true)
                         return f.ret
                     }
-                    // 零参构造器应直接按名称引用。
+                    // Reference a zero-argument constructor by name directly.
                     add_error_at(s,
                         "constructor '{method}' of type '{type_name}' takes no arguments; use {type_name}.{method} syntax",
                         e.span.line, e.span.column)
@@ -2635,7 +2800,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
         }
         _ => receiver
     }
-    // 接收者仍是未解析类型变量时暂存调用，待类型求解后重试。
+    // Defer the call while the receiver is an unresolved type variable, then retry after constraint solving.
     val recv_resolved_0a = resolve(a, recv_ty)
     if method == "iter" && args.len() == 0 && Arena.get(a, recv_resolved_0a) == TStr {
         return make_adt(a, Semares.resolve_type_key_in(s, "std/core/iter/Iterator.frond", "CharIterator"), [])
@@ -2651,7 +2816,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
     if bare_var_recv {
         ctx.deferred_calls.push(DCall(expr, env))
     }
-    // 模块限定调用先查指定模块，再查同目录的其他模块。模块名不作为实参传入。
+    // For a module-qualified call, try the specified module before other modules in the same directory. Do not pass the module name as an argument.
     match Arena.get(a, recv_resolved_0a) {
         TModuleRef(_) => {
             val p = module_ref_parts(a, recv_resolved_0a)
@@ -2666,8 +2831,9 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
             match found {
                 null => {}
                 binding => {
+                    val selected = select_top_function_pair(ctx, s, expr, binding ?? 0)
                     val inst_fn = instantiate_fn_type_with_hints(ctx, a, s,
-                        binding ?? 0, type_args, ast)
+                        selected, type_args, ast)
                     match Arena.get(a, inst_fn) {
                         TFn(_) => {
                             val f = fn_parts(a, inst_fn)
@@ -2676,7 +2842,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
                             return f.ret
                         },
                         _ => {
-                            // 模块导出的零参构造器本身就是值。
+                            // A zero-argument constructor exported by a module is itself a value.
                             if args.len() == 0 {
                                 val v_resolved = resolve(a, binding ?? 0)
                                 match Arena.get(a, v_resolved) {
@@ -2694,7 +2860,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
         },
         _ => {},
     }
-    // 类型与模块同名时，接收者可能被解析为构造器。用构造结果的类型名找回模块。
+    // When a type and module share a name, the receiver may resolve as a constructor. Recover the module from the constructed type name.
     match Arena.get(a, recv_resolved_0a) {
         TFn(_) => {
             val f = fn_parts(a, recv_resolved_0a)
@@ -2712,7 +2878,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
                             match lookup_local(s.env, me ?? 0, method) {
                                 null => {}
                                 fn_ty => {
-                                    // 实例方法需要接收者，不能通过类型名直接调用。
+                                    // An instance method requires a receiver and cannot be called through a type name.
                                     var is_type_method = false
                                     match get_type_def(s, type_name) {
                                         null => {}
@@ -2732,8 +2898,9 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
                                             e.span.line, e.span.column)
                                         return fresh_type_var(a)
                                     }
+                                    val selected = select_top_function_pair(ctx, s, expr, fn_ty ?? 0)
                                     val inst_fn = instantiate_fn_type_with_hints(ctx, a, s,
-                                        fn_ty ?? 0, type_args, ast)
+                                        selected, type_args, ast)
                                     match Arena.get(a, inst_fn) {
                                         TFn(_) => {
                                             val f2 = fn_parts(a, inst_fn)
@@ -2753,9 +2920,23 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
         },
         _ => {},
     }
-    // 语言级 intrinsic 标记:await(通用)/recv(Channel/Receiver)。
+    // Language intrinsic markers for generic await and recv on Channel or Receiver.
     var intrinsic_hit = false
     if method == "await" && args.len() == 0 {
+        val nominal_timer = match Relate.type_name(a, recv_resolved_0a) {
+            null => false
+            name => Semares.tail_seg(name ?? "") == "Timer"
+        }
+        val awaitable = nominal_timer || match Arena.get(a, recv_resolved_0a) {
+            TAsync(_) | TChannel(_) | TReceiver(_) | TTimer(_) => true
+            _ => false
+        }
+        if !awaitable {
+            add_error_at(s,
+                "await() requires an Async<T>, Timer, Channel<T>, or Receiver<T> value",
+                e.span.line, e.span.column)
+            return make(a, TVoid)
+        }
         intrinsic_hit = true
     } else {
         if method == "recv" && args.len() == 0 {
@@ -2769,14 +2950,21 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
     if intrinsic_hit {
         put_dispatch(s, module_expr_key(ctx.current_module_name, expr))
     }
-    // 接收者类型提供的方法优先于同名自由函数。
-    match lookup_method_type(ctx, a, s, recv_ty, method, e.span.line, e.span.column) {
+    // Prefer methods provided by the receiver type over same-named free functions.
+    val prefer_async_method = s.async_await_targets.has(module_expr_key(ctx.current_module_name, expr))
+    match lookup_method_type_mode(ctx, a, s, recv_ty, method, e.span.line, e.span.column,
+        prefer_async_method) {
         null => {}
         fn_ty => {
             val inst_fn = instantiate_fn_type(a, fn_ty ?? 0)
             match Arena.get(a, inst_fn) {
                 TFn(_) => {
                     val f = fn_parts(a, inst_fn)
+                    val is_async_method = match Arena.get(a, resolve(a, f.ret)) {
+                        TAsync(_) => true
+                        _ => false
+                    }
+                    s.method_async_calls.set(module_expr_key(ctx.current_module_name, expr), is_async_method)
                     // A mutating method takes &this even when called on a value.
                     // Reconnect its fresh type variables to the receiver after
                     // the same implicit borrow/dereference used by method lookup.
@@ -2795,18 +2983,19 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
             }
         },
     }
-    // 找不到方法时，尝试将 recv.m(args) 解析为 m(recv, args)。
-    // 若接收者类型仍待推断，跳过这次查找，避免同名函数的首个形参过早确定它的类型。
+    // If method lookup fails, try resolving recv.m(args) as m(recv, args).
+    // If the receiver type is unresolved, skip this lookup so a same-named function’s first parameter cannot determine it prematurely.
     if !bare_var_recv {
         match env_lookup_with_pred(s, a, env, method, true) {
             null => {}
             fn_ty => {
+                val selected = select_top_function_pair(ctx, s, expr, fn_ty ?? 0)
                 val inst_fn = instantiate_fn_type_with_hints(ctx, a, s,
-                    fn_ty ?? 0, type_args, ast)
+                    selected, type_args, ast)
                 match Arena.get(a, inst_fn) {
                     TFn(_) => {
                         val f = fn_parts(a, inst_fn)
-                        // 实参数量须匹配，且第一个形参必须能接收 recv。
+                        // The argument count must match, and the first parameter must accept recv.
                         var arity_ok = f.ps.len() == args.len() + 1
                         var recv_ok = true
                         if f.ps.len() == 0 {
@@ -2815,7 +3004,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
                             if unify_ok(a, f.ps[0], recv_ty) {
                                 recv_ok = true
                             } else {
-                                // 深含 TypeVar → 宽容约束;全具体失配 → 拒。
+                                // If a type variable occurs deeply in the signature, add a permissive constraint. Reject a mismatch between fully concrete types.
                                 if type_contains_typevar(a, f.ps[0]) || type_contains_typevar(a, recv_ty) {
                                     unify_or_constrain(ctx, a, f.ps[0], recv_ty)
                                     recv_ok = true
@@ -2846,7 +3035,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
         }
         return make(a, TVoid)
     }
-    // reflect 自动实现方法。
+    // Methods synthesized automatically for reflect.
     match reflect_method_return_type(a, method, args.len() as i64, recv_ty) {
         null => {}
         ret_ty => {
@@ -2859,7 +3048,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
             return ret_ty ?? 0
         },
     }
-    // Lib/ForeignFn 结构方法。
+    // Structural methods for Lib and ForeignFn.
     {
         val recv_resolved_l = resolve(a, recv_ty)
         val recv_ct = Arena.get(a, recv_resolved_l)
@@ -2890,7 +3079,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
             }
         }
     }
-    // 回退:接收者已定且非 pending → "方法不存在";pending → 新 var。
+    // Fallback: if the receiver is resolved and not pending, report that the method does not exist; otherwise return a fresh variable.
     val recv_resolved = resolve(a, recv_ty)
     match Arena.get(a, recv_resolved) {
         TTypeVar(_) => {}
@@ -2914,10 +3103,16 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
     fresh_type_var(a)
 }
 
-// super.method(args):基类型 super → trait 父默认 → 类型声明 trait 绑定层。
+// Resolve super.method(args) through the base type, parent trait defaults, then trait bindings on the type declaration.
 fun infer_super_method_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?, method: str, args: i64[]): u32 {
     val sp = ast.expr(expr).span
+    val expr_key = module_expr_key(ctx.current_module_name, expr)
+    val async_mode = s.async_await_targets.has(expr_key)
+    // Lowering resolves super calls by the selected sync/async signature.
+    // Record this alongside ordinary method calls, since this path returns
+    // before the regular receiver lookup can populate the mode table.
+    s.method_async_calls.set(expr_key, async_mode)
     // A specialized method replays the same lexical call with concrete
     // type arguments. Reuse the selected trait even in the fresh context.
     if ctx.inst != null {
@@ -2926,7 +3121,7 @@ fun infer_super_method_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
             return infer_default_call(ctx, a, s, expr, ast, env, expected, origin!, method, args)
         }
     }
-    // ── 基类型 super:方法在基上 → 基实现一层 ──
+    // ── Base-type super: resolve one implementation level on the base type ──
     var type_name = ""
     match current_this_type(ctx) {
         null => {}
@@ -2953,7 +3148,7 @@ fun infer_super_method_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
         val hits = List.empty<Sub2>()
         var bi: usize = 0
         while bi < bases.len() {
-            match lookup_method_idx(s, bases.get(bi) ?? "", method) {
+            match lookup_method_idx_mode(s, bases.get(bi) ?? "", method, async_mode) {
                 null => {}
                 mi => { hits.push(Sub2(bases.get(bi) ?? "", mi ?? 0)) }
             }
@@ -3011,7 +3206,7 @@ fun infer_super_method_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
         current => {
             val trait_name = current ?? ""
             val parents = trait_parent_closure(s, trait_name)
-            match Semares.resolve_default_provider(s, parents, method, false) {
+            match Semares.resolve_default_provider(s, parents, method, false, async_mode) {
                 MBBound(parent, _) => {
                     return infer_default_call(ctx, a, s, expr, ast, env, expected, parent, method, args)
                 },
@@ -3028,7 +3223,7 @@ fun infer_super_method_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
             return fresh_type_var(a)
         },
     }
-    // ── 类型方法内的 super:绑定 trait 默认层 ──
+    // ── super inside a type method: resolve the bound trait default ──
     val traits = ctx.current_type_decl_traits
     if traits == null {
         add_error_at(s, "super is only valid inside a type method", sp.line, sp.column)
@@ -3038,7 +3233,7 @@ fun infer_super_method_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
         add_error_at(s, "super: the enclosing type could not be determined", sp.line, sp.column)
         return fresh_type_var(a)
     }
-    val binding = resolve_method_binding(s, traits ?? List.empty<str>(), type_name, method)
+    val binding = resolve_method_binding(s, traits ?? List.empty<str>(), type_name, method, async_mode)
     var trait_name3 = ""
     match binding {
         MBBound(t, _) => { trait_name3 = t }
@@ -3055,14 +3250,16 @@ fun infer_super_method_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast:
             return fresh_type_var(a)
         },
     }
-    s.super_targets.set("{type_name}\u{0}{trait_name3}\u{0}{method}", true)
+    val mode = if async_mode { "async" } else { "sync" }
+    s.super_targets.set("{type_name}\u{0}{trait_name3}\u{0}{method}\u{0}{mode}", true)
     infer_default_call(ctx, a, s, expr, ast, env, expected, trait_name3, method, args)
 }
 
 fun infer_default_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?, origin: str, method: str, args: i64[]): u32 {
     val sp = ast.expr(expr).span
-    val decl = s.trait_methods.get(Semares.trait_method_key(origin, method))
+    val prefers_async = s.async_await_targets.has(module_expr_key(ctx.current_module_name, expr))
+    val decl = s.trait_methods.get(Semares.trait_method_key(origin, method, prefers_async))
     val td = get_trait_def(s, origin)
     if decl == null || td == null {
         add_error_at(s, "super: trait '{origin}' or its method '{method}' could not be resolved", sp.line, sp.column)
@@ -3077,7 +3274,7 @@ fun infer_default_call(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstA
     var i: usize = 0
     while i < td!.methods.len() {
         val sig = td!.methods[i]
-        if sig.name == method {
+        if sig.name == method && sig.is_async == prefers_async {
             val ret = wrap_async_return_l(a, sig.return_type, sig.is_async)
             if expected != null { unify_or_constrain(ctx, a, ret, expected!) }
             return ret
@@ -3106,9 +3303,120 @@ fun check_super_arguments(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: A
 
 type Sub2 = Sub2(a: str, b: i64)
 
-// ─── 声明体检查 ──────────────────────────────────────────────
+fun same_type_repr(left: TR, right: TR): bool {
+    match left {
+        TRNamed(a0) => match right { TRNamed(b0) => a0 == b0, _ => false }
+        TRThis => match right { TRThis => true, _ => false }
+        TRGeneric(an, aa) => {
+            match right {
+                TRGeneric(bn, ba) => {
+                    if an != bn || aa.len() != ba.len() { return false }
+                    var i: usize = 0
+                    while i < aa.len() {
+                        if !same_type_repr(aa[i], ba[i]) { return false }
+                        i = i + 1
+                    }
+                    true
+                }
+                _ => false
+            }
+        },
+        TRNullable(a0) => match right { TRNullable(b0) => same_type_repr(a0, b0), _ => false }
+        TRRef(a0) => match right { TRRef(b0) => same_type_repr(a0, b0), _ => false }
+        TRRaw(a0) => match right { TRRaw(b0) => same_type_repr(a0, b0), _ => false }
+        TRFun(ap, ar) => {
+            match right {
+                TRFun(bp, br) => {
+                    if ap.len() != bp.len() || !same_type_repr(ar, br) { return false }
+                    var i: usize = 0
+                    while i < ap.len() {
+                        if !same_type_repr(ap[i], bp[i]) { return false }
+                        i = i + 1
+                    }
+                    true
+                }
+                _ => false
+            }
+        },
+        TRArray(a0, asz) => {
+            match right {
+                TRArray(b0, bsz) => {
+                    if !same_type_repr(a0, b0) { return false }
+                    if asz == null { return bsz == null }
+                    if bsz == null { return false }
+                    asz == bsz
+                }
+                _ => false
+            }
+        },
+    }
+}
 
-// 异步函数的返回类型只包装一层 Async。
+fun same_method_overload_signature(left: Md, right: Md, ast: AstArena): bool {
+    if left.tps.len() != right.tps.len() || left.params.len() != right.params.len() {
+        return false
+    }
+    var i: usize = 0
+    while i < left.tps.len() {
+        if left.tps[i].name != right.tps[i].name || left.tps[i].kind != right.tps[i].kind ||
+            left.tps[i].bounds.len() != right.tps[i].bounds.len() {
+            return false
+        }
+        var j: usize = 0
+        while j < left.tps[i].bounds.len() {
+            val lb = left.tps[i].bounds[j]
+            val rb = right.tps[i].bounds[j]
+            if lb.trait_name != rb.trait_name || lb.type_args.len() != rb.type_args.len() {
+                return false
+            }
+            var k: usize = 0
+            while k < lb.type_args.len() {
+                val lr = type_node_to_repr(ast, ast.ty(lb.type_args[k]).node)
+                val rr = type_node_to_repr(ast, ast.ty(rb.type_args[k]).node)
+                if !same_type_repr(lr, rr) { return false }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < left.params.len() {
+        val left_ta = left.params[i].ta
+        val right_ta = right.params[i].ta
+        if left_ta == null {
+            if right_ta != null { return false }
+        } else {
+            if right_ta == null { return false }
+            val lr = type_node_to_repr(ast, ast.ty(left_ta!).node)
+            val rr = type_node_to_repr(ast, ast.ty(right_ta!).node)
+            if !same_type_repr(lr, rr) { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+fun check_method_overload_signatures(s: SemaRes, methods: Md[], ast: AstArena, span: Span): void {
+    var i: usize = 0
+    while i < methods.len() {
+        var j: usize = 0
+        while j < i {
+            if methods[i].name == methods[j].name && methods[i].is_async != methods[j].is_async &&
+                !same_method_overload_signature(methods[i], methods[j], ast) {
+                add_error_at(s,
+                    "synchronous and asynchronous overloads of '{methods[i].name}' must have matching parameter and generic signatures",
+                    span.line, span.column)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// ── Declaration body checking ───────────────────────────────────────────────
+
+// Wrap an async function’s return type in Async exactly once.
 fun wrap_async_return_l(a: TypeArena, ret_ty: u32, is_async: bool): u32 {
     if !is_async {
         return ret_ty
@@ -3120,17 +3428,78 @@ fun wrap_async_return_l(a: TypeArena, ret_ty: u32, is_async: bool): u32 {
     }
 }
 
+fun check_async_return_annotation(ctx: ICtx, a: TypeArena, s: SemaRes, what: str,
+    is_async: bool, return_type: i64?, ast: AstArena, line: i64, column: i64): bool {
+    var declared_async = false
+    match return_type {
+        null => {}
+        rt => {
+            val annotated = type_from_ast(ctx, a, s, rt ?? 0, ast)
+            declared_async = match Arena.get(a, resolve(a, annotated)) {
+                TAsync(_) => true
+                _ => false
+            }
+        },
+    }
+    if is_async && !declared_async {
+        add_error_at(s, "{what} must declare its result as Async<T>", line, column)
+    } else if !is_async && declared_async {
+        add_error_at(s, "{what} cannot return Async<T>; declare it 'async fun'", line, column)
+    }
+    declared_async
+}
+
+fun check_sync_body_async_return(a: TypeArena, s: SemaRes, what: str, is_async: bool,
+    declared_async: bool, body_ty: u32, line: i64, column: i64): void {
+    if is_async || declared_async { return }
+    match Arena.get(a, resolve(a, body_ty)) {
+        TAsync(_) => add_error_at(s,
+            "{what} cannot return Async<T>; declare it 'async fun'", line, column)
+        _ => {}
+    }
+}
+
+fun check_sync_inferred_return_async(a: TypeArena, s: SemaRes, what: str,
+    inferred_return: u32, line: i64, column: i64): void {
+    match Arena.get(a, resolve(a, inferred_return)) {
+        TAsync(_) => add_error_at(s,
+            "{what} cannot return Async<T>; declare it 'async fun'", line, column)
+        _ => {}
+    }
+}
+
+fun check_async_body_task_result(a: TypeArena, s: SemaRes, what: str,
+    declared: u32, inferred: u32, is_async: bool, line: i64, column: i64): void {
+    if !is_async { return }
+    match Arena.get(a, resolve(a, inferred)) {
+        TAsync(_) => {}
+        _ => { return },
+    }
+    val resolved = resolve(a, declared)
+    val result_ty = match Arena.get(a, resolved) {
+        TAsync(_) => async_value(a, resolved)
+        _ => { return },
+    }
+    match Arena.get(a, resolve(a, result_ty)) {
+        TAsync(_) | TTypeVar(_) | TUnknown => { return }
+        _ => {}
+    }
+    add_error_at(s,
+        "{what} returns a cold Async<T> handle where its result value is expected; await it or declare a nested Async<Async<T>> result",
+        line, column)
+}
+
 pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: Span,
     ast: AstArena, env: u32, local_stmt: i64): void {
     match decl {
         FunDeclD(_, name, type_params, params, return_type, body, is_async, _, attributes, extern_c) => {
-            // FFI 权限:builtin 模块专属。
+            // FFI access is restricted to the builtin module.
             val is_builtin = is_primitive_module(ctx.current_module_name)
             if !is_builtin {
                 var ai: usize = 0
                 while ai < attributes.len() {
                     val attr = attributes[ai]
-                    // @internal 仅允许出现在 builtin 模块中。
+                    // Allow @internal only in the builtin module.
                     if attr.name == "internal" && !is_builtin {
                         add_error_at(s,
                             "attribute '@internal' is reserved for builtin modules",
@@ -3149,7 +3518,7 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                         decl_span.line, decl_span.column)
                 }
             }
-            // 顶层函数禁 this 参数。
+            // Disallow this parameters on top-level functions.
             if params.len() > 0 && is_this_param_full(params[0].ta, ast) {
                 add_error_at(s, "this parameter is not allowed in top-level function",
                     decl_span.line, decl_span.column)
@@ -3158,7 +3527,9 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
             if type_params.len() > 0 {
                 push_type_bindings(ctx, a, type_params)
             }
-            // @extern("C"):只注册签名。
+            val declared_async = check_async_return_annotation(ctx, a, s,
+                "function '{name}'", is_async, return_type, ast, decl_span.line, decl_span.column)
+            // For @extern("C"), register only the signature.
             if extern_c != null {
                 if type_params.len() > 0 {
                     pop_frame(ctx)
@@ -3184,10 +3555,16 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
             }
             val ret_ty = wrap_async_return_l(a, ret_ty_raw, is_async)
             val fn_ty = make_fn(a, param_types, ret_ty)
-            define(s.env, fn_env, name, fn_ty)
+            val recursive_binding = match lookup_local(s.env, env, name) {
+                null => fn_ty
+                binding => if Semares.function_pair_async_type(s, binding ?? 0) != null {
+                    binding ?? fn_ty
+                } else { fn_ty }
+            }
+            define(s.env, fn_env, name, recursive_binding)
             define(s.env, env, name, fn_ty)
             val prev_return = ctx.expected_return
-            ctx.expected_return = ret_ty
+            ctx.expected_return = return_body_type(a, ret_ty, is_async)
             if local_stmt >= 0 {
                 Semares.put_local_decl(s, ctx.current_module_name, local_stmt, fn_ty, ast)
                 match ctx.inst {
@@ -3199,13 +3576,24 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                 s.lambda_captures.set(key, Map.empty<str, bool>())
             }
             val body_ty = infer_expr(ctx, a, s, body, ast, fn_env, ctx.expected_return)
+            check_async_body_task_result(a, s, "function '{name}'", ret_ty, body_ty,
+                is_async, decl_span.line, decl_span.column)
+            check_sync_body_async_return(a, s, "function '{name}'", is_async,
+                declared_async, body_ty, decl_span.line, decl_span.column)
             if local_stmt >= 0 { s.lambda_scopes.remove(fn_env as i64) }
             ctx.expected_return = prev_return
             if return_type == null {
                 unify_or_constrain(ctx, a, ret_ty, body_ty)
             } else {
                 if !unify_return_type(ctx, a, s, ret_ty, body_ty, decl_span.line, decl_span.column) {
-                    solver_add_equality(ctx, ret_ty, body_ty)
+                    solver_add_equality(ctx, return_body_type(a, ret_ty, is_async), body_ty)
+                }
+            }
+            if return_type == null && !is_async {
+                match Arena.get(a, resolve(a, body_ty)) {
+                    TAsync(_) => {}
+                    _ => check_sync_inferred_return_async(a, s, "function '{name}'",
+                        ret_ty, decl_span.line, decl_span.column),
                 }
             }
             if return_type != null {
@@ -3227,7 +3615,8 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
             }
         },
         TypeDeclD(_, name, type_params, base_types, implemented_traits, def, methods) => {
-            // 嵌套类型注册 + 方法表。
+            // Register nested types and their method tables.
+            check_method_overload_signatures(s, methods, ast, decl_span)
             ast_type_decl_to_type_def(a, s, name, type_params, base_types, def, ast, decl_span, s.current_module_name)
             var mi: usize = 0
             while mi < methods.len() {
@@ -3253,7 +3642,7 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                 }
                 self_ty = make_adt(a, canonical, type_args)
             }
-            // 构造器 env 注册(继承合并视图)。
+            // Register the constructor environment with its inherited, merged view.
             var merged_reprs = List.empty<TR>()
             if base_types.len() > 0 {
                 match get_type_def(s, name) {
@@ -3318,7 +3707,7 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                 },
                 _ => {},
             }
-            // 方法体检查:this 绑定 + trait 闭包暴露 + 先注册后检查。
+            // Check the method body with this bound and the implemented trait closure exposed. Register it before checking the body.
             push_this_type(ctx, self_ty)
             {
                 val ts = List.empty<str>()
@@ -3346,10 +3735,13 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                 }
                 ctx.current_type_decl_traits = ts
             }
-            // 先把方法注册为 env 函数(支持裸名调用 + 前向引用)。
+            // Register methods as environment functions first to support bare-name calls and forward references.
             mi = 0
+            val method_env_modes = Map.empty<str, bool>()
             while mi < methods.len() {
                 val m = methods[mi]
+                check_async_return_annotation(ctx, a, s, "method '{m.name}'",
+                    m.is_async, m.rt, ast, decl_span.line, decl_span.column)
                 var m_param_types: u32[] = []
                 var pi: usize = 0
                 while pi < m.params.len() {
@@ -3372,10 +3764,24 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                 }
                 val m_ret_ty = wrap_async_return_l(a, m_ret_raw, m.is_async)
                 val m_fn_ty = make_fn(a, m_param_types, m_ret_ty)
-                define(s.env, env, m.name, m_fn_ty)
+                var define_method = !method_env_modes.has(m.name)
+                match method_env_modes.get(m.name) {
+                    null => {}
+                    prior_async => {
+                        if prior_async == true && !m.is_async { define_method = true }
+                    },
+                }
+                if define_method {
+                    if method_env_modes.has(m.name) {
+                        redefine(s.env, env, m.name, m_fn_ty)
+                    } else {
+                        define(s.env, env, m.name, m_fn_ty)
+                    }
+                    method_env_modes.set(m.name, m.is_async)
+                }
                 mi = mi + 1
             }
-            // 方法体检查。
+            // Check the method body.
             mi = 0
             while mi < methods.len() {
                 val m = methods[mi]
@@ -3405,8 +3811,21 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                                 ret_ty = if true { wrap_async_return_l(a, type_from_ast(ctx, a, s, rt, ast), m.is_async) } else { null }
                             },
                         }
-                        ctx.expected_return = ret_ty
-                        val body_ty = infer_expr(ctx, a, s, body ?? 0, ast, method_env, ret_ty)
+                        val body_return_ty = match ret_ty {
+                            null => null
+                            r => return_body_type(a, r ?? 0, m.is_async)
+                        }
+                        ctx.expected_return = body_return_ty
+                        val body_ty = infer_expr(ctx, a, s, body ?? 0, ast, method_env, body_return_ty)
+                        match ret_ty {
+                            null => {}
+                            r => check_async_body_task_result(a, s, "method '{m.name}'",
+                                r ?? 0, body_ty, m.is_async, decl_span.line, decl_span.column)
+                        }
+                        if m.rt == null {
+                            check_sync_body_async_return(a, s, "method '{m.name}'", m.is_async,
+                                false, body_ty, decl_span.line, decl_span.column)
+                        }
                         ctx.expected_return = prev_return
                         match ret_ty {
                             null => {}
@@ -3422,7 +3841,15 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                             unify_or_constrain(ctx, a, ret_fallback, body_ty)
                         } else {
                             if !unify_return_type(ctx, a, s, ret_fallback, body_ty, decl_span.line, decl_span.column) {
-                                solver_add_equality(ctx, ret_fallback, body_ty)
+                                solver_add_equality(ctx,
+                                    return_body_type(a, ret_fallback, m.is_async), body_ty)
+                            }
+                        }
+                        if m.rt == null && !m.is_async {
+                            match Arena.get(a, resolve(a, body_ty)) {
+                                TAsync(_) => {}
+                                _ => check_sync_inferred_return_async(a, s, "method '{m.name}'",
+                                    ret_fallback, decl_span.line, decl_span.column),
                             }
                         }
                         match ret_ty {
@@ -3442,17 +3869,20 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
             }
         },
         TraitDeclD(_, name, type_params, parents, _, methods) => {
+            check_method_overload_signatures(s, methods, ast, decl_span)
             ast_trait_decl_to_trait_def(a, s, name, parents, methods, ast, s.current_module_name)
             if type_params.len() > 0 {
                 push_type_bindings(ctx, a, type_params)
             }
-            // Self = 新刚性 var(实现期由 unify 求解)。
+            // Create a fresh rigid Self variable and let unification resolve it while checking the implementation.
             val self_var = fresh_rigid_var(a)
             push_this_type(ctx, self_var)
             ctx.current_trait_name = resolve_trait_key(s, name)
             var mi: usize = 0
             while mi < methods.len() {
                 val m = methods[mi]
+                check_async_return_annotation(ctx, a, s, "trait method '{m.name}'",
+                    m.is_async, m.rt, ast, decl_span.line, decl_span.column)
                 match m.body {
                     null => {}
                     body => {
@@ -3479,8 +3909,21 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                                 ret_ty = if true { wrap_async_return_l(a, type_from_ast(ctx, a, s, rt, ast), m.is_async) } else { null }
                             },
                         }
-                        ctx.expected_return = ret_ty
-                        val body_ty = infer_expr(ctx, a, s, body ?? 0, ast, method_env, ret_ty)
+                        val body_return_ty = match ret_ty {
+                            null => null
+                            r => return_body_type(a, r ?? 0, m.is_async)
+                        }
+                        ctx.expected_return = body_return_ty
+                        val body_ty = infer_expr(ctx, a, s, body ?? 0, ast, method_env, body_return_ty)
+                        match ret_ty {
+                            null => {}
+                            r => check_async_body_task_result(a, s, "trait method '{m.name}'",
+                                r ?? 0, body_ty, m.is_async, decl_span.line, decl_span.column)
+                        }
+                        if m.rt == null {
+                            check_sync_body_async_return(a, s, "trait method '{m.name}'", m.is_async,
+                                false, body_ty, decl_span.line, decl_span.column)
+                        }
                         ctx.expected_return = prev_return
                         match ret_ty {
                             null => {}
@@ -3496,7 +3939,15 @@ pub fun check_decl(ctx: ICtx, a: TypeArena, s: SemaRes, decl: Decl, decl_span: S
                             unify_or_constrain(ctx, a, ret_fallback, body_ty)
                         } else {
                             if !unify_return_type(ctx, a, s, ret_fallback, body_ty, decl_span.line, decl_span.column) {
-                                solver_add_equality(ctx, ret_fallback, body_ty)
+                                solver_add_equality(ctx,
+                                    return_body_type(a, ret_fallback, m.is_async), body_ty)
+                            }
+                        }
+                        if m.rt == null && !m.is_async {
+                            match Arena.get(a, resolve(a, body_ty)) {
+                                TAsync(_) => {}
+                                _ => check_sync_inferred_return_async(a, s, "trait method '{m.name}'",
+                                    ret_fallback, decl_span.line, decl_span.column),
                             }
                         }
                         match ret_ty {

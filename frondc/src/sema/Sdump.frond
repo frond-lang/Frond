@@ -1,4 +1,4 @@
-// 生成稳定的语义报告。各节按名称排序，表达式类型按模块和 AST 编号统计。
+// Generate a stable semantic report. Sort each section by name and count expression types by module and AST ID.
 
 import std.collections.List
 import std.collections.Map
@@ -60,7 +60,7 @@ fun diag_line(e: SErr): str {
     "{err_file(e)}:{e.line}:{e.column}: {e.message}"
 }
 
-// 诊断排序:(file, line, column, message)。
+// Sort diagnostics by file, line, column, and message.
 fun diag_lt(x: SErr, y: SErr): bool {
     val xf = err_file(x)
     val yf = err_file(y)
@@ -215,7 +215,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // ── funcs(键 = "module\0name" 字节序)──
+    // ── Functions, ordered by the byte representation of "module\0name" ──
     val func_keys = List.empty<str>()
     val fkeys = s.func_sig_index.keys()
     i = 0
@@ -230,7 +230,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         val key = func_keys.get(i) ?? ""
         val idx = s.func_sig_index.get(key) ?? 0
         val f = s.func_sigs.get(idx as usize) ?? FSig("", "", [], 0, [], false, false, false)
-        // NUL 切分:module \0 name。
+        // Split the key at the NUL separator into module and name.
         val nul = Str.index_of(key, "\u{0}")
         var module = "-"
         var fname = key
@@ -248,7 +248,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // ── monomorph instances(instance_id 序)──
+    // ── Monomorphized instances, ordered by instance_id ──
     outl.push("! monomorph {s.monomorph_instances.len()}\n")
     i = 0
     while i < s.monomorph_instances.len() {
@@ -263,7 +263,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // ── trait-defaults(type, trait, method_idx 序)──
+    // ── Trait defaults, ordered by type, trait, and method_idx ──
     sort_tdefis(s.trait_default_instances)
     outl.push("! trait-defaults {s.trait_default_instances.len()}\n")
     i = 0
@@ -273,7 +273,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // ── inherited(type_name, method_idx 序)──
+    // ── Inherited methods, ordered by type_name and method_idx ──
     sort_inhis(s.inherited_method_instances)
     outl.push("! inherited {s.inherited_method_instances.len()}\n")
     i = 0
@@ -283,7 +283,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // ── witness(trait_name, type_name 序)──
+    // ── Witnesses, ordered by trait_name and type_name ──
     val wits = List.empty<WEnt>()
     i = 0
     while i < s.witness_entries.len() {
@@ -294,7 +294,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
     outl.push("! witness {wits.len()}\n")
     i = 0
     while i < wits.len() {
-        // 按方法名排序输出槽位，并以 #N 表示对应的类型编号。
+        // Sort slots by method name and print the corresponding type index as #N.
         val w = wits.get(i) ?? WEnt("", 0, Map.empty<str, i64>(), "")
         val slot_keys = List.empty<str>()
         val mk = w.method_slots.keys()
@@ -318,7 +318,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // ── field-ids(键字节序)──
+    // ── Field IDs, ordered by key bytes ──
     val fids = List.empty<str>()
     val fid_keys = s.field_id_map.keys()
     i = 0
@@ -352,7 +352,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         i = i + 1
     }
 
-    // 同一源表达式在不同泛型实例中分别计入 mono_local。
+    // Count the same source expression separately in mono_local for each generic instance.
     outl.push("! stats\n")
     var mono_local: i64 = 0
     var xi: usize = 0
@@ -364,7 +364,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
     Str.join(outl.as_array(), "")
 }
 
-// (type_name, trait_name, method_idx) 三键排序。
+// Sort by the tuple (type_name, trait_name, method_idx).
 fun sort_tdefis(items: List<TDefI>): void {
     var i: usize = 1
     while i < items.len() {
@@ -393,7 +393,7 @@ fun sort_tdefis(items: List<TDefI>): void {
     }
 }
 
-// (type_name, method_idx) 排序。
+// Sort by (type_name, method_idx).
 fun sort_inhis(items: List<InhI>): void {
     var i: usize = 1
     while i < items.len() {
@@ -420,7 +420,7 @@ fun sort_inhis(items: List<InhI>): void {
     }
 }
 
-// (trait_name, type_name) 排序。
+// Sort by (trait_name, type_name).
 fun sort_wits(items: List<WEnt>): void {
     var i: usize = 1
     while i < items.len() {

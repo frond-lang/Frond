@@ -24,7 +24,7 @@ cargo build --release --manifest-path core/Cargo.toml
 # Binary: core/target/release/frond
 ```
 
-Rebuild older `.fndo` artifacts with this host. The four thread operations increased the compute function table from 352 to 356 entries.
+Rebuild older `.fndo` artifacts with this host. Thread support increased the compute function table from 352 to 357 entries.
 
 ## Quick Start
 
@@ -123,7 +123,9 @@ A spawned child exposes `pid()`, `wait()`, `wait_timeout(ms)`, and `kill()`. A t
 
 ## Coroutines
 
-Calling an `async fun` queues a task on the current OS thread and immediately returns an `Async<T>` handle. Each thread runs its own scheduler. Tasks stay on that thread for their entire lifetime. This example starts both tasks before waiting and prints `answer = 42`.
+Calling an `async fun` evaluates its arguments and returns a cold `Async<T>` handle. The body starts on its first await. A nested async call also stays cold until explicitly awaited, and returning its handle requires a nested result such as `Async<Async<T>>`. Each thread runs its own scheduler, and tasks stay on that thread for their entire lifetime. This example awaits two tasks in sequence and prints `answer = 42`.
+
+Modules may pair a synchronous function with an `async fun` of the same name when their parameter and generic signatures match. Their return types may differ. A bare `f()` selects the synchronous version, and `f().await()` selects the asynchronous version and starts its task.
 
 ```frond
 import std.io.Console.{println}
@@ -143,7 +145,7 @@ fun main(): void {
 }
 ```
 
-- `task.await() -> T` suspends only the caller until the task finishes. Multiple callers and repeated awaits receive the same result. Awaiting a cancelled task propagates cancellation to the caller.
+- The first `task.await() -> T` starts the task and suspends only the caller until it finishes. The task runs once. Multiple callers and repeated awaits receive the same result. Awaiting a cancelled task propagates cancellation to the caller. Dropping a cold handle discards its body without running it.
 - `task.cancel() -> void` requests cooperative cancellation. Repeating it is safe. A task cancelled before its first turn skips its body. Registered `defer` blocks run in reverse order and may themselves await other tasks. Cancelling a waiter leaves the task it was waiting for running.
 - When the thread entry returns, the scheduler cancels unfinished tasks and waits for their cleanup. If cancellation reaches the main entry, execution ends after cleanup. If it reaches a worker entry, `join()` returns a `ThreadError`.
 
@@ -163,7 +165,7 @@ fun answer(): Throw<i32, ThreadError> {
         Thread.yield_now()
         base + 2
     })?
-    handle.join()
+    handle.join().await()
 }
 
 fun main(): void {
@@ -176,10 +178,10 @@ fun main(): void {
 ```
 
 - `Thread.spawn(task)` returns `Throw<JoinHandle<T>, ThreadError>`. Each worker has its own heap and event loop. The runtime snapshots the task's captures and all initialized globals at spawn. Changes to ordinary data stay local to the worker.
-- `handle.join()` blocks the calling thread and returns `Throw<T, ThreadError>`. Copies of a handle share one join. A second join, cancellation reaching the worker entry, or an untransferable result returns an error. The Rust host also reports worker panics. A fatal native trap terminates the process. Dropping the last handle detaches the worker. Join before program exit if the work must finish.
+- `handle.join()` blocks the current OS thread and consumes the shared join right. `handle.join().await()` selects the async overload and suspends the current coroutine while waiting for the worker. `handle.is_finished()` checks completion without using the join right. Copies of a handle share one join, including copies transferred to another thread. A second join, cancellation reaching the worker entry, or an untransferable result returns an error. The Rust host also reports worker panics. A fatal native trap terminates the process. Cancelling `join().await()` releases that waiter's handle copy. Dropping the last handle detaches the worker, which continues until it exits. Join before program exit if the work must finish.
 - `Thread.current_id()` returns a stable, process-local `u64`. `Thread.yield_now()` gives the OS scheduler a chance to run another thread and returns `void`.
 
-Scalars, strings, arrays, records and closures with transferable captures are copied. Aliases and cycles within a snapshot stay intact in the copy. Ordinary object graphs and nested snapshots reached through shared channels and atomics have no fixed depth limit. Join handles, async tasks and native resources cannot cross thread boundaries. These transfer failures return `ThreadError`. Read `e.message` for the reason. Use `std.os.Proc` for child processes.
+Scalars, strings, arrays, records and closures with transferable captures are copied. Aliases and cycles within a snapshot stay intact in the copy. Ordinary object graphs and nested snapshots reached through shared channels and atomics have no fixed depth limit. `JoinHandle` values can cross thread boundaries and share one join right. Async tasks and native resources remain local to their creating thread. These transfer failures return `ThreadError`. Read `e.message` for the reason. Use `std.os.Proc` for child processes.
 
 ### Shared channels and atomics
 
@@ -197,7 +199,7 @@ fun exchange(): Throw<Throw<i32, Error>, ThreadError> {
         replies.send(2)?
         Ok(void)
     })?
-    val worker_result = worker.join()?
+    val worker_result = worker.join().await()?
     match worker_result {
         Ok(_) => {
             val n = replies.recv()

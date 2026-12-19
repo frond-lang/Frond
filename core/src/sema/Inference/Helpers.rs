@@ -3,6 +3,63 @@
 use super::*;
 
 impl<'a> InferContext<'a> {
+    /// Diagnose a cold task returned from an async body whose declared result
+    /// is a non-Async type. A type variable remains eligible to infer an
+    /// explicitly nested `Async<T>` result.
+    pub(super) fn check_async_body_task_result(
+        &mut self,
+        what: &str,
+        declared: TypeHandle,
+        inferred: TypeHandle,
+        is_async: bool,
+        line: u32,
+        column: u32,
+    ) {
+        if !is_async || !matches!(self.arena.get(self.arena.resolve(inferred)), Type::Async(_)) {
+            return;
+        }
+        let declared = self.arena.resolve(declared);
+        let result_ty = match self.arena.get(declared) {
+            Type::Async(_) => self.arena.async_value(declared),
+            _ => return,
+        };
+        if matches!(self.arena.get(self.arena.resolve(result_ty)), Type::Async(_) | Type::TypeVar(_) | Type::Unknown) {
+            return;
+        }
+        self.add_error_at(
+            &format!("{what} returns a cold Async<T> handle where its result value is expected; await it or declare a nested Async<Async<T>> result"),
+            line,
+            column,
+        );
+    }
+
+    pub(super) fn check_async_return_annotation(
+        &mut self,
+        what: &str,
+        is_async: bool,
+        return_type: Option<crate::ast::Ast::TypeRef>,
+        ast: &AstArena<'_>,
+        line: u32,
+        column: u32,
+    ) {
+        let declared_async = return_type
+            .map(|ty| self.type_from_ast(ty, ast))
+            .is_some_and(|ty| matches!(self.arena.get(self.arena.resolve(ty)), Type::Async(_)));
+        if is_async && !declared_async {
+            self.add_error_at(
+                &format!("{what} must declare its result as Async<T>"),
+                line,
+                column,
+            );
+        } else if !is_async && declared_async {
+            self.add_error_at(
+                &format!("{what} cannot return Async<T>; declare it 'async fun'"),
+                line,
+                column,
+            );
+        }
+    }
+
     /// Returns the TypeHandle for a builtin scalar type (helper).
     pub(super) fn make_builtin(&mut self, ty: Type) -> TypeHandle {
         self.arena.make(ty)
@@ -641,17 +698,12 @@ impl<'a> InferContext<'a> {
     /// declaring `Throw<..>` whose body tail is a bare non-Throw value leaks
     /// the payload where Throw was declared — every caller-side
     /// `match { Ok/Err }` then panics at runtime ("non-exhaustive match").
-    /// Async functions are exempt (their bare tails are engine-auto-wrapped;
-    /// `unify_return_type`'s Throw branch tolerates the payload on their
-    /// behalf), which is why `ret_ty` arrives Async-wrapped for async bodies
-    /// and the first check below filters them out. Unsolved TypeVars are
-    /// skipped: the fixpoint solver may still bind them to Throw.
-    /// Sync fun declaring Async<T> with a non-Async tail: the raw value
-    /// leaks where the runtime expects an async handle — `.await()` on it
-    /// reads the payload as an async_id and the event loop livelocks (the
-    /// fairness-campaign trap shape). Async funs are exempt (their ret_ty is
-    /// wrap_async_return'd, body T vs Async<T> unifies by unfolding). A body
-    /// that already evaluates to Async<..> (forwarding a handle) is legal.
+    /// Async functions are checked against the inner result type by
+    /// `unify_return_type`. Unsolved TypeVars are skipped because the fixpoint
+    /// solver may still bind them to Throw.
+    /// Ordinary functions cannot expose Async<T>. Restricting Async results
+    /// to async declarations lets the call syntax and await rules rely on the
+    /// declaration's execution mode.
     pub(super) fn check_sync_fun_async_return(
         &mut self,
         what: &str,
@@ -662,25 +714,21 @@ impl<'a> InferContext<'a> {
         line: u32,
         column: u32,
     ) {
-        if !matches!(self.arena.get(self.arena.resolve(ret_ty)), Type::Async(_)) {
+        let declared_async = matches!(self.arena.get(self.arena.resolve(ret_ty)), Type::Async(_));
+        let body_async = matches!(self.arena.get(self.arena.resolve(body_ty)), Type::Async(_));
+        if !declared_async && !body_async {
             return;
         }
-        match self.arena.get(self.arena.resolve(body_ty)) {
-            Type::Async(_) | Type::TypeVar(_) | Type::Unknown | Type::Never | Type::Void => return,
-            _ => {}
-        }
-        if let Expr::Block { trailing: None, .. } = &ast.expr(body).node {
-            return;
-        }
-        let ret_str = format!("{}", self.arena.display(ret_ty));
-        let tail_str = format!("{}", self.arena.display(body_ty));
+        let async_ty = if declared_async { ret_ty } else { body_ty };
+        let ret_str = format!("{}", self.arena.display(async_ty));
         self.add_error_at(
             &format!(
-                "{what} declares return type '{ret_str}' but its tail evaluates to '{tail_str}': declare it 'async fun' (or return an Async value) — a sync function does not create an async handle, and awaiting the raw value deadlocks the event loop"
+                "{what} returns '{ret_str}', but ordinary functions cannot return Async<T>; declare it 'async fun'"
             ),
             line,
             column,
         );
+        let _ = (body, ast);
     }
 
     pub(super) fn check_throw_tail_wrapped(
@@ -775,7 +823,12 @@ impl<'a> InferContext<'a> {
         if def_module.as_ref() == self.current_module_name.as_str() {
             return None;
         }
-        let m = def.methods.iter().find(|m| m.name.as_ref() == method)?;
+        let candidates: Vec<_> = def.methods.iter().filter(|m| m.name.as_ref() == method).collect();
+        let m = if candidates.len() <= 1 {
+            candidates.first().copied()?
+        } else {
+            candidates.iter().copied().find(|m| m.is_async == self.prefer_async_method)?
+        };
         if m.is_pub {
             None
         } else {

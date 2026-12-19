@@ -11,6 +11,8 @@
 // → timer expires → on_event_arrived wakes the frame (does not block the thread, does not occupy a worker).
 // No runtime special-casing: Timer and Channel/Async go through the same generic event source path.
 
+import std.os.Thread.{ThreadError, spawn}
+
 // ─── Timer type ───────────────────────────────────────────────────
 
 // Timer: a timer to be started, internally stores nanosecond-level duration.
@@ -41,11 +43,11 @@ pub async fun ticker_loop(ch: Channel<Instant>, period: Duration): Async<void> {
     }
 }
 
-// Starts a ticker, returns Receiver<Instant>; the caller periodically recv to get timestamps
-pub async fun ticker(period: Duration): Async<Receiver<Instant>> {
+// Starts a worker that owns the ticker task and returns its receiver.
+pub async fun ticker(period: Duration): Async<Throw<Receiver<Instant>, ThreadError>> {
     val ch = channel<Instant>(1)
-    ticker_loop(ch, period)
-    ch.receiver
+    val _worker = spawn(fun(): void { ticker_loop(ch, period).await() })?
+    Ok(ch.receiver)
 }
 
 // ─── timeout: pushes a single void to a channel after d ───────────────────────
@@ -57,13 +59,10 @@ pub async fun timeout_worker(ch: Channel<void>, d: Duration): Async<void> {
     void
 }
 
-// One-shot timer: returns Receiver<void> immediately; the channel receives void after d
-// The caller's recv will block until the timeout triggers (non-await blocking)
-// Fix: start timeout_worker in the background (without await), return receiver immediately,
-// to avoid the original implementation where sleep(d).await() blocks the timeout function itself,
-// causing the caller's await to block for d
-pub async fun timeout(d: Duration): Async<Receiver<void>> {
+// One-shot timer: start a worker and return its receiver. The channel receives
+// void after d, and thread creation failure is returned to the caller.
+pub async fun timeout(d: Duration): Async<Throw<Receiver<void>, ThreadError>> {
     val ch = channel<void>(1)
-    timeout_worker(ch, d)
-    ch.receiver
+    val _worker = spawn(fun(): void { timeout_worker(ch, d).await() })?
+    Ok(ch.receiver)
 }

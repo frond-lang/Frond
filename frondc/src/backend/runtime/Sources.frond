@@ -31,6 +31,9 @@ import std.ffi.FfiError
 pub type RuntimeSources = RuntimeSources(pub files: str[], pub parts: str[])
 
 var build_sources: str = ""
+var build_files: str[] = []
+var build_parts: str[] = []
+var build_triple: str = ""
 
 fun components(region: bool, managed: bool, process: bool, windows: bool, bundle_all: bool): str[] {
     val net = bundle_all || uses_network_runtime()
@@ -119,6 +122,12 @@ pub async fun package_runtime(entry_path: str, std_root: str, triple: str, windo
     val files = components(true, true, true, windows, true)
     val src = parent_dir_of(entry_path)
     val parts = read_parts(if src == "" { "." } else { src }, std_root, files, windows).await()?
+    // Keep the freshly read sources for this compile. The self-hosted path
+    // needs a subset again for lowering, so it can avoid splitting and
+    // hashing the serialized bundle it just created.
+    build_files = files
+    build_parts = parts
+    build_triple = triple
     val records = List.empty<str>()
     records.push(version(triple))
     var i: usize = 0
@@ -134,6 +143,24 @@ pub async fun package_runtime(entry_path: str, std_root: str, triple: str, windo
 
 pub async fun load_runtime(std_root: str, triple: str, region: bool, managed: bool, process: bool, windows: bool, host_target: str): Async<Throw<RuntimeSources, FfiError>> {
     val files = components(region, managed, process, windows, false)
+    if region && build_triple == triple && build_parts.len() == build_files.len() && build_parts.len() > 0 {
+        val selected = List.empty<str>()
+        var i: usize = 0
+        while i < files.len() {
+            var j: usize = 0
+            while j < build_files.len() && build_files[j] != files[i] {
+                j = j + 1
+            }
+            if j >= build_parts.len() {
+                throw FfiError(Other, "incomplete in-memory target bundle for " + files[i])
+            }
+            selected.push(build_parts[j])
+            i = i + 1
+        }
+        build_files = []
+        build_parts = []
+        return Ok(RuntimeSources(files, selected.as_array()))
+    }
     val bundled = if region { build_sources } else { bundled_sources() }
     // An embedded host bundle includes the host platform modules. Read the
     // matching target sources for cross-compilation, keeping ABI checks on

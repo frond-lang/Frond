@@ -307,7 +307,7 @@ impl<'a> InferContext<'a> {
             }
             TypeNode::Array { element_type, size } => {
                 let elem_ty = self.type_from_ast_with_params(*element_type, ast, type_param_map);
-                self.arena.make_array(elem_ty, *size)
+                self.arena.make_fixed_array(elem_ty, *size)
             }
             TypeNode::KindAnnotated { inner, .. } => {
                 self.type_from_ast_with_params(*inner, ast, type_param_map)

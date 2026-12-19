@@ -1,7 +1,7 @@
-// 数字后缀、字符解码和字符串插值识别。
+// Numeric suffixes, character decoding, and string-interpolation detection.
 import std.collections.List
 
-// ── 数值和字符字面量辅助 ────────────────────────────────────────
+// ── Numeric and character-literal helpers ──
 
 fun is_du(ch: u8): bool { (ch >= (48 as u8) && ch <= (57 as u8)) || ch == (95 as u8) }
 
@@ -89,7 +89,7 @@ pub fun split_float_suffix(raw: str): SplitRes {
     }
 }
 
-// 解析无符号十进制数字；遇到非数字或空字符串时返回 null。
+// Parse an unsigned decimal integer. Return null for empty input or a non-digit.
 pub fun parse_u64(s: str): i64? {
     val b = s.bytes()
     if b.len() == 0 {
@@ -118,7 +118,7 @@ fun hex_val(ch: u8): i64 {
     }
 }
 
-// 解码 UTF-8 首标量(b 自 pos 起);返回 (codepoint, len)。
+// Decode the first UTF-8 scalar in b starting at pos. Return its code point and byte length.
 pub type U8Dec = U8Dec(pub cp: i64, pub len: i64)
 
 pub fun decode_utf8(b: u8[], pos: i64): U8Dec {
@@ -135,7 +135,7 @@ pub fun decode_utf8(b: u8[], pos: i64): U8Dec {
     U8Dec(((c as i64) - 240) * 262144 + ((b[(pos + 1) as usize] as i64) - 128) * 4096 + ((b[(pos + 2) as usize] as i64) - 128) * 64 + ((b[(pos + 3) as usize] as i64) - 128), 4)
 }
 
-// 标量 → UTF-8 字节(List<u8> 尾接)。
+// Encode a scalar as UTF-8 and append the bytes to the list.
 fun push_codepoint(out: List<u8>, cp: i64): void {
     if cp < 128 {
         out.push((cp as u8))
@@ -154,7 +154,7 @@ fun push_codepoint(out: List<u8>, cp: i64): void {
     }
 }
 
-// 将字符字面量词素解码为 Unicode 标量值。
+// Decode a character-literal lexeme into a Unicode scalar value.
 pub fun parse_char_value(lexeme: str): i64 {
     val lb = lexeme.bytes()
     if lb.len() < 3 {
@@ -177,7 +177,7 @@ pub fun parse_char_value(lexeme: str): i64 {
         if e == (39 as u8) { return 39 }
         if e == (48 as u8) { return 0 }
         if e == (117 as u8) {
-            // \uXXXX 或 \u{XXXX}
+            // \uXXXX or \u{XXXX}
             if content.len() > 2 && b[2 as usize] == (123 as u8) {
                 var close: i64 = 3
                 while close < content.len() as i64 && b[close as usize] != (125 as u8) {
@@ -212,11 +212,11 @@ pub fun parse_char_value(lexeme: str): i64 {
         }
         return e as i64
     }
-    // 非 ASCII:解完整 UTF-8 序列首标量
+    // For non-ASCII input, decode the first complete UTF-8 scalar.
     decode_utf8(b, 0).cp
 }
 
-// 检查字符串词素是否包含插值表达式。
+// Check whether a string-literal lexeme contains an interpolation expression.
 pub fun contains_interpolation(raw: str): bool {
     val b = raw.bytes()
     val n = b.len() as i64
@@ -259,14 +259,14 @@ pub fun contains_interpolation(raw: str): bool {
     false
 }
 
-// 标量 → str(供 Err 词素预览等)。
+// Convert a scalar to str for error-literal previews and similar diagnostics.
 pub fun codepoint_to_str(cp: i64): str {
     val out = List.empty()
     push_codepoint(out, cp)
     out.as_array() as str
 }
 
-// 判断字符串是否为空或仅包含空白字符。
+// Return whether a string is empty or contains only whitespace.
 pub fun is_trim_empty(s: str): bool {
     val b = s.bytes()
     var i: i64 = 0
@@ -283,7 +283,7 @@ pub fun is_trim_empty(s: str): bool {
 pub fun unescape_string(text: str): str {
     val b = text.bytes()
     val blen = b.len() as i64
-    // 快路径:无转义无 {{ }}
+    // Fast path: no escapes and no {{ }} sequences.
     var i: i64 = 0
     var slow = false
     while i < blen {
@@ -304,7 +304,7 @@ pub fun unescape_string(text: str): str {
     if !slow {
         return text
     }
-    // 慢路径
+    // Slow path for strings that need escape or interpolation processing.
     val out = List.empty()
     var j: i64 = 0
     while j < blen {
@@ -378,7 +378,7 @@ pub fun unescape_string(text: str): str {
             out.push((125 as u8))
             j = j + 2
         } else {
-            // 完整 UTF-8 标量透传
+            // Pass through the complete UTF-8 scalar unchanged.
             val d = decode_utf8(b, j)
             var k: i64 = 0
             while k < d.len && j + k < blen {

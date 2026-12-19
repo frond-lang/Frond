@@ -1,6 +1,6 @@
-// 收集泛型调用点的实例，验证 trait 约束，并为实例化函数体恢复类型信息。
-// 实例键由模块、函数名和类型实参的显示形式组成。遍历声明体时，局部函数
-// 只在函数声明内部继续分析。
+// Collect instances for generic call sites, validate trait constraints, and restore type information for instantiated bodies.
+// Instance keys combine the module, function name, and displayed type arguments. While walking declaration bodies,
+// analyze local functions only within their enclosing function declaration.
 
 import std.collections.List
 import std.collections.Map
@@ -18,14 +18,27 @@ import sema.Typeast.{type_from_ast}
 import sema.Modenv.{str_list_sort}
 import sema.Infer.{infer_expr}
 import sema.Relate.{children}
+import sema.inference.Unify.{return_body_type}
 
-// ─── 单态化签名类型解析 ─────────────────────────────────────────
-// 为单态化实例签名生成简化类型表示。解析会剥离 Lazy、nullable
-// 和引用层，数组映射为裸 array 类型，函数映射为空参数且返回未知类型。
+type TraitMethodMode = TraitMethodMode(pub name: str, pub is_async: bool)
+
+fun trait_method_mode_key(name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{name}\u{0}{mode}"
+}
+
+fun trait_method_mode_label(name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async " } else { "" }
+    "{mode}{name}"
+}
+
+// ── Monomorphized signature type resolution ──────────────────────────────────
+// Build a simplified type representation for a monomorphized instance signature. Strip Lazy, nullable,
+// and reference wrappers; represent arrays as bare array types and functions as zero-argument functions returning unknown.
 
 fun resolve_named_flat(a: TypeArena, s: SemaRes, name: str, type_args: u32[],
     visiting: List<str>): u32 {
-    // 首先将名称与当前实例的类型实参匹配，以解析类型参数占位符。
+    // First match the name against the current instance’s type arguments to resolve type-parameter placeholders.
     var i: usize = 0
     while i < type_args.len() {
         if type_handle_name_matches(a, type_args[i], name) {
@@ -33,12 +46,12 @@ fun resolve_named_flat(a: TypeArena, s: SemaRes, name: str, type_args: u32[],
         }
         i = i + 1
     }
-    // 随后解析内建标量名称。
+    // Then resolve builtin scalar names.
     match from_type_name_full(name) {
         null => {}
         t => { return make(a, t) }
     }
-    // 最后解析规范名称及其别名链，并检测循环和超过 256 层的递归。
+    // Finally resolve canonical names and alias chains, detecting cycles and recursion deeper than 256 levels.
     val canonical = resolve_type_key(s, name)
     if list_has_str(visiting, canonical) {
         return make_adt(a, canonical, [])
@@ -83,7 +96,7 @@ pub fun resolve_tn_flat(a: TypeArena, s: SemaRes, type_ref: i64?, type_args: u32
                     resolve_named_flat(a, s, name, type_args, visiting)
                 },
                 TGeneric(name, args) => {
-                    // Lazy<T> 剥壳;其余丢实参为裸 Generic。
+                    // Unwrap Lazy<T>. For other generic types, discard the arguments and use a bare Generic.
                     if name == "Lazy" && args.len() > 0 {
                         match resolve_tn_flat(a, s, args[0], type_args, ast) {
                             null => {}
@@ -137,18 +150,18 @@ pub fun resolve_tn_flat(a: TypeArena, s: SemaRes, type_ref: i64?, type_args: u32
     }
 }
 
-// ─── 函数声明索引 ───────────────────────────────────────────────
+// ── Function declaration index ───────────────────────────────────────────────
 
 pub type FTabs = FTabs(
-    // "module\0name" → 顶层 fun 声明。
+    // Execution-mode keys use "module\0name\0sync|async". The unqualified key keeps the default declaration.
     pub decls: Map<str, Sd>,
-    // "module\0name" → 声明模块 arena。
+    // Map "module\0name" to the declaration module arena.
     pub arenas: Map<str, AstArena>,
-    // 注册序模块名。
+    // Record module names in registration order.
     pub modules: List<str>,
-    // 路径后缀 → modules 下标。不同模块共享后缀时记为 -1。
+    // Map path suffixes to module indexes. Use -1 when multiple modules share a suffix.
     pub suffix_owner: Map<str, i64>,
-    // 裸名 → 定义模块(注册序)。
+    // Map bare names to their defining modules in registration order.
     pub owners: Map<str, List<str>>,
 )
 
@@ -157,7 +170,12 @@ pub fun ftabs_new(): FTabs {
         Map.empty<str, i64>(), Map.empty<str, List<str>>())
 }
 
-fun ftabs_key(module: str, name: str): str {
+fun ftabs_key(module: str, name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{module}\u{0}{name}\u{0}{mode}"
+}
+
+fun ftabs_default_key(module: str, name: str): str {
     "{module}\u{0}{name}"
 }
 
@@ -187,10 +205,15 @@ pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
     var di: usize = 0
     while di < m.decls.len() {
         match m.decls[di].decl {
-            FunDeclD(_, name, _, _, _, _, _, _, _, _) => {
-                val key = ftabs_key(m.name, name)
+            FunDeclD(_, name, _, _, _, _, asynchronous, _, _, _) => {
+                val key = ftabs_key(m.name, name, asynchronous)
                 t.decls.set(key, m.decls[di])
                 t.arenas.set(key, m.arena)
+                val default_key = ftabs_default_key(m.name, name)
+                if !asynchronous || !t.decls.has(default_key) {
+                    t.decls.set(default_key, m.decls[di])
+                    t.arenas.set(default_key, m.arena)
+                }
                 match t.owners.get(name) {
                     null => {
                         val bucket = List.empty<str>()
@@ -198,9 +221,9 @@ pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
                         t.owners.set(name, bucket)
                     },
                     l => {
-                        // 同名去重 —— 模块可双重装载(builtin
-                        // 全量 + 显式 import 走 dep 键),重复入桶令唯一
-                        // 性判定(len==1)误判多主,裸名 print 的实例化被吞。
+                        // Deduplicate same-named entries. A module can be loaded through both the builtin set and an explicit import under a dependency key,
+                        // so inserting it twice would make the len == 1 uniqueness check report multiple owners and suppress
+                        // instantiation of a bare-name call such as print.
                         var dup = false
                         var dk: usize = 0
                         while dk < (l ?? List.empty<str>()).len() {
@@ -221,7 +244,7 @@ pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
     }
 }
 
-// 裸名归属:调用方模块自有 → 唯一定义模块;竞争 = null(不静默挑)。
+// Resolve a bare name to the caller’s own module or a unique defining module. Return null when ownership is ambiguous.
 pub fun ftabs_resolve_owner(t: FTabs, name: str, from: str): str? {
     match t.owners.get(name) {
         null => { return null }
@@ -241,7 +264,7 @@ pub fun ftabs_resolve_owner(t: FTabs, name: str, from: str): str? {
     }
 }
 
-// 将命名空间接收者路径解析为唯一模块名。路径存在歧义时返回 null。
+// Resolve a namespace receiver path to one module name. Return null when the path is ambiguous.
 pub fun ftabs_module_by_path(t: FTabs, segs: str[]): str? {
     var suffix = ""
     var i: usize = 0
@@ -278,14 +301,28 @@ pub fun ftabs_qualified_module(t: FTabs, s: SemaRes, caller: str, segs: str[]): 
 }
 
 fun ftabs_decl(t: FTabs, module: str, name: str): Sd? {
-    t.decls.get(ftabs_key(module, name))
+    t.decls.get(ftabs_default_key(module, name))
+}
+
+pub fun ftabs_decl_mode(t: FTabs, module: str, name: str, asynchronous: bool): Sd? {
+    match t.decls.get(ftabs_key(module, name, asynchronous)) {
+        null => t.decls.get(ftabs_default_key(module, name))
+        decl => decl
+    }
+}
+
+pub fun ftabs_arena_mode(t: FTabs, module: str, name: str, asynchronous: bool): AstArena? {
+    match t.arenas.get(ftabs_key(module, name, asynchronous)) {
+        null => t.arenas.get(ftabs_default_key(module, name))
+        arena => arena
+    }
 }
 
 fun ftabs_arena(t: FTabs, module: str, name: str): AstArena? {
-    t.arenas.get(ftabs_key(module, name))
+    t.arenas.get(ftabs_default_key(module, name))
 }
 
-// 接收者为纯模块路径(Ident/FieldAccess 链)时的段列表。
+// Return the path segments when the receiver is a plain module path made from Ident and FieldAccess nodes.
 fun recv_path_segments(ast: AstArena, recv0: i64): List<str>? {
     val segs = List.empty<str>()
     var recv = recv0
@@ -303,7 +340,7 @@ fun recv_path_segments(ast: AstArena, recv0: i64): List<str>? {
             _ => { return null }
         }
     }
-    // 按原路径顺序返回各段。
+    // Return the segments in the original path order.
     val out = List.empty<str>()
     var i: i64 = segs.len() as i64 - 1
     while i >= 0 {
@@ -313,10 +350,11 @@ fun recv_path_segments(ast: AstArena, recv0: i64): List<str>? {
     out
 }
 
-// ─── 实例缓存键(结构串)─────────────────────────────────────────
+// ── Structural instance-cache keys ──────────────────────────────────────
 
-pub fun mono_cache_key(a: TypeArena, module_name: str, func_name: str, type_args: u32[]): str {
+pub fun mono_cache_key(a: TypeArena, module_name: str, func_name: str, type_args: u32[], asynchronous: bool): str {
     var key = "{module_name}\u{1}{func_name}"
+    if asynchronous { key = key + "\u{1}async" }
     var i: usize = 0
     while i < type_args.len() {
         key = key + "\u{1}" + display(a, type_args[i])
@@ -326,7 +364,7 @@ pub fun mono_cache_key(a: TypeArena, module_name: str, func_name: str, type_args
 }
 
 
-// str[] 包含。
+// String-array membership check.
 fun tp_has(arr: str[], key: str): bool {
     var i: usize = 0
     while i < arr.len() {
@@ -338,7 +376,7 @@ fun tp_has(arr: str[], key: str): bool {
     false
 }
 
-// ─── infer_type_args(泛型调用实参推断)───────────────────────────
+// ── Infer type arguments for a generic call ─────────────────────────────
 
 // Follow the declared shape instead of treating a container as its element.
 // This also handles arguments nested inside a record, reference or callback.
@@ -430,7 +468,7 @@ fun bind_type_arguments(a: TypeArena, s: SemaRes, owner: str, ast: AstArena, id:
 pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64[],
     type_args_hint: i64[], type_params: str[], fd_decl: Sd, fd_ast: AstArena,
     ast: AstArena, module_name: str, owner: str): u32[] {
-    // 优先解析调用处显式指定的类型实参。
+    // Resolve explicit type arguments written at the call site first.
     if type_args_hint.len() > 0 {
         var args: u32[] = []
         var i: usize = 0
@@ -447,7 +485,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
         }
         return args
     }
-    // 未提供显式实参时，从参数和实参类型推导类型参数。
+    // If no explicit arguments are given, infer type parameters from parameter and argument types.
     var params: Prm[] = []
     var rt: i64? = null
     match fd_decl.decl {
@@ -460,7 +498,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
     val name_to_handle = Map.empty<str, u32>()
     val param_count = if params.len() < arguments.len() { params.len() } else { arguments.len() }
 
-    // 根据具名类型参数与实参表达式类型建立推导结果。
+    // Build inferred substitutions from named type parameters and argument-expression types.
     var i: usize = 0
     while i < param_count {
         match params[i].ta {
@@ -493,7 +531,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
         i = i + 1
     }
 
-    // 数组形参从实参元素类型推导；str 实参按 u8 元素序列处理。
+    // Infer array parameters from argument element types. Treat a string argument as a sequence of u8 elements.
     i = 0
     while i < param_count {
         match params[i].ta {
@@ -531,7 +569,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
         i = i + 1
     }
 
-    // 函数形参通过 lambda 参数注解和返回类型注解参与推导。
+    // Use lambda parameter annotations and return annotations to infer function parameters.
     i = 0
     while i < param_count {
         match params[i].ta {
@@ -541,7 +579,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
                     TFunction(fn_params, fn_ret) => {
                         match ast.expr(arguments[i]).node {
                             LambdaE(lambda_params, lambda_body, _, lambda_rt) => {
-                                // 函数形参 × lambda 形参注解。
+                                // Match function parameters against lambda parameter annotations.
                                 val match_count = if fn_params.len() < lambda_params.len() { fn_params.len() } else { lambda_params.len() }
                                 var j: usize = 0
                                 while j < match_count {
@@ -563,7 +601,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
                                     }
                                     j = j + 1
                                 }
-                                // 函数返回注解名 × lambda 返回。
+                                // Match a function return annotation against the lambda return annotation.
                                 match fd_ast.ty(fn_ret).node {
                                     TNamed(ret_name) => {
                                         if tp_has(type_params, ret_name) && !name_to_handle.has(ret_name) {
@@ -631,7 +669,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
         }
         i = i + 1
     }
-    // 尚未推导出的类型参数以同名 ADT 占位符保留。
+    // Preserve type parameters that could not be inferred as same-named placeholder ADTs.
     var args: u32[] = []
     var ti: usize = 0
     while ti < type_params.len() {
@@ -646,7 +684,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
     args
 }
 
-// lambda 返回类型:显式注解 → 体表达式 ExprInfo → 块尾表达式 ExprInfo。
+// Determine the lambda return type from an explicit annotation, the body expression ExprInfo, or the block tail ExprInfo.
 fun infer_lambda_return_type(a: TypeArena, s: SemaRes,
     body: LBody, ast: AstArena, module_name: str): u32? {
     match body {
@@ -669,18 +707,23 @@ fun infer_lambda_return_type(a: TypeArena, s: SemaRes,
     }
 }
 
-// ─── 单态化实例创建 ──────────────────────────────────────────────
+// ── Create monomorphized instances ──────────────────────────────────────────
 
 pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_args: u32[],
     fd_decl: Sd, ast: AstArena, tables: FTabs, in_progress: Map<str, i64>,
     module_name: str): i64 {
-    val cache_key = mono_cache_key(a, module_name, func_name, type_args)
-    // 优先复用已存在的实例。
+    var is_async = false
+    match fd_decl.decl {
+        FunDeclD(_, _, _, _, _, _, asynchronous, _, _, _) => { is_async = asynchronous }
+        _ => {}
+    }
+    val cache_key = mono_cache_key(a, module_name, func_name, type_args, is_async)
+    // Reuse an existing instance when available.
     match s.monomorph_index.get(cache_key) {
         null => {}
         idx => { return idx ?? 0 }
     }
-    // 返回正在创建的实例，以支持递归引用。
+    // Return an instance while it is being created so recursive references can resolve.
     match in_progress.get(cache_key) {
         null => {}
         existing => { return existing ?? 0 }
@@ -692,9 +735,8 @@ pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_ar
     var params: Prm[] = []
     var rt: i64? = null
     var body: i64 = 0
-    var is_async = false
     match fd_decl.decl {
-        FunDeclD(_, _, tps, ps, r0, b, ia, _, _, _) => {
+        FunDeclD(_, _, tps, ps, r0, b, _, _, _, _) => {
             var k: usize = 0
             while k < tps.len() {
                 type_params = type_params ++ [tps[k].name]
@@ -703,12 +745,11 @@ pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_ar
             params = ps
             rt = r0
             body = b
-            is_async = ia
         },
         _ => {},
     }
     val instance_id = s.monomorph_instances.len() as i64
-    // 根据具体类型实参解析返回类型。
+    // Resolve the return type using the concrete type arguments.
     var return_handle = make(a, TUnknown)
     match resolve_tn_flat(a, s, rt, type_args, ast) {
         null => {
@@ -716,21 +757,21 @@ pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_ar
         },
         h => { return_handle = h ?? 0 },
     }
-    // 重放前先注册实例，以便递归调用能够引用该实例。
+    // Register the instance before replay so recursive calls can refer to it.
     s.monomorph_instances.push(Mono(instance_id, func_name, module_name, type_args,
         return_handle, is_async, 0))
     in_progress.set(cache_key, instance_id)
-    // 重放函数体，生成实例化表达式类型并发现嵌套调用。
-    val local_count = resolve_instance_body_types(a, s, type_params, params, rt, body,
+    // Replay the function body to create instance-specific expression types and discover nested calls.
+    val local_count = resolve_instance_body_types(a, s, type_params, params, rt, is_async, body,
         type_args, ast, tables, in_progress, module_name, instance_id)
-    // 保存完整实例，并按规范化键建立索引。
+    // Store the complete instance and index it by its canonical key.
     s.monomorph_instances.set(instance_id as usize, Mono(instance_id, func_name, module_name,
         type_args, return_handle, is_async, local_count))
     s.monomorph_index.set(cache_key, instance_id)
     instance_id
 }
 
-// 暂存区由当前函数体独占。提交后才收集嵌套实例，推断期间仍能读取上次提交的类型。
+// The staging area belongs to the current function body. Collect nested instances only after commit; inference can still read the previously committed types.
 fun begin_replay(s: SemaRes, ast: AstArena): InstCtx {
     val size = ast.exprs.len()
     if size > s.replay_types.len() {
@@ -739,7 +780,7 @@ fun begin_replay(s: SemaRes, ast: AstArena): InstCtx {
     InstCtx(s.replay_types, List.empty<i64>(), List.empty<i64>(), false)
 }
 
-// 仅缓存不依赖可变类型槽的实例。子句柄按构造顺序指向较早的槽，拒绝循环结构。
+// Cache only instances that do not depend on mutable type slots. Child handles refer to earlier slots by construction, so cyclic structures are rejected.
 fun stable_type(a: TypeArena, h: u32): bool {
     val ty = Arena.get(a, h)
     match ty {
@@ -827,16 +868,16 @@ fun commit_replay(s: SemaRes, module_name: str, replay: InstCtx, ast: AstArena):
     }
 }
 
-// 使用具体类型实参重新推断函数体，并收集其中的嵌套泛型调用。
+// Re-infer the function body with concrete type arguments and collect nested generic calls.
 fun resolve_instance_body_types(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
-    rt: i64?, body: i64, type_args: u32[], ast: AstArena, tables: FTabs,
+    rt: i64?, is_async: bool, body: i64, type_args: u32[], ast: AstArena, tables: FTabs,
     in_progress: Map<str, i64>, module_name: str, instance_id: i64): i64 {
-    // 在独立推断上下文中用实例实参重新推断函数体。
+    // Re-infer the body in a separate inference context using the instance arguments.
     val saved_sema_module = s.current_module_name
     val ictx2 = new_ictx()
     ictx2.current_module_name = module_name
     s.current_module_name = module_name
-    // 泛型绑定(先 rigid,后覆写为具体实参 = enter_instantiation_mode)。
+    // Enter generic bindings as rigid variables, then replace them with concrete arguments through enter_instantiation_mode.
     var tps: Tp[] = []
     var k: usize = 0
     while k < type_params.len() {
@@ -854,7 +895,7 @@ fun resolve_instance_body_types(a: TypeArena, s: SemaRes, type_params: str[], pa
         insert_top(ictx2, type_params[k], type_args[k])
         k = k + 1
     }
-    // 声明模块 env 为父(裸名先解析本模块符号)。
+    // Use the declaration module environment as the parent so unqualified names resolve there first.
     var parent_env = root(s.env)
     match module_logical_path(module_name) {
         null => {}
@@ -881,33 +922,33 @@ fun resolve_instance_body_types(a: TypeArena, s: SemaRes, type_params: str[], pa
         null => {}
         r0 => { ret_ty = type_from_ast(ictx2, a, s, r0, ast) }
     }
-    ictx2.expected_return = ret_ty
+    ictx2.expected_return = return_body_type(a, ret_ty, is_async)
     val _bt = infer_expr(ictx2, a, s, body, ast, fn_env, ictx2.expected_return)
     if instc.reusable { save_body_types(a, s, instance_id, module_name, type_args, instc) }
     commit_replay(s, module_name, instc, ast)
     s.current_module_name = saved_sema_module
-    // 遍历已推断的函数体，收集嵌套泛型调用点。
+    // Walk inferred function bodies and collect nested generic call sites.
     walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
     instc.touched.len() as i64
 }
 
-// Back 消费面——泛型类型方法体的实例化重放。check 期只为
-// 自由函数建实例(类型方法走共享 subgraph 的软值路径),Back 的逐
-// 实例静态布局需要代换后的体类型:与 resolve_instance_body_types
-// 同骨架,外加 push_this_type(实例化接收者型 —— TThis 首参与裸
-// 字段名都经 this 绑定解析)。重放产出并入全局 expr_types(键 =
-// 声明模块 + expr id),Back 按"重放→立即 lower"窗口消费。
+// Replay generic type-method bodies for the backend. During checking, only free functions get instances;
+// type methods follow a shared subgraph with soft-value types. The backend needs substituted body types
+// for static layout. This replay follows the same structure as resolve_instance_body_types and also calls
+// push_this_type with the receiver instance type, because TThis parameters and bare fields are resolved through this.
+// Merge replayed types into expr_types, keyed by declaration module and expression ID. The backend consumes them
+// in an immediate replay-then-lower sequence.
 pub fun replay_method_body(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
-    rt: i64?, body: i64, type_args: u32[], this_h: u32,
+    rt: i64?, is_async: bool, body: i64, type_args: u32[], this_h: u32,
     ast: AstArena, tables: FTabs, in_progress: Map<str, i64>, module_name: str): void {
-    replay_lexical_body(a, s, type_params, params, rt, body, type_args, this_h,
+    replay_lexical_body(a, s, type_params, params, rt, is_async, body, type_args, this_h,
         ast, tables, in_progress, module_name, [], [])
 }
 
 // Captures and the recursive binding belong to this particular lexical
 // instance. Recreate them before inferring its body and any nested calls.
 pub fun replay_lexical_body(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
-    rt: i64?, body: i64, type_args: u32[], this_h: u32,
+    rt: i64?, is_async: bool, body: i64, type_args: u32[], this_h: u32,
     ast: AstArena, tables: FTabs, in_progress: Map<str, i64>, module_name: str,
     bindings: str[], types: u32[]): void {
     val saved_sema_module = s.current_module_name
@@ -962,7 +1003,7 @@ pub fun replay_lexical_body(a: TypeArena, s: SemaRes, type_params: str[], params
         null => {}
         r0 => { ret_ty = type_from_ast(ictx2, a, s, r0, ast) }
     }
-    ictx2.expected_return = ret_ty
+    ictx2.expected_return = return_body_type(a, ret_ty, is_async)
     val _bt = infer_expr(ictx2, a, s, body, ast, fn_env, ictx2.expected_return)
     commit_replay(s, module_name, instc, ast)
     if this_h != 0 { pop_this_type(ictx2) }
@@ -971,20 +1012,20 @@ pub fun replay_lexical_body(a: TypeArena, s: SemaRes, type_params: str[], params
 }
 
 
-// 发射前恢复实例类型。调用点表由同一函数的多个实例共享，嵌套调用必须按当前实例重新绑定。
+// Restore instance-specific types before emission. Multiple instances share the call-site table, so rebind nested calls for the current instance.
 pub fun replay_instance_types(a: TypeArena, s: SemaRes, inst: Mono,
     tables: FTabs, in_progress: Map<str, i64>): void {
-    val key = "{inst.module_name}\u{0}{inst.func_name}"
-    match tables.decls.get(key) {
+    match ftabs_decl_mode(tables, inst.module_name, inst.func_name, inst.is_async) {
         null => {}
         sd0 => {
             val sd = sd0 ?? m_decls_dummy()
             var type_params: str[] = []
             var params: Prm[] = []
             var rt: i64? = null
+            var is_async = false
             var body: i64 = 0
             match sd.decl {
-                FunDeclD(_, _, tps, ps, r0, b, _, _, _, _) => {
+                FunDeclD(_, _, tps, ps, r0, b, ia, _, _, _) => {
                     var k: usize = 0
                     while k < tps.len() {
                         type_params = type_params ++ [tps[k].name]
@@ -992,11 +1033,12 @@ pub fun replay_instance_types(a: TypeArena, s: SemaRes, inst: Mono,
                     }
                     params = ps
                     rt = r0
+                    is_async = ia
                     body = b
                 },
                 _ => { return },
             }
-            match tables.arenas.get(key) {
+            match ftabs_arena_mode(tables, inst.module_name, inst.func_name, inst.is_async) {
                 null => {}
                 ast0 => {
                     val ast = ast0 ?? new_arena()
@@ -1004,7 +1046,7 @@ pub fun replay_instance_types(a: TypeArena, s: SemaRes, inst: Mono,
                         walk_expr_m(a, body, ast, tables, in_progress, s, inst.module_name)
                         return
                     }
-                    val _ = resolve_instance_body_types(a, s, type_params, params, rt, body,
+                    val _ = resolve_instance_body_types(a, s, type_params, params, rt, is_async, body,
                         inst.type_args, ast, tables, in_progress, inst.module_name, -1)
                 },
             }
@@ -1012,14 +1054,14 @@ pub fun replay_instance_types(a: TypeArena, s: SemaRes, inst: Mono,
     }
 }
 
-// 空 Sd 兜底(类型层面的非空;路径上已被 null 门拦)。
+// Use an empty Sd fallback. This is unreachable for a non-null type because path validation has already rejected null.
 pub fun m_decls_dummy(): Sd {
     Sd(Span(0, 0), FunDeclD(Priv, "", [], [], null, 0, false, false, [], null))
 }
 
-// ─── 调用点处理 ───────────────────────────────────────────────────
+// ── Call-site handling ──────────────────────────────────────────────────────
 
-// 直接调用(callee 为标识符)。
+// Direct call with an identifier as the callee.
 fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i64[],
     call_expr: i64, ast: AstArena, tables: FTabs, in_progress: Map<str, i64>,
     s: SemaRes, module_name: str): void {
@@ -1028,18 +1070,19 @@ fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i6
         Ident(name) => { func_name = name }
         _ => { return }
     }
-    // 归属:自有 → 唯一;竞争 = 放弃。
+    // Resolve ownership to the caller’s module or a unique definition. Skip ambiguous names.
     val own0 = ftabs_resolve_owner(tables, func_name, module_name)
     if own0 == null {
         return
     }
     val owner = own0 ?? ""
-    val fdd0 = ftabs_decl(tables, owner, func_name)
+    val asynchronous = s.function_async_calls.get(module_expr_key(module_name, call_expr)) ?? false
+    val fdd0 = ftabs_decl_mode(tables, owner, func_name, asynchronous)
     if fdd0 == null {
         return
     }
     val fd_decl = fdd0 ?? m_decls_dummy()
-    // 泛型性看声明本身。
+    // Determine whether a function is generic from its declaration.
     var type_params: str[] = []
     match fd_decl.decl {
         FunDeclD(_, _, tps, _, _, _, _, _, _, _) => {
@@ -1054,7 +1097,7 @@ fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i6
         },
         _ => { return },
     }
-    val fd_ast = ftabs_arena(tables, owner, func_name) ?? ast
+    val fd_ast = ftabs_arena_mode(tables, owner, func_name, asynchronous) ?? ast
     val type_args = infer_type_args(a, s, func_name, arguments, type_args_hint, type_params,
         fd_decl, fd_ast, ast, module_name, owner)
     val instance_id = get_or_create_instance(a, s, func_name, type_args, fd_decl, fd_ast,
@@ -1065,7 +1108,7 @@ fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i6
     s.call_instantiations.set(module_expr_key(module_name, call_expr), instance_id)
 }
 
-// 方法糖调用(recv.method(args)):纯路径接收者限定模块;值接收者占首参。
+// Method-sugar call recv.method(args). A pure-path receiver qualifies a module; a value receiver occupies the first parameter.
 fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
     type_args_hint: i64[], call_expr: i64, ast: AstArena, tables: FTabs,
     in_progress: Map<str, i64>, s: SemaRes, module_name: str): void {
@@ -1073,7 +1116,7 @@ fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
         val ty = get_expr(s, module_name, recv)
         if ty != null && Arena.get(a, resolve(a, ty!)) == TStr { return }
     }
-    // 归属:纯路径接收者后缀匹配模块(且该模块定义此方法)→ 裸名解析。
+    // For a pure-path receiver, match its suffix to a module that declares the method, then resolve it as a bare name.
     var owner: str? = null
     match recv_path_segments(ast, recv) {
         null => {}
@@ -1095,7 +1138,8 @@ fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
         return
     }
     val owner2 = owner ?? ""
-    val fdd0 = ftabs_decl(tables, owner2, method)
+    val asynchronous = s.function_async_calls.get(module_expr_key(module_name, call_expr)) ?? false
+    val fdd0 = ftabs_decl_mode(tables, owner2, method, asynchronous)
     if fdd0 == null {
         return
     }
@@ -1114,8 +1158,8 @@ fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
         },
         _ => { return },
     }
-    val fd_ast = ftabs_arena(tables, owner2, method) ?? ast
-    // 方法糖形参序:值接收者占首参(命名空间接收者除外)。
+    val fd_ast = ftabs_arena_mode(tables, owner2, method, asynchronous) ?? ast
+    // For method-sugar calls, the value receiver is the first parameter, except for namespace receivers.
     val recv_is_namespace = s.module_func_recv_exprs.has(module_expr_key(module_name, recv))
     var sugar_args: i64[] = []
     if !recv_is_namespace {
@@ -1134,11 +1178,11 @@ fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
         return
     }
     s.call_instantiations.set(module_expr_key(module_name, call_expr), instance_id)
-    // 方法调用与普通泛型调用共用同一表达式键记录分派目标。
+    // Record method calls and ordinary generic calls under the same expression key for dispatch.
     put_dispatch(s, module_expr_key(module_name, call_expr))
 }
 
-// ─── AST 递归遍历 ────────────────────────────────────────────────
+// ── Recursive AST traversal ─────────────────────────────────────────────────
 
 fun walk_expr_m(a: TypeArena, expr: i64, ast: AstArena, tables: FTabs,
     in_progress: Map<str, i64>, s: SemaRes, module_name: str): void {
@@ -1376,7 +1420,7 @@ fun walk_stmt_m(a: TypeArena, stmt: i64, ast: AstArena, tables: FTabs,
     }
 }
 
-// ─── 收集单态化实例 ──────────────────────────────────────────────
+// ── Collect monomorphized instances ─────────────────────────────────────────
 
 pub fun collect_monomorph_instances(a: TypeArena, s: SemaRes, m: ModuleAst,
     tables: FTabs): void {
@@ -1386,7 +1430,7 @@ pub fun collect_monomorph_instances(a: TypeArena, s: SemaRes, m: ModuleAst,
         val sd = m.decls[di]
         match sd.decl {
             FunDeclD(_, name, tps, _, rt, body, is_async, _, _, _) => {
-                // 非泛型:空实参实例(泛型由调用点驱动,不建空实例)。
+                // For non-generic declarations, keep an empty-argument instance. Generic instances are driven by call sites, so do not create empty ones.
                 if tps.len() == 0 {
                     var return_handle = make(a, TUnknown)
                     match resolve_tn_flat(a, s, rt, [], m.arena) {
@@ -1426,9 +1470,9 @@ pub fun collect_monomorph_instances(a: TypeArena, s: SemaRes, m: ModuleAst,
     }
 }
 
-// ─── trait 方法绑定、继承与默认方法实例 ──────────────────────
+// ── Trait method bindings, inheritance, and default-method instances ────────
 
-// 反射方法由编译器自动提供，允许直接用 override 覆盖。
+// The compiler provides reflection methods automatically, and declarations may override them directly.
 fun is_reflect_method_name(name: str): bool {
     match name {
         "repr" => { true }
@@ -1443,14 +1487,14 @@ fun is_reflect_method_name(name: str): bool {
     }
 }
 
-// 检查类型如何选择或覆盖已实现 trait 提供的默认方法。
+// Check how a type selects or overrides default methods supplied by its implemented traits.
 pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): void {
     var di: usize = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
         match sd.decl {
             TypeDeclD(_, name, _, _, implemented_traits, _, methods) => {
-                // 按声明顺序收集实现的 trait，去重后补入所有直接和间接父 trait。
+                // Collect implemented traits in declaration order, deduplicate them, then add all direct and indirect parent traits.
                 val traits = List.empty<str>()
                 var ti: usize = 0
                 while ti < implemented_traits.len() {
@@ -1469,8 +1513,8 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                     }
                     ti = ti + 1
                 }
-                // 方法名并集。
-                val method_names = List.empty<str>()
+                // Union of method names.
+                val method_names = List.empty<TraitMethodMode>()
                 ti = 0
                 while ti < traits.len() {
                     match get_trait_def(s, traits.get(ti) ?? "") {
@@ -1478,8 +1522,17 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                         td => {
                             var mi: usize = 0
                             while mi < td.methods.len() {
-                                if !list_has_str(method_names, td.methods[mi].name) {
-                                    method_names.push(td.methods[mi].name)
+                                var found_mode = false
+                                var mode_i: usize = 0
+                                while mode_i < method_names.len() && !found_mode {
+                                    val existing = method_names.get(mode_i) ?? TraitMethodMode("", false)
+                                    if existing.name == td.methods[mi].name && existing.is_async == td.methods[mi].is_async {
+                                        found_mode = true
+                                    }
+                                    mode_i = mode_i + 1
+                                }
+                                if !found_mode {
+                                    method_names.push(TraitMethodMode(td.methods[mi].name, td.methods[mi].is_async))
                                 }
                                 mi = mi + 1
                             }
@@ -1489,16 +1542,18 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                 }
                 var ni: usize = 0
                 while ni < method_names.len() {
-                    val m_name = method_names.get(ni) ?? ""
+                    val method_mode = method_names.get(ni) ?? TraitMethodMode("", false)
+                    val m_name = method_mode.name
+                    val async_mode = method_mode.is_async
                     var declared: Md? = null
                     var mi: usize = 0
                     while mi < methods.len() && declared == null {
-                        if methods[mi].name == m_name {
+                        if methods[mi].name == m_name && methods[mi].is_async == async_mode {
                             declared = if true { methods[mi] } else { null }
                         }
                         mi = mi + 1
                     }
-                    // 默认提供者集合。
+                    // Set of default providers.
                     val providers = List.empty<str>()
                     ti = 0
                     while ti < traits.len() {
@@ -1509,7 +1564,7 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                             td => {
                                 var k: usize = 0
                                 while k < td.methods.len() && !has_default {
-                                    if td.methods[k].name == m_name && td.methods[k].has_body {
+                                    if td.methods[k].name == m_name && td.methods[k].is_async == async_mode && td.methods[k].has_body {
                                         has_default = true
                                     }
                                     k = k + 1
@@ -1525,8 +1580,8 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                     val column = sd.span.column
                     match declared {
                         null => {
-                            // 若某个 trait 继承了其余所有提供同名实现的 trait，则以它的实现为准。
-                            // 否则类型须显式覆写该方法或指定委托目标。
+                            // If a trait inherits every other trait that provides the same method, use its implementation.
+                            // Otherwise, the type must explicitly override the method or select a delegation target.
                             if providers.len() > 1 {
                                 var shadowed = false
                                 var pi: usize = 0
@@ -1565,7 +1620,7 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                             val mm = dm ?? Md("", [], [], null, null, false, null, Priv, false)
                             val has_body = mm.body != null
                             val is_override = mm.is_override
-                            // 委托目标必须是已实现 trait 中的同名默认方法。
+                            // A delegation target must be a same-named default method from an implemented trait.
                             match mm.delegate {
                                 null => {}
                                 d => {
@@ -1585,7 +1640,7 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                                                 td => {
                                                     var k: usize = 0
                                                     while k < td.methods.len() && !has_default2 {
-                                                        if td.methods[k].name == m_name && td.methods[k].has_body {
+                                                        if td.methods[k].name == m_name && td.methods[k].is_async == async_mode && td.methods[k].has_body {
                                                             has_default2 = true
                                                         }
                                                         k = k + 1
@@ -1606,13 +1661,13 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
                                     }
                                 },
                             }
-                            // 除反射方法外，override 必须对应已有的默认实现。
+                            // Except for reflection methods, override must refer to an existing default implementation.
                             if is_override && providers.len() == 0 && !is_reflect_method_name(m_name) {
                                 Semares.add_error(s, new_err(
                                     "'override' on '{name}.{m_name}' but no implemented trait provides a default '{m_name}'",
                                     line, column))
                             }
-                            // 提供方法体来覆盖默认实现时，必须显式标记 override。
+                            // Require override when a method body replaces a default implementation.
                             if has_body && !is_override && providers.len() > 0 {
                                 var pnames: str[] = []
                                 var k: usize = 0
@@ -1635,18 +1690,19 @@ pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): 
     }
 }
 
-// trait 继承验证:声明位父默认冲突 + 实现位抽象要求。
+// Validate trait inheritance for conflicting parent defaults and implementation requirements.
 pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void {
-    // 验证 trait 声明中的父级默认方法冲突及子 trait 的重声明规则。
+    // Validate conflicts among parent defaults in a trait declaration and redeclaration rules for child traits.
     var di: usize = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
         match sd.decl {
             TraitDeclD(_, name, _, parents, _, _) => {
                 if parents.len() > 0 {
-                    // 按方法名排序父 trait 的默认方法，以保持确定性处理顺序。
+                    // Merge parent-trait default methods by method name and async mode.
                     val names = List.empty<str>()
                     val providers_map = Map.empty<str, List<str>>()
+                    val modes_map = Map.empty<str, TraitMethodMode>()
                     var pi: usize = 0
                     while pi < parents.len() {
                         val pname = parents[pi].trait_name
@@ -1655,13 +1711,14 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
                         while ei < eff.len() {
                             val pair = eff.get(ei) ?? ET("", TMS("", 0, 0, false, false))
                             if pair.m.has_body {
-                                val map_key = pair.m.name
+                                val map_key = trait_method_mode_key(pair.m.name, pair.m.is_async)
                                 match providers_map.get(map_key) {
                                     null => {
                                         val bucket = List.empty<str>()
                                         bucket.push(pname)
-                                        providers_map.set(pair.m.name, bucket)
-                                        names.push(pair.m.name)
+                                        providers_map.set(map_key, bucket)
+                                        modes_map.set(map_key, TraitMethodMode(pair.m.name, pair.m.is_async))
+                                        names.push(map_key)
                                     },
                                     l => { l.push(pname) },
                                 }
@@ -1670,23 +1727,28 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
                         }
                         pi = pi + 1
                     }
+                    // Keys include the execution mode so paired sync and async
+                    // defaults are checked independently.
                     str_list_sort(names)
-                    // 子自身方法名集。
+                    // Index methods declared by the child trait by name and async mode.
                     val own_has_body = Map.empty<str, bool>()
                     match get_trait_def(s, name) {
                         null => {}
                         td => {
                             var k: usize = 0
                             while k < td.methods.len() {
-                                own_has_body.set(td.methods[k].name, td.methods[k].has_body)
+                                own_has_body.set(trait_method_mode_key(td.methods[k].name, td.methods[k].is_async), td.methods[k].has_body)
                                 k = k + 1
                             }
                         },
                     }
                     var ni: usize = 0
                     while ni < names.len() {
-                        val m_name = names.get(ni) ?? ""
-                        val prov = providers_map.get(m_name) ?? List.empty<str>()
+                        val mode_key = names.get(ni) ?? ""
+                        val method_mode = modes_map.get(mode_key) ?? TraitMethodMode("", false)
+                        val m_name = method_mode.name
+                        val display_name = trait_method_mode_label(m_name, method_mode.is_async)
+                        val prov = providers_map.get(mode_key) ?? List.empty<str>()
                         val dedup = List.empty<str>()
                         var k: usize = 0
                         while k < prov.len() {
@@ -1703,16 +1765,16 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
                                 k = k + 1
                             }
                             val joined = Semares.str_join(pnames, ", ")
-                            match own_has_body.get(m_name) {
+                            match own_has_body.get(mode_key) {
                                 null => {
                                     Semares.add_error(s, new_err_path(
-                                        "trait '{name}' inherits conflicting defaults for '{m_name}' from [{joined}]; declare its own '{m_name}' (with a body) in the trait to resolve",
+                                        "trait '{name}' inherits conflicting defaults for '{display_name}' from [{joined}]; declare its own '{display_name}' (with a body) in the trait to resolve",
                                         m.name, sd.span.line, sd.span.column))
                                 },
                                 hb => {
                                     if !(hb ?? false) {
                                         Semares.add_error(s, new_err_path(
-                                            "trait '{name}' re-declares '{m_name}' abstract while parents [{joined}] provide conflicting defaults; give '{m_name}' a default body in '{name}'",
+                                            "trait '{name}' re-declares '{display_name}' abstract while parents [{joined}] provide conflicting defaults; give '{display_name}' a default body in '{name}'",
                                             m.name, sd.span.line, sd.span.column))
                                     }
                                 },
@@ -1726,7 +1788,7 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
         }
         di = di + 1
     }
-    // 验证实现类型的 trait 闭包中的抽象方法均已实现或继承默认实现。
+    // Check that the implementation type provides or inherits every required abstract method in its trait closure.
     di = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
@@ -1759,11 +1821,12 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
                                 var k: usize = 0
                                 while k < td.methods.len() {
                                     val m_name = td.methods[k].name
+                                    val async_mode = td.methods[k].is_async
                                     if !td.methods[k].has_body {
                                         var own_has = false
                                         var oi: usize = 0
                                         while oi < methods.len() && !own_has {
-                                            if methods[oi].name == m_name {
+                                            if methods[oi].name == m_name && methods[oi].is_async == async_mode {
                                                 own_has = true
                                             }
                                             oi = oi + 1
@@ -1777,7 +1840,7 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
                                                     ctd => {
                                                         var q: usize = 0
                                                         while q < ctd.methods.len() && !defaulted {
-                                                            if ctd.methods[q].name == m_name && ctd.methods[q].has_body {
+                                                            if ctd.methods[q].name == m_name && ctd.methods[q].is_async == async_mode && ctd.methods[q].has_body {
                                                                 defaulted = true
                                                             }
                                                             q = q + 1
@@ -1788,7 +1851,7 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
                                             }
                                             if !defaulted {
                                                 Semares.add_error(s, new_err_path(
-                                                    "type '{name}' does not implement trait method '{t}.{m_name}' (required directly or through trait inheritance)",
+                                                    "type '{name}' does not implement trait method '{t}.{trait_method_mode_label(m_name, async_mode)}' (required directly or through trait inheritance)",
                                                     m.name, sd.span.line, sd.span.column))
                                             }
                                         }
@@ -1807,7 +1870,7 @@ pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void
     }
 }
 
-// trait 默认方法实例收集(绑定裁决驱动;父默认 super 支持含 override)。
+// Collect trait default-method instances according to binding decisions, including parent-default super calls and overrides.
 pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst): void {
     var di: usize = 0
     while di < m.decls.len() {
@@ -1819,7 +1882,7 @@ pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst):
                     null => {}
                     trait_idx0 => {
                         val trait_idx = trait_idx0 ?? 0
-                        // 实现类型(见证表;去重保序)。
+                        // Implementation types from the witness table, deduplicated while preserving order.
                         val impl_ids = List.empty<i64>()
                         val impl_names = Map.empty<str, str>()
                         var wi: usize = 0
@@ -1841,7 +1904,7 @@ pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst):
                             }
                             wi = wi + 1
                         }
-                        // 父闭包:子/类型覆写了父默认 → 父默认也须特化(super)。
+                        // If the child trait or type overrides a parent default, specialize that parent default too so super can call it.
                         val pc = trait_parent_closure(s, name)
                         var ci: usize = 0
                         while ci < pc.len() {
@@ -1861,7 +1924,7 @@ pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst):
                                                     var child_overrides = false
                                                     var k: usize = 0
                                                     while k < methods.len() && !child_overrides {
-                                                        if methods[k].name == pm_name && methods[k].body != null {
+                                                        if methods[k].name == pm_name && methods[k].is_async == ptd.methods[pm].is_async && methods[k].body != null {
                                                             child_overrides = true
                                                         }
                                                         k = k + 1
@@ -1876,7 +1939,7 @@ pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst):
                                                             td => {
                                                                 var q: usize = 0
                                                                 while q < td.methods.len() && !type_overrides {
-                                                                    if td.methods[q].name == pm_name {
+                                                                    if td.methods[q].name == pm_name && td.methods[q].is_async == ptd.methods[pm].is_async {
                                                                         type_overrides = true
                                                                     }
                                                                     q = q + 1
@@ -1908,8 +1971,8 @@ pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst):
                             }
                             ci = ci + 1
                         }
-                        // 自身默认方法:绑定到本 trait → 特化(override 且无
-                        // super 目标 → 跳过)。
+                        // Specialize a default method belonging to this trait when it is bound to the implementation. Skip an override
+                        // that has no super target.
                         var mi: usize = 0
                         while mi < methods.len() {
                             if methods[mi].body != null {
@@ -1930,12 +1993,14 @@ pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst):
                                         }
                                         wi2 = wi2 + 1
                                     }
-                                    match resolve_method_binding(s, traits2, tname, method_name) {
+                                    val async_mode = methods[mi].is_async
+                                    match resolve_method_binding(s, traits2, tname, method_name, async_mode) {
                                         MBBound(bt, overridden) => {
                                             if bt == canonical {
-                                                val super_key = "{tname}\u{0}{bt}\u{0}{method_name}"
+                                                val mode = if async_mode { "async" } else { "sync" }
+                                                val super_key = "{tname}\u{0}{bt}\u{0}{method_name}\u{0}{mode}"
                                                 if overridden && !s.super_targets.has(super_key) {
-                                                // 已覆写且不 super 进默认 → 无需特化。
+                                                // A method overridden without a super call does not need a specialized default body.
                                                 } else {
                                                     s.trait_default_instances.push(TDefI(tid, tname, trait_idx, canonical, method_idx))
                                                 }

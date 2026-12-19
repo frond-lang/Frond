@@ -1,6 +1,6 @@
-// 保存语义定义、查找索引、推断类型和诊断信息。
-// 定义列表保留注册顺序，索引将规范名称和复合键映射到列表位置。
-// 构造器索引允许同名定义，trait 见证和模块导入保留确定性顺序。
+// Store semantic definitions, lookup indexes, inferred types, and diagnostics.
+// Definition lists preserve registration order. Indexes map canonical names and composite keys to list positions.
+// Constructor indexes allow same-named definitions; trait witnesses and module imports preserve deterministic order.
 
 import std.collections.List
 import std.collections.Map
@@ -13,31 +13,31 @@ type NodeTypes = NodeTypes(pub expressions: u64[], pub declarations: u64[])
 pub type TraitMethod = TraitMethod(pub owner: str, pub ast: AstArena, pub method: Md, pub args: u32[])
 
 pub type SemaRes = SemaRes(
-    // ── 类型定义表 ──
+    // ── Type definitions ──
     pub type_defs: List<TDef>,
     pub type_def_index: Map<str, i64>,
     pub type_by_tail: Map<str, str>,
-    // idx(str) → 注册模块(put_type_def 的同模块幂等判定)。
+    // Map each type definition index to its registering module for idempotent same-module insertion.
     pub type_def_owner: Map<str, str>,
-    // ── trait 定义表 ──
+    // ── Trait definitions ──
     pub trait_defs: List<TTDef>,
     pub trait_def_index: Map<str, i64>,
     pub trait_by_tail: Map<str, str>,
-    // ── 函数签名表(键 = "module\0name")──
+    // ── Function signatures, keyed by "module\0name\0sync|async" ──
     pub func_sigs: List<FSig>,
     pub func_sig_index: Map<str, i64>,
-    // 裸名 → 拥有模块(',' 连接,注册序;get_func_sig 裸名消歧用)。
+    // Map bare names to owning modules, comma-separated in registration order, for bare-name overload resolution.
     pub func_sig_owners: Map<str, str>,
     pub func_sig_owner_members: Map<str, bool>,
     pub func_sig_owner_counts: Map<str, i64>,
-    // ── 构造器多值索引(ctor 名 → packed 列表,',' 连接)──
+    // ── Multi-value constructor index, mapping constructor names to packed lists ──
     pub ctor_def_index: Map<str, List<i64>>,
-    // ── field_id(键 = "type\0field")──
+    // ── Field IDs, keyed by "type\0field" ──
     pub field_id_map: Map<str, i64>,
-    // ── 见证表 ──
+    // ── Trait witnesses ──
     pub witness_entries: List<WEnt>,
     pub witness_index: Map<str, i64>,
-    // ── 模块上下文 ──
+    // ── Module context ──
     pub current_module_name: str,
     pub module_imports: Map<str, str[]>,
     pub user_module_paths: List<str>,
@@ -51,45 +51,54 @@ pub type SemaRes = SemaRes(
     pub tail_segments: Map<str, str>,
     pub module_envs: Map<str, u32>,
     pub env: EnvA,
-    // std 层绑定 → origin 模块(',' 连接; 导入再输出清单)。
+    // Map standard-library bindings to their origin modules for import re-export.
     pub std_binding_origins: Map<str, str>,
-    // ── 实例表 ──
+    // ── Instance tables ──
     pub monomorph_instances: List<Mono>,
     pub trait_default_instances: List<TDefI>,
     pub inherited_method_instances: List<InhI>,
-    // 按模块和 AST 表达式编号存储类型句柄,零表示未登记。
+    // Store type handles by module and AST expression ID. Zero means no entry.
     pub expr_type_count: usize,
     pub node_types: Map<str, NodeTypes>,
     pub cached_node_module: str,
     pub cached_node_types: NodeTypes?,
-    // 方法分派表(intrinsic 标记 + 泛型方法糖 monomorph 条目;
-    // 键 = module_expr_key)。
+    // Method dispatch table for intrinsic markers and monomorphized generic method-sugar calls;
+    // keyed by module_expr_key.
     pub method_dispatches: Map<str, bool>,
+    // An expression directly awaited selects an async method overload.
+    pub async_await_targets: Map<str, bool>,
+    // Top-level sync/async overloads share the sync binding and keep the async
+    // function scheme here, keyed by the sync scheme handle.
+    pub function_pairs: Map<str, u32>,
+    // Selected top-level function mode by call expression.
+    pub function_async_calls: Map<str, bool>,
+    // Selected execution mode for each method call expression.
+    pub method_async_calls: Map<str, bool>,
     pub implicit_method_calls: Map<str, bool>,
-    // ── monomorph 表 ──
-    // 实例缓存键(module\0x01func\0x01args 展示串)→ instance_id。
+    // ── Monomorphization tables ──
+    // Map instance cache keys (module, function, and displayed arguments) to instance_id.
     pub monomorph_index: Map<str, i64>,
-    // 调用点 → 实例(键 = module_expr_key)。
+    // Map call sites to instances, keyed by module_expr_key.
     pub call_instantiations: Map<str, i64>,
-    // 至少经过一次泛型实例重放的不同模块表达式数。
+    // Number of distinct module expressions that have undergone at least one generic-instance replay.
     pub resolved_expr_count: usize,
-    // 同一语义分析串行重放函数体。每次提交只清空本次访问过的槽位。
+    // Semantic analysis replays function bodies serially. Each commit clears only the slots visited by that replay.
     pub replay_types: u64[],
-    // 原生发射按单态化实例编号恢复类型，生命周期限于本次编译。
+    // The native backend restores types using monomorphized instance IDs. Their lifetime is one compilation.
     pub instance_types: Map<str, BodyTypes>?,
-    // 键存在表示接收者不占实参。true 为模块或限定构造器，false 为内建 Lib。
+    // Presence means the receiver is not an argument. True denotes a module or qualified constructor; false denotes builtin Lib.
     pub module_func_recv_exprs: Map<str, bool>,
-    // super 目标三元组 "type\0trait\0method"(trait-defaults 收集消费)。
+    // super target tuple "type\0trait\0method", consumed while collecting trait defaults.
     pub super_targets: Map<str, bool>,
     // A super call names a specific default body, even when this overrides it.
     pub super_traits: Map<str, str>,
-    // std origin 子树/目录索引(process_import_decls 一次预建,查询 O(命中数))。
+    // Prebuilt subtree and directory indexes for standard-library origins. process_import_decls builds them once; lookups scale with matches.
     pub origin_subtree: Map<str, List<str>>,
     pub origin_direct: Map<str, List<str>>,
     pub origin_index_built: bool,
-    // alias/dup 检查水位(增量化:每模块只扫新增 type_defs)。
+    // Watermark for incremental alias and duplicate checks. Scan only type_defs added by each module.
     pub checks_scan_base: usize,
-    // 选择性导入：(调用模块、本地名) → (声明模块、原名)，两端均用函数签名键。
+    // Selective imports map (caller module, local name) to (declaration module, original name); both ends use function-signature keys.
     pub import_alias_targets: Map<str, str>,
     pub restricted: bool,
     pub raw_owners: Map<str, str>,
@@ -102,7 +111,7 @@ pub type SemaRes = SemaRes(
     // Nullable safe-method calls retain their unwrapped result type for native lowering.
     pub safe_method_returns: Map<str, u32>,
     pub trait_methods: Map<str, TraitMethod>,
-    // ── 诊断 ──
+    // ── Diagnostics ──
     pub errors: List<SErr>,
     pub warnings: List<SErr>,
     pub has_error: bool,
@@ -124,6 +133,7 @@ pub fun new_semares(): SemaRes {
         List.empty<Mono>(), List.empty<TDefI>(), List.empty<InhI>(),
         0,
         Map.empty<str, NodeTypes>(), "", null,
+        Map.empty<str, bool>(), Map.empty<str, bool>(), Map.empty<str, u32>(), Map.empty<str, bool>(),
         Map.empty<str, bool>(), Map.empty<str, bool>(),
         Map.empty<str, i64>(), Map.empty<str, i64>(), 0, [], null,
         Map.empty<str, bool>(), Map.empty<str, bool>(), Map.empty<str, str>(),
@@ -136,7 +146,7 @@ pub fun new_semares(): SemaRes {
     )
 }
 
-// ─── 小工具 ───────────────────────────────────────────────────────
+// ── Small utilities ─────────────────────────────────────────────────────────
 
 pub fun list_has_str(items: List<str>, key: str): bool {
     var i: usize = 0
@@ -169,7 +179,7 @@ pub fun str_join(parts: str[], sep: str): str {
     Str.join(parts, sep)
 }
 
-// 尾段:last '.' 之后(无 '.' 则原样)。
+// Final path component after the last dot, or the entire string when no dot exists.
 pub fun tail_seg(s: str): str {
     val bytes = s.bytes()
     var i: i64 = bytes.len() as i64 - 1
@@ -206,7 +216,7 @@ pub fun set_pending_own_names(s: SemaRes, types: List<str>, traits: List<str>): 
     }
 }
 
-// 子串最后出现位置(无 = -1)。
+// Return the last occurrence of a substring, or -1 when absent.
 pub fun find_last_sub(s: str, sub: str): i64 {
     val sb = s.bytes()
     val ub = sub.bytes()
@@ -232,7 +242,7 @@ pub fun find_last_sub(s: str, sub: str): i64 {
     -1
 }
 
-// ',' 连接值追加(去重)。
+// Append a comma-separated value only if it is not already present.
 fun csv_push_owner(s: SemaRes, key: str, item: str): void {
     val member_key = key + "\u{0}" + item
     if s.func_sig_owner_members.has(member_key) { return }
@@ -244,9 +254,9 @@ fun csv_push_owner(s: SemaRes, key: str, item: str): void {
     s.func_sig_owner_counts.set(key, (s.func_sig_owner_counts.get(key) ?? 0) + 1)
 }
 
-// ─── 规范键与名称查找 ─────────────────────────────────────────────
+// ── Canonical keys and name lookup ───────────────────────────────────────────
 
-// "std/io/File.frond" → "std.io.File"(stdlib/ 前缀剥离;非 .frond 尾 = null)。
+// Convert "std/io/File.frond" to "std.io.File" by removing the stdlib/ prefix. Return null unless the path ends in .frond.
 pub fun module_logical_path(name: str): str? {
     if !Str.ends_with(name, ".frond") {
         return null
@@ -261,7 +271,7 @@ pub fun module_logical_path(name: str): str? {
     Str.replace(p, "/", ".")
 }
 
-// 模块内类型的注册键:用户模块带路径前缀("src.Main.List"),std/builtin 裸名。
+// Registration key for a module type. User modules include their path, such as src.Main.List; std and builtin types use bare names.
 pub fun canonical_type_key(module_name: str, bare: str): str {
     val is_std = module_name.len() == 0 || Str.starts_with(module_name, "std/")
         || Str.starts_with(module_name, "builtin/")
@@ -272,8 +282,8 @@ pub fun canonical_type_key(module_name: str, bare: str): str {
         null => { bare }
         mp0 => {
             var mp = mp0
-            // 入口模块的 loader 键可能是绝对 OS 路径;类型身份锚定最后
-            // 一个 ".src." 段 → "src.Main"。
+            // A loader key for the entry module may be an absolute OS path. Anchor type identity after the final
+            // ".src." component, yielding a name such as "src.Main".
             val pos = find_last_sub(mp, ".src.")
             if pos >= 0 {
                 mp = Str.substring(mp, (pos + 1) as usize, mp.len())
@@ -316,7 +326,7 @@ fun canonical_type_key_cached(s: SemaRes, module_name: str, bare: str): str {
     }
 }
 
-// "X[]" → "array"(其余原样)。
+// Map "X[]" to "array" and leave other names unchanged.
 pub fun canonical_type_name(name: str): str {
     if Str.ends_with(name, "[]") {
         "array"
@@ -333,7 +343,12 @@ fun func_sig_qualified_key(module: str, name: str): str {
     module + "\u{0}" + name
 }
 
-// ─── 诊断 ─────────────────────────────────────────────────────────
+fun func_sig_mode_key(module: str, name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{module}\u{0}{name}\u{0}{mode}"
+}
+
+// ── Diagnostics ──────────────────────────────────────────────────────────────
 
 pub fun add_error(s: SemaRes, err: SErr): void {
     s.has_error = true
@@ -344,7 +359,7 @@ pub fun add_warning(s: SemaRes, err: SErr): void {
     s.warnings.push(err)
 }
 
-// ─── 索引读写 ─────────────────────────────────────────────────────
+// ── Index reads and writes ───────────────────────────────────────────────────
 
 pub fun type_def_idx(s: SemaRes, name: str): i64? {
     s.type_def_index.get(name)
@@ -354,7 +369,7 @@ pub fun type_def_has(s: SemaRes, name: str): bool {
     s.type_def_index.has(name)
 }
 
-// 全局回退仅匹配限定名。两个不同限定名同尾时，查询应返回原裸名。
+// Global fallback matches only qualified names. If two qualified names share a final component, return the original bare name.
 fun index_qualified_tail(s: SemaRes, index: Map<str, str>, name: str): void {
     val tail = cached_tail_seg(s, name)
     if tail == name { return }
@@ -381,10 +396,30 @@ fun trait_def_set(s: SemaRes, name: str, idx: i64): void {
 }
 
 pub fun func_sig_idx_of(s: SemaRes, module: str, name: str): i64? {
-    s.func_sig_index.get(func_sig_qualified_key(module, name))
+    match func_sig_idx_mode(s, module, name, false) {
+        null => func_sig_idx_mode(s, module, name, true)
+        idx => idx
+    }
 }
 
-// packed 列表解析(ctor_def_index 值)。
+pub fun func_sig_idx_mode(s: SemaRes, module: str, name: str, asynchronous: bool): i64? {
+    s.func_sig_index.get(func_sig_mode_key(module, name, asynchronous))
+}
+
+pub fun func_sig_binding_key(s: SemaRes, module: str, name: str): str {
+    if func_sig_idx_mode(s, module, name, false) != null {
+        func_sig_mode_key(module, name, false)
+    } else {
+        func_sig_mode_key(module, name, true)
+    }
+}
+
+pub fun has_function_pair(s: SemaRes, module: str, name: str): bool {
+    func_sig_idx_mode(s, module, name, false) != null &&
+        func_sig_idx_mode(s, module, name, true) != null
+}
+
+// Parse the packed list stored in ctor_def_index.
 pub fun ctor_packed_list(s: SemaRes, name: str): List<i64> {
     match s.ctor_def_index.get(name) {
         null => { List.empty<i64>() }
@@ -425,10 +460,10 @@ fun ctor_packed_push(s: SemaRes, name: str, packed: i64): void {
     }
 }
 
-// ─── 类型定义注册 ─────────────────────────────────────────────────
+// ── Type-definition registration ─────────────────────────────────────────────
 
-// 插入类型定义 + 索引 + field_id;同名冲突返回 false。
-// 同一模块重复注册不会创建重复定义。不同模块中的同名类型会报告冲突。
+// Insert a type definition and update its indexes and field IDs. Return false on a name conflict.
+// Repeated registration by the same module does not add another definition. Same-named types from different modules conflict.
 pub fun put_type_def(s: SemaRes, def: TDef, module_name: str): bool {
     match type_def_idx(s, def.name) {
         null => {}
@@ -456,7 +491,7 @@ pub fun put_type_def(s: SemaRes, def: TDef, module_name: str): bool {
     true
 }
 
-// field_id 规则:adt/newtype __tag=0 字段从 1;record 声明序 0..N-1;alias 无。
+// Field ID rules: ADT and newtype reserve __tag at 0 and start fields at 1; records use declaration-order indexes from 0; aliases have none.
 fun populate_field_ids(s: SemaRes, def: TDef, module_name: str): void {
     match def.kind {
         TAdt => {
@@ -517,7 +552,7 @@ pub fun lookup_field_id(s: SemaRes, type_name: str, field_name: str): i64? {
     s.field_id_map.get(make_field_key(type_name, field_name))
 }
 
-// ─── 类型定义查询 ─────────────────────────────────────────────────
+// ── Type-definition lookup ───────────────────────────────────────────────────
 
 // Arena handles already carry the declaration key. Looking up a bare
 // standard-library key in the caller's scope can select a local shadow.
@@ -545,7 +580,7 @@ pub fun get_type_def_in(s: SemaRes, module: str, name: str): TDef? {
     }
 }
 
-// ─── trait 定义注册/查询 ──────────────────────────────────────────
+// ── Trait-definition registration and lookup ─────────────────────────────────
 
 pub fun put_trait_def(s: SemaRes, def: TTDef): bool {
     if trait_def_has(s, def.name) {
@@ -573,10 +608,10 @@ pub fun get_trait_def_in(s: SemaRes, module: str, name: str): TTDef? {
     }
 }
 
-// ─── 函数签名注册/查询 ────────────────────────────────────────────
+// ── Function-signature registration and lookup ───────────────────────────────
 
 pub fun put_func_sig(s: SemaRes, sig: FSig): bool {
-    val qualified = func_sig_qualified_key(sig.module_name, sig.name)
+    val qualified = func_sig_mode_key(sig.module_name, sig.name, sig.is_async)
     if s.func_sig_index.has(qualified) {
         return false
     }
@@ -587,7 +622,7 @@ pub fun put_func_sig(s: SemaRes, sig: FSig): bool {
     true
 }
 
-// 裸名严格查询:恰好一个拥有者才有答案(竞争名 = null)。
+// Bare-name lookup succeeds only when there is exactly one owner. Return null when definitions compete.
 pub fun get_func_sig(s: SemaRes, name: str): FSig? {
     match s.func_sig_owners.get(name) {
         null => { null }
@@ -596,22 +631,30 @@ pub fun get_func_sig(s: SemaRes, name: str): FSig? {
                 || Str.contains(owners ?? "", ",") {
                 return null
             }
-            match s.func_sig_index.get(func_sig_qualified_key(owners ?? "", name)) {
-                null => { null }
-                idx => { s.func_sigs.get(idx as usize) }
-            }
+            get_func_sig_in(s, owners ?? "", name)
         },
     }
 }
 
 pub fun get_func_sig_in(s: SemaRes, module: str, name: str): FSig? {
-    match func_sig_idx_of(s, module, name) {
+    match get_func_sig_in_mode(s, module, name, false) {
+        null => get_func_sig_in_mode(s, module, name, true)
+        sig => sig
+    }
+}
+
+pub fun get_func_sig_in_mode(s: SemaRes, module: str, name: str, asynchronous: bool): FSig? {
+    match func_sig_idx_mode(s, module, name, asynchronous) {
         null => { null }
         idx => { s.func_sigs.get(idx as usize) }
     }
 }
 
-// 函数的导入目标与类型检查时生效的选择性绑定共用一张表。
+pub fun function_pair_async_type(s: SemaRes, sync_type: u32): u32? {
+    s.function_pairs.get("{sync_type}")
+}
+
+// Function import targets and selective bindings used by type checking share this table.
 pub fun imported_func_sig(s: SemaRes, module: str, name: str): FSig? {
     match s.import_alias_targets.get(func_sig_qualified_key(module, name)) {
         null => null
@@ -624,9 +667,9 @@ pub fun imported_func_sig(s: SemaRes, module: str, name: str): FSig? {
     }
 }
 
-// ─── 构造器查询 ───────────────────────────────────────────────────
+// ── Constructor lookup ───────────────────────────────────────────────────────
 
-// 按名称查找构造器定义。限定名称未命中时使用尾段名称查询。
+// Look up constructors by name. If a qualified name misses, retry with its final component.
 pub fun get_ctor_def(s: SemaRes, name: str): Ctor? {
     val list = ctor_packed_list(s, name)
     if list.len() > 0 {
@@ -666,10 +709,10 @@ pub fun get_ctor_def(s: SemaRes, name: str): Ctor? {
     null
 }
 
-// ─── record 形状查询(后端消费)─────────────────────────────
+// ── Record shape lookup for the backend ──────────────────────────────────────
 
-// 从类型定义读取按声明顺序排列的字段类型。newtype 也有单构造器布局。
-// 空数组表示没有字段，null 表示无法按记录布局处理。
+// Read field types in declaration order from the type definition. A newtype also has a single-constructor layout.
+// Return an empty array when there are no fields and null when the type cannot be represented as a record layout.
 pub fun record_shape(s: SemaRes, name: str): u32[]? {
     match get_type_def(s, name) {
         null => null
@@ -687,7 +730,7 @@ pub fun record_shape(s: SemaRes, name: str): u32[]? {
     }
 }
 
-// 判断该类型是否为需要区分多个构造器的 ADT。
+// Check whether a type is an ADT that distinguishes multiple constructors.
 pub fun type_def_is_multi_ctor_adt(s: SemaRes, name: str): bool {
     match get_type_def(s, name) {
         null => false
@@ -698,7 +741,7 @@ pub fun type_def_is_multi_ctor_adt(s: SemaRes, name: str): bool {
     }
 }
 
-// 返回构造器在类型定义中的零基索引，作为后端标签；类型或构造器不存在时返回 -1。
+// Return the constructor’s zero-based index in its type definition for use as a backend tag, or -1 if either is missing.
 pub fun adt_ctor_count(s: SemaRes, type_name: str): i64 {
     match get_type_def(s, type_name) {
         null => -1
@@ -727,8 +770,8 @@ pub fun adt_ctor_index(s: SemaRes, type_name: str, ctor_name: str): i64 {
     }
 }
 
-// 构造器字段类型序列(声明序;null = 类型未知/索引越界)。无字段
-// 构造器返回空数组。
+// Return constructor field types in declaration order. Null indicates an unknown type or invalid index; a constructor
+// with no fields returns an empty array.
 pub fun adt_ctor_fields(s: SemaRes, type_name: str, ctor_idx: i64): u32[]? {
     match get_type_def(s, type_name) {
         null => null
@@ -743,8 +786,8 @@ pub fun adt_ctor_fields(s: SemaRes, type_name: str, ctor_idx: i64): u32[]? {
     }
 }
 
-// 返回名义 record 字段在构造器声明中的零基位置；字段或类型不存在时返回 -1。
-// record 只有一个构造器，因此字段位置可直接由 field_names 确定。
+// Return the zero-based position of a named record field in its constructor declaration, or -1 if missing.
+// A record has one constructor, so field_names directly determines the position.
 pub fun record_field_idx(s: SemaRes, type_name: str, field: str): i64 {
     match declared_type(s, type_name) {
         null => -1
@@ -772,12 +815,12 @@ pub fun record_field_idx(s: SemaRes, type_name: str, field: str): i64 {
     }
 }
 
-// ─── 名称消歧(模块作用域单点)──────────────────────────────────────
+// ── Name disambiguation within a module scope ────────────────────────────────
 
 pub fun resolve_type_key_in(s: SemaRes, module_name: str, bare: str): str {
     if Str.contains(bare, ".") {
-        // 限定名优先匹配已注册的完整名称，再按导入关系解析限定词。
-        // 例如 std.collections.List 注册时使用短名 List。
+        // For a qualified name, match the registered canonical name first, then resolve its qualifier through imports.
+        // For example, std.collections.List is registered under the short name List.
         if type_def_has(s, bare) {
             return bare
         }
@@ -787,7 +830,7 @@ pub fun resolve_type_key_in(s: SemaRes, module_name: str, bare: str): str {
         }
         return bare
     }
-    // 本模块的声明优先，包括尚未完成注册的前向引用。
+    // Declarations in the current module take precedence, including forward references that are not registered yet.
     val own = canonical_type_key_cached(s, module_name, bare)
     if type_def_has(s, own) || (own != bare && s.pending_own_type_index.has(bare)) {
         return own
@@ -795,8 +838,8 @@ pub fun resolve_type_key_in(s: SemaRes, module_name: str, bare: str): str {
     resolve_imported_key(s, module_name, bare, s.type_def_index, s.type_by_tail)
 }
 
-// 类型和 trait 使用相同的导入顺序。唯一限定名且没有短名冲突时，
-// 它同时也是全局回退结果，避免逐个拼接导入模块的前缀。
+// Types and traits use the same import order. When a qualified name is unique and has no short-name conflict,
+// also use it for global fallback instead of trying each imported module prefix separately.
 fun resolve_imported_key(s: SemaRes, module_name: str, bare: str,
     index: Map<str, i64>, by_tail: Map<str, str>): str {
     val candidate = by_tail.get(bare) ?? ""
@@ -822,7 +865,7 @@ fun resolve_imported_key(s: SemaRes, module_name: str, bare: str,
             }
         },
     }
-    // 标准库和内建类型直接用短名注册。
+    // Register standard-library and builtin types by short name.
     bare
 }
 
@@ -841,7 +884,7 @@ pub fun is_trait_annotation(s: SemaRes, name: str): bool {
 
 pub fun resolve_trait_key_in(s: SemaRes, module_name: str, bare: str): str {
     if Str.contains(bare, ".") {
-        // 限定名优先匹配完整名称，再按导入关系解析限定词。无法解析时保留原名。
+        // For qualified names, match the full registered name first and then resolve the qualifier through imports. Keep the original name on a miss.
         if trait_def_has(s, bare) {
             return bare
         }
@@ -862,7 +905,7 @@ pub fun resolve_trait_key(s: SemaRes, bare: str): str {
     resolve_trait_key_in(s, s.current_module_name, bare)
 }
 
-// trait 传递父闭包(声明序 BFS 去重;环/缺失安全)。
+// Collect transitive parent traits with breadth-first traversal in declaration order, deduplicating and tolerating cycles or missing definitions.
 pub fun trait_parent_closure(s: SemaRes, trait_name: str): List<str> {
     val out = List.empty<str>()
     val queue = List.empty<str>()
@@ -898,7 +941,7 @@ pub fun trait_parent_closure(s: SemaRes, trait_name: str): List<str> {
     out
 }
 
-// 为完整路径及每个点分段后缀登记候选模块，顺序与加载器一致。
+// Index candidate modules by their full paths and by every suffix after a dot, using the loader’s order.
 pub fun index_user_module(s: SemaRes, path: str): void {
     s.user_module_paths.push(path)
     val bytes = path.bytes()
@@ -918,7 +961,7 @@ pub fun index_user_module(s: SemaRes, path: str): void {
     }
 }
 
-// 同名后缀可以命中多个模块，导入表按命中顺序去重。
+// A suffix may match several modules. Deduplicate imports while preserving match order.
 pub fun record_module_import(s: SemaRes, module_name: str, full_path: str): void {
     if Str.starts_with(full_path, "std.") || Str.starts_with(full_path, "builtin.") {
         return
@@ -941,7 +984,7 @@ pub fun record_module_import(s: SemaRes, module_name: str, full_path: str): void
     }
 }
 
-// ─── 见证表 ───────────────────────────────────────────────────────
+// ── Trait witnesses ─────────────────────────────────────────────────────────
 
 fun witness_key(trait_name: str, type_id: i64): str {
     "{trait_name}\u{0}{type_id}"
@@ -955,7 +998,7 @@ pub fun witness_register(s: SemaRes, trait_name: str, type_id: i64, type_name: s
             s.witness_entries.push(WEnt(trait_name, type_id, slots, type_name))
             s.witness_index.set(key, id)
         },
-        // 覆盖重定义(同 entry 位,不新分配)。
+        // Replace an existing entry in place without allocating a new slot.
         id => {
             s.witness_entries.set(id as usize, WEnt(trait_name, type_id, slots, type_name))
         },
@@ -983,9 +1026,9 @@ pub fun dynamic_type_id(type_def_index: i64): i64 {
     22 + type_def_index
 }
 
-// ─── 推断支撑 ───────────────────────────────────────────────
+// ── Inference support ───────────────────────────────────────────────────────
 
-// 需要字符串索引的模块表达式表使用此键。
+// Use this key for module-expression tables that require string indexing.
 pub fun module_expr_key(module_name: str, expr_id: i64): str {
     "{module_name}\u{0}{expr_id}"
 }
@@ -999,7 +1042,7 @@ pub fun local_function_key(module_name: str, stmt: i64): str {
     "{module_name}\u{0}fun.{stmt}"
 }
 
-// 模块内的表达式和声明共享一次模块查找，各自以对应 AST 编号直接索引。
+// Expressions and declarations in a module share one lookup and use their respective AST IDs as direct indexes.
 fun module_node_types(s: SemaRes, module_name: str): NodeTypes {
     if s.cached_node_module == module_name {
         match s.cached_node_types {
@@ -1020,13 +1063,13 @@ fun module_node_types(s: SemaRes, module_name: str): NodeTypes {
     table
 }
 
-// 首次写入按 arena 大小分配。不同 arena 共用模块名时保留已有节点。
+// Allocate on first write using the arena size. When arenas share a module name, keep existing nodes.
 fun grow_node_types(values: u64[], size: usize): u64[] {
     if values.len() == 0 { return [0u64, ..size] }
     values ++ [0u64, ..(size - values.len())]
 }
 
-// 低位标记已重放，高位保存类型句柄加一，零为空槽。
+// The low bit marks replay status; the upper bits store the type handle plus one. Zero denotes an empty slot.
 pub fun put_expr(s: SemaRes, module_name: str, expr_id: i64, ty: u32, replayed: bool, ast: AstArena): void {
     val index = expr_id as usize
     val table = module_node_types(s, module_name)
@@ -1054,7 +1097,7 @@ pub fun get_expr(s: SemaRes, module_name: str, expr_id: i64): u32? {
     if value == 0u64 { null } else { (value - 1u64) as u32 }
 }
 
-// 声明槽保存检查后的绑定类型，显式注解优先于初值推断。
+// The declaration slot stores the checked binding type. Prefer an explicit annotation over inference from the initializer.
 pub fun put_local_decl(s: SemaRes, module_name: str, stmt: i64, ty: u32, ast: AstArena): void {
     val index = stmt as usize
     val table = module_node_types(s, module_name)
@@ -1073,12 +1116,12 @@ pub fun get_local_decl(s: SemaRes, module_name: str, stmt: i64): u32? {
     if value == 0u64 { null } else { (value - 1u64) as u32 }
 }
 
-// 方法分派标记(intrinsic await/recv;计数进 stats)。
+// Method dispatch markers for intrinsic await and recv calls. Included in stats counts.
 pub fun put_dispatch(s: SemaRes, key: str): void {
     s.method_dispatches.set(key, true)
 }
 
-// 类型名 → type_id 名反查(witness 条目匹配)。
+// Map a type name back to its type_id name when matching witness entries.
 pub fun witness_type_name(s: SemaRes, trait_name: str, type_id: i64): str? {
     var i: usize = 0
     while i < s.witness_entries.len() {
@@ -1091,7 +1134,7 @@ pub fun witness_type_name(s: SemaRes, trait_name: str, type_id: i64): str? {
     null
 }
 
-// 按名取全部构造器定义(同名多类型消歧用)。
+// Return every constructor definition with the given name to disambiguate same-named types.
 pub fun ctor_defs_of(s: SemaRes, name: str): List<Ctor> {
     val out = List.empty<Ctor>()
     val list = ctor_packed_list(s, name)
@@ -1117,14 +1160,19 @@ pub fun ctor_def_has(s: SemaRes, name: str): bool {
     ctor_packed_list(s, name).len() > 0
 }
 
-// 类型方法位次(方法表内名匹配;无 = null)。
+// Look up a method’s index in the type method table, or return null when absent.
 pub fun lookup_method_idx(s: SemaRes, type_name: str, method_name: str): i64? {
+    lookup_method_idx_mode(s, type_name, method_name, false)
+}
+
+pub fun lookup_method_idx_mode(s: SemaRes, type_name: str, method_name: str,
+    asynchronous: bool): i64? {
     match get_type_def(s, type_name) {
         null => { null }
         def => {
             var i: usize = 0
             while i < def.methods.len() {
-                if def.methods[i].name == method_name {
+                if def.methods[i].name == method_name && def.methods[i].is_async == asynchronous {
                     return i as i64
                 }
                 i = i + 1
@@ -1134,8 +1182,8 @@ pub fun lookup_method_idx(s: SemaRes, type_name: str, method_name: str): i64? {
     }
 }
 
-// 源码模块限定词 → canonical 锚:(锚逻辑路径, is_std)。导入序优先 →
-// std/builtin 前缀(裸键,true)→ 全局唯一用户模块尾匹配(竞争 = null)。
+// Map a source-level module qualifier to a canonical anchor: first resolve imports, then check std and builtin names;
+// finally try a unique user-module suffix match. Return null when several modules match.
 pub type QRes = QRes(pub anchor: str, pub is_std: bool)
 
 pub fun resolve_module_qualifier(s: SemaRes, module_name: str, qual: str): QRes? {
@@ -1169,7 +1217,7 @@ pub fun resolve_module_qualifier(s: SemaRes, module_name: str, qual: str): QRes?
     null
 }
 
-// 锚定逻辑路径:最后一个 ".src." 之后。
+// Anchor the logical path after the final ".src." component.
 fun anchored_logical_path(lp: str): str {
     val pos = find_last_sub(lp, ".src.")
     if pos >= 0 {
@@ -1178,7 +1226,7 @@ fun anchored_logical_path(lp: str): str {
     lp
 }
 
-// 源码限定键("A.Point"/"std.collections.List")→ canonical 注册键。
+// Convert a source-qualified key such as "A.Point" or "std.collections.List" to its canonical registration key.
 pub fun map_qualified_key_in(s: SemaRes, module_name: str, dotted: str): str? {
     val pos = find_last_sub(dotted, ".")
     if pos < 0 {
@@ -1193,18 +1241,22 @@ pub fun map_qualified_key_in(s: SemaRes, module_name: str, dotted: str): str? {
     }
 }
 
-// ─── trait 有效方法面(super/方法绑定)─────────────────────────────
+// ── Effective trait method surface for super calls and method bindings ────────
 
-// (origin trait, 方法签名) 对。
+// Pair an origin trait with its method signature.
 pub type ET = ET(pub origin: str, pub m: TMS)
 
-pub fun trait_method_key(origin: str, method: str): str { "{origin}\u{0}{method}" }
-
-pub fun inline_method_key(owner: str, eid: i64, name: str): str {
-    "{module_expr_key(owner, eid)}\u{0}{name}"
+pub fun trait_method_key(origin: str, method: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{origin}\u{0}{method}\u{0}{mode}"
 }
 
-// 自身 + 传递父的方法面(自身条目遮蔽同名父条目)。
+pub fun inline_method_key(owner: str, eid: i64, name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{module_expr_key(owner, eid)}\u{0}{name}\u{0}{mode}"
+}
+
+// Combine methods from the trait and all transitive parents. A method declared on the trait shadows same-named parent entries.
 pub fun trait_effective_methods(s: SemaRes, trait_name: str): List<ET> {
     val out = List.empty<ET>()
     match get_trait_def(s, trait_name) {
@@ -1231,7 +1283,7 @@ pub fun trait_effective_methods(s: SemaRes, trait_name: str): List<ET> {
                     var k: usize = 0
                     while k < out.len() && !shadowed {
                         val om = out.get(k) ?? ET("", m)
-                        if om.m.name == m.name {
+                        if om.m.name == m.name && om.m.is_async == m.is_async {
                             shadowed = true
                         }
                         k = k + 1
@@ -1248,24 +1300,24 @@ pub fun trait_effective_methods(s: SemaRes, trait_name: str): List<ET> {
     out
 }
 
-// ─── 方法绑定裁决(super 用)───────────────────────────────────────
+// ── Resolve method bindings for super calls ──────────────────────────────────
 
 pub type MB =
     | MBBound(str, bool)
     | MBUnbound
     | MBAmbiguous(str[])
 
-// 解析序:显式 delegate 压倒一切 → 唯一默认提供者隐绑 → 多者歧义
-// (子 trait 遮蔽裁决优先)。
+// Resolution order: explicit delegation wins, then bind a unique default provider implicitly, otherwise report ambiguity.
+// Apply child-trait shadowing before resolving competing providers.
 pub fun resolve_method_binding(s: SemaRes, implemented_traits: List<str>,
-    type_name: str, method_name: str): MB {
+    type_name: str, method_name: str, asynchronous: bool): MB {
     val td = declared_type(s, type_name)
     var overridden = false
     if td != null {
         var i: usize = 0
         while i < td!.methods.len() {
             val m = td!.methods[i]
-            if m.name == method_name {
+            if m.name == method_name && m.is_async == asynchronous {
                 if m.delegate_trait != null { return MBBound(m.delegate_trait!, m.has_body) }
                 overridden = m.has_body
                 break
@@ -1273,11 +1325,12 @@ pub fun resolve_method_binding(s: SemaRes, implemented_traits: List<str>,
             i = i + 1
         }
     }
-    resolve_default_provider(s, implemented_traits, method_name, overridden)
+    resolve_default_provider(s, implemented_traits, method_name, overridden, asynchronous)
 }
 
 // A super call in a trait only sees its own ancestors, independent of the receiver.
-pub fun resolve_default_provider(s: SemaRes, implemented_traits: List<str>, method_name: str, overridden: bool): MB {
+pub fun resolve_default_provider(s: SemaRes, implemented_traits: List<str>, method_name: str,
+    overridden: bool, asynchronous: bool): MB {
     val providers = List.empty<str>()
     var ti: usize = 0
     while ti < implemented_traits.len() {
@@ -1288,7 +1341,7 @@ pub fun resolve_default_provider(s: SemaRes, implemented_traits: List<str>, meth
             td => {
                 var i: usize = 0
                 while i < td.methods.len() && !has_default {
-                    if td.methods[i].name == method_name && td.methods[i].has_body {
+                    if td.methods[i].name == method_name && td.methods[i].is_async == asynchronous && td.methods[i].has_body {
                         has_default = true
                     }
                     i = i + 1
@@ -1300,7 +1353,7 @@ pub fun resolve_default_provider(s: SemaRes, implemented_traits: List<str>, meth
         }
         ti = ti + 1
     }
-    // 子 trait 遮蔽:某提供者的父闭包包含其余全部 → 子声明胜出。
+    // A child trait declaration wins when one provider’s parent closure contains every other provider.
     if providers.len() > 1 {
         var winner: i64 = -1
         var i: usize = 0

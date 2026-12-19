@@ -6,7 +6,7 @@
 use super::*;
 use crate::ir::Ir::*;
 use crate::ir::Ir::Frame;
-use crate::value::{AsyncStatus, HeapObj, Value};
+use crate::value::{AsyncHandle, AsyncStatus, HeapObj, Value};
 use super::AsyncRt::AwaitOutcome;
 use crate::ir::Ir::char_from_u32_or_nul;
 
@@ -604,11 +604,17 @@ impl<S: LockStrategy> Engine<S> {
                 }
                 NodeResult::Call(pending) => {
                     if pending.is_async {
-                        // A task owns its call stack. Its creator may return before
-                        // the first poll, so do not retain a caller or frame pointers.
-                        let root = self.init_entry_frame(pending.target_sg, Some(pending.args));
-                        let task = self.async_join_runtime.lock().register(root);
-                        queue.push(root);
+                        // Async calls evaluate their arguments now but retain a
+                        // cold task body. The first await creates and schedules
+                        // the task frame.
+                        let cancel_on_no_waiters = graph.subgraphs
+                            .get(pending.target_sg.0 as usize)
+                            .is_some_and(|sg| sg.cancel_on_no_waiters);
+                        let task = Value::ref_val(HeapObj::AsyncVal(AsyncHandle::cold(
+                            pending.target_sg.0,
+                            pending.args,
+                            cancel_on_no_waiters,
+                        )));
                         let local = pending.call_node_local;
                         let global = NodeId(local.0 + node_start);
                         frame.set_value(local, task, graph.downstream_count(global.0 as usize));
@@ -1325,7 +1331,7 @@ impl<S: LockStrategy> Engine<S> {
                 }
                 NodeResult::Await(pending) => {
                     let local = pending.await_node_local;
-                    match self.resolve_check_and_register_await(&pending, fid) {
+                    match self.resolve_check_and_register_await(&pending, fid, queue) {
                         AwaitOutcome::Ready(value) => {
                             let global = NodeId(local.0 + frame.node_offset);
                             frame.set_value(local, value, graph.downstream_count(global.0 as usize));
@@ -1777,8 +1783,8 @@ impl<S: LockStrategy> Engine<S> {
 
         let result = if cancelled { Err(()) } else { Ok(extract_child_return(&frame, &self.graph)) };
         self.release_frame(frame);
-        let task = self.async_join_runtime.lock().remove(id);
-        let Some(handle) = task else {
+        let handle = self.async_join_runtime.lock().active_handle(id);
+        let Some(handle) = handle else {
             // The thread entry is the only root without a task handle.
             *self.result.lock() = Some(result);
             return;
@@ -1789,13 +1795,12 @@ impl<S: LockStrategy> Engine<S> {
             Ok(value) => {
                 task.complete(value.clone());
                 self.on_event_arrived(event, value, queue);
+                self.async_join_runtime.lock().remove(id);
             }
             Err(()) => {
                 task.set_status(AsyncStatus::Cancelled);
-                let waiters = self.event_waiters.lock().remove(&event).unwrap_or_default();
-                for waiter in waiters {
-                    self.cancel_frame(waiter, queue);
-                }
+                self.cancel_event_waiters(event, queue);
+                self.async_join_runtime.lock().remove(id);
             }
         }
     }

@@ -9,9 +9,9 @@ pub fun mangle(name: str): str {
     "frond_" + name
 }
 
-// ── 跨模块 ────────────────────────────────────────────────
+// ── Cross-module lookup ───────────────────────────────────────────────
 
-// 返回模块专属签名环境；模块环境缺失时使用 root 环境。
+// Return the module-specific signature environment, falling back to the root environment when none exists.
 pub fun env_of_module(s: SemaRes, mod_name: str, root_env: u32): u32 {
     match Semares.module_logical_path(mod_name) {
         null => root_env
@@ -24,8 +24,8 @@ pub fun env_of_module(s: SemaRes, mod_name: str, root_env: u32): u32 {
     }
 }
 
-// 入口模块沿用 mangle 生成的符号名以保持 ABI 兼容。
-// 依赖模块的符号名包含模块路径，避免不同模块中的同名函数冲突。
+// Keep the entry module’s mangle-generated symbol names for ABI compatibility.
+// Include the module path in dependency symbols to prevent same-named functions in different modules from colliding.
 pub fun mangled_mod_fn(entry_name: str, mod_name: str, fname: str): str {
     if mod_name == entry_name {
         return mangle(fname)
@@ -39,12 +39,12 @@ pub fun mangled_mod_fn(entry_name: str, mod_name: str, fname: str): str {
     "frond_u_" + mp + "_" + fname
 }
 
-// 函数表键(模块隔离:同名函数跨模块不撞)。
+// Function-table key, scoped by module so same-named functions do not collide across modules.
 pub fun fn_key(mod_name: str, fname: str): str {
     mod_name + "\u{0}" + fname
 }
 
-// 本模块函数已在调用点查询。显式选择导入可消解同名或重命名的函数。
+// The current module’s functions have already been queried at the call site. Selective imports resolve duplicate names and aliases explicitly.
 pub fun resolve_cross_module(s: SemaRes, cur_mod: str, name: str): FSig? {
     match Semares.imported_func_sig(s, cur_mod, name) {
         null => if s.restricted { null } else { Semares.get_func_sig(s, name) }

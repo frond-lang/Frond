@@ -3,21 +3,39 @@ pub type ThreadError: Err = ThreadError(pub message: str) {
     override fun type_name(): str { "thread error" }
 }
 
-// Construct with spawn. Copies share one join right. Dropping the last
-// handle detaches the worker, which may run until the process exits.
+// Construct with spawn. Copies share one join right, including copies sent
+// to another thread. Dropping the last handle detaches the worker.
 pub type JoinHandle<T> = JoinHandle() {
-    // Wait once. A second join or a cancelled worker returns an error.
+    // Blocking overload. Calling join() without await selects this method.
     pub fun join(): Throw<T, ThreadError> {
         throw ThreadError("thread join requires runtime support")
+    }
+
+    // Query completion without consuming the one-shot join right.
+    pub fun is_finished(): Throw<bool, ThreadError> {
+        throw ThreadError("thread completion query requires runtime support")
+    }
+
+    // Poll completion through the current thread's timer scheduler. The join
+    // right remains shared with every handle copy.
+    pub async fun join(): Async<Throw<T, ThreadError>> {
+        loop {
+            match this.is_finished() {
+                Error(error) => throw error,
+                Ok(true) => return this.join(),
+                Ok(false) => Timer(1_000_000i64).await(),
+            }
+        }
     }
 }
 
 // Captures and initialized globals are copied at spawn. Channel, Sender,
 // Receiver and Atomic share their state, including inside messages and
-// join results. Async tasks, join handles and native resources cannot cross
-// the boundary. Ordinary object graphs and nested shared snapshots have no
-// fixed depth limit. Cyclic ordinary values are supported, while links that
-// would make shared channels or atomics retain each other are rejected.
+// join results. Join handles can cross the boundary and share their one-shot
+// join right. Async tasks and native resources remain thread-local. Ordinary
+// object graphs and nested shared snapshots have no fixed depth limit. Cyclic
+// ordinary values are supported, while links that would make shared channels
+// or atomics retain each other are rejected.
 pub fun spawn<T>(task: () -> T): Throw<JoinHandle<T>, ThreadError> {
     throw ThreadError("thread spawn requires runtime support")
 }

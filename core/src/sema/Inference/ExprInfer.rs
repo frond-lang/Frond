@@ -77,6 +77,14 @@ impl<'a> InferContext<'a> {
             Expr::Assign { target, value } => {
                 let target_ty = self.infer_expr(*target, ast, env, None);
                 let val_ty = self.infer_expr(*value, ast, env, Some(target_ty));
+                if let Some(mismatch) = self.fixed_array_length_mismatch(target_ty, val_ty) {
+                    let span = ast.expr(expr).span;
+                    self.add_error_at(
+                        &format!("assignment type mismatch: {}", mismatch),
+                        span.line,
+                        span.column,
+                    );
+                }
                 self.unify_or_constrain(target_ty, val_ty);
                 self.make_builtin(Type::Void)
             }
@@ -330,7 +338,14 @@ impl<'a> InferContext<'a> {
                     }
                 }
                 let span = ast.expr(expr).span;
-                self.check_propagate(resolved, inner_ty, self.expected_return, span.line, span.column)
+                self.check_propagate(
+                    resolved,
+                    inner_ty,
+                    self.expected_return,
+                    expected,
+                    span.line,
+                    span.column,
+                )
             }
             Expr::NonNullAssert(operand) => {
                 let operand_ty = self.infer_expr(*operand, ast, env, None);
@@ -527,6 +542,15 @@ impl<'a> InferContext<'a> {
                 if return_type.is_none() {
                     self.add_error("lambda requires an explicit return type annotation: fun(params): T { ... }");
                 }
+                let lambda_span = ast.expr(expr).span;
+                self.check_async_return_annotation(
+                    "lambda",
+                    *is_async,
+                    *return_type,
+                    ast,
+                    lambda_span.line,
+                    lambda_span.column,
+                );
                 let child_env = self.sema_result.env.child(env);
                 let param_types: Vec<TypeHandle> = params
                     .iter()
@@ -543,14 +567,28 @@ impl<'a> InferContext<'a> {
                 // function), so its value must be checked against the lambda's own
                 // declared return type.
                 let saved_expected_return = self.expected_return;
+                let saved_in_defer = self.in_defer;
+                self.expected_return = None;
+                self.in_defer = false;
                 if let Some(rt) = return_type {
-                    self.expected_return = Some(self.type_from_ast(*rt, ast));
+                    let raw_ty = self.type_from_ast(*rt, ast);
+                    let signature_ty = self.wrap_async_return(raw_ty, *is_async);
+                    self.expected_return = Some(self.return_body_type(signature_ty, *is_async));
                 }
                 let body_ty = match body {
                     LambdaBody::Block(b) => self.infer_expr(*b, ast, child_env, None),
                     LambdaBody::Expression(e) => self.infer_expr(*e, ast, child_env, None),
                 };
+                if let Some(rt) = return_type {
+                    let raw_ty = self.type_from_ast(*rt, ast);
+                    let declared_ty = self.wrap_async_return(raw_ty, *is_async);
+                    self.check_async_body_task_result(
+                        "lambda", declared_ty, body_ty, *is_async,
+                        lambda_span.line, lambda_span.column,
+                    );
+                }
                 self.expected_return = saved_expected_return;
+                self.in_defer = saved_in_defer;
                 // ── Unified capture analysis ──
                 // Record the capture list for this lambda scope. The IR builder
                 // consumes this (replacing its own `collect_free_idents_expr`
@@ -578,40 +616,54 @@ impl<'a> InferContext<'a> {
                     }
                 }
                 let effective_body_ty = if let Some(rt) = return_type {
-                    let annot_ty = self.type_from_ast(*rt, ast);
-                    if let Err(e) = self.try_widen_unify(annot_ty, body_ty) {
-                        let span = ast.expr(expr).span;
+                    let raw_ty = self.type_from_ast(*rt, ast);
+                    let annot_ty = self.wrap_async_return(raw_ty, *is_async);
+                    if let Err(e) = self.unify_return_type(
+                        annot_ty,
+                        body_ty,
+                        lambda_span.line,
+                        lambda_span.column,
+                    ) {
                         self.add_error_at(
                             &format!("lambda body type incompatible with declared return type: {}", e),
-                            span.line,
-                            span.column,
+                            lambda_span.line,
+                            lambda_span.column,
                         );
                     }
                     // Non-void declared return type with no trailing expression and no
                     // return/throw would silently return garbage at runtime — reject it.
                     if let LambdaBody::Block(b) = body {
-                        let span = ast.expr(expr).span;
-                        self.check_missing_return_value("lambda", annot_ty, *b, body_ty, ast, span.line, span.column);
+                        self.check_missing_return_value("lambda", annot_ty, *b, body_ty, ast, lambda_span.line, lambda_span.column);
                     }
                     // Sync lambda declaring Throw with a bare non-Throw tail —
                     // the from_datetime_utc/scanln leak class.
                     if !*is_async {
-                        let span = ast.expr(expr).span;
                         let body_root = match body {
                             LambdaBody::Block(b) => *b,
                             LambdaBody::Expression(e) => *e,
                         };
-                        self.check_throw_tail_wrapped("lambda", annot_ty, body_root, body_ty, ast, span.line, span.column);
+                        self.check_throw_tail_wrapped("lambda", annot_ty, body_root, body_ty, ast, lambda_span.line, lambda_span.column);
                     }
                     annot_ty
                 } else {
                     body_ty
                 };
-                let ret_ty = if *is_async {
-                    self.arena.make_async(effective_body_ty)
-                } else {
-                    effective_body_ty
-                };
+                if !*is_async {
+                    let body_root = match body {
+                        LambdaBody::Block(b) => *b,
+                        LambdaBody::Expression(e) => *e,
+                    };
+                    self.check_sync_fun_async_return(
+                        "lambda",
+                        effective_body_ty,
+                        body_ty,
+                        body_root,
+                        ast,
+                        lambda_span.line,
+                        lambda_span.column,
+                    );
+                }
+                let ret_ty = self.wrap_async_return(effective_body_ty, *is_async);
                 self.arena.make_fn(param_types.into_boxed_slice(), ret_ty)
             }
 
@@ -1373,7 +1425,7 @@ impl<'a> InferContext<'a> {
                             .filter(|req| {
                                 !method_sigs
                                     .iter()
-                                    .any(|m| m.name == req.name && m.param_count == req.param_count)
+                                    .any(|m| m.name == req.name && m.is_async == req.is_async && m.param_count == req.param_count)
                             })
                             .map(|req| {
                                 format!(
@@ -1404,10 +1456,16 @@ impl<'a> InferContext<'a> {
                                 self.sema_result.env.define(method_env, param.name, param_ty);
                             }
                             let prev_return = self.expected_return;
-                            self.expected_return =
-                                m.return_type.map(|rt| self.type_from_ast(rt, ast));
+                            let prev_in_defer = self.in_defer;
+                            self.expected_return = None;
+                            self.in_defer = false;
+                            self.expected_return = m.return_type.map(|rt| {
+                                let signature_ty = self.type_from_ast(rt, ast);
+                                self.return_body_type(signature_ty, m.is_async)
+                            });
                             let _ = self.infer_expr(body, ast, method_env, self.expected_return);
                             self.expected_return = prev_return;
+                            self.in_defer = prev_in_defer;
                         }
                     }
 

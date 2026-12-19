@@ -7,7 +7,7 @@ import backend.lower.Variants.{build_throw}
 import backend.Target.{current_module, target_data}
 import backend.instance.Dispatch.{method_handle}
 import backend.layout.Aggregate.{record_header, record_tag}
-import backend.instance.Registry.{row_async, row_handle, row_params, row_result, row_type}
+import backend.instance.Registry.{row_async, row_handle, row_module, row_name, row_params, row_result, row_type}
 import backend.layout.Scalar.{llty_for, opaque_ptr, ty_kind, void_ir_value}
 import backend.layout.Types.{llty_for_h}
 import backend.runtime.Externals.{runtime_fn}
@@ -78,11 +78,16 @@ pub fun unbox_value(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeAre
     Llvm.build_load(lib, b, llty_for_h(lib, ctx, cache, a, s, ty)?, box, "payload")
 }
 
-pub fun start_task(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, entry: u64, env: u64): Throw<u64, FfiError> {
+pub fun make_cold_task(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, entry: u64, env: u64,
+    cancel_on_no_waiters: bool): Throw<u64, FfiError> {
     val p = opaque_ptr(lib, ctx, cache)?
     val w = llty_for(lib, ctx, cache, TI64)?
-    val handle = managed_pack(lib, ctx, b, cache, [p, p, w, w], [env], 1u64)?
-    runtime_call(lib, ctx, b, "task_start", "vpp", [handle, entry])?
+    val code = Llvm.build_ptrtoint(lib, b, entry, w, "async.entry.code")?
+    val policy = Llvm.const_int(lib, w, if cancel_on_no_waiters { 1u64 } else { 0u64 }, false)?
+    val handle = managed_pack(lib, ctx, b, cache, [p, p, w, w, w, w, w],
+        [env, Llvm.const_null(lib, p)?, Llvm.const_int(lib, w, 0u64, false)?,
+         Llvm.const_int(lib, w, 0u64, false)?, code, policy,
+         Llvm.const_int(lib, w, 0u64, false)?], 1u64)?
     Ok(handle)
 }
 
@@ -100,10 +105,13 @@ pub fun async_call(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeAren
     }
     val env = if types.len() == 0 { Llvm.const_null(lib, p)? }
         else { managed_pack(lib, ctx, b, cache, types, values, 0u64)? }
+    // Registry stores method rows as Type.method, including generic instances.
+    // Only the stdlib join wrapper should stop polling when its last waiter leaves.
+    val cancel_on_no_waiters = thread_module(row_module(ri)) && row_name(ri) == "JoinHandle.join" && row_async(ri)
     // A static super call and a virtual call can use the same method row.
     val key = "async.entry.{ri}.{dispatch}"
     val known = cache.get(key) ?? 0u64
-    if known != 0 { return start_task(lib, ctx, b, cache, known, env) }
+    if known != 0 { return make_cold_task(lib, ctx, b, cache, known, env, cancel_on_no_waiters) }
     val ft = Llvm.function_type(lib, p, [p], false)?
     val entry = Llvm.add_function(lib, current_module(), key, ft)?
     Llvm.set_linkage_private(lib, entry)?
@@ -129,7 +137,7 @@ pub fun async_call(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeAren
         else { Llvm.build_call2(lib, body, row_type(ri), callee, args, "")? }
     val box = box_value(lib, ctx, body, cache, a, s, ret, value)?
     Llvm.build_ret(lib, body, box)?
-    start_task(lib, ctx, b, cache, entry, env)
+    make_cold_task(lib, ctx, b, cache, entry, env, cancel_on_no_waiters)
 }
 
 // An indirect call passes [closure, explicit arguments...] to its thunk.
@@ -213,7 +221,7 @@ pub fun invoke_closure(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: Type
             val check = Llvm.build_icmp(lib, b, mode, Llvm.const_null(lib, word)?, 33u32, "")?
             Llvm.build_cond_br(lib, b, check, async_block, sync_block)?
             Llvm.position_builder_at_end(lib, b, async_block)?
-            Llvm.build_store(lib, b, start_task(lib, ctx, b, cache, entry, packet)?, result)?
+            Llvm.build_store(lib, b, make_cold_task(lib, ctx, b, cache, entry, packet, false)?, result)?
             Llvm.build_br(lib, b, done)?
             Llvm.position_builder_at_end(lib, b, sync_block)?
             val box = Llvm.build_call2(lib, b, ft, entry, [packet], "result")?
@@ -286,6 +294,11 @@ pub fun thread_call(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeAre
         runtime_call(lib, ctx, b, "thread_yield", "v", [])?
         return void_ir_value(lib, ctx, cache)
     }
+    if name == "is_finished" {
+        val value = runtime_call(lib, ctx, b, "thread_is_finished", "wp", [input])?
+        val parts = Arena.thr_parts(a, Arena.resolve(a, ret))
+        return build_throw(lib, ctx, b, cache, a, s, value, parts.a, false, false, 0u64)
+    }
     val spawn = name == "spawn"
     val ptr = opaque_ptr(lib, ctx, cache)?
     val parts = Arena.thr_parts(a, Arena.resolve(a, ret))
@@ -303,13 +316,23 @@ pub fun thread_call(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeAre
     val first = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 1u64, false)?, 32u32, "")?
     val second = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 2u64, false)?, 32u32, "")?
     val fourth = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 4u64, false)?, 32u32, "")?
+    val fifth = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 5u64, false)?, 32u32, "")?
+    val sixth = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 6u64, false)?, 32u32, "")?
     val one = if spawn { "thread entry must be a synchronous function" } else { "thread already joined" }
     val two = if spawn { "thread capture or global cannot cross the thread boundary" } else { "worker was cancelled" }
     val other = if spawn { "failed to create OS thread" } else { "worker result cannot cross the thread boundary" }
     val fallback = Llvm.build_select(lib, b, second, str_lit_global(lib, ctx, cache, two)?,
         str_lit_global(lib, ctx, cache, other)?, "")?
     val detailed = Llvm.build_select(lib, b, fourth, str_lit_global(lib, ctx, cache, "cyclic shared value")?, fallback, "")?
-    val message = Llvm.build_select(lib, b, first, str_lit_global(lib, ctx, cache, one)?, detailed, "")?
+    val async_message = if spawn { "Async<T> cannot cross a thread boundary" }
+        else { "worker result contains Async<T>" }
+    val resource_message = if spawn { "native resources cannot cross a thread boundary" }
+        else { "worker result contains a native resource" }
+    val async_detail = Llvm.build_select(lib, b, fifth,
+        str_lit_global(lib, ctx, cache, async_message)?, detailed, "")?
+    val resource_detail = Llvm.build_select(lib, b, sixth,
+        str_lit_global(lib, ctx, cache, resource_message)?, async_detail, "")?
+    val message = Llvm.build_select(lib, b, first, str_lit_global(lib, ctx, cache, one)?, resource_detail, "")?
     val error = if record_header(a, parts.b) == 0 {
         managed_pack(lib, ctx, b, cache, [ptr], [message], 0u64)?
     } else {

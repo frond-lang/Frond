@@ -828,8 +828,120 @@ impl<'a> InferContext<'a> {
                 }
             }
             Pattern::Record { fields } => {
+                let resolved = self.arena.resolve(expected_ty);
+                let span = ast.pattern(pat).span;
+
+                // Positional/named record patterns only destructure structural records
+                // and nominal `record` declarations. ADTs and newtypes must use their
+                // constructor patterns (for example `Pair(a, b)`).
+                let structural_fields: Option<Vec<FieldType>> = match self.arena.get(resolved) {
+                    Type::Record(_) => Some(self.arena.record_fields(resolved).to_vec()),
+                    _ => None,
+                };
+                let is_structural_record = structural_fields.is_some();
+                let nominal_record = match self.arena.get(resolved) {
+                    Type::Adt(_) => {
+                        let (name, _) = self.arena.adt_parts(resolved);
+                        self.sema_result.get_type_def(name).and_then(|def| {
+                            if def.kind == crate::sema::Sema::TypeDefKind::Record {
+                                def.constructors.first().cloned()
+                                    .map(|ctor| (def.type_params.clone(), ctor))
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+
+                let is_pending = matches!(self.arena.get(resolved),
+                    Type::TypeVar(_) | Type::Unknown | Type::Never);
+                let is_nominal_record = nominal_record.is_some();
+                let is_unit_pattern = fields.is_empty()
+                    && matches!(self.arena.get(resolved), Type::Void);
+                if structural_fields.is_none() && nominal_record.is_none()
+                    && !is_pending && !is_unit_pattern {
+                    let type_name = self.arena.type_name(resolved)
+                        .map(|name| name.to_string())
+                        .unwrap_or_else(|| "this value".to_string());
+                    self.add_error_at(
+                        &format!("record pattern requires a record type, found '{}'", type_name),
+                        span.line,
+                        span.column,
+                    );
+                }
+
+                let structural_fields = structural_fields.unwrap_or_default();
+                let mut nominal_field_types = Vec::new();
+                let mut nominal_field_names = Vec::new();
+                if let Some((params, ctor)) = nominal_record {
+                    nominal_field_names = ctor.field_names.to_vec();
+                    nominal_field_types = ctor.field_type_reprs.iter()
+                        .map(|repr| self.receiver_field_type(resolved, repr, &params))
+                        .collect();
+                }
+
+                let is_positional = fields.iter()
+                    .all(|field| field.name.chars().all(|c| c.is_ascii_digit()));
+                let field_count = if is_nominal_record {
+                    nominal_field_types.len()
+                } else {
+                    structural_fields.len()
+                };
+                if is_positional && !is_pending && !is_unit_pattern
+                    && (is_structural_record || is_nominal_record)
+                    && fields.len() != field_count {
+                    self.add_error_at(
+                        &format!(
+                            "positional record pattern expects {} field(s), found {}",
+                            field_count,
+                            fields.len(),
+                        ),
+                        span.line,
+                        span.column,
+                    );
+                }
+
                 for field in fields.iter() {
-                    let field_ty = self.arena.fresh_type_var();
+                    let field_name = field.name;
+                    let field_index = if let Ok(index) = field_name.parse::<usize>() {
+                        Some(index)
+                    } else if is_nominal_record {
+                        nominal_field_names.iter()
+                            .position(|name| name.as_deref() == Some(field_name))
+                    } else {
+                        structural_fields.iter()
+                            .position(|candidate| candidate.name.as_deref() == Some(field_name))
+                    };
+
+                    let field_ty = if let Some(index) = field_index {
+                        if is_nominal_record {
+                            nominal_field_types.get(index).copied()
+                        } else {
+                            structural_fields.get(index).map(|candidate| candidate.ty)
+                        }
+                    } else {
+                        None
+                    };
+
+                    let field_ty = match field_ty {
+                        Some(ty) => ty,
+                        None => {
+                            if !is_pending && (is_structural_record || is_nominal_record) {
+                                let description = if field_name.chars().all(|c| c.is_ascii_digit()) {
+                                    format!("position '{}'", field_name)
+                                } else {
+                                    format!("field '{}'", field_name)
+                                };
+                                self.add_error_at(
+                                    &format!("record pattern has no {}", description),
+                                    span.line,
+                                    span.column,
+                                );
+                            }
+                            self.arena.fresh_type_var()
+                        }
+                    };
                     self.infer_pattern(field.pattern, ast, field_ty, env);
                 }
             }

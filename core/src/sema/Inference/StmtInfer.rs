@@ -62,6 +62,14 @@ impl<'a> InferContext<'a> {
         let val_ty = self.infer_expr(value, ast, env, expected_ty);
         let bind_ty = if let Some(ta) = type_annotation {
             let annot_ty = self.type_from_ast(ta, ast);
+            if let Some(mismatch) = self.fixed_array_length_mismatch(annot_ty, val_ty) {
+                let span = ast.ty(ta).span;
+                self.add_error_at(
+                    &format!("type annotation mismatch: {}", mismatch),
+                    span.line,
+                    span.column,
+                );
+            }
             // Unwrap-leak guard: a Nullable/Throw value bound to a plain
             // annotation would compile but leak null/Err into the slot
             // (the runtime then reads it as 0). Unwrapping must be explicit.
@@ -185,6 +193,14 @@ impl<'a> InferContext<'a> {
                 // order.
                 let target_ty = self.infer_expr(*target, ast, env, None);
                 let val_ty = self.infer_expr(*value, ast, env, Some(target_ty));
+                if let Some(mismatch) = self.fixed_array_length_mismatch(target_ty, val_ty) {
+                    let span = ast.stmt(stmt).span;
+                    self.add_error_at(
+                        &format!("assignment type mismatch: {}", mismatch),
+                        span.line,
+                        span.column,
+                    );
+                }
                 if self.arena.unify(target_ty, val_ty).is_err() {
                     let target_str = format!("{}", self.arena.display(target_ty));
                     let val_str = format!("{}", self.arena.display(val_ty));
@@ -260,7 +276,7 @@ impl<'a> InferContext<'a> {
                         let ret_span = ast.stmt(stmt).span;
                         self.check_missing_return_value("return", fn_ret, *v, val_ty, ast, ret_span.line, ret_span.column);
                         if self
-                            .unify_return_type(fn_ret, val_ty, ret_span.line, ret_span.column)
+                            .unify_body_return_type(fn_ret, val_ty, ret_span.line, ret_span.column)
                             .is_err()
                         {
                             let ret_str = format!("{}", self.arena.display(fn_ret));
@@ -323,7 +339,10 @@ impl<'a> InferContext<'a> {
                 }
             }
             Stmt::Defer { expr } => {
+                let prev_in_defer = self.in_defer;
+                self.in_defer = true;
                 let _ = self.infer_expr(*expr, ast, env, None);
+                self.in_defer = prev_in_defer;
                 // Record the defer's capture list. Defer semantics require
                 // observing values at function/block exit, so ALL captures are
                 // forced to Reference mode (this directly resolves Bug #49:
@@ -339,7 +358,7 @@ impl<'a> InferContext<'a> {
             Stmt::Throw { expr } => {
                 let thrown_ty = self.infer_expr(*expr, ast, env, None);
                 let span = ast.stmt(stmt).span;
-                self.check_throw_stmt(thrown_ty, span.line, span.column);
+                self.check_throw_stmt(thrown_ty, self.expected_return, span.line, span.column);
                 None
             }
             Stmt::Break | Stmt::Continue => None,
@@ -456,7 +475,10 @@ impl<'a> InferContext<'a> {
                         self.sema_result.put_captures(key, &self.current_module_name, captures);
                     }
                 }
+                let prev_in_defer = self.in_defer;
+                self.in_defer = false;
                 self.check_decl(decl.as_ref(), ast.stmt(stmt).span, ast, env);
+                self.in_defer = prev_in_defer;
                 None
             }
 

@@ -176,8 +176,13 @@ impl<'a> InferContext<'a> {
             }
             Type::Array(_) => {
                 let (element_type, size) = self.arena.array_parts(resolved);
+                let fixed = self.arena.array_is_fixed(resolved);
                 let new_elem = self.substitute_type(element_type, subst);
-                self.arena.make_array(new_elem, size)
+                if fixed {
+                    self.arena.make_fixed_array(new_elem, size)
+                } else {
+                    self.arena.make_array(new_elem, size)
+                }
             }
             Type::Throw(_) => {
                 let (value_type, error_type) = self.arena.throw_parts(resolved);
@@ -315,8 +320,13 @@ impl<'a> InferContext<'a> {
             }
             Type::Array(_) => {
                 let (element_type, size) = self.arena.array_parts(resolved);
+                let fixed = self.arena.array_is_fixed(resolved);
                 let new_elem = self.substitute_named_adts(element_type, pairs);
-                self.arena.make_array(new_elem, size)
+                if fixed {
+                    self.arena.make_fixed_array(new_elem, size)
+                } else {
+                    self.arena.make_array(new_elem, size)
+                }
             }
             Type::Throw(_) => {
                 let (value_type, error_type) = self.arena.throw_parts(resolved);

@@ -7,9 +7,9 @@ import backend.runtime.Alloc.{check_range}
 import backend.runtime.Externals.{has_external, register_external}
 import std.ffi.FfiError
 
-// ── 运行时原语 ───────────────────────────────────────────────
+// ── Runtime primitives ───────────────────────────────────────────────────
 
-// 复制同一数组中的字节区间，允许源和目标区间重叠。
+// Copy a byte range within the same array. Source and destination ranges may overlap.
 pub fun emit_rt_mem_copy(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena, cname: str, elem_name: str, elsz: u64): Throw<void, FfiError> {
     if has_external(cname) {
@@ -56,8 +56,8 @@ pub fun emit_rt_mem_copy(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
 }
 
 // __hash_key_str:C ABI = (data ptr, len i64) → u64。FNV-1a 64 + "-0"
-// 打印形归一('-' + '0' + 非数字非'.' → 该 token 按 '0' 哈希,i += 2)
-// 字符串哈希按标准库的键规范化规则处理负号和前导零。
+// Normalize printed tokens: a minus sign, or any non-digit other than a period, starts a token treated as zero by the hash; advance by 2.
+// String hashing follows the standard library key-normalization rules for minus signs and leading zeros.
 pub fun emit_rt_hash_key_str(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena): Throw<void, FfiError> {
     if has_external("__hash_key_str") {
@@ -105,7 +105,7 @@ pub fun emit_rt_hash_key_str(lib: Lib, ctx: u64, module: u64, cache: Map<str, u6
     val cw = Llvm.build_zext(lib, builder, cb, i64ty, "cw")?
     val i1 = Llvm.build_add(lib, builder, i0, one, "i1")?
     val inlen = Llvm.build_icmp(lib, builder, i1, len, 36u32, "inlen")?
-    // c == '-' 且 i+1 < len → 查后继。
+    // When c is - and i + 1 is within the string, inspect the following byte.
     val isdash = Llvm.build_icmp(lib, builder, cw, c45, 32u32, "isdash")?
     val dashok = Llvm.build_and(lib, builder, isdash, inlen, "dashok")?
     Llvm.build_cond_br(lib, builder, dashok, tok_blk, tok_no_blk)?
@@ -116,10 +116,10 @@ pub fun emit_rt_hash_key_str(lib: Lib, ctx: u64, module: u64, cache: Map<str, u6
     val is0 = Llvm.build_icmp(lib, builder, n1w, c48, 32u32, "is0")?
     Llvm.build_cond_br(lib, builder, is0, tok_yes_blk, tok_no_blk)?
     Llvm.position_builder_at_end(lib, builder, tok_yes_blk)?
-    // next = (i+2 < len) ? data[i+2] : 0;非数字且非'.' → '0' token。
+    // Set next to data[i + 2] when available, otherwise 0. Treat a non-digit other than a period as a zero token.
     val i2 = Llvm.build_add(lib, builder, i0, two, "i2")?
     val i2in = Llvm.build_icmp(lib, builder, i2, len, 36u32, "i2in")?
-    // "-0" 位于串尾时，先选取有效下标，再读取前瞻字节。
+    // For a trailing "-0", select a valid index before reading the lookahead byte.
     val lookahead = Llvm.build_select(lib, builder, i2in, i2, i1, "lookahead")?
     val a2 = Llvm.build_inbounds_gep2(lib, builder, i8ty, data, [lookahead], "n2p")?
     val n2b = Llvm.build_load(lib, builder, i8ty, a2, "n2b")?
@@ -154,7 +154,7 @@ pub fun emit_rt_hash_key_str(lib: Lib, ctx: u64, module: u64, cache: Map<str, u6
     Ok(void)
 }
 
-// 对数组数据区逐字节计算 FNV-1a 64 位哈希。
+// Compute a 64-bit FNV-1a hash over the array data, one byte at a time.
 pub fun emit_rt_fnv1a_bytes(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena): Throw<void, FfiError> {
     if has_external("__fnv1a_bytes") {

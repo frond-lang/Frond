@@ -149,6 +149,17 @@ impl EnvArena {
         }
     }
 
+    /// Return the nearest environment that directly binds `name`.
+    pub fn binding_scope(&self, mut env: EnvId, name: &str) -> Option<EnvId> {
+        loop {
+            let node = &self.envs[env.0 as usize];
+            if node.bindings.contains_key(name) {
+                return Some(env);
+            }
+            env = node.parent?;
+        }
+    }
+
     /// Look up a name in `env` itself only (does not walk the parent chain);
     /// returns `None` if not found.
     ///
@@ -323,7 +334,7 @@ pub struct CtorDefInfo {
 /// carry method return-type information across modules. Converted from AST
 /// `TypeNode` during `build_method_sig_info`, and restored to a `TypeHandle` in
 /// `lookup_method_type` via `type_repr_to_handle`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeRepr {
     Named(Box<str>),
     ThisType,
@@ -363,6 +374,9 @@ pub enum IntrinsicKind {
 #[derive(Debug, Clone)]
 pub struct MethodSigInfo {
     pub name: Box<str>,
+    /// Method-owned type parameters and bounds, normalized independently of
+    /// AST node ids so paired sync/async declarations can be compared.
+    pub generic_signature: Box<str>,
     pub param_is_ref: Box<[bool]>,
     pub return_is_ref: bool,
     pub is_async: bool,
@@ -796,6 +810,11 @@ pub struct SemaResult {
     /// Bare function name → owning modules in registration order (bare-name
     /// resolution for `get_func_sig`: unique owner wins, contested → first).
     pub func_sig_owners: FxHashMap<String, Vec<String>>,
+    /// Sync function scheme → (async scheme, fully qualified async IR key).
+    /// Alias bindings retain the scheme handle, so they share the overload pair.
+    pub function_pairs: FxHashMap<TypeHandle, (TypeHandle, Box<str>)>,
+    /// Call sites that selected a paired async function map to its IR key.
+    pub paired_call_targets: FxHashMap<u64, Box<str>>,
     /// Shared variable/symbol environment arena (moved from InferContext).
     ///
     /// One arena for the whole compile: EnvIds baked into arena types
@@ -926,12 +945,16 @@ pub struct SemaResult {
     /// expr_key → (base type name, method name). Consumed by the IR builder
     /// ahead of the trait-default path — target is the base's own method
     /// subgraph (one level up), receiver is the enclosing `this`.
-    pub super_base_dispatches: FxHashMap<u64, (Box<str>, Box<str>)>,
+    pub super_base_dispatches: FxHashMap<u64, (Box<str>, Box<str>, bool)>,
     /// `(type_name, trait_name, method_name)` triples for which a `super` call
     /// was resolved. Drives trait-default instance generation: an overriding
     /// type normally gets no specialized default subgraph, but one must exist
     /// when its override calls `super` into the default layer.
-    pub super_targets: FxHashSet<(Box<str>, Box<str>, Box<str>)>,
+    pub super_targets: FxHashSet<(Box<str>, Box<str>, Box<str>, bool)>,
+    /// Trait call expression → (trait_def_idx, method_idx), including the selected sync/async overload.
+    pub trait_dispatch_targets: FxHashMap<u64, (u16, u16)>,
+    /// Selected sync/async overload for each method call expression.
+    pub method_async_calls: FxHashMap<u64, bool>,
     /// Phase 2: module-origin index for incremental purge
     pub module_ownership: ModuleOwnership,
 }
@@ -969,6 +992,8 @@ impl SemaResult {
             next_func_sig_id: 0,
             func_sig_index: FxHashMap::default(),
             func_sig_owners: FxHashMap::default(),
+            function_pairs: FxHashMap::default(),
+            paired_call_targets: FxHashMap::default(),
             env: EnvArena::new(),
             module_envs: FxHashMap::default(),
             private_std_functions: FxHashMap::default(),
@@ -998,6 +1023,8 @@ impl SemaResult {
             super_dispatches: FxHashMap::default(),
             super_base_dispatches: FxHashMap::default(),
             super_targets: FxHashSet::default(),
+            trait_dispatch_targets: FxHashMap::default(),
+            method_async_calls: FxHashMap::default(),
             module_ownership: ModuleOwnership::default(),
         }
     }
@@ -1270,6 +1297,10 @@ impl SemaResult {
 
     /// lookup_method_idx with an explicit module context (IR-time safe).
     pub fn lookup_method_idx_in(&self, module: &str, type_name: &str, method_name: &str) -> Option<u16> {
+        self.lookup_method_idx_in_mode(module, type_name, method_name, false)
+    }
+
+    pub fn lookup_method_idx_in_mode(&self, module: &str, type_name: &str, method_name: &str, is_async: bool) -> Option<u16> {
         let key = Self::canonical_type_name(type_name);
         let idx = match self
             .type_def_idx(&self.resolve_type_key_in(module, key))
@@ -1282,7 +1313,7 @@ impl SemaResult {
             .get(&idx)?
             .methods
             .iter()
-            .position(|m| m.name.as_ref() == method_name)
+            .position(|m| m.name.as_ref() == method_name && m.is_async == is_async)
             .map(|p| p as u16)
     }
 
@@ -1566,7 +1597,7 @@ impl SemaResult {
         for p in self.trait_parent_closure(trait_name) {
             if let Some(td) = self.get_trait_def(p.as_ref()) {
                 for m in td.methods.iter() {
-                    if !out.iter().any(|(_, om)| om.name == m.name) {
+                    if !out.iter().any(|(_, om)| om.name == m.name && om.is_async == m.is_async) {
                         out.push((p.clone(), m));
                     }
                 }
@@ -1698,16 +1729,18 @@ impl SemaResult {
     // same-named top-level functions in different modules coexist:
     // put_func_sig silently dropped every sig after the first (first-wins),
     // and bare lookups then answered with the wrong module's flags/arity.
-    // Registration keys by (module, name); the bare-name `get_func_sig`
+    // Registration keys by (module, name, execution mode); the bare-name `get_func_sig`
     // resolves through the owner table (unique owner wins; contested names
     // answer with the first-registered module — callers with module context
     // use `get_func_sig_in`).
 
-    fn func_sig_qualified_key(module: &str, name: &str) -> String {
+    fn func_sig_qualified_key(module: &str, name: &str, is_async: bool) -> String {
         let mut k = String::with_capacity(module.len() + name.len() + 1);
         k.push_str(module);
         k.push('\x00');
         k.push_str(name);
+        k.push('\x00');
+        k.push_str(if is_async { "async" } else { "sync" });
         k
     }
 
@@ -1715,7 +1748,7 @@ impl SemaResult {
     /// same-module redefinition. The u16 index is allocated from
     /// `next_func_sig_id` and never recycles.
     pub fn put_func_sig(&mut self, sig: FuncSigInfo) -> bool {
-        let qualified = Self::func_sig_qualified_key(&sig.module_name, &sig.name);
+        let qualified = Self::func_sig_qualified_key(&sig.module_name, &sig.name, sig.is_async);
         if self.func_sig_has(&qualified) {
             return false;
         }
@@ -1725,10 +1758,10 @@ impl SemaResult {
         );
         let idx = self.next_func_sig_id;
         self.next_func_sig_id += 1;
-        self.func_sig_owners
-            .entry(sig.name.to_string())
-            .or_default()
-            .push(sig.module_name.to_string());
+        let owners = self.func_sig_owners.entry(sig.name.to_string()).or_default();
+        if !owners.iter().any(|owner| owner == sig.module_name.as_ref()) {
+            owners.push(sig.module_name.to_string());
+        }
         self.func_sig_set(&qualified, idx);
         self.func_sigs.insert(idx, sig);
         true
@@ -1745,7 +1778,13 @@ impl SemaResult {
             return None;
         }
         let module = owners.first()?;
-        let idx = self.func_sig_idx(&Self::func_sig_qualified_key(module, name))?;
+        self.get_func_sig_in_mode(module, name, false)
+            .or_else(|| self.get_func_sig_in_mode(module, name, true))
+    }
+
+    /// Module-qualified lookup for an explicitly selected execution mode.
+    pub fn get_func_sig_in_mode(&self, module: &str, name: &str, is_async: bool) -> Option<&FuncSigInfo> {
+        let idx = self.func_sig_idx(&Self::func_sig_qualified_key(module, name, is_async))?;
         self.func_sigs.get(&idx)
     }
 
@@ -1757,9 +1796,10 @@ impl SemaResult {
             None => Vec::new(),
             Some(owners) => owners
                 .iter()
-                .filter_map(|m| {
-                    let idx = self.func_sig_idx(&Self::func_sig_qualified_key(m, name))?;
-                    self.func_sigs.get(&idx)
+                .flat_map(|m| {
+                    self.get_func_sig_in_mode(m, name, false)
+                        .into_iter()
+                        .chain(self.get_func_sig_in_mode(m, name, true))
                 })
                 .collect(),
         }
@@ -1767,16 +1807,22 @@ impl SemaResult {
 
     /// Module-qualified lookup — the exact signature of `module`'s `name`.
     pub fn get_func_sig_in(&self, module: &str, name: &str) -> Option<&FuncSigInfo> {
-        let idx = self.func_sig_idx(&Self::func_sig_qualified_key(module, name))?;
-        self.func_sigs.get(&idx)
+        self.get_func_sig_in_mode(module, name, false)
+            .or_else(|| self.get_func_sig_in_mode(module, name, true))
+    }
+
+    /// Whether a module exposes both sync and async declarations for a
+    /// top-level function. Used by IR naming and dispatch to keep the paired
+    /// bodies distinct while preserving the public source name.
+    pub fn has_function_pair(&self, module: &str, name: &str) -> bool {
+        self.get_func_sig_in_mode(module, name, false).is_some()
+            && self.get_func_sig_in_mode(module, name, true).is_some()
     }
 
     /// Record that a func_sig belongs to a module (for incremental purge).
     /// Looks up the current index by (module, name); call after a successful `put_func_sig`.
-    pub fn record_func_sig_owner(&mut self, name: &str, module_name: &str) {
-        if let Some(idx) = self
-            .func_sig_idx(&Self::func_sig_qualified_key(module_name, name))
-        {
+    pub fn record_func_sig_owner(&mut self, name: &str, module_name: &str, is_async: bool) {
+        if let Some(idx) = self.func_sig_idx(&Self::func_sig_qualified_key(module_name, name, is_async)) {
             self.module_ownership.func_sig_indices
                 .entry(module_name.to_string())
                 .or_default()
@@ -1808,6 +1854,10 @@ impl SemaResult {
     /// when the global `current_module_name` is stale (IR-time dispatch for
     /// a module other than the last-checked one).
     pub fn lookup_method_idx_by_type_id(&self, type_id: u16, method_name: &str) -> Option<u16> {
+        self.lookup_method_idx_by_type_id_mode(type_id, method_name, false)
+    }
+
+    pub fn lookup_method_idx_by_type_id_mode(&self, type_id: u16, method_name: &str, is_async: bool) -> Option<u16> {
         if type_id < FIRST_DYNAMIC_TYPE_ID {
             return None;
         }
@@ -1816,11 +1866,15 @@ impl SemaResult {
             .get(&idx)?
             .methods
             .iter()
-            .position(|m| m.name.as_ref() == method_name)
+            .position(|m| m.name.as_ref() == method_name && m.is_async == is_async)
             .map(|p| p as u16)
     }
 
     pub fn lookup_method_idx(&self, type_name: &str, method_name: &str) -> Option<u16> {
+        self.lookup_method_idx_mode(type_name, method_name, false)
+    }
+
+    pub fn lookup_method_idx_mode(&self, type_name: &str, method_name: &str, is_async: bool) -> Option<u16> {
         // Module-scoped: bare AST names resolve to their canonical key.
         // Resolve FIRST (own module → imports → std bare → unique user): a
         // bare key held by a STD type (e.g. std.json's `Parser`) used to win
@@ -1836,7 +1890,7 @@ impl SemaResult {
         type_def
             .methods
             .iter()
-            .position(|m| m.name.as_ref() == method_name)
+            .position(|m| m.name.as_ref() == method_name && m.is_async == is_async)
             .map(|i| i as u16)
     }
 
@@ -1879,11 +1933,12 @@ impl SemaResult {
         implemented_traits: &[Box<str>],
         type_name: &str,
         method_name: &str,
+        is_async: bool,
     ) -> MethodBinding {
         let declared = self
             .type_def_idx(type_name)
             .and_then(|idx| self.type_defs.get(&idx))
-            .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == method_name));
+            .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == method_name && m.is_async == is_async));
         let mut providers: Vec<Box<str>> = Vec::new();
         for t in implemented_traits {
             let has_default = self
@@ -1891,7 +1946,7 @@ impl SemaResult {
                 .map(|td| {
                     td.methods
                         .iter()
-                        .any(|m| m.name.as_ref() == method_name && m.has_body)
+                        .any(|m| m.name.as_ref() == method_name && m.is_async == is_async && m.has_body)
                 })
                 .unwrap_or(false);
             if has_default {
@@ -1967,8 +2022,11 @@ impl SemaResult {
                 self.module_func_recv_exprs.remove(k);
                 self.module_func_call_targets.remove(k);
                 self.bare_call_targets.remove(k);
+                self.paired_call_targets.remove(k);
                 self.module_const_recv_exprs.remove(k);
                 self.super_dispatches.remove(k);
+                self.trait_dispatch_targets.remove(k);
+                self.method_async_calls.remove(k);
             }
         }
         // pattern_ctor_types: key is (String, u32), filter by module name
@@ -2016,7 +2074,7 @@ impl SemaResult {
                     // Qualified key + owner-list cleanup (see put_func_sig).
                     if let Some(sym) = self
                         .symbols
-                        .find(&Self::func_sig_qualified_key(&sig.module_name, &sig.name))
+                        .find(&Self::func_sig_qualified_key(&sig.module_name, &sig.name, sig.is_async))
                     {
                         self.func_sig_index.remove(&sym);
                     }
@@ -2155,6 +2213,7 @@ macro_rules! define_builtin_types {
                 let n = param_reprs.len();
                 MethodSigInfo {
                     name: name.into(),
+                    generic_signature: "".into(),
                     param_is_ref: vec![false; n].into_boxed_slice(),
                     return_is_ref: false,
                     is_async: false,
@@ -2645,7 +2704,7 @@ pub fn populate_sema_result_from_ast<'a>(
     match &decl.node {
         Decl::FunDecl { name, type_params, params, return_type, is_async, .. } => {
             if ast_fun_decl_to_func_sig(arena, sema_result, name, type_params, params, *return_type, *is_async, ast, module_name) {
-                sema_result.record_func_sig_owner(name, module_name);
+                sema_result.record_func_sig_owner(name, module_name, *is_async);
                 true
             } else {
                 false
@@ -2911,7 +2970,7 @@ fn expand_inherited_methods<'a>(
     sema_result: &mut SemaResult,
 ) {
     for decl in &module.declarations {
-        let crate::ast::Ast::Decl::TypeDecl { name, base_types, .. } = &decl.node
+        let crate::ast::Ast::Decl::TypeDecl { name, base_types, methods, .. } = &decl.node
         else {
             continue;
         };
@@ -2949,15 +3008,16 @@ fn expand_inherited_methods<'a>(
                 _ => None,
             })
             .unwrap_or(0);
-        let mut present: Vec<(Box<str>, Option<Box<str>>)> = sema_result
+        let mut present: Vec<(Box<str>, bool, Option<Box<str>>)> = sema_result
             .get_type_def(canonical_name.as_ref())
             .map(|d| {
-                d.methods
+                    d.methods
                     .iter()
                     .enumerate()
                     .map(|(i, m)| {
                         (
                             m.name.clone(),
+                            m.is_async,
                             if i < own_method_count { None } else { Some(Box::from("__pending__")) },
                         )
                     })
@@ -2994,9 +3054,9 @@ fn expand_inherited_methods<'a>(
                 .map(|d| d.methods.len())
                 .unwrap_or(0);
             for table_idx in 0..base_table_len {
-                let m_name: Box<str> = sema_result
+                let (m_name, method_async): (Box<str>, bool) = sema_result
                     .get_type_def(bname.as_ref())
-                    .and_then(|d| d.methods.get(table_idx).map(|m| m.name.clone()))
+                    .and_then(|d| d.methods.get(table_idx).map(|m| (m.name.clone(), m.is_async)))
                     .unwrap_or_default();
                 if m_name.is_empty() {
                     continue;
@@ -3019,7 +3079,7 @@ fn expand_inherited_methods<'a>(
                 let Some((src_module, src_type, src_idx)) = src else {
                     continue; // abstract/body-less or unresolvable — nothing to inherit
                 };
-                if let Some((_, psrc)) = present.iter().find(|(n, _)| n.as_ref() == m_name.as_ref()) {
+                if let Some((_, _, psrc)) = present.iter().find(|(n, mode, _)| n.as_ref() == m_name.as_ref() && *mode == method_async) {
                     if let Some(prev) = psrc {
                         if prev.as_ref() != "__pending__" && prev.as_ref() != bname.as_ref() {
                             sema_result.add_error(SemaError::new_with_path(
@@ -3031,7 +3091,7 @@ fn expand_inherited_methods<'a>(
                     }
                     continue; // own override (silent) / same base (dedup) / reported ambiguity
                 }
-                present.push((m_name.clone(), Some(bname.clone())));
+                present.push((m_name.clone(), method_async, Some(bname.clone())));
                 // Locate the declaring type's AST method for the sig + the
                 // body (the ORIGINAL type, which may be the base's base in
                 // another module). `src_type` is a canonical key — match the
@@ -3086,6 +3146,25 @@ fn expand_inherited_methods<'a>(
                                 }
                             }
                         }
+                    }
+                }
+                // Check only pairs formed here, after substituting type arguments.
+                // A pair inherited intact was already checked on the base.
+                let other_idx = present.iter().position(|(n, mode, owner)| {
+                    n == &m_name && *mode != method_async && owner.as_ref() != Some(&bname)
+                });
+                if let (Some(def), Some(other_idx)) = (sema_result.get_type_def(name), other_idx) {
+                    let sig = &def.methods[method_idx as usize];
+                    let other = &def.methods[other_idx];
+                    if other.param_type_reprs != sig.param_type_reprs
+                        || other.generic_signature != sig.generic_signature
+                    {
+                        let span = methods.iter().find(|m| m.name == m_name.as_ref())
+                            .map_or(decl.span, |m| m.span);
+                        sema_result.add_error(SemaError::new_with_path(
+                            &format!("sync and async overloads of method '{m_name}' must have matching parameter and generic signatures"),
+                            module.name, span.line, span.column,
+                        ));
                     }
                 }
                 sema_result.inherited_method_instances.push(InheritedMethodInstance {
@@ -3279,8 +3358,26 @@ fn build_method_sig_info<'a>(
         None => false,
     };
 
+    let mut generic_signature = String::new();
+    for param in &method.type_params {
+        generic_signature.push_str(param.name);
+        generic_signature.push(':');
+        generic_signature.push_str(&format!("{:?}", param.kind));
+        for bound in &param.bounds {
+            generic_signature.push('|');
+            generic_signature.push_str(bound.trait_name);
+            generic_signature.push('<');
+            for arg in &bound.type_args {
+                generic_signature.push_str(&format!("{:?};", type_node_to_repr(&ast.ty(*arg).node, ast)));
+            }
+            generic_signature.push('>');
+        }
+        generic_signature.push(';');
+    }
+
     MethodSigInfo {
         name: method.name.into(),
+        generic_signature: generic_signature.into(),
         param_is_ref: param_is_ref.into_boxed_slice(),
         return_is_ref,
         is_async: method.is_async,
@@ -3337,9 +3434,9 @@ fn ast_method_to_func_sig<'a>(
             // this used to append every time — the method table carried
             // duplicates (dump showed ArrayIter with three `next` entries)
             // and positions drifted off the AST method_idx alignment.
-            // Method names are unique within a type: a name match means the
-            // registration already landed.
-            if type_def.methods.iter().any(|m| m.name == sig.name) {
+            // A sync/async pair occupies separate method slots. Repeated
+            // module population remains idempotent for each execution mode.
+            if type_def.methods.iter().any(|m| m.name == sig.name && m.is_async == sig.is_async) {
                 return true;
             }
             let mut methods_vec: Vec<MethodSigInfo> = type_def.methods.to_vec();
@@ -3351,6 +3448,7 @@ fn ast_method_to_func_sig<'a>(
         false
     }
 }
+
 
 fn ast_fun_decl_to_func_sig_inner<'a>(
     arena: &mut TypeArena,
@@ -3855,8 +3953,13 @@ fn substitute_named_adts_free_inner(
         }
         Type::Array(_) => {
             let (element_type, size) = arena.array_parts(resolved);
+            let fixed = arena.array_is_fixed(resolved);
             let new_elem = substitute_named_adts_free_inner(arena, element_type, pairs);
-            arena.make_array(new_elem, size)
+            if fixed {
+                arena.make_fixed_array(new_elem, size)
+            } else {
+                arena.make_array(new_elem, size)
+            }
         }
         Type::Throw(_) => {
             let (value_type, error_type) = arena.throw_parts(resolved);
@@ -4049,7 +4152,7 @@ pub(crate) fn concretize_type<'a>(
         }
         TypeNode::Array { element_type, size } => {
             let elem = concretize_type(arena, *element_type, type_args, ast, sema_result);
-            arena.make_array(elem, *size)
+            arena.make_fixed_array(elem, *size)
         }
         TypeNode::ThisType => {
             // `This` is stored as an `Adt` with the detail name "This", so the
@@ -4080,7 +4183,7 @@ fn is_throw_type(tn: &TypeNode) -> bool {
 /// (independent of `AstArena` references).
 /// Used during the sema phase to serialize method return-type information for
 /// later cross-module `lookup_method_type` use.
-fn type_node_to_repr<'a>(tn: &TypeNode<'a>, ast: &AstArena<'a>) -> TypeRepr {
+pub(crate) fn type_node_to_repr<'a>(tn: &TypeNode<'a>, ast: &AstArena<'a>) -> TypeRepr {
     match tn {
         TypeNode::Named { name } => TypeRepr::Named((*name).into()),
         TypeNode::ThisType => TypeRepr::ThisType,
@@ -4234,7 +4337,7 @@ pub struct WitnessEntry {
     pub trait_name: Box<str>,
     /// `type_id` of the implementing type (matches the `type_id` on `Type`).
     pub type_id: u16,
-    /// Method slots: method_name → method_idx (position in
+    /// Method slots: `method_name\0sync|async` → method_idx (position in
     /// `TypeDefInfo.methods`).
     pub method_slots: FxHashMap<Box<str>, u16>,
     /// Name of the implementing type (used in error messages).
@@ -4243,8 +4346,8 @@ pub struct WitnessEntry {
 
 /// Witness table: an index over all trait implementations.
 ///
-/// Indexed by (trait_name, type_id) to reach a `WitnessEntry`, then by
-/// `method_name` to reach a method slot.
+    /// Indexed by (trait_name, type_id) to reach a `WitnessEntry`, then by
+    /// method name and execution mode to reach a method slot.
 ///
 /// Uses `FxHashMap<u32, WitnessEntry>` with a never-recycling u32 allocator
 /// (consistent with `type_defs`/`func_sigs`/`trait_defs`). `remove` performs a
@@ -4316,10 +4419,21 @@ impl WitnessTable {
         type_id: u16,
         method_name: &str,
     ) -> Option<u16> {
+        self.resolve_method_mode(trait_name, type_id, method_name, false)
+    }
+
+    pub fn resolve_method_mode(
+        &self,
+        trait_name: &str,
+        type_id: u16,
+        method_name: &str,
+        is_async: bool,
+    ) -> Option<u16> {
         let key = (trait_name.into(), type_id);
         let &id = self.index.get(&key)?;
         let entry = self.entries.get(&id)?;
-        entry.method_slots.get(method_name).copied()
+        let mode = if is_async { "async" } else { "sync" };
+        entry.method_slots.get(format!("{method_name}\0{mode}").as_str()).copied()
     }
 
     /// Get all method names of a trait implementation.
@@ -4327,10 +4441,9 @@ impl WitnessTable {
         let key = (trait_name.into(), type_id);
         match self.index.get(&key) {
             Some(&id) => self.entries.get(&id).map(|e| {
-                e.method_slots
-                    .keys()
-                    .map(|k| k.as_ref())
-                    .collect()
+                e.method_slots.keys().map(|key| {
+                    key.split_once('\0').map(|(name, _)| name).unwrap_or(key.as_ref())
+                }).collect()
             }).unwrap_or_default(),
             None => Vec::new(),
         }

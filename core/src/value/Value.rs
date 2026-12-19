@@ -1256,6 +1256,12 @@ impl Value {
     /// Record-shaped field get by name (Record/Adt share the shape lookup).
     pub fn record_field_get(&self, name: &str) -> Option<Value> {
         let r = self.as_record()?;
+        // Positional record patterns encode their field indices as decimal names
+        // in the AST. Resolve those names by field position so `(a, b)` works
+        // with named record declarations as it does in the native backend.
+        if let Ok(index) = name.parse::<usize>() {
+            return (index < r.field_count()).then(|| r.field(index));
+        }
         r.shape().field_names.cached_position(name)
             .map(|i| r.field(i))
     }
@@ -3680,13 +3686,16 @@ pub enum AsyncStatus {
 /// even when a value is deep-cloned by the arena.
 #[derive(Debug, Clone, Default)]
 pub struct AsyncHandle {
-    pub(crate) task_id: Option<u32>,
     state: std::rc::Rc<AsyncState>,
 }
 
 #[derive(Debug, Default)]
 struct AsyncState {
     status: std::cell::Cell<AsyncStatus>,
+    task_id: std::cell::Cell<Option<u32>>,
+    pending_call: std::cell::RefCell<Option<(u32, Vec<Value>)>>,
+    cancel_on_no_waiters: std::cell::Cell<bool>,
+    waiters: std::cell::Cell<usize>,
     // The legacy arena API stores an index. Interpreter tasks own a Value
     // directly so the collector can trace the result for the handle's lifetime.
     arena_result: std::cell::Cell<Option<ValueHandle>>,
@@ -3698,8 +3707,49 @@ impl AsyncHandle {
         Self::default()
     }
 
-    pub(crate) fn task(id: u32) -> Self {
-        Self { task_id: Some(id), ..Self::default() }
+    pub(crate) fn cold(subgraph_id: u32, args: Vec<Value>, cancel_on_no_waiters: bool) -> Self {
+        let handle = Self::default();
+        *handle.state.pending_call.borrow_mut() = Some((subgraph_id, args));
+        handle.state.cancel_on_no_waiters.set(cancel_on_no_waiters);
+        handle
+    }
+
+    pub(crate) fn add_waiter(&self) {
+        self.state.waiters.set(self.state.waiters.get().saturating_add(1));
+    }
+
+    /// Returns true when the last waiter left a task with this policy.
+    pub(crate) fn remove_waiter(&self) -> bool {
+        let waiters = self.state.waiters.get();
+        if waiters == 0 {
+            return false;
+        }
+        let remaining = waiters - 1;
+        self.state.waiters.set(remaining);
+        remaining == 0 && self.state.cancel_on_no_waiters.get()
+    }
+
+    pub(crate) fn task_id(&self) -> Option<u32> {
+        self.state.task_id.get()
+    }
+
+    pub(crate) fn set_task_id(&self, id: u32) {
+        self.state.task_id.set(Some(id));
+    }
+
+    pub(crate) fn take_pending_call(&self) -> Option<(u32, Vec<Value>)> {
+        self.state.pending_call.borrow_mut().take()
+    }
+
+    pub(crate) fn cancel_if_cold(&self) -> bool {
+        if self.state.task_id.get().is_some() {
+            return false;
+        }
+        if self.state.pending_call.borrow_mut().take().is_some() {
+            self.set_status(AsyncStatus::Cancelled);
+            return true;
+        }
+        false
     }
 
     pub fn status(&self) -> AsyncStatus {
@@ -3720,6 +3770,17 @@ impl AsyncHandle {
 
     pub(crate) fn value(&self) -> Option<&Value> {
         self.state.value.get()
+    }
+
+    pub(crate) fn for_each_child(&self, f: &mut dyn FnMut(&Value)) {
+        if let Some((_, args)) = self.state.pending_call.borrow().as_ref() {
+            for arg in args {
+                f(arg);
+            }
+        }
+        if let Some(value) = self.value() {
+            f(value);
+        }
     }
 
     pub(crate) fn complete(&self, value: Value) {
@@ -3905,10 +3966,13 @@ impl HeapObj {
     }
 
     /// Uniform field access: Record/Adt look up a field value by name;
-    /// ChannelVal derives by channel protocol fields (sender/receiver).
+    /// runtime ErrorVal exposes its message, and ChannelVal derives sender/receiver.
     /// Eliminates hardcoded dispatch over field names and types in compute_record_field_get.
     pub fn field_get(&self, name: &str) -> Option<Value> {
         match self {
+            HeapObj::ErrorVal(error) if name == "message" => {
+                Some(Value::str_from_string(error.message.clone()))
+            }
             HeapObj::ChannelVal(ch) => match name {
                 "sender" => Some(Value::ref_val(HeapObj::SenderVal(SenderValue { channel: ch.clone() }))),
                 "receiver" => Some(Value::ref_val(HeapObj::ReceiverVal(ReceiverValue { channel: ch.clone() }))),

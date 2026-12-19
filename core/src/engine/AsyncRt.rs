@@ -4,7 +4,7 @@
 use super::*;
 use crate::ir::Ir::*;
 use crate::ir::Ir::Frame;
-use crate::value::{AsyncHandle, AsyncStatus, ChannelValue, HeapObj, Value};
+use crate::value::{AsyncStatus, ChannelValue, HeapObj, Value};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
@@ -163,10 +163,12 @@ impl AsyncJoinRuntime {
         Self::default()
     }
 
-    pub(super) fn register(&mut self, root: FrameId) -> Value {
-        let handle = Value::ref_val(HeapObj::AsyncVal(AsyncHandle::task(root.0)));
-        self.active.insert(root, handle.clone());
-        handle
+    pub(super) fn register(&mut self, root: FrameId, handle: Value) {
+        self.active.insert(root, handle);
+    }
+
+    pub(super) fn active_handle(&self, root: FrameId) -> Option<Value> {
+        self.active.get(&root).cloned()
     }
 
     fn shutdown_batch(&mut self) -> Vec<FrameId> {
@@ -185,8 +187,11 @@ impl AsyncJoinRuntime {
         let Some(HeapObj::AsyncVal(task)) = self.active.get(&id).and_then(Value::heap_obj) else {
             return false;
         };
-        if task.status() == AsyncStatus::Cancelling {
-            return false;
+        match task.status() {
+            AsyncStatus::Cancelling | AsyncStatus::Completed | AsyncStatus::Cancelled | AsyncStatus::Failed => {
+                return false;
+            }
+            AsyncStatus::Pending | AsyncStatus::Running => {}
         }
         task.set_status(AsyncStatus::Cancelling);
         true
@@ -321,16 +326,42 @@ impl<S: LockStrategy> Engine<S> {
 
     // A single engine subscribes once per channel. Remove the subscription
     // only after the last frame has left its waiter bucket.
-    fn unregister_events(&self, fid: FrameId, events: impl IntoIterator<Item = RuntimeEvent>) {
+    fn unregister_events(&self, fid: FrameId, events: impl IntoIterator<Item = RuntimeEvent>) -> Vec<FrameId> {
         let mut waiters = self.event_waiters.lock();
         let mut watches = self.channel_watches.borrow_mut();
+        let mut cancel_tasks = Vec::new();
         for event in events {
+            let mut removed = false;
             if let Some(bucket) = waiters.get_mut(&event) {
+                let before = bucket.len();
                 bucket.retain(|&id| id != fid);
+                removed = bucket.len() != before;
                 if !bucket.is_empty() {
+                    if removed {
+                        if let RuntimeEvent::AsyncJoin(task_id) = event {
+                            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
+                                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+                            {
+                                if task.remove_waiter() {
+                                    cancel_tasks.push(FrameId(task_id.0));
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 waiters.remove(&event);
+            }
+            if removed {
+                if let RuntimeEvent::AsyncJoin(task_id) = event {
+                    if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
+                        .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+                    {
+                        if task.remove_waiter() {
+                            cancel_tasks.push(FrameId(task_id.0));
+                        }
+                    }
+                }
             }
             if let RuntimeEvent::ChannelReady(id) = event {
                 if let Some(channel) = watches.remove(&id) {
@@ -338,6 +369,7 @@ impl<S: LockStrategy> Engine<S> {
                 }
             }
         }
+        cancel_tasks
     }
 
     /// Task completion and timer delivery only run on this event loop.
@@ -348,6 +380,7 @@ impl<S: LockStrategy> Engine<S> {
         &self,
         pending: &PendingAwait,
         fid: FrameId,
+        queue: &QueueHandle<'_>,
     ) -> AwaitOutcome {
         let event = match pending.event_kind {
             EventSourceKind::AsyncJoin => {
@@ -360,9 +393,23 @@ impl<S: LockStrategy> Engine<S> {
                         return AwaitOutcome::Ready(task.value().expect("missing task result").clone());
                     }
                     AsyncStatus::Cancelled | AsyncStatus::Failed => return AwaitOutcome::Cancelled,
+                    AsyncStatus::Pending if task.task_id().is_none() => {
+                        let Some((subgraph, args)) = task.take_pending_call() else {
+                            // Preserve the old inline-value fallback for handles
+                            // created by the legacy arena API.
+                            return AwaitOutcome::Ready(pending.event_obj.clone());
+                        };
+                        let root = self.init_entry_frame(SubGraphId(subgraph), Some(args));
+                        task.set_task_id(root.0);
+                        task.set_status(AsyncStatus::Running);
+                        self.async_join_runtime.lock().register(root, pending.event_obj.clone());
+                        queue.push(root);
+                    }
                     AsyncStatus::Pending | AsyncStatus::Running | AsyncStatus::Cancelling => {}
                 }
-                let id = task.task_id.expect("unbound task handle");
+                let Some(id) = task.task_id() else {
+                    return AwaitOutcome::Ready(pending.event_obj.clone());
+                };
                 RuntimeEvent::AsyncJoin(AsyncHandleId(id))
             }
             EventSourceKind::Channel => {
@@ -387,6 +434,13 @@ impl<S: LockStrategy> Engine<S> {
             }
             EventSourceKind::SubgraphComplete => unreachable!("subgraph completion in await"),
         };
+        if let RuntimeEvent::AsyncJoin(task_id) = event {
+            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
+                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+            {
+                task.add_waiter();
+            }
+        }
         self.event_waiters.lock().entry(event).or_default().push(fid);
         AwaitOutcome::Waiting(event)
     }
@@ -454,6 +508,15 @@ impl<S: LockStrategy> Engine<S> {
             // O(bucket) instead of a full-table scan per arrival.
             event_waiters.remove(&event).unwrap_or_default()
         };
+        if let RuntimeEvent::AsyncJoin(task_id) = event {
+            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
+                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+            {
+                for _ in 0..waiters.len() {
+                    task.remove_waiter();
+                }
+            }
+        }
         let mut delivered = 0usize;
 
         for fid in waiters {
@@ -519,12 +582,30 @@ impl<S: LockStrategy> Engine<S> {
         delivered
     }
 
+    /// A cancelled task wakes its waiters by cancelling their frames.
+    pub(super) fn cancel_event_waiters(&self, event: RuntimeEvent, queue: &QueueHandle<'_>) {
+        let waiters = self.event_waiters.lock().remove(&event).unwrap_or_default();
+        if let RuntimeEvent::AsyncJoin(task_id) = event {
+            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
+                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+            {
+                for _ in 0..waiters.len() {
+                    task.remove_waiter();
+                }
+            }
+        }
+        for waiter in waiters {
+            self.cancel_frame(waiter, queue);
+        }
+    }
+
     /// Follow synchronous calls to the innermost frame. An awaited task
     /// owns a separate stack, so only unregister this frame's wait for it.
     /// A missing live frame is on the currently executing inline call stack.
     /// Return true to unwind that stack at the cancel node itself.
     pub(super) fn cancel_frame(&self, mut id: FrameId, queue: &QueueHandle<'_>) -> bool {
         let mut frames = self.frames.lock();
+        let mut cancel_tasks = Vec::new();
         loop {
             let Some(frame) = frames.get_mut(&id) else {
                 return true;
@@ -545,7 +626,7 @@ impl<S: LockStrategy> Engine<S> {
                 return false;
             }
             if let Some(event) = frame.suspend_event.take() {
-                self.unregister_events(id, [event]);
+                cancel_tasks.extend(self.unregister_events(id, [event]));
                 if let RuntimeEvent::TimerFired(timer) = event {
                     let mut timers = self.timer_runtime.lock();
                     timers.heap.retain(|Reverse(entry)| entry.id != timer);
@@ -563,6 +644,12 @@ impl<S: LockStrategy> Engine<S> {
             }
             frame.state = FrameState::Cancelling;
             frame.suspend_state = SuspendState::NotSuspended;
+            drop(frames);
+            for task_id in cancel_tasks {
+                if task_id != id && self.async_join_runtime.lock().begin_cancel(task_id) {
+                    self.cancel_frame(task_id, queue);
+                }
+            }
             return false;
         }
     }

@@ -10,8 +10,8 @@ import backend.runtime.Alloc.{call_alloc_dyn, emit_trap, release_owned}
 import backend.runtime.Externals.{external_fn, external_handle, external_type}
 import std.ffi.FfiError
 
-// 仅替换标准库的两个具体实现。保留 Power.sqrt(-0) 返回正零的约定，
-// 不开启 fast-math。f16、f128 仍由原函数处理。
+// Replace only the two concrete standard-library implementations. Preserve the convention that Power.sqrt(-0) returns positive zero,
+// and do not enable fast-math. f16 and f128 continue to use the original functions.
 pub fun emit_power_sqrt(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     fref: u64, ft: u64, is_double: bool): Throw<void, FfiError> {
     val name = if is_double { "llvm.sqrt.f64" } else { "llvm.sqrt.f32" }

@@ -171,7 +171,7 @@ pub fun record_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s:
     record_layout_h(lib, ctx, cache, a, s, Arena.make_adt(a, name, []))
 }
 
-// 字符串块布局为 {i64, [N x i8]}，长度位于偏移 0，字节数据位于偏移 8。
+// A string block has layout {i64, [N x i8]}. Its length is at offset 0 and byte data starts at offset 8.
 pub fun str_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, n: usize): Throw<u64, FfiError> {
     val key = "strblk:{n}"
     match cache.get(key) {
@@ -186,11 +186,11 @@ pub fun str_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, n: usize): Throw<u6
     Ok(lt)
 }
 
-// ── 聚合类型映射───────────────────────────────────
-// 多构造器 ADT 使用指针指向各构造器布局，布局为 {i64 tag, f0, f1, ...}。
-// 构造器标签位于偏移 0，负载字段从偏移 1 开始。
-// T? = ptr → {i64 tag, T payload}(2-ctor 特例:tag0=null,tag1=值);
-// null = 每类型一个私有 zeroinit 全局常量块(零 arena 消耗)。
+// ── Aggregate type mapping ──
+// A multi-constructor ADT uses a pointer to a constructor-specific layout of {i64 tag, f0, f1, ...}.
+// The constructor tag is at offset 0. Payload fields start at offset 1.
+// T? is represented as a pointer to {i64 tag, T payload}; tag 0 is null and tag 1 carries a value.
+// Represent null with one private zeroinitialized global per type, without consuming arena space.
 
 // One concrete field list drives construction, matching, equality and printing.
 // In particular, different instantiations can have different GC pointer maps.
@@ -234,7 +234,7 @@ pub fun adt_ctor_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, 
     Ok(lt)
 }
 
-// nullable 块布局 {i64, T}(tag@0:0=null,1=Some;payload@1)。
+// A nullable block has layout {i64, T}: tag 0 at offset 0 means null, tag 1 means Some, and the payload is at offset 1.
 pub fun nullable_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
     inner_h: u32): Throw<u64, FfiError> {
     val key = "nulv:" + ty_key(a, s, inner_h)
@@ -249,8 +249,8 @@ pub fun nullable_layout(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, 
     Ok(lt)
 }
 
-// 地址装载(读路径收尾):标量 load 本体;聚合 load ptr(槽/字段/
-// 元素里存的是块地址)。llty_for_h 统一二形。
+// Finish address loads by loading scalars directly and aggregates as pointers. Slots and fields store block addresses.
+// llty_for_h selects the representation for both cases.
 pub fun load_at(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, addr: u64, ty_h: u32): Throw<u64, FfiError> {
     val lt = llty_for_h(lib, ctx, cache, a, s, ty_h)?

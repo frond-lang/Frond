@@ -504,8 +504,13 @@ pub enum TypeDetail {
     Receiver { elem: TypeHandle },
     /// `Type::ForeignFn`: `ForeignFn<R>` — the return type of `call`.
     ForeignFn { ret: TypeHandle },
-    /// `Type::Array`: `T[]` or `T[N]`; `size == None` denotes a dynamic-size array.
-    Array { elem: TypeHandle, size: Option<u64> },
+    /// `Type::Array`: element type, known runtime length, and whether the type
+    /// came from a fixed-length `T[N]` contract.
+    Array {
+        elem: TypeHandle,
+        size: Option<u64>,
+        fixed_length: bool,
+    },
     /// `Type::Ref`: `&T` / `*T`.
     Ref { inner: TypeHandle, is_raw: bool },
     /// `Type::Fn`: `(P1, P2) -> R`.

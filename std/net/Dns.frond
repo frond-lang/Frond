@@ -30,7 +30,7 @@ pub async fun resolve(host: str): Async<Throw<IpAddr[], IOError>> {
         Error(e) => throw IOError(Other, "cannot start DNS worker: " + e.message, 0, null),
     }
     val addrs = replies.recv()
-    match worker.join() {
+    match worker.join().await() {
         Ok(_) => Ok(addrs),
         Error(e) => throw IOError(Other, "DNS worker failed: " + e.message, 0, null),
     }

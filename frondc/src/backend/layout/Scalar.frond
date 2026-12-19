@@ -24,7 +24,7 @@ pub fun ty_kind(t: Ty): i64 {
     }
 }
 
-// 整型位宽(char 计 32)。
+// Integer widths. char uses 32 bits.
 pub fun ty_bits(t: Ty): i64 {
     match t {
         TBool => 1
@@ -54,14 +54,14 @@ pub fun scalar_float_bits(t: Ty): i64 {
     }
 }
 
-// 整型族(含 char:i32 无符号码点)——宽窄/符号转型走同一条整型路径。
+// All integer widths, including unsigned char code points, use the same integer conversion path.
 fun is_intish(t: Ty): bool {
     val k = ty_kind(t)
     k == 0 || k == 3
 }
 
-// LLVM 类型(context-scoped;LLVM 自身驻留,Map 缓存只省重复 FFI)。
-// 键 = 展示名;cache 值为句柄(Map 值通道,安全)。
+// LLVM types are context-scoped and interned by LLVM. The map only avoids repeated FFI calls.
+// Use the display name as the cache key and store handles through the map value channel.
 pub fun llty_key(t: Ty): str {
     val k = ty_kind(t)
     if k == 2 {
@@ -107,7 +107,7 @@ pub fun llty_for(lib: Lib, ctx: u64, cache: Map<str, u64>, t: Ty): Throw<u64, Ff
     Ok(built)
 }
 
-// 类型变体名(诊断专用:llty_for 兜底报错定位非标量类型形态)。
+// Return a variant name for diagnostics when llty_for_h receives a non-scalar type.
 pub fun ty_variant_name(t: Ty): str {
     match t {
         TVoid => "TVoid"
@@ -140,9 +140,9 @@ pub fun ty_variant_name(t: Ty): str {
     }
 }
 
-// ── 聚合类型映射───────────────────────────────────
+// ── Aggregate type mapping ──
 
-// 字符串、数组、record、多构造器 ADT 和 nullable 均以不透明指针表示。
+// Strings, arrays, records, multi-constructor ADTs, and nullable values use opaque pointers.
 pub fun is_agg_kind(k: i64): bool {
     k >= 5 && k <= 16
 }
@@ -170,8 +170,8 @@ pub fun void_ir_value(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<u64, FfiE
     Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, 0u64, false)
 }
 
-// 整数比较按操作数的有符号性选择谓词。浮点比较使用 ordered 谓词，因此 NaN
-// 参与比较时结果为 false。
+// Choose integer comparison predicates from operand signedness. Floating-point comparisons use ordered predicates,
+// so comparisons involving NaN return false.
 pub fun cmp_build(lib: Lib, builder: u64, operand_raw: Ty, lvc: u64, rvc: u64,
     signed_pred: u32, float_pred: u32): Throw<u64, FfiError> {
     if ty_kind(operand_raw) == 1 {
@@ -214,7 +214,7 @@ pub fun conv_to_bool(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     }
 }
 
-// main 返回值 → i32 ABI(int 族窄化/零拓;float = 报错)。
+// The main return value uses the i32 ABI. Narrow integers are widened without sign extension; float returns are rejected.
 pub fun conv_to_i32(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, v: u64, from_h: u32, name: str): Throw<u64, FfiError> {
     val from = Arena.get(a, from_h)
@@ -234,7 +234,7 @@ pub fun conv_to_i32(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     }
 }
 
-// 二元运算和复合赋值共用相同的标量算术发射。
+// Binary operations and compound assignments share scalar arithmetic emission.
 // LLVM sdiv and srem are both undefined for MIN / -1. Substituting
 // +1 in just that pair gives the wrapping quotient and a zero remainder.
 fun signed_divisor(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,

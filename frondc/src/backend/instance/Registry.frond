@@ -24,7 +24,7 @@ import std.ffi.FfiError
 // including its declaring trait, so super never replaces an override.
 var method_rows: Map<str, i64> = Map.empty<str, i64>()
 
-// 函数表(入口模块非泛型 sync 非抛 fun + main)。
+// Function table for non-generic, synchronous, non-throwing entry-module functions and main.
 var fn_names: List<str> = List.empty<str>()
 var fn_llvm: List<u64> = List.empty<u64>()
 var fn_lty: List<u64> = List.empty<u64>()
@@ -34,18 +34,18 @@ var fn_rets: List<u32> = List.empty<u32>()
 var fn_ast_params: List<Prm[]> = List.empty<Prm[]>()
 var fn_bodies: List<i64> = List.empty<i64>()
 
-// 函数的模块列(键 = ModuleAst.name 文件路径,与 sema 的
-// expr_types/module_envs 键同源)+ 每函数所属模块 AST(体用己 arena)。
+// Module for each function, keyed by the ModuleAst.name file path shared with sema
+// expr_types and module_envs, plus the owning module AST whose arena holds the body.
 var fn_mods: List<str> = List.empty<str>()
 var fn_asts: List<ModuleAst> = List.empty<ModuleAst>()
 
-// 泛型实例编号到函数行号的映射。不同实例共享函数体，发射前逐行重放类型。
+// Map generic instance IDs to function rows. Instances share a body, so replay each row’s types before emission.
 var inst_rows: Map<str, i64> = Map.empty<str, i64>()
 
-// 泛型类型方法实例——行号表(键 = canonical\0method\0ty_key
-// (接收者))+ 行键回收表(行号字符串 → canonical\0method;发射期重放
-// 取 Md/实参用)+ 类型方法归属表(canonical\0method → 声明模块名)+
-// 全模块表(名字 → ModuleAst;TypeDeclD/Md 检索面)。
+// Generic type-method indexes: instance rows keyed by canonical name, method, and receiver type key;
+// a row-key map used to recover the canonical name and method during emission replay;
+// an owner map from canonical name and method to the declaring module;
+// and a module table used to look up TypeDeclD and Md nodes.
 var meth_inst_rows: Map<str, i64> = Map.empty<str, i64>()
 var meth_row_keys: Map<str, str> = Map.empty<str, str>()
 var gen_method_mods: Map<str, str> = Map.empty<str, str>()
@@ -53,20 +53,30 @@ var local_methods: Map<str, MFound> = Map.empty<str, MFound>()
 var all_mods: List<ModuleAst> = List.empty<ModuleAst>()
 var meth_seq: i64 = 0
 
-// 行 → 实例 id(非实例 = -1;发射期重放定位)。
+fun method_mode_key(canon: str, method: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{canon}\u{0}{method}\u{0}{mode}"
+}
+
+fun function_mode_key(module: str, name: str, asynchronous: bool): str {
+    if asynchronous { fn_key(module, name) + "\u{0}async" }
+    else { fn_key(module, name) }
+}
+
+// Function row to instance ID. Non-instance rows use -1. Emission replay uses this to locate an instance.
 var fn_inst_ids: List<i64> = List.empty<i64>()
 
-// 行 → this 型(非方法 = 0;方法体发射期置 cur_this_*,
-// Ident 裸字段/裸方法调用回落消费)。
+// Function row to this type. Non-method rows use 0. Method emission sets cur_this_*;
+// identifier lowering reads it when resolving bare fields and fallback method calls.
 var fn_this: List<u32> = List.empty<u32>()
 var fn_index: Map<str, i64> = Map.empty<str, i64>()
 
-// 可达性发射(声明提前:mark_reachable 消费)。
+// Reachability work queue. mark_reachable adds declarations before their bodies are emitted.
 var work_rows: List<i64> = List.empty<i64>()
 var work_marked: List<bool> = List.empty<bool>()
 
-// 原型注册:env 里的 fn 类型(lookup_local:入口模块 fun 定义在 root_env
-// 本层,不误取 std/内建)→ LLVM 函数;main 强制 i32 ABI。
+// Register prototypes from the function type in env. Entry-module functions live in root_env,
+// so this lookup does not accidentally select a standard-library or builtin signature. main uses the i32 ABI.
 fun register_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     lookup_env: u32, cache: Map<str, u64>, name: str, is_main: bool,
     owner: str, llvm_name: str, asynchronous: bool): Throw<void, FfiError> {
@@ -76,15 +86,19 @@ fun register_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     if is_main {
         val i32ty = Llvm.int_type(lib, ctx, 32u32)?
         cache.set("i32", i32ty)
-        // main(argc, argv) ABI —— argv 经全局通道
-        // 供 __os_arg_count/__os_arg_get_into(Proc.args)。
+        // The main(argc, argv) ABI passes argv through a private global channel
+        // for __os_arg_count and __os_arg_get_into in Proc.args.
         val ptrty = opaque_ptr(lib, ctx, cache)?
         fnty = Llvm.function_type(lib, i32ty, [i32ty, ptrty], false)?
     } else {
         match Envs.lookup_local(s.env, lookup_env, name) {
             null => throw FfiError(Other, "slice 1: no env type for fun '{name}'")
             fh => {
-                val parts = Arena.fn_parts(a, Arena.resolve(a, fh ?? 0))
+                var signature = fh ?? 0
+                if asynchronous && Semares.has_function_pair(s, owner, name) {
+                    signature = Semares.function_pair_async_type(s, signature) ?? signature
+                }
+                val parts = Arena.fn_parts(a, Arena.resolve(a, signature))
                 ph = parts.ps
                 ret_h = parts.ret
                 // The body returns the payload. Only its call sites construct a task.
@@ -121,24 +135,49 @@ fun register_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     fn_params.push(ph)
     fn_async.push(asynchronous)
     fn_rets.push(ret_h)
-    fn_index.set(fn_key(owner, name), fn_names.len() as i64 - 1)
+    val index_key = if asynchronous && Semares.has_function_pair(s, owner, name) {
+        function_mode_key(owner, name, true)
+    } else {
+        fn_key(owner, name)
+    }
+    fn_index.set(index_key, fn_names.len() as i64 - 1)
     Ok(void)
 }
 
-// 泛型实例注册——专用签名(参数类型 = 声明类型 AST 经
-// resolve_tn_flat + type_args 代换;返回 = Mono.return_type,Async 剥
-// 壳同 register_fn);LLVM 名 frond_g<id>_<fn>(实例唯一)。
+// Register a generic function instance with a specialized signature. Parameter types come from the declaration AST
+// after resolve_tn_flat and type_args substitution. The return type comes from Mono.return_type, with Async unwrapped
+// as in register_fn. The LLVM name frond_g<id>_<fn> is unique to the instance.
 pub fun register_instance_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, tables: Mono.FTabs, inst: Data.Mono): Throw<void, FfiError> {
-    val key = "{inst.module_name}\u{0}{inst.func_name}"
+    val mode = if inst.is_async { "async" } else { "sync" }
+    val key = "{inst.module_name}\u{0}{inst.func_name}\u{0}{mode}"
+    val default_key = "{inst.module_name}\u{0}{inst.func_name}"
+    match tables.decls.get(key) {
+        null => match tables.decls.get(default_key) {
+            null => throw FfiError(Other, "slice 6: no declaration for instance '{inst.func_name}' in '{inst.module_name}'")
+            _ => {
+                register_instance_fn_decl(lib, ctx, module, a, s, cache, tables, inst,
+                    default_key)?
+            }
+        }
+        _ => {
+            register_instance_fn_decl(lib, ctx, module, a, s, cache, tables, inst,
+                key)?
+        }
+    }
+    Ok(void)
+}
+
+fun register_instance_fn_decl(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, tables: Mono.FTabs, inst: Data.Mono, key: str): Throw<void, FfiError> {
     match tables.decls.get(key) {
         null => throw FfiError(Other, "slice 6: no declaration for instance '{inst.func_name}' in '{inst.module_name}'")
         sd0 => {
             val sd = sd0 ?? Mono.m_decls_dummy()
             match sd.decl {
                 FunDeclD(_, _, tps, ps, irt, _, asynchronous, _, _, _) => {
-                    // 签名解析置声明模块上下文(裸名 List/
-                    // MapEntry 使用声明模块解析。完成后恢复调用前的模块上下文。
+                    // Resolve the signature in the declaration module context so unqualified names such as List and
+                    // MapEntry use that module’s imports. Restore the caller’s module context afterward.
                     val saved_cmod = s.current_module_name
                     s.current_module_name = inst.module_name
                     var itps: str[] = []
@@ -164,8 +203,8 @@ pub fun register_instance_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
                                 ph = ph ++ [inst_param_ty(a, s, astv, ps[pi].ta, itps, sargs)]
                                 pi = pi + 1
                             }
-                            // 返回类型同径解析(Mono.return_type 对直接
-                            // 类型参数是未解占位 Adt,不可用)。
+                            // Resolve the return type through the same path. Mono.return_type leaves a direct
+                            // type parameter as an unresolved placeholder Adt and cannot be used here.
                             ret_h = inst_param_ty(a, s, astv, irt, itps, sargs)
                         },
                     }
@@ -194,7 +233,7 @@ pub fun register_instance_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
                     }
                     val fref = Llvm.add_function(lib, module,
                         "frond_g{inst.instance_id}_{inst.func_name}", fnty)?
-                    // 这里登记原型，调用方通过 attach_instance_body 补齐同一行的函数体和来源。
+                    // Register the prototype here. The caller uses attach_instance_body to add the body and source to the same row.
                     fn_names.push(inst.func_name)
                     fn_llvm.push(fref)
                     fn_lty.push(fnty)
@@ -211,7 +250,7 @@ pub fun register_instance_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
     Ok(void)
 }
 
-// 重放函数体后注册新发现的泛型实例。未解析的实例在后续调用中重新检查。
+// Register generic instances discovered while replaying function bodies. Recheck unresolved instances at later call sites.
 pub fun register_pending_instances(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, ftab: Mono.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>): Throw<void, FfiError> {
     var ii: usize = 0
@@ -238,11 +277,14 @@ pub fun register_pending_instances(lib: Lib, ctx: u64, module: u64, a: TypeArena
                         Error(_) => {}
                         Ok(_) => {
                             val key = "{inst.module_name}\u{0}{inst.func_name}"
-                            match (ftab.decls.get(key) ?? Mono.m_decls_dummy()).decl {
+                            match Mono.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
+                                null => {}
+                                inst_decl => match (inst_decl ?? Mono.m_decls_dummy()).decl {
                                 FunDeclD(_, _, _, ips, _, ibody, _, _, _, _) => {
                                     attach_instance_body(ips, ibody, inst.module_name, dma ?? entry, inst.instance_id)
                                 },
                                 _ => {},
+                                }
                             }
                         },
                     }
@@ -254,9 +296,9 @@ pub fun register_pending_instances(lib: Lib, ctx: u64, module: u64, a: TypeArena
     Ok(void)
 }
 
-// 方法注册——声明 Md(非泛型、有体)以独立函数发射;
-// 首参 this(类型 = Adt<canonical>,值 = ptr);参数/返回从 AST 注解
-// 解析(空 type_args 面,同 inst_param_ty 回落)。
+// Register methods with bodies from non-generic declarations as standalone functions.
+// The first parameter is this with type Adt<canonical> and a pointer value. Resolve parameters and return type
+// from the AST annotations with no type arguments, using the same fallback as inst_param_ty.
 fun register_method_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, type_name: str, md: Md, key: str, ast: AstArena,
     suffix: str, receiver: u32?): Throw<bool, FfiError> {
@@ -268,8 +310,8 @@ fun register_method_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes
         if td != null && td!.type_params.len() > 0 { return Ok(false) }
     }
     val this_h = receiver ?? Arena.make_adt(a, type_name, [])
-    // parser 已注入 this:TThis 首参(Params[0])——TThis 解析为接收者
-    // 型,其余参数走常规解析。
+    // The parser inserts this:TThis as the first parameter (Params[0]). Resolve TThis as the receiver
+    // type and resolve the remaining parameters normally.
     var ph: u32[] = []
     var pi: usize = 0
     while pi < md.params.len() {
@@ -331,8 +373,9 @@ fun register_method_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes
     }
     if has_result_slot(a, ret_res) { ptys = ptys ++ [opaque_ptr(lib, ctx, cache)?] }
     val fnty = Llvm.function_type(lib, ret_llvm, ptys, false)?
+    val mode_suffix = if md.is_async { "_async" } else { "_sync" }
     val fref = Llvm.add_function(lib, module,
-        "frond_m_{type_name}_{md.name}{suffix}", fnty)?
+        "frond_m_{type_name}_{md.name}{mode_suffix}{suffix}", fnty)?
     fn_names.push("{type_name}.{md.name}")
     fn_llvm.push(fref)
     fn_lty.push(fnty)
@@ -345,14 +388,19 @@ fun register_method_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes
     Ok(true)
 }
 
-// ── 泛型类型方法实例 ──────────────────────────────────────
+// ── Generic type-method instances ─────────────────────────────────────────────
 
-// 方法声明检索结果(canonical 类型的方法:类型参数 + Md + 声明模块)。
+// Method declaration lookup result: type parameters, Md node, and declaring module for a canonical type.
 pub type MFound = MFound(pub tps: str[], pub md: Md, pub mast: ModuleAst, pub mname: str)
 
-// 通过方法归属索引查找声明。索引未命中时扫描模块类型声明，找不到则返回 null。
+// Look up the declaration through the method-owner index. If the index misses, scan module type declarations and return null if absent.
 pub fun find_method_decl(s: SemaRes, canon: str, method: str): MFound? {
-    val local = local_methods.get("{canon}\u{0}{method}")
+    find_method_decl_mode(s, canon, method, false)
+}
+
+pub fun find_method_decl_mode(s: SemaRes, canon: str, method: str, asynchronous: bool): MFound? {
+    val mode = if asynchronous { "async" } else { "sync" }
+    val local = local_methods.get("{canon}\u{0}{method}\u{0}{mode}")
     if local != null { return local }
     var owner: str? = null
     match gen_method_mods.get("{canon}\u{0}{method}") {
@@ -380,7 +428,7 @@ pub fun find_method_decl(s: SemaRes, canon: str, method: str): MFound? {
                         }
                         var ti: usize = 0
                         while ti < tmethods.len() {
-                            if tmethods[ti].name == method {
+                            if tmethods[ti].name == method && tmethods[ti].is_async == asynchronous {
                                 return if true { MFound(tnames, tmethods[ti], m, m.name) } else { null }
                             }
                             ti = ti + 1
@@ -399,9 +447,11 @@ pub fun find_method_decl(s: SemaRes, canon: str, method: str): MFound? {
     null
 }
 
-// 方法实例键(canonical + 方法 + 接收者结构键;同型不同实参各自成键)。
-fun mkey_of(a: TypeArena, s: SemaRes, canon: str, method: str, recv_h: u32): str {
-    "{canon}\u{0}{method}\u{0}{ty_key(a, s, Arena.resolve(a, recv_h))}"
+// Method instance key: canonical type, method, and receiver structure key. Different type arguments get separate keys.
+fun mkey_of(a: TypeArena, s: SemaRes, canon: str, method: str, recv_h: u32,
+    asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{canon}\u{0}{method}\u{0}{mode}\u{0}{ty_key(a, s, Arena.resolve(a, recv_h))}"
 }
 
 // Sema merges base fields in declaration order. Keep the source type
@@ -482,6 +532,10 @@ fun concrete_base(a: TypeArena, s: SemaRes, child: u32, td: Data.TDef, index: us
 }
 
 pub fun method_base(a: TypeArena, s: SemaRes, child: u32, method: str): u32? {
+    method_base_mode(a, s, child, method, false)
+}
+
+pub fun method_base_mode(a: TypeArena, s: SemaRes, child: u32, method: str, asynchronous: bool): u32? {
     val td = Semares.declared_type(s, record_name_of(a, child) ?? "")
     if td == null { return null }
     var i: usize = 0
@@ -490,7 +544,9 @@ pub fun method_base(a: TypeArena, s: SemaRes, child: u32, method: str): u32? {
         if parent != null {
             var j: usize = 0
             while j < parent!.methods.len() {
-                if parent!.methods[j].name == method { return concrete_base(a, s, child, td!, i) }
+                if parent!.methods[j].name == method && parent!.methods[j].is_async == asynchronous {
+                    return concrete_base(a, s, child, td!, i)
+                }
                 j = j + 1
             }
         }
@@ -525,12 +581,13 @@ pub fun record_upcast(a: TypeArena, s: SemaRes, child: u32, target: u32): bool {
     base_projection(a, s, child, target) != null
 }
 
-// 泛型类型方法实例注册(调用点动态注册):接收者 TAdt(canonical,
-// args)——this = 接收者实例型;参数/返回经 type_params → args 代换
-// (inst_param_ty);体 = 声明 Md;行标记 fn_inst_id = -2(发射期经
-// Mono.replay_method_body 重放体类型,含 this 绑定)。
+// Register a generic type-method instance dynamically at its call site. The receiver is TAdt(canonical, args),
+// and this uses the receiver instance type. Substitute type_params with args for parameters and the return type
+// through inst_param_ty. Use the declaring Md body and mark fn_inst_id as -2 so emission can replay it with
+// Mono.replay_method_body, including the this binding.
 fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
-    cache: Map<str, u64>, recv_h: u32, method: str, eid: i64): Throw<i64, FfiError> {
+    cache: Map<str, u64>, recv_h: u32, method: str, eid: i64,
+    asynchronous: bool): Throw<i64, FfiError> {
     val rh = Arena.resolve(a, recv_h)
     match Arena.get(a, rh) {
         TAdt(_) => {
@@ -542,7 +599,7 @@ fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
                 args = args ++ [sanitize_arg(a, s, parts.b[sai])]
                 sai = sai + 1
             }
-            // 归一后的干净接收者句柄(签名/this 槽/重放共用)。
+            // The normalized receiver handle is shared by the signature, this slot, and replay.
             val srh = Arena.make_adt(a, canon, args)
             if args.len() == 0 {
                 throw FfiError(Other, "slice 6e: method instance on non-generic receiver '{canon}' (expr {eid})")
@@ -554,19 +611,19 @@ fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
                     if td.type_params.len() != args.len() {
                         throw FfiError(Other, "slice 6e: '{canon}' takes {td.type_params.len()} type arg(s), receiver has {args.len()} (expr {eid})")
                     }
-                    val decl = find_method_decl(s, canon, method)
+                    val decl = find_method_decl_mode(s, canon, method, asynchronous)
                     if decl == null || decl!.md.body == null {
-                        val origin = default_provider(s, canon, method)
+                        val origin = default_provider(s, canon, method, asynchronous)
                         if origin != null {
-                            return default_method_row(lib, ctx, a, s, cache, srh, origin!, method)
+                            return default_method_row_mode(lib, ctx, a, s, cache, srh, origin!, method, asynchronous)
                         }
                     }
                     match decl {
                         null => {
                             if td.bases.len() > 0 {
-                                val base = method_base(a, s, srh, method)
+                                val base = method_base_mode(a, s, srh, method, asynchronous)
                                 if base != null {
-                                    return receiver_method_row(lib, ctx, a, s, cache, base!, method, eid)
+                                    return receiver_method_row_mode(lib, ctx, a, s, cache, base!, method, eid, asynchronous)
                                 }
                             }
                             throw FfiError(Other, "slice 6e: no method '{method}' on generic type '{canon}' (expr {eid})")
@@ -574,10 +631,10 @@ fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
                         f0 => {
                             val f = f0 ?? MFound([], Md("", [], [], null, 0i64, false, null, Priv, false),
                                 all_mods.get(0) ?? ModuleAst("", null, AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []), "")
-                            // 声明模块上下文(裸名 canonical 同径)。
+                            // Resolve unqualified names in the declaring module context, including the canonical type name.
                             val saved_cmod = s.current_module_name
                             s.current_module_name = f.mname
-                            // 签名:[this=接收者实例型] + 代换参数。
+                            // Build the signature from this with the receiver instance type, followed by substituted parameters.
                             var ph: u32[] = [srh]
                             var pi: usize = 1
                             while pi < f.md.params.len() {
@@ -624,8 +681,9 @@ fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
                             fn_inst_ids.push(-2)
                             fn_this.push(srh)
                             val row = fn_names.len() as i64 - 1
-                            meth_inst_rows.set(mkey_of(a, s, canon, method, rh), row)
-                            meth_row_keys.set("{row}", "{canon}\u{0}{method}")
+                            meth_inst_rows.set(mkey_of(a, s, canon, method, rh, asynchronous), row)
+                            val mode = if asynchronous { "async" } else { "sync" }
+                            meth_row_keys.set("{row}", "{canon}\u{0}{method}\u{0}{mode}")
                             s.current_module_name = saved_cmod
                             Ok(row)
                         },
@@ -640,9 +698,14 @@ fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
 // Compile the same trait body separately for each concrete receiver.
 pub fun default_method_row(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
     recv_h: u32, origin: str, method: str): Throw<i64, FfiError> {
+    default_method_row_mode(lib, ctx, a, s, cache, recv_h, origin, method, false)
+}
+
+pub fun default_method_row_mode(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    recv_h: u32, origin: str, method: str, asynchronous: bool): Throw<i64, FfiError> {
     val name = record_name_of(a, recv_h) ?? ""
-    val member = Semares.trait_method_key(origin, method)
-    val key = mkey_of(a, s, name, member, recv_h)
+    val member = Semares.trait_method_key(origin, method, asynchronous)
+    val key = mkey_of(a, s, name, member, recv_h, asynchronous)
     val known = method_rows.get(key)
     if known != null { return Ok(known!) }
     val decl = s.trait_methods.get(member)
@@ -665,7 +728,7 @@ pub fun default_method_row(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: 
     Ok(fn_names.len() as i64 - 1)
 }
 
-fun default_provider(s: SemaRes, name: str, method: str): str? {
+fun default_provider(s: SemaRes, name: str, method: str, asynchronous: bool): str? {
     val traits = List.empty<str>()
     var i: usize = 0
     while i < s.witness_entries.len() {
@@ -673,7 +736,7 @@ fun default_provider(s: SemaRes, name: str, method: str): str? {
         if witness.type_name == name { traits.push(witness.trait_name) }
         i = i + 1
     }
-    match Semares.resolve_method_binding(s, traits, name, method) {
+    match Semares.resolve_method_binding(s, traits, name, method, asynchronous) {
         MBBound(origin, false) => origin
         _ => null
     }
@@ -682,31 +745,39 @@ fun default_provider(s: SemaRes, name: str, method: str): str? {
 // Both explicit receivers and calls bound to this by inference use the same method row.
 pub fun receiver_method_row(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
     recv_h: u32, method: str, eid: i64): Throw<i64, FfiError> {
+    receiver_method_row_mode(lib, ctx, a, s, cache, recv_h, method, eid, false)
+}
+
+pub fun receiver_method_row_mode(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    recv_h: u32, method: str, eid: i64, asynchronous: bool): Throw<i64, FfiError> {
     val resolved = Arena.resolve(a, recv_h)
     val tn = record_name_of(a, resolved) ?? "?"
     val canonical = if Semares.type_def_has(s, tn) { tn } else { Semares.resolve_type_key(s, tn) }
     if Arena.adt_parts(a, resolved).b.len() > 0 {
-        val key = mkey_of(a, s, canonical, method, recv_h)
+        val key = mkey_of(a, s, canonical, method, recv_h, asynchronous)
         match meth_inst_rows.get(key) {
             null => {
-                val row = register_method_instance(lib, ctx, current_module(), a, s, cache, recv_h, method, eid)?
+                val row = register_method_instance(lib, ctx, current_module(), a, s, cache,
+                    recv_h, method, eid, asynchronous)?
                 meth_inst_rows.set(key, row)
                 Ok(row)
             },
             row => Ok(row ?? 0),
         }
     } else {
-        match method_rows.get(canonical + "\u{0}" + method) {
+        val mode_key = method_mode_key(canonical, method, asynchronous)
+        match method_rows.get(mode_key) {
             null => {
-                val origin = default_provider(s, canonical, method)
+                val origin = default_provider(s, canonical, method, asynchronous)
                 if origin != null {
-                    val row = default_method_row(lib, ctx, a, s, cache, resolved, origin!, method)?
-                    method_rows.set("{canonical}\u{0}{method}", row)
+                    val row = default_method_row_mode(lib, ctx, a, s, cache,
+                        resolved, origin!, method, asynchronous)?
+                    method_rows.set(mode_key, row)
                     return Ok(row)
                 }
-                val base = method_base(a, s, resolved, method)
+                val base = method_base_mode(a, s, resolved, method, asynchronous)
                 if base != null {
-                    return receiver_method_row(lib, ctx, a, s, cache, base!, method, eid)
+                    return receiver_method_row_mode(lib, ctx, a, s, cache, base!, method, eid, asynchronous)
                 }
                 throw FfiError(Other, "no method '{method}' on type '{tn}' (expr {eid})")
             }
@@ -715,7 +786,7 @@ pub fun receiver_method_row(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache:
     }
 }
 
-// 行号是稠密索引，单态化期间可能继续加入新行。
+// Rows are dense indexes, and monomorphization may append more rows while emission is in progress.
 pub fun mark_reachable(ri: usize): void {
     while work_marked.len() <= ri { work_marked.push(false) }
     if !(work_marked.get(ri) ?? false) {
@@ -724,7 +795,7 @@ pub fun mark_reachable(ri: usize): void {
     }
 }
 
-// 同一行的 LLVM 原型、参数、声明来源和实例编号必须保持对齐。
+// Keep each row’s LLVM prototype, parameters, declaration source, and instance ID aligned.
 pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
     entry: ModuleAst, dep_mods: List<ModuleAst>, root_env: u32, declarations: Declarations, runtime: bool): Throw<Mono.FTabs, FfiError> {
     reset_record_layouts(a, s)
@@ -754,7 +825,7 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
     val names = declarations.names
     val mods = declarations.mods
     val masts = declarations.masts
-    // 用户模块的签名从模块专属环境读取，builtin 签名由 root 环境兜底。
+    // Read user-module signatures from their module-specific environment. Use the root environment for builtin signatures.
     val entry_env = env_of_module(s, entry.name, root_env)
     if !runtime {
         register_fn(lib, ctx, module, a, s, entry_env, cache, "main", true, entry.name, "main", false)?
@@ -771,10 +842,13 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
         val fmast = masts.get(i) ?? entry
         val fenv = env_of_module(s, fmod, root_env)
         val fname = names.get(i) ?? ""
-        // 不支持的 builtin 签名会跳过注册。若该函数可达但没有原型，
-        // 调用点会报告错误。
-        val symbol = if runtime { "frond.rt." + fname } else { mangled_mod_fn(entry.name, fmod, fname) }
-        match register_fn(lib, ctx, module, a, s, fenv, cache, fname, false, fmod, symbol, declarations.asynchronous.get(i) == true) {
+        // Skip unsupported builtin signatures during registration. If a reachable call has no prototype,
+        // report an error at the call site.
+        val asynchronous = declarations.asynchronous.get(i) == true
+        val paired_async = asynchronous && Semares.has_function_pair(s, fmod, fname)
+        val symbol_name = if paired_async { fname + "$async" } else { fname }
+        val symbol = if runtime { "frond.rt." + symbol_name } else { mangled_mod_fn(entry.name, fmod, symbol_name) }
+        match register_fn(lib, ctx, module, a, s, fenv, cache, fname, false, fmod, symbol, asynchronous) {
             Ok(_) => {
                 fn_ast_params.push(ast_params.get(i) ?? [])
                 fn_bodies.push(bodies.get(i) ?? 0)
@@ -787,7 +861,7 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
         }
         i = i + 1
     }
-    // 注册语义分析收集的泛型实例；inst_rows 用于跳过已注册实例。
+    // Register generic instances collected by semantic analysis. inst_rows records which instances are already registered.
     val ftab = Mono.ftabs_new()
     Mono.ftabs_register(ftab, entry)
     var tmi: usize = 0
@@ -798,8 +872,8 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
     register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)?
     // Register concrete implementations first. Defaults are materialized
     // on demand from the declaration selected by semantic analysis.
-    // 同步填 all_mods(全模块检索面)与 gen_method_mods
-    // (canonical\0method → 声明模块;泛型类型方法实例的检索表)。
+    // Keep all_mods, the module-wide declaration lookup, in sync with gen_method_mods,
+    // which maps canonical type and method pairs to their declaring modules.
     var mod_list = List.empty<ModuleAst>()
     mod_list.push(entry)
     var mli: usize = 0
@@ -808,8 +882,8 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
         mli = mli + 1
     }
     all_mods = mod_list
-    // 模块级 var/val 全局槽(std/Rand 有先例;frondc Back
-    // 状态区是主用户)。
+    // Create global slots for module-level var and val declarations, as in std/Rand. The frondc Back
+    // state section is the primary consumer.
     collect_gvars(lib, ctx, module, a, s, cache, mod_list, runtime)?
     gen_method_mods = Map.empty<str, str>()
     meth_inst_rows = Map.empty<str, i64>()
@@ -826,8 +900,8 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
                 TypeDeclD(_, gtname, _, bases, _, _, gtmethods) => {
                     val gtcanon = Semares.canonical_type_key(gmmod.name, gtname)
                     if bases.len() != 0 { base_decls.set(gtcanon, BaseDecl(gmmod.name, gmmod.arena, bases)) }
-                    // 泛型 ADT 句柄可能使用未限定类型名，因此同时索引规范名和末段名称。
-                    // 短名称发生冲突时保留首次注册的模块归属。
+                    // A generic ADT handle may use an unqualified type name, so index both the canonical name and its final path component.
+                    // When short names collide, keep the module owner from the first registration.
                     val gtbare = Semares.tail_seg(gtcanon)
                     var gmi: usize = 0
                     while gmi < gtmethods.len() {
@@ -859,7 +933,7 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
                     while mi2 < tmethods.len() {
                         val md = tmethods[mi2]
                         match register_method_fn(lib, ctx, module, a, s, cache,
-                            tcanon, md, "{tcanon}\u{0}{md.name}", mmod.arena, "", null) {
+                            tcanon, md, method_mode_key(tcanon, md.name, md.is_async), mmod.arena, "", null) {
                             Error(_) => {}
                             Ok(true) => {
                                 fn_ast_params.push(md.params)
@@ -884,6 +958,17 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
 
 pub fun function_row(key: str): i64? { fn_index.get(key) }
 
+pub fun function_row_mode(module: str, name: str, asynchronous: bool): i64? {
+    if asynchronous {
+        match fn_index.get(function_mode_key(module, name, true)) {
+            null => fn_index.get(fn_key(module, name))
+            row => row
+        }
+    } else {
+        fn_index.get(fn_key(module, name))
+    }
+}
+
 // Local methods share their enclosing module's arena. Keep the definition
 // for later generic instantiations, even after leaving the source block.
 pub fun register_local_type(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes,
@@ -899,7 +984,7 @@ pub fun register_local_type(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes,
     i = 0
     while i < methods.len() {
         val md = methods[i]
-        val key = "{canon}\u{0}{md.name}"
+        val key = method_mode_key(canon, md.name, md.is_async)
         if !local_methods.has(key) && md.body != null {
             local_methods.set(key, MFound(names, md, m, owner))
             if tps.len() == 0 && register_method_fn(lib, ctx, current_module(), a, s, cache, canon, md, key, ast, "_local", null)? {
@@ -929,7 +1014,7 @@ pub fun row_ast(row: usize, entry: ModuleAst): ModuleAst { fn_asts.get(row) ?? e
 pub fun row_method_key(row: usize): str? { meth_row_keys.get("{row}") }
 pub fun registered_modules(): List<ModuleAst> { all_mods }
 
-// 发射一个函数时可能标记新的可达行。调用方按首次发现顺序读取，直到队列耗尽。
+// Emitting a function can mark more rows reachable. Read the queue in discovery order until no rows remain.
 pub fun start_reachable(runtime: bool): void {
     work_rows = List.empty<i64>()
     work_marked = List.empty<bool>()

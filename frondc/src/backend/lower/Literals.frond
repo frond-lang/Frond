@@ -1,6 +1,6 @@
 
-// 十进制下标解析(PRecord 按位模式的 Prf.name = int_to_key 形态;
-// 非全数字 → null)。
+// Parse a decimal index. PRecord uses int_to_key for Prf.name.
+// Return null when the name contains any non-digit character.
 pub fun parse_dec_idx(name: str): i64? {
     val b = name.bytes()
     if b.len() == 0 {
@@ -19,9 +19,9 @@ pub fun parse_dec_idx(name: str): i64? {
     v
 }
 
-// ── 字面量文本(LLVMConstIntOfString 的 radix/数字段分离)──────────
+// ── Literal text. LLVMConstIntOfString takes the radix and digit sequence separately. ──
 
-// 前缀识别:0x/0X=16,0o/0O=8,0b/0B=2,其余 10。
+// Recognize integer prefixes: 0x or 0X for base 16, 0o or 0O for base 8, 0b or 0B for base 2, otherwise base 10.
 pub fun int_radix(text: str): u8 {
     val b = text.bytes()
     if b.len() > 2 && b[0] == (48 as u8) {
@@ -39,7 +39,7 @@ pub fun int_radix(text: str): u8 {
     10u8
 }
 
-// 移除整数基数前缀和数字分隔符，再将规范化文本传递给 LLVM；保留负号。
+// Remove the integer prefix and digit separators before passing normalized text to LLVM. Preserve the sign.
 pub fun int_digits(text: str): str {
     val b = text.bytes()
     var start: usize = 0
@@ -65,9 +65,9 @@ pub fun int_digits(text: str): str {
     b[0..w] as str
 }
 
-// ── 聚合部件─────────────────────────────────
+// ── Aggregate components ──────────────────────────────────
 
-// 无符号整数字面量解析(fill count 编译期取值;int_digits 已剥前缀/'_')。
+// Parse an unsigned integer literal used as a compile-time fill count. int_digits has already removed the prefix and underscores.
 pub fun parse_int_digits(digits: str, radix: u8): u64 {
     val b = digits.bytes()
     var v: u64 = 0u64

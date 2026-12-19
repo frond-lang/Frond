@@ -54,10 +54,10 @@ pub fun arr_slice(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Ok(p)
 }
 
-// 下标转换为 i64 后做无符号比较，检查负数和上界。128 位整数还会在
-// 截断前与完整长度比较，避免高位丢失后绕回有效下标。越界时触发 llvm.trap。
-// 读取 text.bytes()[i] 可直接访问字符串头之后的字节（偏移 8）。
-// 写入时使用独立的数组，其数据区从偏移 16 开始。
+// Convert the index to i64 and compare it as unsigned to check for negative values and the upper bound. For 128-bit indexes,
+// compare against the full length before truncation so discarded high bits cannot create a valid-looking index. Trap on out-of-bounds access.
+// text.bytes()[i] reads bytes directly after the string header, at offset 8.
+// Writes use a separate array whose data region starts at offset 16.
 pub fun indexed_address(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, fref: u64,
     a: TypeArena, s: SemaRes, arr_ptr: u64, arr_h: u32,
     idx_v: u64, idx_h: u32, text: bool): Throw<u64, FfiError> {
@@ -97,7 +97,7 @@ pub fun indexed_address(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, 
     val off = Llvm.build_mul(lib, builder, idx,
         Llvm.const_int(lib, i64ty, esz, false)?, "off")?
     val c16 = Llvm.const_int(lib, i64ty, 16u64, false)?
-    // i8 基型仅容单索引:头 16 + off 先加总再 gep。
+    // The i8 base type supports one index only. Add the header and index offsets before the GEP.
     val eoff = Llvm.build_add(lib, builder, c16, off, "eoff")?
     Llvm.build_inbounds_gep2(lib, builder, i8ty, arr_ptr, [eoff], "ep")
 }

@@ -10,11 +10,10 @@
 //! - On load, if schema_version does not match, a migration chain from
 //!   file_version -> current_version is looked up.
 //!
-//! Current state: schema v2 is current (v1 artifacts from before the 2026-08
-//! structural slimming are rejected at load validation with a schema-mismatch
-//! error - rebuild from source to regenerate). The registry stays empty until
-//! an in-place byte migration is actually needed; adding v3 would register a
-//! `2 -> 3` entry here.
+//! Current state: schema v8 is current. Older artifacts are rejected at load
+//! validation with a schema-mismatch error because the registry has no byte
+//! migration entries. Rebuild them from source to regenerate the subgraph
+//! arithmetic-error flags.
 
 use super::Spec::{SOLIDIFY_SCHEMA_VERSION, SOLIDIFY_ABI_VERSION};
 
@@ -22,7 +21,7 @@ use super::Spec::{SOLIDIFY_SCHEMA_VERSION, SOLIDIFY_ABI_VERSION};
 pub type MigrationFn = fn(&[u8]) -> Result<Vec<u8>, String>;
 
 /// Migration registry entry: `(from_schema, to_schema, migration_fn)`.
-/// Currently empty (only v1, no historical versions to migrate).
+/// Currently empty. Artifacts from older schemas must be rebuilt.
 pub const MIGRATIONS: &[(u16, u16, MigrationFn)] = &[];
 
 /// Checks whether the given schema/abi version can be loaded into the current version.

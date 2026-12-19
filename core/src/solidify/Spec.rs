@@ -43,7 +43,9 @@ pub const SOLIDIFY_MAGIC: [u8; 4] = *b"FNDO";
 // WritebackTargets section with the WriteBack machinery.
 // v7 (2026-08-22, E7): SubGraph flags bit2 = converter_generated (strategy-
 // converter internals excluded from same-frame branch execution).
-pub const SOLIDIFY_SCHEMA_VERSION: u16 = 7;
+// v8: SubGraph flags bit7 = arithmetic_error_return, which records whether
+// checked integer arithmetic may return ArithmeticError from that function.
+pub const SOLIDIFY_SCHEMA_VERSION: u16 = 8;
 /// Header flag bit0: node inputs_offset omitted from packed Nodes records
 /// (inputs pool contiguous in node-id order; offsets derived at load).
 pub const FLAG_NODE_INPUT_OFFSETS_ELIDED: u16 = 0b0000_0001;

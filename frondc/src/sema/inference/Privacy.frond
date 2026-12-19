@@ -13,7 +13,7 @@ pub fun private_std_function(ctx: ICtx, s: SemaRes, path: str, name: str): bool 
         s.private_functions.has(Str.replace(path, ".", "/") + ".frond\u{0}" + name))
 }
 
-// 隐私门:字段默认模块作用域;构造器跨模块须全 pub 字段;方法默认私。
+// Fields are private to their module by default. Cross-module constructors require every field to be pub; methods are private by default.
 pub fun field_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, field: str): str? {
     val def = get_type_def(s, type_name)
     if def == null {
@@ -88,7 +88,8 @@ pub fun ctor_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: str
     null
 }
 
-pub fun method_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, method: str): str? {
+pub fun method_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, method: str,
+    prefer_async: bool): str? {
     val def = get_type_def(s, type_name)
     if def == null {
         return null
@@ -101,15 +102,22 @@ pub fun method_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, method: str)
     if def_module == ctx.current_module_name {
         return null
     }
+    var first: usize? = null
+    var selected: usize? = null
+    var count: usize = 0
     var mi: usize = 0
     while mi < target.methods.len() {
         if target.methods[mi].name == method {
-            if target.methods[mi].is_pub {
-                return null
-            }
-            return "method '{type_name}.{method}' is private (module-scoped): mark it pub to call outside module '{def_module}'"
+            if first == null { first = if true { mi } else { null } }
+            count = count + 1
+            if target.methods[mi].is_async == prefer_async { selected = if true { mi } else { null } }
         }
         mi = mi + 1
+    }
+    val chosen = if count <= 1 { first } else { selected }
+    if chosen != null {
+        if target.methods[chosen!].is_pub { return null }
+        return "method '{type_name}.{method}' is private (module-scoped): mark it pub to call outside module '{def_module}'"
     }
     null
 }

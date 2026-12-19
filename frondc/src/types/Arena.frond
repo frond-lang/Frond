@@ -1,6 +1,6 @@
-// 类型节点、结构详情、类型变量和 kind 变量均按句柄顺序保存在竞技场中。
-// 类型解析会压缩变量绑定路径。合一对 never 和 unknown 原位覆写，使已有句柄
-// 解析到吸收后的类型。可空类型构造会折叠嵌套包装，kind 变量单独存储绑定状态。
+// Type nodes, structural details, type variables, and kind variables are stored in arena order.
+// Type resolution compresses variable-binding paths. Unification rewrites never and unknown in place so existing handles resolve to the resulting type.
+// Nullable construction collapses nested wrappers. Kind-variable bindings are stored separately.
 
 import std.collections.List
 import std.core.hash.Hash
@@ -23,7 +23,7 @@ pub fun new_arena(): TypeArena {
     TypeArena(List.empty(), List.empty(), List.empty(), List.empty(), [], [], 0)
 }
 
-// 编译过程共享不可变类型。tyops 使用按构造次序编号的独立竞技场。
+// Compilation shares immutable types. tyops uses a separate arena whose handles follow construction order.
 pub fun new_interned_arena(): TypeArena {
     val a = new_arena()
     a.scalars = [0u32, ..22]
@@ -31,7 +31,7 @@ pub fun new_interned_arena(): TypeArena {
     a
 }
 
-// ─── 基础访问 ─────────────────────────────────────────────────────
+// ── Core accessors ──
 
 pub fun get(a: TypeArena, h: u32): Ty {
     a.types.get(h as usize) ?? TUnknown
@@ -43,7 +43,7 @@ fun append_type(a: TypeArena, t: Ty): u32 {
     h
 }
 
-// never 和 unknown 会在合一时被原位改写，类型变量也必须保留独立身份。
+// Never and unknown are rewritten in place during unification. Type variables must retain distinct identities.
 pub fun make(a: TypeArena, t: Ty): u32 {
     if a.scalars.len() == 0 { return append_type(a, t) }
     val index: usize = match t {
@@ -71,7 +71,7 @@ pub fun make(a: TypeArena, t: Ty): u32 {
         TLib => 21
         _ => { return append_type(a, t) }
     }
-    // 后端以 0 标识缺省句柄，因此首个类型槽不作为共享句柄返回。
+    // The backend uses handle 0 as the default, so the first type slot is not returned as a shared handle.
     val cached = a.scalars[index]
     if cached != 0 { return cached }
     val h = append_type(a, t)
@@ -89,7 +89,7 @@ pub fun detail_of(a: TypeArena, id: u32): Detail {
     a.details.get(id as usize) ?? DNullable(0)
 }
 
-// ─── 构造族 ───────────────────────────────────────────────────────
+// ── Type constructors ──
 
 pub fun make_throw(a: TypeArena, value: u32, error: u32): u32 {
     val id = make_detail(a, DThrow(value, error))
@@ -132,7 +132,12 @@ pub fun make_foreign_fn(a: TypeArena, ret: u32): u32 {
 }
 
 pub fun make_array(a: TypeArena, elem: u32, size: i64?): u32 {
-    val id = make_detail(a, DArray(elem, size))
+    val id = make_detail(a, DArray(elem, size, false))
+    make(a, TArray(id))
+}
+
+pub fun make_fixed_array(a: TypeArena, elem: u32, size: i64?): u32 {
+    val id = make_detail(a, DArray(elem, size, size != null))
     make(a, TArray(id))
 }
 
@@ -146,7 +151,7 @@ pub fun make_fn(a: TypeArena, params: u32[], return_type: u32): u32 {
     make(a, TFn(id))
 }
 
-// 内部 Nullable<Nullable<T>> 归一为 Nullable<T>。源码显式 T?? 由 sema 拒绝。
+// Normalize internal Nullable<Nullable<T>> to Nullable<T>. The semantic analyzer rejects explicit T?? in source.
 pub fun make_nullable(a: TypeArena, inner: u32): u32 {
     val resolved = resolve(a, inner)
     match get(a, resolved) {
@@ -158,7 +163,7 @@ pub fun make_nullable(a: TypeArena, inner: u32): u32 {
     }
 }
 
-// 哈希仅用于选桶。以原始子句柄判等，类型变量绑定变化不会改变驻留表的键。
+// The hash selects a bucket only. Equality uses the original child handles, so variable bindings do not change intern-table keys.
 fun same_args(left: u32[], right: u32[]): bool {
     if left.len() != right.len() { return false }
     var i: usize = 0
@@ -258,7 +263,7 @@ pub fun from_scalar_name(a: TypeArena, name: str): u32 {
     make(a, from_type_name(name))
 }
 
-// ─── 结构访问族(parts)────────────────────────────────────────────
+// ── Structural accessors (parts) ──
 
 fun detail_id_of(t: Ty): u32 {
     match t {
@@ -342,8 +347,15 @@ pub fun foreign_fn_ret(a: TypeArena, h: u32): u32 {
 
 pub fun array_parts(a: TypeArena, h: u32): U2O {
     match detail_of(a, detail_id_of(get(a, h))) {
-        DArray(e, s) => U2O(e, s)
+        DArray(e, s, _) => U2O(e, s)
         _ => U2O(0, null)
+    }
+}
+
+pub fun array_is_fixed(a: TypeArena, h: u32): bool {
+    match detail_of(a, detail_id_of(get(a, h))) {
+        DArray(_, _, fixed) => fixed
+        _ => false
     }
 }
 
@@ -410,7 +422,7 @@ pub fun generic_parts(a: TypeArena, h: u32): SU {
     }
 }
 
-// ─── 类型变量 / kind ──────────────────────────────────────────────
+// ── Type variables and kinds ──
 
 pub fun fresh_type_var(a: TypeArena): u32 {
     val idx = a.tvars.len() as u32
@@ -448,7 +460,7 @@ pub fun kind_of(a: TypeArena, ty: u32): SemKind {
     }
 }
 
-// 沿绑定链解析 kind 变量。
+// Resolve a kind variable by following its binding chain.
 pub fun resolve_kind(a: TypeArena, kind: SemKind): SemKind {
     match kind {
         SKVar(idx) => {
@@ -467,7 +479,7 @@ pub fun resolve_kind(a: TypeArena, kind: SemKind): SemKind {
     }
 }
 
-// 合一两个 kind。冲突时返回 false，成功时绑定未解析的 kind 变量。
+// Unify two kinds. Return false on conflict, or bind an unresolved kind variable on success.
 pub fun unify_kind(a: TypeArena, k1: SemKind, k2: SemKind): bool {
     val r1 = resolve_kind(a, k1)
     val r2 = resolve_kind(a, k2)
@@ -513,7 +525,7 @@ fun bind_kind(a: TypeArena, idx: u32, target: SemKind): void {
 
 // ─── resolve / occurs / unify ─────────────────────────────────────
 
-// ── 类型变量表访问 ──────────────────────────────────────────────
+// ── Type-variable table accessors ──
 
 pub fun tvars_len(a: TypeArena): usize {
     a.tvars.len()
@@ -533,7 +545,7 @@ pub fun tvar_is_rigid(a: TypeArena, idx: u32): bool {
     }
 }
 
-// 原槽绑定(覆盖 bound;保 is_rigid/kind)。
+// Bind an existing slot, replacing bound while preserving is_rigid and kind.
 pub fun bind_var(a: TypeArena, idx: u32, target: u32): void {
     // Handle indices address the variable table directly.
     if (idx as usize) < a.tvars.len() {
@@ -573,7 +585,7 @@ pub fun resolve(a: TypeArena, h: u32): u32 {
     cur
 }
 
-// 带路径压缩的 resolve(中间变量直指根)。
+// Resolve a type variable with path compression so intermediate variables point directly to the root.
 pub fun resolve_mut(a: TypeArena, h: u32): u32 {
     val root = resolve(a, h)
     if root == h {
@@ -640,7 +652,7 @@ fun var_kind(a: TypeArena, idx: u32): SemKind {
     }
 }
 
-// occurs 检查:类型变量是否出现在类型内(防无限类型)。
+// Occurs check: determine whether a type variable appears inside a type to prevent infinite types.
 pub fun occurs(a: TypeArena, var_idx: u32, ty: u32): bool {
     match get(a, ty) {
         TTypeVar(idx) => idx == var_idx
@@ -728,7 +740,7 @@ pub fun occurs(a: TypeArena, var_idx: u32, ty: u32): bool {
     }
 }
 
-// ─── 类型合一 ───────────────────────────────────────────────────
+// ── Type unification ──
 
 pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
     val x = resolve_mut(a, t1)
@@ -740,7 +752,7 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
     val a_ty = get(a, x)
     val b_ty = get(a, y)
 
-    // -- 类型变量绑定(a 侧)--
+    // -- Bind a type variable on the left-hand side --
     match a_ty {
         TTypeVar(idx) => {
             if var_is_rigid(a, idx) {
@@ -749,7 +761,7 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
                         if bidx == idx {
                             return Ok(void)
                         }
-                        // b 侧非刚性:绑到刚性 a
+                        // The variable on the right is non-rigid, so bind it to the rigid variable on the left.
                         if !var_is_rigid(a, bidx) {
                             if occurs(a, bidx, x) {
                                 throw OccursCheckFailed
@@ -781,7 +793,7 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
         _ => {}
     }
 
-    // -- 类型变量绑定(b 侧)--
+    // -- Bind a type variable on the right-hand side --
     match b_ty {
         TTypeVar(idx) => {
             if var_is_rigid(a, idx) {
@@ -801,7 +813,7 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
         _ => {}
     }
 
-    // -- never / unknown 吸收(原槽就地覆写)--
+    // -- Absorb never or unknown by rewriting the original slot --
     match a_ty {
         TNever => {
             a.types.set(t1 as usize, b_ty)
@@ -825,8 +837,8 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
         _ => {}
     }
 
-    // -- 结构合一 --
-    // 无载荷单元族:== 即等价。
+    // -- Structural unification --
+    // Payload-free unit variants are equivalent when their tags match.
     if is_atomic_unit(a_ty) && ty_eq(a_ty, b_ty) {
         return Ok(void)
     }
@@ -893,7 +905,7 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
             match b_ty {
                 TTrait(_) => unify_named_args(a, x, y, "trait"),
                 TTraitObject(_) => {
-                    // Trait 与同名 TraitObject 可合一。
+                    // A trait unifies with a trait object that has the same name.
                     val na = trait_parts(a, x).a
                     val nb = trait_object_parts(a, y).a
                     if na == nb {
@@ -1006,7 +1018,7 @@ fun tms_eq(x: TMS, y: TMS): bool {
         && x.is_async == y.is_async && x.has_body == y.has_body
 }
 
-// Adt/Generic/Trait 的名+参数合一(共享形态)。
+// Unify the names and arguments of ADT, generic, and trait types using their shared representation.
 fun unify_named_args(a: TypeArena, x: u32, y: u32, which: str): Throw<void, UnifyErr> {
     val pa = named_parts(a, x, which)
     val pb = named_parts(a, y, which)
@@ -1031,7 +1043,7 @@ fun named_parts(a: TypeArena, h: u32, which: str): SU {
     }
 }
 
-// ─── 类型格式化 ─────────────────────────────────────────────────
+// ── Type formatting ──
 
 pub fun display(a: TypeArena, h: u32): str {
     val resolved = resolve(a, h)

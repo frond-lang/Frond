@@ -69,9 +69,9 @@ pub fun emit_arena(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>, a: Typ
     } else if tracing() {
         arena_fn = runtime_fn(lib, module, "__frond_gc_bytes", arena_ft)?
     }
-    // ── rt 写原语(__stdout/__stderr_write_raw;C ABI =
-    // (data ptr, len) → i32,0 成功/-1 失败;CRT fwrite 承载,控制台
-    // ANSI 渲染为 v0 已知近似,管道/重定向精确)。 ──
+    // ── Runtime raw-write primitives (__stdout_write_raw and __stderr_write_raw). Their C ABI is
+    // (data pointer, length) -> i32, with 0 for success and -1 for failure. CRT fwrite carries the bytes; console
+    // ANSI rendering is an approximation, while pipes and redirected output preserve bytes exactly. ──
     emit_rt_write(lib, ctx, module, cache, a, "__stdout_write_raw", "stdout")?
     emit_rt_write(lib, ctx, module, cache, a, "__stderr_write_raw", "stderr")?
     Ok(void)
@@ -196,14 +196,14 @@ pub fun alloc_array(lib: Lib, b: u64, cache: Map<str, u64>, size: u64, refs: boo
     call_alloc_dyn(lib, b, cache, size)
 }
 
-// 以编译期常量大小分配内存；对齐由底层 malloc 提供。
+// Allocate a compile-time constant number of bytes. The underlying malloc provides alignment.
 pub fun call_alloc(lib: Lib, ctx: u64, cache: Map<str, u64>, builder: u64, size: u64): Throw<u64, FfiError> {
     val i64ty = llty_for(lib, ctx, cache, TI64)?
     val sz = Llvm.const_int(lib, i64ty, size, false)?
     call_alloc_dyn(lib, builder, cache, sz)
 }
 
-// 以运行期大小分配内存；对齐由底层 malloc 提供。
+// Allocate a runtime number of bytes. The underlying malloc provides alignment.
 pub fun call_alloc_dyn(lib: Lib, builder: u64, cache: Map<str, u64>, size_v: u64): Throw<u64, FfiError> {
     require_allocator()?
     Llvm.build_call2(lib, builder, arena_ft, arena_fn, [size_v], tmp())
@@ -240,7 +240,7 @@ pub fun check_range(lib: Lib, ctx: u64, b: u64, f: u64, len: u64, start: u64, co
     Llvm.position_builder_at_end(lib, b, ok)
 }
 
-// 值形态字节宽:聚合 = ptr(8);标量 = ABI size(TargetData)。
+// Byte width by value representation: aggregates are pointers (8 bytes); scalar sizes come from TargetData.
 pub fun agg_size(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
     h: u32): Throw<u64, FfiError> {
     if is_agg_kind(agg_kind(a, s, h)) {
@@ -267,7 +267,7 @@ pub fun release_buffer(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, buf: u6
     Llvm.clear_value_name(lib, Llvm.build_call2(lib, b, ft, release, [buf], "free_buf")?)
 }
 
-// 调用方负责在 trap 后结束当前基本块。
+// The caller must terminate the current basic block after emitting a trap.
 pub fun emit_trap(lib: Lib, builder: u64): Throw<void, FfiError> {
     Trap.emit_trap(lib, builder)
 }

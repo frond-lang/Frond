@@ -1,5 +1,5 @@
-// 保存类型推断所需的作用域、约束、流事实和当前模块状态。
-// 类型声明和模块环境共用此定义，以避免模块间循环依赖。
+// Store scopes, constraints, flow facts, and current-module state needed by type inference.
+// Type declarations and module environments share this definition to avoid a circular module dependency.
 
 import std.collections.List
 import std.collections.Map
@@ -9,56 +9,77 @@ import types.Ty
 
 import sema.Data.{new_flow, new_solver}
 
+pub type ReturnReqKind =
+    | RRNullable
+    | RRThrow(u32)
+    | RRThrowStmt(u32)
+
+pub type ReturnReq = ReturnReq(pub expected: u32, pub kind: ReturnReqKind,
+    pub line: i64, pub column: i64)
+
+pub type PropOperand = PropOperand(pub operand: u32, pub output: u32,
+    pub expected_return: u32?, pub in_defer: bool, pub line: i64, pub column: i64)
+
 pub type ICtx = ICtx(
-    // 泛型作用域类型绑定栈(帧栈,内层优先)。
+    // Stack of generic-scope type bindings, with inner frames taking precedence.
     pub tb_frames: List<Map<str, u32>>,
-    // type/trait 块的 this 绑定栈。
+    // Stack of this bindings for type and trait bodies.
     pub this_stack: List<u32>,
-    // 当前模块 EnvId(check/predeclare 期)。
+    // Current module environment during check and predeclare passes.
     pub current_module_env: u32?,
-    // 构造器短名 → 定义模块 env(Zig @This 语义)。
+    // Map constructor short names to their declaring module environments, following Zig @This lookup semantics.
     pub ctor_module_envs: Map<str, u32>,
-    // 实例化模式上下文( monomorph;null = HM 模式)。
+    // Current instantiation mode: monomorphization or null for Hindley–Milner inference.
     pub inst: InstCtx?,
-    // 当前逻辑路径(check 期注册 mangled 名用)。
+    // Current logical path, used to register mangled names during checking.
     pub current_module_logical_path: str?,
-    // 当前 trait 名(trait 默认方法体内裸方法调用解析)。
+    // Current trait name, used to resolve bare method calls inside trait default bodies.
     pub current_trait_name: str?,
-    // ── 体推断状态 ──
-    // 期望返回类型(throw 表达式逆向推断)。
+    // ── Body inference state ──
+    // Expected return type, used for backward inference from throw expressions.
     pub expected_return: u32?,
-    // 约束求解器(等式定点 + 候选/歧义)。
+    // Constraint solver for equality fixed points and candidate ambiguity.
     pub solver: SolverRec,
-    // 流窄化上下文(path 敏感)。
+    // Path-sensitive flow-narrowing context.
     pub flow: FlowCtx,
-    // 当前模块名(expr_types 复合键成分)。
+    // Current module name, used as part of expr_types composite keys.
     pub current_module_name: str,
-    // 当前类型声明的实现 trait 闭包(super 解析;块外 null)。
+    // Trait closure implemented by the current type declaration, used to resolve super. Null outside a declaration body.
     pub current_type_decl_traits: List<str>?,
-    // 接收者类型未确定、需要在约束求解后重试的方法调用。
+    // Method calls with unresolved receiver types, retried after constraint solving.
     pub deferred_calls: List<DCall>,
     // A var keeps its declaration id so a closure can mark the exact slot.
     // Immutable bindings use -1. Keys include the defining lexical scope.
     pub local_bindings: Map<str, i64>,
+    // Waiting for final return-type inference before validating `?` and `throw`.
+    pub pending_return_requirements: List<ReturnReq>,
+    // `?` operands whose type is still being inferred.
+    pub pending_propagation_operands: List<PropOperand>,
+    // `?` inside defer exits only the cleanup body.
+    pub in_defer: bool,
 )
 
 pub fun new_ictx(): ICtx {
     ICtx(List.empty<Map<str, u32>>(), List.empty<u32>(), null, Map.empty<str, u32>(), null, null, "",
-        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, i64>())
+        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, i64>(),
+        List.empty<ReturnReq>(), List.empty<PropOperand>(), false)
 }
 
-// 重置声明级推断状态并保留当前环境。
+// Reset declaration-level inference state while preserving the current environment.
 pub fun reset_state(ctx: ICtx): void {
     ctx.expected_return = null
+    ctx.pending_return_requirements = List.empty<ReturnReq>()
+    ctx.pending_propagation_operands = List.empty<PropOperand>()
+    ctx.in_defer = false
     ctx.tb_frames = List.empty<Map<str, u32>>()
     ctx.this_stack = List.empty<u32>()
     ctx.solver = new_solver()
     ctx.flow = new_flow()
 }
 
-// ─── 绑定栈 ───────────────────────────────────────────────────────
+// ── Binding stack ──────────────────────────────────────────────────────────
 
-// 进入泛型作用域:每个类型形参分配 rigid var 压栈(无 kind 声明 = Star)。
+// Enter a generic scope by pushing a rigid variable for each type parameter. An omitted kind defaults to Star.
 pub fun push_type_bindings(ctx: ICtx, a: TypeArena, tps: Tp[]): void {
     ctx.tb_frames.push(Map.empty<str, u32>())
     var i: usize = 0
@@ -105,7 +126,7 @@ pub fun lookup_type_binding(ctx: ICtx, name: str): u32? {
     null
 }
 
-// ─── this 栈 ──────────────────────────────────────────────────────
+// ── this stack ──────────────────────────────────────────────────────────────
 
 pub fun push_this_type(ctx: ICtx, ty: u32): void {
     ctx.this_stack.push(ty)
@@ -123,9 +144,9 @@ pub fun current_this_type(ctx: ICtx): u32? {
     null
 }
 
-// ─── 内建泛型工具 ─────────────────────────────────────────────────
+// ── Builtin generic helpers ────────────────────────────────────────────────
 
-// BUILTIN_GENERIC_TYPES 名单(generic 组)。
+// Names in the BUILTIN_GENERIC_TYPES group.
 pub fun is_builtin_generic_type(name: str): bool {
     match name {
         "Throw" => { true }
@@ -140,7 +161,7 @@ pub fun is_builtin_generic_type(name: str): bool {
     }
 }
 
-// 构造专属变体;元数不符回退 Generic(容错)。
+// Construct a dedicated variant. On an arity mismatch, fall back to Generic for recovery.
 pub fun make_builtin_generic(a: TypeArena, name: str, args: u32[]): u32 {
     if name == "Throw" && args.len() == 2 {
         make_throw(a, args[0], args[1])
@@ -163,7 +184,7 @@ pub fun make_builtin_generic(a: TypeArena, name: str, args: u32[]): u32 {
     }
 }
 
-// this 参数判定(params[0] 的类型注解是 ThisType)。
+// Check whether params[0] has a ThisType annotation.
 pub fun is_this_param(ta: i64?, ast: AstArena): bool {
     match ta {
         null => { false }
@@ -176,7 +197,7 @@ pub fun is_this_param(ta: i64?, ast: AstArena): bool {
     }
 }
 
-// 数值 ctor 名单(BUILTIN_TABLE 过滤 Ref/Null/Void 标签;含 bool/char)。
+// Numeric constructor names, excluding the Ref, Null, and Void tags from BUILTIN_TABLE and including bool and char.
 pub fun numeric_builtin_names(): str[] {
     ["bool", "char", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize", "f16", "f32", "f64", "f128"]
 }

@@ -1,16 +1,16 @@
-// Printer 为 `frond debug --stage ast` 生成规范 S 表达式，每个节点占一行，
-// 嵌套缩进 2 个空格，字符串使用引号包围并转义特殊字符，
-// 转义 " \ \n \t \r 与 <0x20 控制字符(\u{x}),空表打 `(label )`,
-// 缺失可选项打 `(none)`。
+// AstPrinter emits a canonical S-expression for `frond debug --stage ast`, with one node per line and two-space nesting.
+// Strings are quoted and escape special characters.
+// Escape quotes, backslashes, newline, tab, carriage return, and control characters below 0x20 as \u{x}. Empty lists use `(label )`.
+// Represent a missing optional value as `(none)`.
 //
-// Call 和 MethodCall 的空类型实参与缺省类型实参输出相同，均保存为空数组。
+// An empty type-argument list and omitted type arguments both print as an empty list for Call and MethodCall nodes.
 
 import std.collections.List
 import std.core.types.Str
 import syntax.Ast
 import syntax.AstEscape.{escape_default_str, escape_str}
 
-// ── 运算符的规范名称 ──
+// ── Canonical operator names ──
 
 fun bop_str(op: BOp): str {
     match op {

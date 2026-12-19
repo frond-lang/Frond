@@ -8,9 +8,9 @@ import sema.inference.Constructors.{is_upper_name}
 import sema.inference.Diagnostics.{add_error_at, add_warning_at}
 import sema.inference.Signatures.{ctor_field_type_sub}
 
-// ── 穷尽性(Maranget 有用性矩阵)──
+// ── Exhaustiveness checking with Maranget’s usefulness matrix ──
 
-// 构造器标识。
+// Constructor identity.
 pub type PC =
     | PCAdt(str)
     | PCBool(bool)
@@ -20,7 +20,7 @@ pub type PC =
     | PCStr(str)
     | PCNull
 
-// 规范化模式(Or 展开为多备选)。
+// Normalize patterns by expanding Or patterns into alternatives.
 pub type NP =
     | NPWild
     | NPCtor(PC, List<NP>)
@@ -40,7 +40,7 @@ fun np_list_has(list: List<PC>, c: PC): bool {
     false
 }
 
-// 内联 Guard 剥壳。
+// Unwrap an inline Guard pattern.
 fun unwrap_guard_pat(ast: AstArena, pat: i64): i64 {
     match ast.pat(pat).node {
         PGuard(pattern, _) => { pattern }
@@ -48,7 +48,7 @@ fun unwrap_guard_pat(ast: AstArena, pat: i64): i64 {
     }
 }
 
-// AST 模式 → 规范化备选集(子模式 Or 笛卡尔积;限定拼写取尾段)。
+// Convert an AST pattern into normalized alternatives. Form Cartesian products of subpattern Or alternatives and use the final name of a qualified constructor.
 fun normalize_pattern(s: SemaRes, ast: AstArena, pat: i64): List<NP> {
     val out = List.empty<NP>()
     match ast.pat(pat).node {
@@ -63,7 +63,7 @@ fun normalize_pattern(s: SemaRes, ast: AstArena, pat: i64): List<NP> {
         PCtor(name, patterns) => {
             val bare = cached_tail_seg(s, name)
             val ctor = PCAdt(bare)
-            // 子模式备选笛卡尔积。
+            // Form the Cartesian product of subpattern alternatives.
             var alternatives = List.empty<List<NP>>()
             alternatives.push(List.empty<NP>())
             var i: usize = 0
@@ -133,8 +133,8 @@ fun normalize_pattern(s: SemaRes, ast: AstArena, pat: i64): List<NP> {
     out
 }
 
-// 构造器元数 + 字段类型(Throw 内建 Ok/Error;泛型参数按 scrutinee
-// 实参替换)。
+// Return constructor arity and field types. Builtin Throw constructors are Ok and Error; substitute generic parameters
+// from the scrutinee’s type arguments.
 pub type AF = AF(pub arity: i64, pub fields: u32[])
 
 fun ctor_arity_and_fields(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32, ctor: PC): AF {
@@ -191,7 +191,7 @@ fun ctor_arity_and_fields(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32, ct
     }
 }
 
-// 有限构造器全集(Adt/Bool);无穷类型 null。
+// Finite constructor set for ADTs and bool. Null represents an infinite type.
 fun type_all_ctors(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32): List<PC>? {
     val resolved = resolve(a, col_type)
     match Arena.get(a, resolved) {
@@ -224,7 +224,7 @@ fun type_all_ctors(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32): List<PC>
     }
 }
 
-// 特化矩阵:构造器 target × 元数 arity。
+// Specialize the matrix for one target constructor and its arity.
 pub type MN = MN(pub matrix: List<List<NP>>, pub col_types: u32[])
 
 fun specialize_matrix(matrix: List<List<NP>>, col_types: u32[], target: PC, arity: i64,
@@ -296,7 +296,7 @@ fun specialize_matrix(matrix: List<List<NP>>, col_types: u32[], target: PC, arit
     MN(new_matrix, new_col_types)
 }
 
-// 默认矩阵:通配行去首列。
+// Default matrix formed by removing the first column from wildcard rows.
 fun default_matrix(matrix: List<List<NP>>, col_types: u32[]): MN {
     val new_matrix = List.empty<List<NP>>()
     var ri: usize = 0
@@ -329,7 +329,7 @@ fun default_matrix(matrix: List<List<NP>>, col_types: u32[]): MN {
     MN(new_matrix, new_col_types)
 }
 
-// 有用性核心:query 对 matrix 是否有用。递归按有限输入模式逐步消耗。
+// Core usefulness check: determine whether query is useful against matrix. Recurse over finite input patterns, consuming one at a time.
 fun is_useful(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col_types: u32[],
     query: List<NP>): bool {
     if query.len() == 0 {
@@ -341,7 +341,7 @@ fun is_useful(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col_t
     val col_type = col_types[0]
     match query.get(0) ?? NPWild {
         NPWild => {
-            // 首列出现过的构造器集。
+            // Constructors already present in the first column.
             val seen = List.empty<PC>()
             var ri: usize = 0
             while ri < matrix.len() {
@@ -393,7 +393,7 @@ fun is_useful(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col_t
             if useful {
                 return true
             }
-            // 全构造器签名完整 → 通配无用。
+            // If every constructor signature is covered, a wildcard row is useless.
             var is_complete = false
             match type_all_ctors(ctx, a, s, col_type) {
                 null => {}
@@ -446,7 +446,7 @@ fun is_useful(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col_t
     }
 }
 
-// 非穷尽见证(缺哪些构造器/子模式)。
+// Build a non-exhaustiveness witness describing the missing constructors or subpatterns.
 fun witness_str(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col_types: u32[]): str {
     if col_types.len() == 0 {
         return ""
@@ -506,7 +506,7 @@ fun witness_str(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col
             if missing.len() > 0 {
                 return ": missing {Semares.str_join(missing, ", ")}"
             }
-            // 全构造器在场:递归子模式。
+            // All constructors are present, so recurse into their subpatterns.
             var ci: usize = 0
             while ci < ctor_names.len() {
                 val pc = PCAdt(ctor_names[ci])
@@ -564,11 +564,11 @@ fun witness_str(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col
     }
 }
 
-// 穷尽性 + 不可达臂检查。
+// Check exhaustiveness and unreachable match arms.
 pub fun check_match_exhaustive(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena,
     scrutinee: i64, scrutinee_ty: u32, arms: Marm[]): void {
     val col_types = [scrutinee_ty]
-    // guard 臂(臂级 guard 或内联 Guard)不保证覆盖。
+    // A guarded arm, whether the guard is attached to the arm or inline, does not guarantee coverage.
     var ai: usize = 0
     val exhaust_matrix = List.empty<List<NP>>()
     while ai < arms.len() {
@@ -590,7 +590,7 @@ pub fun check_match_exhaustive(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstAren
         }
         ai = ai + 1
     }
-    // 有限类型(Adt/Bool)才报非穷尽。
+    // Report non-exhaustiveness only for finite types such as ADTs and bool.
     var is_finite = false
     match Arena.get(a, resolve(a, scrutinee_ty)) {
         TAdt(_) => { is_finite = true }

@@ -81,7 +81,7 @@ core 不反向依赖 collections、os、io 或编译器。依赖容器内部结�
 - [通用错误](../std/core/error/) 留在 core，格式化、IO、OS、时间、JSON 与 FFI 错误分别跟随所属接口。[迭代](../std/core/iter/) 和[反射](../std/core/reflect/) 提供基础协议。[排序](../std/core/sort/Sort.frond) 使用 Frond 泛型堆排序，原生后端按元素类型实例化。Rust 宿主对适用的标量数组提供直接排序操作，保留比较器及其他类型的 Frond 路径。
 - 两个加载器阻止程序直接或间接导入保留路径。普通源码不能通过别名、标准库同名文件、目录回退或缓存授予自己原语权限。标准库私有函数在导入和引用处参与检查。
 
-Rust 宿主用 [ffi/host](../core/src/ffi/host/) 中的 C 适配实现部分 `@extern("C")` 声明。原生编译依赖 Frond 模块、后端原语和目标系统 ABI，无需生成或编译额外的 C、Python 或 LLVM IR 源文件。加入线程操作后，宿主计算函数表由 352 项变为 356 项，旧版 `.fndo` 需要用新宿主重新构建。
+Rust 宿主用 [ffi/host](../core/src/ffi/host/) 中的 C 适配实现部分 `@extern("C")` 声明。原生编译依赖 Frond 模块、后端原语和目标系统 ABI，无需生成或编译额外的 C、Python 或 LLVM IR 源文件。加入线程操作后，宿主计算函数表由 352 项增至 357 项，旧版 `.fndo` 需要用新宿主重新构建。
 
 ## 加载、校验和发布
 

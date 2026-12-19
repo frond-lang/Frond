@@ -160,7 +160,7 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
     }
 
     // ── funcs ──────────────────────────────────────────────────────────
-    // Keys are "module\0name"; sort raw keys so (module, name) order is stable.
+    // Keys include execution mode; sort raw keys for stable output.
     let mut func_keys: Vec<&str> = s.func_sig_index.keys().map(|k| s.symbols.resolve(*k)).collect();
     func_keys.sort_unstable();
     let _ = writeln!(out, "! funcs {}", func_keys.len());
@@ -168,15 +168,11 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
         let idx = s.func_sig_idx(key)
             .expect("key listed from func_sig_index keys");
         let f = &s.func_sigs[&idx];
-        let (module, name) = match key.split_once('\x00') {
-            Some((m, n)) => (m, n),
-            None => ("-", key),
-        };
         let _ = writeln!(
             out,
             "func {}::{} params=[{}] ret={} async={} throws={} refs=[{}] retref={}",
-            module,
-            name,
+            f.module_name,
+            f.name,
             f.type_params.iter().map(|t| t.as_ref()).collect::<Vec<_>>().join(","),
             ty_str(ta, f.return_type),
             f.is_async,

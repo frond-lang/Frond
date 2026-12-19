@@ -10,6 +10,7 @@ use super::{
     ReceiverValue, RecordRef, RecordShape, Scalar, ScalarSoA, SenderValue, ThrowPayload,
     ThrowValue, Value,
 };
+use crate::engine::Thread::Handle as ThreadHandle;
 use crate::ir::Ir::DataFlowGraph;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -53,6 +54,7 @@ enum Object {
     },
     Throw(Result<Atom, Atom>),
     Error(ErrorValue),
+    ThreadHandle(ThreadHandle),
 }
 
 #[derive(Clone)]
@@ -152,7 +154,6 @@ impl Encoder<'_> {
                                     | "TcpListener"
                                     | "UdpSocket"
                                     | "AcceptResult"
-                                    | "JoinHandle"
                             ) {
                                 return Err(format!("{name} cannot cross a thread boundary"));
                             }
@@ -216,6 +217,11 @@ impl Encoder<'_> {
                                 Builder::Throw(is_ok)
                             }
                             HeapObj::ErrorVal(e) => Builder::Error(e.clone()),
+                            HeapObj::ThreadHandle(handle) => {
+                                self.objects[index] = Object::ThreadHandle(handle.clone());
+                                results.push(Atom::Object(index));
+                                continue;
+                            }
                             HeapObj::AsyncVal(_) => {
                                 return Err("Async<T> cannot cross a thread boundary".to_owned())
                             }
@@ -464,6 +470,9 @@ impl Snapshot {
                     },
                 })),
                 Object::Error(e) => Value::ref_val(HeapObj::ErrorVal(e.clone())),
+                Object::ThreadHandle(handle) => {
+                    Value::ref_val(HeapObj::ThreadHandle(handle.clone()))
+                }
             };
         }
         for (index, obj) in objects.iter().enumerate() {

@@ -367,12 +367,10 @@ pub(crate) fn analyze_simd_map(
                         matches!(
                             op,
                             SOp::Add | SOp::Sub | SOp::Mul
-                                | SOp::Shl | SOp::Shr | SOp::BitAnd | SOp::BitOr | SOp::BitXor
+                                | SOp::BitAnd | SOp::BitOr | SOp::BitXor
                         )
-                        // Div/Mod excluded: scalar path panics on /0; the
-                        // packed wrapping_div would diverge. Shift/bitwise
-                        // are lane-exact (strength reduction emits Shl for
-                        // `* 2`).
+                        // Div/mod and shifts can return ArithmeticError or trap.
+                        // A packed operation cannot exit on the first invalid lane.
                     }
                     STy::F64 => {
                         if family.is_none() {
@@ -1728,10 +1726,9 @@ pub(crate) fn build_scalar_prog_for_ex(
             // executor materializes every arm value unconditionally, but the
             // generic path only runs the taken arm. ArrayIndex (bounds
             // PANIC) and FieldGet (throws FieldError eagerly at the op, not
-            // as a value) are observable on arms that never run. The scalar
-            // div/mod/shift traps are VALUE-level throws (an unselected arm
-            // produces a Throw value that is simply dropped — observably
-            // identical to never running the arm), so they stay admissible.
+            // as a value) are observable on arms that never run. Checked
+            // integer operations also exit the enclosing function on failure,
+            // so they cannot run eagerly in an unselected arm.
             let pure_value = cf == 0
                 || cf == 47
                 || cf == 279 /* deref READ (non-Cell operand degrades to a value clone) */
@@ -1739,7 +1736,8 @@ pub(crate) fn build_scalar_prog_for_ex(
                              through its VALUE — dead chains are DCE'd
                              (liveness-driven, below) */
                 || cf == 288
-                || classify_scalar_cf(cf).is_some();
+                || classify_scalar_cf(cf).is_some()
+                    && !crate::ir::Ir::is_control_flow_compute_fn(n.compute_fn);
             if !pure_value {
                 return None;
             }
@@ -1848,6 +1846,12 @@ pub(crate) fn build_scalar_prog_for_ex(
             }
             cf if classify_scalar_cf(cf).is_some() => {
                 let (ty, op) = classify_scalar_cf(cf).unwrap();
+                // These operations can exit the current function. Scalar
+                // programs have no control-flow return channel, so leave
+                // their containing subgraph on the ordinary compute path.
+                if matches!(op, SOp::Div | SOp::Mod | SOp::Shl | SOp::Shr) {
+                    return None;
+                }
                 let unary = matches!(op, SOp::Neg | SOp::BitNot | SOp::Not);
                 // Extra inputs beyond the operands are effect-chain ordering
                 // deps — satisfied by the plan's linear order.

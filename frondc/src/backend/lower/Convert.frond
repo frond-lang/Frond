@@ -19,11 +19,11 @@ import backend.runtime.IntegerText.{integer_string_ir}
 import backend.runtime.FloatText.{float_string_ir}
 import backend.lower.Closures.{force_lazy}
 import backend.lower.Concurrent.{closure_entry, managed_pack}
-import backend.instance.Registry.{record_upcast, mark_reachable, receiver_method_row, row_params, row_result, row_async}
+import backend.instance.Registry.{record_upcast, mark_reachable, receiver_method_row_mode, row_params, row_result, row_async}
 import backend.runtime.Tracing.{begin_roots, emit_write, finish_roots, root_stack_object, root_value}
 import std.ffi.FfiError
 
-// 输入和结果可能具有不同的元素表示，如 str[] 拼入 str?[]。
+// Input and output elements can have different representations, for example when concatenating str[] into str?[].
 pub fun copy_elements(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, fref: u64,
     a: TypeArena, s: SemaRes, src: u64, dst_base: u64, dst: u64, len: u64, src_h: u32, dst_h: u32): Throw<void, FfiError> {
     val i64ty = llty_for(lib, ctx, cache, TI64)?
@@ -134,23 +134,23 @@ fun char_to_string(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, value: u64)
     Ok(out)
 }
 
-// ── 值转型 ─────────────────────────────────────────────────────────
+// ── Value conversion ───────────────────────────────────────────────────────
 
-// v: from → to(两类型句柄)。同类宽窄/符号化、int↔float、bool↔X;
-// 位宽相同 = 恒等(char↔i32 走此短路,免非法 same-size trunc)。
+// Convert v from one type handle to another. Supported cases include integer width and signedness changes, int-to-float,
+// and bool-to-value conversions. Equal-width conversions are identities, including char to i32, avoiding invalid same-size truncation.
 pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, v: u64, from_h: u32, to_h: u32, name: str): Throw<u64, FfiError> {
     if from_h == to_h {
         return Ok(v)
     }
-    // 双侧先归一(sema 局部声明/实参位的嵌套泛型聚合是
-    // arena TGeneric 句柄,消费面统一 TAdt)。
+    // Normalize both sides first. Nested generic aggregates in local declarations and arguments may still use
+    // arena TGeneric handles; consumers use the normalized TAdt form.
     val from_h1 = sanitize_arg(a, s, from_h)
     val to_h1 = sanitize_arg(a, s, to_h)
     if from_h1 == to_h1 {
         return Ok(v)
     }
-    // 深解析双侧(壳内 var 已绑定,浅 resolve 不入 detail)。
+    // Deep-resolve both sides because type variables inside wrappers may already be bound, while shallow resolve does not inspect details.
     val from_h2 = deep_resolve(a, from_h1)
     val to_h2 = deep_resolve(a, to_h1)
     if from_h2 != from_h || to_h2 != to_h {
@@ -158,9 +158,9 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
             return Ok(v)
         }
     }
-    // 单侧 open 的同形聚合转换 = 直通——open 侧是 inst
-    // 重放跳 unify 的悬空记录型,无布局信息;值本体已按具体派生构造
-    //(字面量 elem 从元素派生 / 调用点物化)。
+    // A same-shape aggregate conversion with one open side passes the value through. The open side is an instance-replay
+    // record type whose unification was skipped and whose layout is unavailable. The value already has its concrete derived form,
+    // from the literal element type or call-site materialization.
     {
         val ofk = agg_kind(a, s, from_h2)
         val otk = agg_kind(a, s, to_h2)
@@ -186,9 +186,9 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         while i < order.len() {
             val entry = order.get(i)!
             val sig = entry.m
-            val row = receiver_method_row(lib, ctx, a, s, cache, from_h2, sig.name, -1)? as usize
+            val row = receiver_method_row_mode(lib, ctx, a, s, cache, from_h2, sig.name, -1, sig.is_async)? as usize
             val ph = row_params(row)
-            val decl = s.trait_methods.get(Semares.trait_method_key(entry.origin, sig.name))
+            val decl = s.trait_methods.get(Semares.trait_method_key(entry.origin, sig.name, sig.is_async))
             if decl == null || ph.len() as i64 != sig.param_count || row_async(row) != sig.is_async {
                 throw FfiError(Other, "invalid implementation of {trait_id}.{sig.name}")
             }
@@ -216,17 +216,16 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         val forced = force_lazy(lib, ctx, builder, current_function(), cache, a, s, v, inner)?
         return conv_value(lib, ctx, builder, cache, a, s, forced, inner, to_h2, name)
     }
-// 聚合值以不透明指针表示。同型聚合可直接传递；数组、记录、ADT 和
-// nullable 还需满足各自的结构兼容条件。T 到 T? 需要构造 Some，T? 到 T
-// 仅在语义分析已证明非空时读取载荷。其他聚合转换均报告错误。
+// Aggregate values are opaque pointers. Identical aggregate types pass through directly. Arrays, records, ADTs, and
+// nullable types also require their respective structural compatibility. T to T? constructs Some; T? to T reads the payload
+// only after semantic analysis proves it non-null. Other aggregate conversions are errors.
     if is_agg_kind(fk) || is_agg_kind(tk) {
-        // T → T? = Some 包装(box:标量/聚合统一——聚合值本就是
-        // ptr,store payload 即可);T? → T = payload 装载(unbox:流窄化
-        // 路径,sema 已保证非 null)。
+        // T to T? boxes Some. Scalars and aggregates share the same path because aggregates are already pointers.
+        // Storing the payload is sufficient. T? to T loads the payload only on a flow-narrowed path where sema proved it non-null.
         if fk != 9 && tk == 9 {
-            // T → T? = Some 包装。inner 同型直 box;标量族先 conv 到
-            // inner 再 box(字面量 arm 体/初值形态:i32 → i64?);聚合
-            // 须同型(str → str?)。
+            // For T to T?, box directly when the inner type matches.
+            // Otherwise convert a scalar to the inner type before boxing, as with an i32 literal in an i64? arm or initializer.
+            // Aggregates require identical inner types, such as str and str?.
             val inner = Arena.nullable_inner(a, Arena.resolve(a, to_h2))
             if ty_same(a, s, from_h, inner) {
                 return nullable_box_val(lib, ctx, builder, cache, a, s, v, inner)
@@ -237,8 +236,8 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
             }
         }
         if fk == 9 && tk != 9 {
-            // T? → T = payload 装载后 conv 到目标(流窄化路径,sema 已
-            // 保证非 null;inner → 目标走常规 conv:i64? → i32 截窄等)。
+            // For T? to T, load the payload and convert it to the target type. On a flow-narrowed path sema proved it non-null;
+            // the inner value then follows the usual conversion path, such as narrowing i64? to i32.
             val inner = Arena.nullable_inner(a, Arena.resolve(a, from_h2))
             val uv = nullable_unbox_val(lib, ctx, builder, cache, a, s, v, inner)?
             return conv_value(lib, ctx, builder, cache, a, s, uv, inner, to_h, name)
@@ -256,17 +255,17 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
             return char_to_string(lib, ctx, builder, cache, v)
         }
         if fk != 10 && tk == 10 {
-            // 值 → Throw(V 位开放)= Ok 装箱(重放未绑 V 的
-            // join 形;tag=0 + 载荷)。
+            // Convert a value to Throw with an open V slot by boxing it as Ok. Replay has left V unresolved in the
+            // join type, so write tag 0 and the payload.
             return throw_box_val(lib, ctx, builder, cache, a, s, v, from_h2, false)
         }
         if fk == 10 && tk == 4 {
-            // Throw → void = 语句位丢弃(expr? 传播链的
-            // 收尾 conv;Err 路径已由 PropagateE 短路)。
+            // Convert Throw to void when discarding a value in statement position, such as the final conversion in a propagation chain.
+            // PropagateE has already short-circuited the Err path.
             return Ok(void_ir_value(lib, ctx, cache)?)
         }
         if fk == 4 && tk == 10 {
-            // void 表示为 Ok 值，并使用不会被读取的 i64 占位载荷。
+            // Represent void as an Ok value with an i64 placeholder payload that is never read.
             val vp = Arena.thr_parts(a, to_h2)
             val vc0 = throw_box_val(lib, ctx, builder, cache, a, s,
                 Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, 0u64, false)?,
@@ -289,8 +288,8 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
                 TAdt(_) => {
                     match to {
                         TAdt(_) => {
-                            // 名义恒等:detail id 每次推断新分配,不可靠;
-                            // 非泛型面同名即同型。
+                            // Nominal identity uses the type name because inference allocates a new detail ID each time;
+                            // for non-generic types, equal names denote the same type.
                             val fname = record_name_of(a, from_h2) ?? ""
                             val tname = record_name_of(a, to_h2) ?? ""
                             if fname.len() > 0 && (fname == tname || record_upcast(a, s, from_h2, to_h2)) {
@@ -314,7 +313,7 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
             }
         }
         if fk == 8 && tk == 8 {
-            // 多 ctor ADT:非泛型面同名即同型。
+            // For a multi-constructor ADT, equal names denote the same type when it is non-generic.
             val fname = record_name_of(a, from_h2) ?? ""
             val tname = record_name_of(a, to_h2) ?? ""
             if fname.len() > 0 && (fname == tname || record_upcast(a, s, from_h2, to_h2)) {
@@ -322,8 +321,8 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
             }
         }
         if fk == 10 && tk == 10 {
-            // Throw<T,E> → Throw<T?,E> 的 Ok 载荷需包装成 Some。
-            // Err 块可直接传递，不能按 Ok 的布局读取。
+            // When converting Throw<T, E> to Throw<T?, E>, wrap the Ok payload in Some.
+            // Pass the Err block through directly; it must not be read using the Ok layout.
             val src = Arena.thr_parts(a, from_h2).a
             val dst = Arena.thr_parts(a, to_h2).a
             if agg_kind(a, s, src) != 9 && agg_kind(a, s, dst) == 9
@@ -353,10 +352,10 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
             }
         }
         if fk == 9 && tk == 9 {
-            // nullable:inner 递归同型即恒等(块布局同键)。
-            // 裸 null 直通:NullLit 的 sema 类型 = TNullable(fresh var),
-            // 任一侧 inner 是开放类型变量即视为 null 块传递(payload 永不
-            // 读——判空后短路,块布局差异不可观察)。
+            // For nullable values, recursively identical inner types make the conversion an identity.
+            // Pass a bare null through directly. NullLit has type TNullable(fresh var) in sema,
+            // so an open type variable on either side is treated as a null block. Its payload is never read
+            // because null checks short-circuit, making any block-layout difference unobservable.
             val ifr = Arena.resolve(a, from_h2)
             val itr = Arena.resolve(a, to_h2)
             val fi = Arena.nullable_inner(a, ifr)
@@ -449,7 +448,7 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         val callee = external_fn(lib, current_module(), cache, symbol, ft)?
         Llvm.build_call2(lib, builder, ft, callee, [v], name)
     } else if fk == 2 && tk == 1 {
-        // 经 i32 中转(zext → sitofp)。
+        // Convert through i32 using zero extension followed by signed int-to-float conversion.
         val i32ty = llty_for(lib, ctx, cache, TI32)?
         val w = Llvm.build_zext(lib, builder, v, i32ty, name + "w")?
         val to_ty = llty_for(lib, ctx, cache, to)?
@@ -460,7 +459,7 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     } else if fk == 2 && tk == 2 {
         Ok(v)
     } else if fk == 4 && tk == 4 {
-        // void→void 恒等(extern/void 调用在语句位的收尾 conv)。
+        // A void-to-void identity conversion, used to finish extern or void calls in statement position.
         Ok(v)
     } else {
         throw FfiError(Other,
@@ -468,12 +467,12 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     }
 }
 
-// ── 表达式 lowering ────────────────────────────────────────────────
+// ── Expression lowering ─────────────────────────────────────────────────────
 
-// ── 递归生成值的调试字符串 ─────────────────────────────
-// 格式:record = Name(f: v, ...);ADT = Ctor(f: v, ...)(零参 = 裸名);
-// 数组 = [v, ...];nullable = null/内层;Throw = Ok(v)/Err(e);
-// bool = true/false;void = "void";整型 = itoa;str = 恒等;
+// ── Build a debug string recursively from a value ─────────────────────────
+// Format records as Name(f: v, ...) and ADTs as Ctor(f: v, ...), with bare names for zero-argument constructors;
+// format arrays as [v, ...], nullable values as null or their inner value, and Throw values as Ok(v) or Err(e).
+// Booleans use true or false, void uses "void", integers use itoa, and strings pass through unchanged.
 // Aggregate helpers are cached by type. Their runtime parent chain stops
 // cycles while allowing arbitrarily deep acyclic values to format fully.
 pub fun repr_value_ir(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str, u64>,
@@ -595,7 +594,7 @@ fun repr_value_body(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str,
             str_lit_global(lib, ctx, cache, "true")?, "bs")
     }
     if k == 9 {
-        // nullable:tag@0 = 0 → "null";1 → unbox 内层递归。
+        // Nullable layout: tag at offset 0 is 0 for null and 1 for Some. Unbox and recurse into the inner value for Some.
         val i64ty2 = llty_for(lib, ctx, cache, TI64)?
         val inner = Arena.nullable_inner(a, rh)
         val pt = llty_for_h(lib, ctx, cache, a, s, rh)?
@@ -619,7 +618,7 @@ fun repr_value_body(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str,
         return Llvm.build_load(lib, builder, pt, slot, "nv.v")
     }
     if k == 10 {
-        // Throw:tag@0 = 0 → Ok(V@1);1 → Err(E@1)(per 臂布局,payload@1)。
+        // Throw layout: tag at offset 0 is 0 for Ok(V at offset 1) and 1 for Err(E at offset 1). Each arm stores its payload at offset 1.
         val i64ty3 = llty_for(lib, ctx, cache, TI64)?
         val parts = Arena.thr_parts(a, rh)
         val pt3 = llty_for_h(lib, ctx, cache, a, s, rh)?
@@ -651,7 +650,7 @@ fun repr_value_body(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str,
         return Llvm.build_load(lib, builder, pt3, slot3, "tw.v")
     }
     if k == 7 {
-        // record:Name(f: v, ...)——静态拼段(字段数编译期已知)。
+        // Record layout: Name(f: v, ...). Field names are known at compile time, so append each formatted part directly.
         val nominal = record_name_of(a, rh)
         val name = Semares.tail_seg(nominal ?? "")
         val def = Semares.declared_type(s, nominal ?? "")
@@ -678,7 +677,7 @@ fun repr_value_body(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str,
         str_concat(lib, ctx, builder, cache, acc,
             str_lit_global(lib, ctx, cache, if nominal == null { "\}" } else { ")" })?)
     } else if k == 8 {
-        // 多 ctor ADT:tag@0 运行期分派 → Ctor(f: v, ...)。
+        // For a multi-constructor ADT, dispatch on the runtime tag and format the matching Ctor(f: v, ...) value.
         val tn = record_name_of(a, rh) ?? "?"
         val nctor = Semares.adt_ctor_count(s, tn)
         if nctor <= 0 {
@@ -713,7 +712,7 @@ fun repr_value_body(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str,
                     val c = cdefs[ci as usize]
                     val lt = adt_ctor_layout(lib, ctx, cache, a, s, rh, ci)?
                     if c.field_names.len() == 0 {
-                        // 零参数构造器仅输出构造器名称，不追加括号。
+                        // A zero-argument constructor prints only its name, without parentheses.
                         Llvm.build_store(lib, builder, str_lit_global(lib, ctx, cache, "{c.name}")?, slot4)?
                     } else {
                     var acc4 = str_lit_global(lib, ctx, cache, "{c.name}(")?
@@ -754,7 +753,7 @@ fun repr_value_body(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str,
         Llvm.position_builder_at_end(lib, builder, merge)?
         return Llvm.build_load(lib, builder, pt4, slot4, "ad.v")
     } else if k == 6 {
-        // 数组:[v, ...]——运行期循环拼接。
+        // Array format: [v, ...]. Append each element in a runtime loop.
         val elem = sanitize_arg(a, s, arr_elem_of(a, rh))
         val i64ty5 = llty_for(lib, ctx, cache, TI64)?
         val i8ty5 = llty_for(lib, ctx, cache, TI8)?

@@ -20,6 +20,7 @@ var tls_staged: u64 = 0
 var tls_transfer_error: u64 = 0
 
 fun last_transfer_error(): u64 { tls_transfer_error }
+pub fun set_transfer_error(code: u64): void { tls_transfer_error = code }
 
 fun retain_shared(control: u64): void { raw_fetch_add(control, 1) }
 
@@ -128,7 +129,7 @@ fun publish(value: u64, dest: u64): u64 {
     tls_transfer_error = 0
     val packet = copy_graph(value)
     if packet == 0 {
-        tls_transfer_error = 1
+        if tls_transfer_error == 0 { tls_transfer_error = 1 }
         return 0u64
     }
     val valid = visit_packet(packet, dest)

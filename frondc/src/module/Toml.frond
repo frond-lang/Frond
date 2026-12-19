@@ -1,7 +1,7 @@
-// 解析 Root.toml 使用的 TOML 子集。
+// Parse the TOML subset used by Root.toml.
 //
-// 支持单段表名、键值对、基本字符串、整数、布尔值、数组和注释。
-// 解析结果使用扁平的表名、键和值列表，供清单字段按键查询。
+// Supported syntax includes single-segment table names, key-value pairs, basic strings, integers, booleans, arrays, and comments.
+// The parser returns flat lists of table names, keys, and values for manifest-field lookup.
 
 import std.collections.List
 import std.core.types.I64
@@ -16,7 +16,7 @@ pub type TKv = TKv(pub table: str, pub key: str, pub value: Tv)
 
 pub type TomlErr = TomlErr(pub message: str)
 
-// Root.toml 工程清单字段及其默认值。
+// Root.toml project-manifest fields and their defaults.
 pub type ManifestD = ManifestD(pub name: str, pub entry: str, pub output_dir: str, pub opt_level: i64)
 
 val SP: u8 = 32 as u8
@@ -43,7 +43,7 @@ fun is_digit(ch: u8): bool { ch >= (48 as u8) && ch <= (57 as u8) }
 
 fun is_inline_ws(ch: u8): bool { ch == SP || ch == 9 as u8 || ch == 13 as u8 }
 
-// 解析入口:成功返回扁平键值列表,失败返回 TomlErr(调用方判 bad)。
+// Parse a manifest and return flat key-value lists on success. Return TomlErr on failure for the caller to classify.
 pub fun parse(text: str): Throw<List<TKv>, TomlErr> {
     val tc = Tc(text.bytes(), 0, "", List.empty(), List.empty())
     tc.run()
@@ -63,14 +63,14 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
 
     fun &advance(): void { pos = pos + 1 }
 
-    // 行内空白(空格/Tab/CR)。换行(LF)由调用方处理。
+    // Whitespace within a line (space, tab, or CR). The caller handles LF.
     fun &skip_ws(): void {
         while !eof() && is_inline_ws(cur()) {
             advance()
         }
     }
 
-    // 换行 + 空白 + 注释全跳(数组元素之间/顶层项目之间)。
+    // Skip newlines, whitespace, and comments between array items or top-level entries.
     fun &skip_gap(): void {
         while !eof() {
             val c = cur()
@@ -86,7 +86,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
         }
     }
 
-    // 值/键之后的行尾:空白 +(注释)?,然后必须 LF 或 EOF。
+    // After a value or key, allow whitespace and an optional comment, then require LF or EOF.
     fun &expect_eol(what: str): Throw<void, TomlErr> {
         skip_ws()
         if eof() {
@@ -104,7 +104,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
         fail_unit("trailing characters after " + what)
     }
 
-    // 裸键:[A-Za-z0-9_-]+(空 → err)。
+    // Bare keys match [A-Za-z0-9_-]+. An empty key is an error.
     fun bare_key(what: str): Throw<str, TomlErr> {
         val start = pos
         while !eof() && is_bare(cur()) {
@@ -131,7 +131,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
         Ok(kvs)
     }
 
-    // 表头:[name] — 单段裸键;点分表头不在 Root.toml 子集内。
+    // Table headers use one bare key in [name]. Dotted table headers are outside the Root.toml subset.
     fun &table_header(): Throw<void, TomlErr> {
         advance()
         skip_ws()
@@ -270,11 +270,11 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
         if pos == digits_start {
             return fail("invalid integer")
         }
-        // 拒绝带前导零的多位十进制整数。
+        // Reject multi-digit decimal integers with leading zeroes.
         if pos - digits_start > 1 && data[digits_start as usize] == 48 as u8 {
             return fail("leading zero in integer")
         }
-        // 超过 19 位的整数不可能落在 i64 范围内，直接报告溢出。
+        // An integer longer than 19 digits cannot fit in i64, so report overflow immediately.
         if pos - digits_start > 19 {
             return fail("integer too large")
         }
@@ -316,7 +316,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
     }
 }
 
-// ── Manifest 提取 ─────────────────────────────────────────────────
+// ── Manifest extraction ──
 
 fun find_kv(kvs: List<TKv>, table: str, key: str): Tv? {
     var i: usize = 0
@@ -330,8 +330,8 @@ fun find_kv(kvs: List<TKv>, table: str, key: str): Tv? {
     null
 }
 
-// [package].name 必须是字符串。entry 和 output_dir 可省略；opt_level 必须是
-// 0 到 255 的整数。字段缺失或类型无效时返回 null。
+// [package].name must be a string. entry and output_dir are optional. opt_level must be an integer from
+// 0 through 255. Return null when a field is missing or has an invalid type.
 pub fun manifest_from(kvs: List<TKv>): ManifestD? {
     match find_kv(kvs, "package", "name") {
         TS(name) => {

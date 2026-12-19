@@ -11,6 +11,158 @@ impl<'a> InferContext<'a> {
         types_equal(self.arena, a, b)
     }
 
+    /// Checks the directional fixed-length contract from an expected type to
+    /// the value supplied for it. Dynamic arrays remain valid for dynamic
+    /// array slots, while a fixed-length slot requires a statically known
+    /// matching length.
+    pub(super) fn fixed_array_length_mismatch(
+        &self,
+        expected: TypeHandle,
+        actual: TypeHandle,
+    ) -> Option<String> {
+        use crate::types::Ty::Type;
+
+        fn inspect(
+            ctx: &InferContext<'_>,
+            expected: TypeHandle,
+            actual: TypeHandle,
+            depth: usize,
+            seen: &mut std::collections::HashSet<(u32, u32)>,
+        ) -> Option<String> {
+            if depth >= 64 {
+                return None;
+            }
+            let expected = ctx.arena.resolve(expected);
+            let actual = ctx.arena.resolve(actual);
+            if expected == actual || !seen.insert((expected.0, actual.0)) {
+                return None;
+            }
+
+            let expected_ty = ctx.arena.get(expected);
+            let actual_ty = ctx.arena.get(actual);
+            match (expected_ty, actual_ty) {
+                (Type::TypeVar(_), _)
+                | (_, Type::TypeVar(_) | Type::Unknown | Type::Never | Type::Void) => None,
+                (Type::Array(_), Type::Array(_)) => {
+                    let (expected_elem, expected_size) = ctx.arena.array_parts(expected);
+                    let (actual_elem, actual_size) = ctx.arena.array_parts(actual);
+                    if ctx.arena.array_is_fixed(expected) {
+                        if let Some(expected_size) = expected_size {
+                            match actual_size {
+                                Some(actual_size) if actual_size == expected_size => {}
+                                Some(actual_size) => {
+                                    return Some(format!(
+                                        "fixed array length mismatch: expected {}, found {}",
+                                        expected_size, actual_size
+                                    ));
+                                }
+                                None => {
+                                    return Some(format!(
+                                        "cannot verify fixed array length {} from a dynamically sized array",
+                                        expected_size
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    inspect(ctx, expected_elem, actual_elem, depth + 1, seen)
+                }
+                (Type::Nullable(_), Type::Nullable(_)) => inspect(
+                    ctx,
+                    ctx.arena.nullable_inner(expected),
+                    ctx.arena.nullable_inner(actual),
+                    depth + 1,
+                    seen,
+                ),
+                (Type::Nullable(_), _) => inspect(
+                    ctx,
+                    ctx.arena.nullable_inner(expected),
+                    actual,
+                    depth + 1,
+                    seen,
+                ),
+                (Type::Throw(_), Type::Throw(_)) => {
+                    let (expected_value, expected_error) = ctx.arena.throw_parts(expected);
+                    let (actual_value, actual_error) = ctx.arena.throw_parts(actual);
+                    inspect(ctx, expected_value, actual_value, depth + 1, seen)
+                        .or_else(|| inspect(ctx, expected_error, actual_error, depth + 1, seen))
+                }
+                (Type::Throw(_), _) => inspect(
+                    ctx,
+                    ctx.arena.throw_parts(expected).0,
+                    actual,
+                    depth + 1,
+                    seen,
+                ),
+                (Type::Ref(_), Type::Ref(_)) => inspect(
+                    ctx,
+                    ctx.arena.ref_parts(expected).0,
+                    ctx.arena.ref_parts(actual).0,
+                    depth + 1,
+                    seen,
+                ),
+                (Type::Async(_), Type::Async(_)) => inspect(
+                    ctx,
+                    ctx.arena.async_value(expected),
+                    ctx.arena.async_value(actual),
+                    depth + 1,
+                    seen,
+                ),
+                (Type::Record(_), Type::Record(_)) => {
+                    let expected_fields = ctx.arena.record_fields(expected);
+                    let actual_fields = ctx.arena.record_fields(actual);
+                    if expected_fields.len() != actual_fields.len() {
+                        return None;
+                    }
+                    expected_fields.iter().zip(actual_fields.iter()).find_map(|(e, a)| {
+                        inspect(ctx, e.ty, a.ty, depth + 1, seen)
+                    })
+                }
+                (Type::Adt(_), Type::Adt(_)) => {
+                    let (expected_name, expected_args) = ctx.arena.adt_parts(expected);
+                    let (actual_name, actual_args) = ctx.arena.adt_parts(actual);
+                    if expected_name != actual_name || expected_args.len() != actual_args.len() {
+                        return None;
+                    }
+                    expected_args.iter().zip(actual_args.iter()).find_map(|(&e, &a)| {
+                        inspect(ctx, e, a, depth + 1, seen)
+                    })
+                }
+                (Type::Generic(_), Type::Generic(_)) => {
+                    let (expected_name, expected_args) = ctx.arena.generic_parts(expected);
+                    let (actual_name, actual_args) = ctx.arena.generic_parts(actual);
+                    if expected_name != actual_name || expected_args.len() != actual_args.len() {
+                        return None;
+                    }
+                    expected_args.iter().zip(actual_args.iter()).find_map(|(&e, &a)| {
+                        inspect(ctx, e, a, depth + 1, seen)
+                    })
+                }
+                (Type::Fn(_), Type::Fn(_)) => {
+                    let (expected_params, expected_ret) = ctx.arena.fn_parts(expected);
+                    let (actual_params, actual_ret) = ctx.arena.fn_parts(actual);
+                    if expected_params.len() != actual_params.len() {
+                        return None;
+                    }
+                    expected_params
+                        .iter()
+                        .zip(actual_params.iter())
+                        .find_map(|(&e, &a)| inspect(ctx, e, a, depth + 1, seen))
+                        .or_else(|| inspect(ctx, expected_ret, actual_ret, depth + 1, seen))
+                }
+                _ => None,
+            }
+        }
+
+        inspect(
+            self,
+            expected,
+            actual,
+            0,
+            &mut std::collections::HashSet::new(),
+        )
+    }
+
     // ── throw_check methods ──
 
     /// Unifies a function's declared return type with the type inferred from its body.
@@ -29,18 +181,32 @@ impl<'a> InferContext<'a> {
         let declared_ty = self.arena.get(r_declared);
         let inferred_ty = self.arena.get(r_inferred);
 
-        // async function: the declared return type should be Async<X> and the body infers Async<Y>;
-        // recursively unify the inner types X and Y.
-        if let (Type::Async(_), Type::Async(_)) = (declared_ty, inferred_ty) {
-            let da = self.arena.async_value(r_declared);
-            let ia = self.arena.async_value(r_inferred);
-            return self.unify_return_type(da, ia, line, column);
-        }
-        // async function body directly returns the inner value (not Async-wrapped):
-        // declared Async<X>, body infers Y → recursively unify X with Y.
+        // An async declaration exposes Async<X>, while its body produces X.
+        // Returning another Async handle therefore requires the explicit
+        // nested result type Async<Async<X>> and an explicit await to flatten.
         if let Type::Async(_) = declared_ty {
             let da = self.arena.async_value(r_declared);
+            // Strip exactly the function wrapper. If its declared result is
+            // itself Async, compare that nested handle without stripping it.
+            if matches!(self.arena.get(self.arena.resolve(da)), Type::Async(_)) {
+                if let Some(mismatch) = self.fixed_array_length_mismatch(da, r_inferred) {
+                    self.add_error_at(
+                        &format!("return type mismatch: {}", mismatch),
+                        line,
+                        column,
+                    );
+                }
+                return self.arena.unify(da, r_inferred);
+            }
             return self.unify_return_type(da, r_inferred, line, column);
+        }
+
+        if let Some(mismatch) = self.fixed_array_length_mismatch(r_declared, r_inferred) {
+            self.add_error_at(
+                &format!("return type mismatch: {}", mismatch),
+                line,
+                column,
+            );
         }
 
         match declared_ty {
@@ -107,6 +273,33 @@ impl<'a> InferContext<'a> {
                 }
             }
         }
+    }
+
+    /// Return the value type that an async body must produce. The function
+    /// signature stores the task wrapper, while deferred return constraints
+    /// must compare the body against its single result layer.
+    pub(crate) fn return_body_type(&mut self, declared: TypeHandle, is_async: bool) -> TypeHandle {
+        let resolved = self.arena.resolve(declared);
+        if is_async && matches!(self.arena.get(resolved), Type::Async(_)) {
+            self.arena.async_value(resolved)
+        } else {
+            resolved
+        }
+    }
+
+    /// Unifies a value from a `return` statement with the already unwrapped
+    /// result type stored in `expected_return`. Re-wrap it once so
+    /// `unify_return_type` removes only its synthetic function layer, keeping
+    /// an explicitly nested `Async<T>` result intact.
+    pub(crate) fn unify_body_return_type(
+        &mut self,
+        expected: TypeHandle,
+        inferred: TypeHandle,
+        line: u32,
+        column: u32,
+    ) -> Result<(), UnifyError> {
+        let wrapped = self.arena.make_async(expected);
+        self.unify_return_type(wrapped, inferred, line, column)
     }
 
     /// Immediately unifies two types; on failure, registers an Equality constraint for the fixpoint iteration to retry.
@@ -255,6 +448,14 @@ impl<'a> InferContext<'a> {
         column: u32,
         arg_is_null_lit: bool,
     ) {
+        if let Some(mismatch) = self.fixed_array_length_mismatch(param, arg) {
+            self.add_error_at(
+                &format!("argument type mismatch: {}", mismatch),
+                line,
+                column,
+            );
+            return;
+        }
         let (concrete_pair, hard_fail) = {
             let InferContext { arena, .. } = self;
             let rp = arena.resolve(param);
@@ -399,18 +600,6 @@ impl<'a> InferContext<'a> {
         let c1 = self.arena.get(r1);
         let c2 = self.arena.get(r2);
 
-        // Async unfolding: Async<X> with Y (non-Async) → recursively unify X with Y.
-        // Scenario: inside an async function body, Ok(void) returns Throw<void, '_E>,
-        // expected is Async<Throw<void, IOError>>; the Async layer must be unfolded to solve '_E.
-        if let Type::Async(_) = c1 {
-            let inner = self.arena.async_value(r1);
-            return self.try_widen_unify(inner, r2);
-        }
-        if let Type::Async(_) = c2 {
-            let inner = self.arena.async_value(r2);
-            return self.try_widen_unify(r1, inner);
-        }
-
         // Bug #60 (Plan A fully strict): numeric widening is removed — different numeric types
         // are no longer implicitly promoted; an explicit cast is required. Strict unify has already
         // been attempted above and failed; numeric type pairs fall through to the match's _ branch and return TypeMismatch.
@@ -488,50 +677,51 @@ impl<'a> InferContext<'a> {
 
     /// Checks the legality of the propagation operator `?` on an expression and returns the unfolded type.
     ///
-    /// `expected_return` is the enclosing function's return type (possibly `Async<Throw<V, E>>` or `Throw<V, E>`),
-    /// used to unify error_type so that throw propagation types correctly.
+    /// `expected_return` is the enclosing function body's result type. Async
+    /// callable wrappers have already been removed by `return_body_type`.
     ///
     /// - nullable: unfolds to the inner type.
     /// - throw: unfolds to the value type and unifies error_type with the enclosing function's error_type.
-    /// - TypeVar: deferred to the solver; returns a fresh_type_var to avoid cascading false positives.
+    /// - TypeVar: deferred until constraint solving determines the final return type.
     /// - other types: reports an error and returns the original type.
     pub fn check_propagate(
         &mut self,
         resolved_inner: TypeHandle,
         inner_ty: TypeHandle,
         expected_return: Option<TypeHandle>,
+        expected_value: Option<TypeHandle>,
         line: u32,
         column: u32,
     ) -> TypeHandle {
         let ct = self.arena.get(resolved_inner);
         match ct {
-            Type::Nullable(_) => self.arena.nullable_inner(resolved_inner),
+            Type::Nullable(_) => {
+                self.check_propagation_operand(
+                    resolved_inner, expected_return, self.in_defer, line, column,
+                );
+                self.arena.nullable_inner(resolved_inner)
+            }
             Type::Throw(_) => {
-                let (value_type, error_type) = self.arena.throw_parts(resolved_inner);
-                // Unify error_type with the enclosing function's error_type (when the outer function is a throwing one).
-                // Frond allows `?` in non-throwing functions (panics/exits on failure); in that case error_type is not propagated.
-                if let Some(er) = expected_return {
-                    let er_resolved = self.arena.resolve(er);
-                    let er_ty = self.arena.get(er_resolved);
-                    // async function: expected_return may be Async<Throw<V', E'>>.
-                    let outer_throw_handle = if let Type::Async(_) = er_ty {
-                        Some(self.arena.resolve(self.arena.async_value(er_resolved)))
-                    } else {
-                        None
-                    };
-                    let outer_resolved = outer_throw_handle.unwrap_or(er_resolved);
-                    if let Type::Throw(_) = self.arena.get(outer_resolved) {
-                        let (_, outer_err) = self.arena.throw_parts(outer_resolved);
-                        self.unify_or_constrain(error_type, outer_err);
-                    }
-                    // Non-Throw outer (e.g. void) or TypeVar: silently skip, no error.
-                }
+                let value_type = self.arena.throw_parts(resolved_inner).0;
+                self.check_propagation_operand(
+                    resolved_inner, expected_return, self.in_defer, line, column,
+                );
                 value_type
             }
             Type::TypeVar(_) => {
-                // Operand type not yet determined; defer to the solver for later judgment.
-                // Return a fresh_type_var to avoid cascading false positives in downstream lookups.
-                self.arena.fresh_type_var()
+                let output = self.arena.fresh_type_var();
+                self.pending_propagation_operands.push((
+                    resolved_inner,
+                    output,
+                    expected_return,
+                    self.in_defer,
+                    line,
+                    column,
+                ));
+                if let Some(expected) = expected_value {
+                    self.unify_or_constrain(output, expected);
+                }
+                output
             }
             _ => {
                 self.add_error_at(
@@ -544,17 +734,235 @@ impl<'a> InferContext<'a> {
         }
     }
 
-    /// Checks the expression type of a throw statement.
-    /// Frond has no try-catch; throw is a general-purpose raising mechanism that accepts any ADT/Record/Throw/TypeVar.
-    pub fn check_throw_stmt(&mut self, thrown_ty: TypeHandle, _line: u32, _column: u32) {
-        let resolved = self.arena.resolve(thrown_ty);
-        let ct = self.arena.get(resolved);
-        match ct {
-            Type::TypeVar(_) => return,   // Deferred to the unification stage.
-            Type::Throw(_) => return, // throw Error("...") returns Throw; legal.
-            Type::Adt(_) | Type::Generic(_) => return, // Error type (ordinary ADT).
-            _ => return, // Permissive: throw is a general-purpose mechanism.
+    fn check_propagation_operand(
+        &mut self,
+        operand: TypeHandle,
+        expected_return: Option<TypeHandle>,
+        in_defer: bool,
+        line: u32,
+        column: u32,
+    ) {
+        if in_defer {
+            return;
         }
+        let resolved = self.arena.resolve(operand);
+        match self.arena.get(resolved) {
+            Type::Nullable(_) => self.require_return_kind(
+                expected_return,
+                PropagationReturnRequirement::Nullable,
+                line,
+                column,
+            ),
+            Type::Throw(_) => {
+                let error_type = self.arena.throw_parts(resolved).1;
+                self.require_return_kind(
+                    expected_return,
+                    PropagationReturnRequirement::Throw(error_type),
+                    line,
+                    column,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// A throw statement raises an error from a Throw-returning function.
+    pub fn check_throw_stmt(
+        &mut self,
+        thrown_ty: TypeHandle,
+        expected_return: Option<TypeHandle>,
+        line: u32,
+        column: u32,
+    ) {
+        self.require_return_kind(
+            expected_return,
+            PropagationReturnRequirement::ThrowStatement(thrown_ty),
+            line,
+            column,
+        );
+    }
+
+    fn require_return_kind(
+        &mut self,
+        expected: Option<TypeHandle>,
+        requirement: PropagationReturnRequirement,
+        line: u32,
+        column: u32,
+    ) {
+        let Some(expected) = expected else {
+            self.report_return_requirement(requirement, line, column);
+            return;
+        };
+        let resolved = self.arena.resolve(expected);
+        if matches!(self.arena.get(resolved), Type::TypeVar(_) | Type::Unknown) {
+            self.pending_return_requirements
+                .push((resolved, requirement, line, column));
+            return;
+        }
+        self.check_return_requirement(resolved, requirement, line, column);
+    }
+
+    pub(super) fn resolve_concrete_pending_return_requirements(&mut self) {
+        let operands = std::mem::take(&mut self.pending_propagation_operands);
+        for (operand, output, expected, in_defer, line, column) in operands {
+            let resolved = self.arena.resolve(operand);
+            match self.arena.get(resolved) {
+                Type::TypeVar(_) | Type::Unknown => self.pending_propagation_operands.push((
+                    resolved, output, expected, in_defer, line, column,
+                )),
+                Type::Nullable(_) => {
+                    let value = self.arena.nullable_inner(resolved);
+                    self.unify_deferred_propagation_output(output, value, line, column);
+                    self.check_propagation_operand(resolved, expected, in_defer, line, column);
+                }
+                Type::Throw(_) => {
+                    let value = self.arena.throw_parts(resolved).0;
+                    self.unify_deferred_propagation_output(output, value, line, column);
+                    self.check_propagation_operand(resolved, expected, in_defer, line, column);
+                }
+                _ => self.add_error_at(
+                    "propagation operator '?' cannot be used on a non-nullable, non-throw expression",
+                    line,
+                    column,
+                ),
+            }
+        }
+        let pending = std::mem::take(&mut self.pending_return_requirements);
+        for (expected, requirement, line, column) in pending {
+            let resolved = self.arena.resolve(expected);
+            if matches!(self.arena.get(resolved), Type::TypeVar(_) | Type::Unknown) {
+                self.pending_return_requirements
+                    .push((resolved, requirement, line, column));
+            } else {
+                self.check_return_requirement(resolved, requirement, line, column);
+            }
+        }
+    }
+
+    pub(super) fn validate_pending_return_requirements(&mut self) {
+        let operands = std::mem::take(&mut self.pending_propagation_operands);
+        for (operand, output, expected, in_defer, line, column) in operands {
+            let resolved = self.arena.resolve(operand);
+            match self.arena.get(resolved) {
+                Type::Nullable(_) => {
+                    let value = self.arena.nullable_inner(resolved);
+                    self.unify_deferred_propagation_output(output, value, line, column);
+                    self.check_propagation_operand(resolved, expected, in_defer, line, column);
+                }
+                Type::Throw(_) => {
+                    let value = self.arena.throw_parts(resolved).0;
+                    self.unify_deferred_propagation_output(output, value, line, column);
+                    self.check_propagation_operand(resolved, expected, in_defer, line, column);
+                }
+                _ => self.add_error_at(
+                    "propagation operator '?' cannot be used on a non-nullable, non-throw expression",
+                    line,
+                    column,
+                ),
+            }
+        }
+        let pending = std::mem::take(&mut self.pending_return_requirements);
+        for (expected, requirement, line, column) in pending {
+            let resolved = self.arena.resolve(expected);
+            if matches!(self.arena.get(resolved), Type::TypeVar(_) | Type::Unknown) {
+                self.report_return_requirement(requirement, line, column);
+            } else {
+                self.check_return_requirement(resolved, requirement, line, column);
+            }
+        }
+    }
+
+    fn unify_deferred_propagation_output(
+        &mut self,
+        output: TypeHandle,
+        value: TypeHandle,
+        line: u32,
+        column: u32,
+    ) {
+        if self.try_widen_unify(output, value).is_err() {
+            self.add_error_at(
+                "propagation result type does not match its expected value type",
+                line,
+                column,
+            );
+        }
+    }
+
+    fn check_return_requirement(
+        &mut self,
+        expected: TypeHandle,
+        requirement: PropagationReturnRequirement,
+        line: u32,
+        column: u32,
+    ) {
+        let resolved = self.arena.resolve(expected);
+        match (requirement, self.arena.get(resolved)) {
+            (PropagationReturnRequirement::Nullable, Type::Nullable(_) | Type::Void) => {}
+            (PropagationReturnRequirement::Throw(source_error), Type::Throw(_)) => {
+                let (_, target_error) = self.arena.throw_parts(resolved);
+                self.check_throw_error_type(
+                    source_error,
+                    target_error,
+                    "'?' error type does not match the enclosing Throw return type",
+                    line,
+                    column,
+                );
+            }
+            (PropagationReturnRequirement::Throw(_), Type::Void) => {}
+            (PropagationReturnRequirement::ThrowStatement(source_error), Type::Throw(_)) => {
+                let (_, target_error) = self.arena.throw_parts(resolved);
+                self.check_throw_error_type(
+                    source_error,
+                    target_error,
+                    "'throw' error type does not match the enclosing Throw return type",
+                    line,
+                    column,
+                );
+            }
+            _ => self.report_return_requirement(requirement, line, column),
+        }
+    }
+
+    fn check_throw_error_type(
+        &mut self,
+        source_error: TypeHandle,
+        target_error: TypeHandle,
+        message: &str,
+        line: u32,
+        column: u32,
+    ) {
+        let strict_match = self.arena.unify(source_error, target_error).is_ok();
+        let target_is_error_interface = matches!(
+            self.arena.get(self.arena.resolve(target_error)),
+            Type::Adt(_)
+        ) && {
+            let (name, _) = self.arena.adt_parts(self.arena.resolve(target_error));
+            name == "Error"
+        };
+        if !strict_match
+            && !target_is_error_interface
+            && self.inheritance_substitutable(target_error, source_error).is_none()
+        {
+            self.add_error_at(message, line, column);
+        }
+    }
+
+    fn report_return_requirement(
+        &mut self,
+        requirement: PropagationReturnRequirement,
+        line: u32,
+        column: u32,
+    ) {
+        let message = match requirement {
+            PropagationReturnRequirement::Nullable => {
+                "nullable '?' requires a nullable or void return type"
+            }
+            PropagationReturnRequirement::Throw(_) => "'?' requires a Throw or void return type",
+            PropagationReturnRequirement::ThrowStatement(_) => {
+                "throw statement requires a Throw<T, E> return type"
+            }
+        };
+        self.add_error_at(message, line, column);
     }
 
     // ── infer_expr / infer_stmt / infer_pattern placeholders (implemented below) ──

@@ -1,12 +1,12 @@
-// 将源码字节流转换为 Frond 词法单元。
+// Convert source bytes into Frond lexical tokens.
 //
-// 词法器按字节扫描源码。字符字面量中的非 ASCII 标量占一个列宽，未知
-// 非 ASCII 字节按 UTF-8 序列消费且不增加列号。原始块的词素不含定界符。
-// 字符串插值支持嵌套字符串，并跳过转义后的分隔符。
+// The lexer scans source bytes. A non-ASCII scalar in a character literal counts as one column. Unknown non-ASCII input is consumed by UTF-8 sequence without advancing the column.
+// Raw-block lexemes exclude their delimiters.
+// String interpolation supports nested strings and skips escaped delimiters.
 
 import std.collections.List
 
-// ── 词法单元种类（名称与诊断转储格式保持一致）──
+// ── Token kinds (names must match the diagnostic dump format) ──
 
 pub type TokKind =
     | IntLiteral | FloatLiteral | CharLiteral | StringLiteral
@@ -29,10 +29,10 @@ pub type TokKind =
     | At | RawBlock
     | Eof | Err
 
-// 词法单词:lexeme 用源字节区间表示(start 含 / end 不含)。
+// A token stores its lexeme as a source-byte range with an inclusive start and exclusive end.
 pub type Tk = Tk(pub kind: TokKind, pub start: i64, pub end: i64, pub line: i64, pub column: i64)
 
-// ── ASCII 字节常量 ──
+// ── ASCII byte constants ──
 
 val B_TAB: u8 = 9 as u8
 val B_LF: u8 = 10 as u8
@@ -92,7 +92,7 @@ val B_LBRK: u8 = 91 as u8
 val B_RBRK: u8 = 93 as u8
 val B_QUEST: u8 = 63 as u8
 
-// ── ASCII 字符分类 ──
+// ── ASCII character classes ──
 
 fun is_digit(ch: u8): bool { ch >= B_U0 && ch <= B_U9 }
 
@@ -120,17 +120,17 @@ fun hex_value(ch: u8): i64 {
     }
 }
 
-// 将数值归约到 u32 范围内，以保留无符号 32 位环回语义。
+// Reduce numeric values modulo 2^32 to preserve unsigned 32-bit wraparound semantics.
 fun u32_wrap(v: i64): i64 { v % 4294967296 }
 
-// char::from_u32 的合法性:代理区与 > U+10FFFF 无字符形式。
+// char::from_u32 rejects surrogate code points and values above U+10FFFF.
 fun valid_codepoint(value: i64): bool {
     if value > 1114111 { return false }
     if value >= 55296 && value <= 57343 { return false }
     true
 }
 
-// 关键字表(true/false/null 是字面量种类)。
+// Keyword table. true, false, and null are token literal kinds.
 fun keyword_type(text: str): TokKind {
     match text {
         "fun" => KwFun
@@ -171,7 +171,7 @@ fun keyword_type(text: str): TokKind {
 
 pub type LexErr = LexErr(msg: str)
 
-// ── 词法器本体 ──
+// ── Lexer state ──
 
 pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
 
@@ -179,7 +179,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
 
     fun at(i: i64): u8 { src[i as usize] }
 
-    // 匹配时消费一个字节，并同步更新源码位置。
+    // Consume one byte and update the source position.
     fun &match_char(expected: u8): bool {
         if pos >= n() { return false }
         if at(pos) != expected { return false }
@@ -197,7 +197,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Tk(kind, start, pos, sl, sc)
     }
 
-    // 扫整个源码流入 out;词法错误发 Err 单词后继续(不中断)。
+    // Scan the complete source into out. Emit an Err token for each lexical error and continue.
     fun &run(out: List<Tk>): void {
         while pos < n() {
             val start = pos
@@ -353,7 +353,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                     Ok(make(DotDot, start, sl, sc))
                 }
             } else {
-                // 单点后跟数字视为 .float(如 .5)
+                // A dot followed by a digit starts a floating-point literal, for example .5.
                 if pos < n() && is_digit(at(pos)) {
                     scan_dot_float(start, sl, sc)
                 } else {
@@ -401,7 +401,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         } else if is_identifier_start(ch) {
             scan_identifier(start, sl, sc)
         } else {
-            // 未知字符:非 ASCII 消费整段 UTF-8 序列(不动列);ASCII 单字节。
+            // For an unknown non-ASCII character, consume its full UTF-8 sequence without advancing the column. Consume unknown ASCII one byte at a time.
             if ch >= B_C0 {
                 val utf8_len: i64 = if ch < B_E0 {
                     2
@@ -417,7 +417,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         }
     }
 
-    // 行注释:到行尾,不消费换行。
+    // Line comments end before the newline; the newline is left for the main scanner.
     fun &skip_line_comment(): void {
         while pos < n() {
             if at(pos) == B_LF { break }
@@ -426,7 +426,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         }
     }
 
-    // 块注释:支持嵌套;未闭合报错。
+    // Block comments may be nested. Report an error if the comment is not closed.
     fun &skip_block_comment(): Throw<void, LexErr> {
         var depth: i64 = 1
         while pos < n() && depth > 0 {
@@ -454,7 +454,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Ok(void)
     }
 
-    // 十进制数:数字 + 下划线分隔 + 小数 + 指数 + 类型后缀。
+    // Decimal numbers support digit separators, fractions, exponents, and type suffixes.
     fun &scan_number(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         if at(start) == B_U0 && pos < n() {
             val prefix = at(pos)
@@ -505,7 +505,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                 throw LexErr("invalid number")
             }
         }
-        // 类型后缀(如 i32/f64):吃掉全部标识符字符,合法性交给 sema。
+        // For a type suffix such as i32 or f64, consume all identifier characters and let semantic analysis validate it.
         if pos < n() && is_identifier_start(at(pos)) {
             while pos < n() && is_identifier_continue(at(pos)) {
                 pos = pos + 1
@@ -516,7 +516,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Ok(make(kind, start, sl, sc))
     }
 
-    // 下划线数字分隔(1_000);hex 控制按十六进制判位。
+    // Underscores separate digits, as in 1_000. Hexadecimal digits are classified separately.
     fun &skip_underscore_digits(hex: bool): void {
         while pos < n() {
             if at(pos) == B_USCORE && pos + 1 < n() {
@@ -543,7 +543,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         }
     }
 
-    // 点开头的浮点(.5)。
+    // A leading dot starts a floating-point literal, for example .5.
     fun &scan_dot_float(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         while pos < n() && is_digit(at(pos)) {
             pos = pos + 1
@@ -575,7 +575,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Ok(make(FloatLiteral, start, sl, sc))
     }
 
-    // 十六进制(0x 前缀):十六进制小数 + p 指数。
+    // Hexadecimal numbers use the 0x prefix and support fractional and p-exponent forms.
     fun &scan_hex_number(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         var has_digits = false
         while pos < n() && is_hex_digit(at(pos)) {
@@ -626,7 +626,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Ok(make(kind, start, sl, sc))
     }
 
-    // 八进制(0o 前缀)。
+    // Octal numbers use the 0o prefix.
     fun &scan_octal_number(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         var has_digits = false
         while pos < n() && is_octal_digit(at(pos)) {
@@ -661,7 +661,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Ok(make(IntLiteral, start, sl, sc))
     }
 
-    // 二进制(0b 前缀)。
+    // Binary numbers use the 0b prefix.
     fun &scan_binary_number(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         var has_digits = false
         while pos < n() && is_binary_digit(at(pos)) {
@@ -696,7 +696,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Ok(make(IntLiteral, start, sl, sc))
     }
 
-    // 字符字面量('x'):转义 + \uXXXX/\u{...}/\xHH;非 ASCII 按序列消费、列只进 1。
+    // Character literals support escapes \uXXXX, \u{...}, and \xHH. Consume a non-ASCII scalar as one column.
     fun &scan_char(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         if pos >= n() {
             throw LexErr("unterminated char")
@@ -719,7 +719,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                     throw LexErr("invalid unicode escape")
                 }
                 if at(pos) == B_LBR {
-                    // \u{XXXX}:1-6 位十六进制
+                    // \u{XXXX} accepts one to six hexadecimal digits.
                     pos = pos + 1
                     column = column + 1
                     var digit_count: i64 = 0
@@ -742,7 +742,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                     pos = pos + 1
                     column = column + 1
                 } else {
-                    // \uXXXX(无花括号):恰好 4 位 + 范围检查
+                    // \uXXXX without braces requires exactly four hexadecimal digits and a valid scalar value.
                     var value: i64 = 0
                     var k: i64 = 0
                     while k < 4 {
@@ -759,7 +759,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                     }
                 }
             } else if escaped == B_LX {
-                // \xHH:恰好 2 位十六进制
+                // \xHH requires exactly two hexadecimal digits.
                 pos = pos + 1
                 column = column + 1
                 var k: i64 = 0
@@ -775,7 +775,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                 throw LexErr("invalid escape")
             }
         } else {
-            // 非 ASCII:多字节序列按字符边界前进(列只进 1)
+            // Advance over a non-ASCII UTF-8 sequence by one scalar column.
             val ch_start = pos
             val first = at(ch_start)
             val utf8_len: i64 = if first < (128 as u8) {
@@ -801,7 +801,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         Ok(make(CharLiteral, start, sl, sc))
     }
 
-    // 字符串字面量:转义 + {{/}} 字面花括号 + {表达式} 插值(含嵌套串)。
+    // String literals support escapes, literal braces via {{ and }}, and {expression} interpolation, including nested strings.
     fun &scan_string(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         while pos < n() {
             val ch = at(pos)
@@ -882,7 +882,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                     throw LexErr("invalid escape")
                 }
             } else if ch == B_LBR {
-                // {{ 为字面 {;否则进入插值表达式扫描
+                // {{ represents a literal opening brace; otherwise, begin scanning an interpolation expression.
                 if pos + 1 < n() && at(pos + 1) == B_LBR {
                     pos = pos + 2
                     column = column + 2
@@ -908,7 +908,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                             column = column + 1
                             pos = pos + 1
                         } else if inner == B_DQ {
-                            // 嵌套字符串:整段消费(含 \" 转义)
+                            // Consume a nested string, including escaped quotes, as a single expression component.
                             pos = pos + 1
                             column = column + 1
                             while pos < n() {
@@ -948,7 +948,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
                     }
                 }
             } else if ch == B_RBR {
-                // }} 为字面 }
+                // }} represents a literal closing brace.
                 if pos + 1 < n() && at(pos + 1) == B_RBR {
                     pos = pos + 2
                     column = column + 2
@@ -966,7 +966,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         throw LexErr("unterminated string")
     }
 
-    // 原始块 #{ ... }#:扫到匹配 }#;lexeme 为内芯(不含 #{ 与 }#)。
+    // A raw block starts with #{ and ends at the matching }#. Its lexeme contains only the body.
     fun &scan_raw_block(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         val content_start = pos
         var content_end: i64 = -1
@@ -990,7 +990,7 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
         throw LexErr("unterminated string")
     }
 
-    // 标识符/关键字。
+    // Identifiers and keywords.
     fun &scan_identifier(start: i64, sl: i64, sc: i64): Throw<Tk?, LexErr> {
         while pos < n() && is_identifier_continue(at(pos)) {
             pos = pos + 1
@@ -1003,9 +1003,9 @@ pub type Lexer = Lexer(src: u8[], pos: i64, line: i64, column: i64) {
 }
 
 
-// ── 对外入口 ──
+// ── Public entry points ──
 
-// 源文本 → 单词表(含尾部 Eof)。
+// Convert source text to a token list, including the trailing Eof token.
 pub fun tokenize(source: str): List<Tk> {
     tokenize_bytes(source.bytes())
 }
@@ -1017,7 +1017,7 @@ pub fun tokenize_bytes(source: u8[]): List<Tk> {
     out
 }
 
-// 取单词的原文(按源字节区间切片;调用方持有源)。
+// Return a token’s source text by slicing the source bytes. The caller owns the source.
 pub fun lexeme(src: u8[], t: Tk): str {
     (src[t.start as usize..t.end as usize]) as str
 }

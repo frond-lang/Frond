@@ -1,4 +1,4 @@
-// 规范 AST 输出的字符串、字符转义规则。
+// String and character escaping rules for canonical AST output.
 import std.collections.List
 
 val CB_BS: u8 = 92 as u8
@@ -18,7 +18,7 @@ fun hex_digit(v: i64): str {
     else if v == 13 { "d" } else if v == 14 { "e" } else { "f" }
 }
 
-// 返回不带前导零的小写十六进制表示。
+// Return a lowercase hexadecimal representation without leading zeroes.
 fun hex_str(v: i64): str {
     if v < 16 {
         hex_digit(v)
@@ -27,8 +27,8 @@ fun hex_str(v: i64): str {
     }
 }
 
-// escape_str:按字符走;ASCII 转义 " \ \n \t \r,<0x20 打 \u{x};
-// 非 ASCII 字节序列原样透传(其标量恒 >= 0x80,不进控制字符分支)。
+// escape_str iterates over characters. It escapes ASCII quotes, backslashes, newline, tab, carriage return, and control characters below 0x20 as \u{x}.
+// Non-ASCII UTF-8 sequences pass through unchanged because their scalar values are at least 0x80.
 pub fun escape_str(s: str): str {
     val b = s.bytes()
     val out = List.empty()
@@ -78,8 +78,8 @@ pub fun escape_str(s: str): str {
     out.as_array() as str
 }
 
-// 转义 AST 转储中嵌入的 C 源码字符串：
-// 可打印 ASCII 直通;" \ ' 转义;\n \t \r 转义;其余(含非 ASCII 标量)打 \u{...}。
+// Escape C source strings embedded in AST dumps.
+// Printable ASCII passes through. Escape quotes, backslashes, and newlines, tabs, and carriage returns. Render all other scalars as \u{...}.
 pub fun escape_default_str(s: str): str {
     val b = s.bytes()
     val out = List.empty()
@@ -115,7 +115,7 @@ pub fun escape_default_str(s: str): str {
             out.push(c)
             i = i + 1
         } else {
-            // ASCII 控制字符或非 ASCII:解出标量再打 \u{...}
+            // Decode an ASCII control character or non-ASCII scalar, then render it as \u{...}.
             var cp: i64 = 0
             var len: i64 = 1
             if c < (128 as u8) {

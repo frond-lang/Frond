@@ -133,8 +133,8 @@ fun declare_file_primitive(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeAren
     Ok(true)
 }
 
-// ── std 尺寸族常量 C builtin 桩(Usize/Isize 的 MAX/MIN
-// 模块 val init 依赖;LLP64:x64 usize/isize = i64 域)─────────────
+// ── C builtin stubs for std size-family constants. Usize and Isize MAX/MIN initialize module vals;
+// on x64 under LLP64, usize and isize use the i64 range. ──
 pub fun emit_rt_size_consts(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena): Throw<void, FfiError> {
     val i64ty = llty_for(lib, ctx, cache, TI64)?

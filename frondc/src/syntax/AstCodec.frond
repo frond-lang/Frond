@@ -1,11 +1,11 @@
-// ModuleAst 的二进制编解码。
+// Binary encoding and decoding for ModuleAst.
 //
-// 格式(i64 流,LE 打包落盘):
+// The format is a stream of i64 words packed in little-endian order.
 // module_stream = [n_strs, (nbytes, bytes…)*, MAIN…]
 // MAIN = [name_id, src_path(opt str id), n_exprs, Se*, n_stmts, Ss*,
 // n_types, St*, n_pats, Spn*, n_decls, Sd*]
-// 字符串在模块内驻留。索引、枚举标签和布尔值均占一个 i64 词。
-// 下方读写分支定义稳定的枚举标签。修改流布局时必须同步递增快照版本。
+// Strings are interned within each module. Indices, enum tags, and booleans each occupy one i64 word.
+// The read and write branches below define stable enum tags. Increment the snapshot version whenever the stream layout changes.
 
 import std.collections.List
 import std.collections.Map
@@ -52,7 +52,7 @@ fun wbool(o: OW, b: bool): void {
 }
 
 fun wspan(o: OW, s: Span): void {
-    // 列值位于 [0, 2^20) 且行值非负时合并为一个词，否则写入 -1 标记及两个原值。
+    // Pack the column into one word when it is in [0, 2^20) and the line is non-negative. Otherwise, write a -1 marker followed by both original values.
     if s.column >= 0 && s.column < 1048576 && s.line >= 0 {
         wi(o, (s.line << 20) | s.column)
     } else {
@@ -139,7 +139,7 @@ fun rarr_str(r: OR): str[] {
     out
 }
 
-// ── 枚举 ─────────────────────────────────────────────────────────
+// ── Enum tags ──
 
 fun wvis(o: OW, v: Vis): void {
     match v {
@@ -211,7 +211,7 @@ fun rlbody(r: OR): LBody {
     }
 }
 
-// 运算符标签在对应的编码和解码分支中保持固定映射。
+// Keep each operator tag mapped consistently in the corresponding encoder and decoder branches.
 fun wbop(o: OW, v: BOp): void {
     match v {
         Add => { wi(o, 0) } Sub => { wi(o, 1) } Mul => { wi(o, 2) }
@@ -287,7 +287,7 @@ fun rplit(r: OR): Plit {
     }
 }
 
-// ── 支撑记录 ─────────────────────────────────────────────────────
+// ── Supporting records ──
 
 fun wrfe(o: OW, v: Rfe): void { wstr(o, v.name); wi(o, v.value) }
 fun rrfe(r: OR): Rfe { Rfe(rstr(r), ri(r)) }
@@ -905,9 +905,9 @@ fun rstmtn(r: OR): StmtN {
     }
 }
 
-// ── 模块级 ───────────────────────────────────────────────────────
+// ── Module-level encoding ──
 
-// 字符串表位于流首，节点中的字符串编号对应表内的写入顺序。
+// The string table appears at the start of the stream. String indices in nodes refer to its insertion order.
 pub fun encode_module(m: ModuleAst): i64[] {
     val o = new_ow()
     wstr(o, m.name)

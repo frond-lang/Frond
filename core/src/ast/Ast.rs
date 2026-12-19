@@ -315,6 +315,8 @@ pub struct ConstructorDef<'a> {
 /// Method declaration: name, type parameters, parameters, return type, optional body, override flag, and delegate info.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDecl<'a> {
+    /// Source position of the method name, used for method-level diagnostics.
+    pub span: Span,
     pub name: &'a str,
     pub type_params: Vec<TypeParam<'a>>,
     pub params: Vec<Param<'a>>,

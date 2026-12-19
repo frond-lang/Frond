@@ -2,7 +2,7 @@
 // Collect both during lowering, then close the reachable set over overrides.
 import backend.Llvm
 import backend.Target.{current_module, target_data}
-import backend.instance.Registry.{base_projection, mark_reachable, receiver_method_row, record_upcast, row_async, row_handle, row_name, row_params, row_receiver, row_result, row_type}
+import backend.instance.Registry.{base_projection, mark_reachable, receiver_method_row_mode, record_upcast, row_async, row_handle, row_name, row_params, row_receiver, row_result, row_type}
 import backend.layout.Aggregate.{record_header, record_instances, record_layout_h, secondary_base}
 import backend.layout.Types.{ty_key}
 import backend.layout.Scalar.{ty_kind}
@@ -64,7 +64,7 @@ pub fun resolve_dispatch(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Ma
             val h = types.get(call.targets.len())!
             var target = call.row
             if record_upcast(a, s, h, receiver) {
-                target = receiver_method_row(lib, ctx, a, s, cache, h, call.method, -1)? as usize
+                target = receiver_method_row_mode(lib, ctx, a, s, cache, h, call.method, -1, row_async(call.row))? as usize
                 if target != call.row && !check_override(a, call.row, target) {
                     throw FfiError(Other, "incompatible override of '{row_name(call.row)}' by '{row_name(target)}'")
                 }

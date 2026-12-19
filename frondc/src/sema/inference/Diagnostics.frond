@@ -1,7 +1,7 @@
 import sema.Data
 import sema.Semares.{SemaRes, add_warning}
 
-// 将推断诊断写入当前模块的语义结果。
+// Add an inference diagnostic to the current module’s semantic results.
 pub fun report_error(s: SemaRes, msg: str): void {
     Semares.add_error(s, new_err(msg, 0, 0))
 }

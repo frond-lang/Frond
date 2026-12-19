@@ -1,8 +1,8 @@
-// 解析本地编译使用的 LLVM 和链接器资源。
-// FRONDC_TOOLCHAIN 可覆盖默认的 assets/toolchain 目录。
+// Resolve LLVM and linker resources for local compilation.
+// FRONDC_TOOLCHAIN can override the default assets/toolchain directory.
 //
-// lld 通过 flavor 参数选择平台链接器。macOS 使用 libSystem 视图，Linux 使用
-// 资源包中的 CRT 和系统 libc，Windows 使用 MinGW 运行库视图。
+// Use the lld flavor argument to select the target linker. The default linkview is bundled with the toolchain;
+// use --linkview to provide CRT and system-library directories for another target.
 import std.io.Console.{println}
 import std.os.Env
 import std.os.Info
@@ -19,9 +19,9 @@ pub fun toolchain_dir(): str {
     "assets/toolchain"
 }
 
-// 资产 LLVM 动态库(统一逻辑名,lib/ 下按平台扩展名;Lib 按内容识别,
-// 后缀无关)。dev/发布同一条路径:发布态资产先经 Assets.extract 落到
-// 解析序指向的目录。
+// The LLVM shared library is a toolchain asset with a stable logical name and a platform-specific extension under lib/.
+// Lib identifies it by contents, so the extension does not matter. Development and release use the same path; in release,
+// Assets.extract first places the asset in the resolved directory.
 pub fun open_llvm(): Throw<Lib, FfiError> {
     val os = Info.os_name()
     val file = if os == "windows" {
@@ -34,7 +34,16 @@ pub fun open_llvm(): Throw<Lib, FfiError> {
     Lib.open(toolchain_dir() + "/lib/" + file)
 }
 
-pub fun link_args(tc: str, os: str, arch: str, obj: str, exe: str): str[] {
+pub fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): str[] {
+    val view = if linkview == "" { tc + "/linkview" } else { linkview }
+    val os = if Str.contains(target, "windows") { "windows" }
+        else if Str.contains(target, "apple") { "macos" } else { "linux" }
+    if target == "x86_64-pc-windows-msvc" {
+        return ["-flavor", "link", obj,
+                "/libpath:" + view,
+                "libcmt.lib", "libvcruntime.lib", "libucrt.lib", "kernel32.lib",
+                "/entry:mainCRTStartup", "/subsystem:console", "/out:" + exe]
+    }
     if os == "macos" {
         val a = if arch == "aarch64" { "arm64" } else { "x86_64" }
         // Older toolchain packages only contain a README in linkview.
@@ -42,18 +51,18 @@ pub fun link_args(tc: str, os: str, arch: str, obj: str, exe: str): str[] {
         val sdk_args: str[] = if sdk == "" { [] } else { ["-syslibroot", sdk] }
         return ["-flavor", "darwin", obj,
                 "-arch", a, "-platform_version", "macos", "11.0", "15.0"]
-                ++ sdk_args ++ ["-L", tc + "/linkview", "-lSystem",
+                ++ sdk_args ++ ["-L", view, "-lSystem",
                 "-o", exe]
     }
     if os == "windows" {
-        val sockets: str[] = if uses_network_runtime() { [tc + "/linkview/libws2_32.a"] } else { [] }
+        val sockets: str[] = if uses_network_runtime() { [view + "/libws2_32.a"] } else { [] }
         return ["-flavor", "link", obj,
-                tc + "/linkview/crt2.o",
-                tc + "/linkview/libmingw32.a",
-                tc + "/linkview/libmingwex.a",
-                tc + "/linkview/libgcc.a",
-                tc + "/linkview/libmsvcrt.a",
-                tc + "/linkview/libkernel32.a"] ++ sockets ++ [
+                view + "/crt2.o",
+                view + "/libmingw32.a",
+                view + "/libmingwex.a",
+                view + "/libgcc.a",
+                view + "/libmsvcrt.a",
+                view + "/libkernel32.a"] ++ sockets ++ [
                 "/entry:mainCRTStartup", "/subsystem:console",
                 "/out:" + exe]
     }
@@ -63,20 +72,21 @@ pub fun link_args(tc: str, os: str, arch: str, obj: str, exe: str): str[] {
         "/lib64/ld-linux-x86-64.so.2"
     }
     return ["-flavor", "gnu", obj,
-            tc + "/linkview/Scrt1.o",
-            tc + "/linkview/crti.o",
-            tc + "/linkview/crtn.o",
-            tc + "/linkview/libc.so.6",
-            tc + "/linkview/libc_nonshared.a",
-            "--as-needed", tc + "/linkview/libdl.so.2",
+            view + "/Scrt1.o",
+            view + "/crti.o",
+            view + "/crtn.o",
+            view + "/libc.so.6",
+            view + "/libc_nonshared.a",
+            view + "/libgcc.a",
+            "--as-needed", view + "/libdl.so.2",
             "-pie",
             "-dynamic-linker", loader,
             "-o", exe]
 }
 
-// 链接失败时将 lld 的诊断逐行输出，便于定位目标文件和链接参数错误。
-pub fun link(tc: str, os: str, arch: str, obj: str, exe: str): Throw<i32, str> {
-    val out = match Proc.capture(tc + "/bin/lld", link_args(tc, os, arch, obj, exe)) {
+// Print each lld diagnostic line after a link failure to help locate problems in the object file or linker arguments.
+pub fun link(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): Throw<i32, str> {
+    val out = match Proc.capture(tc + "/bin/lld", link_args(tc, target, arch, obj, exe, linkview)) {
         Ok(o) => o,
         Error(e) => throw "spawn lld failed: {e.message}",
     }

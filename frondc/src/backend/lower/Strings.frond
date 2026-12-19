@@ -12,8 +12,8 @@ import std.ffi.FfiError
 var str_consts: Map<str, u64> = Map.empty<str, u64>()
 var strn: i64 = 0
 
-// str 字面量 → 私有全局常量块 {i64 字节数, [N x i8]}(内容去重);
-// 返回块地址句柄(= str 值)。空串走 const_null [0 x i8] 兜底。
+// Lower a string literal to a private global constant block containing its byte length and bytes. Deduplicate identical contents.
+// Return the block address as the string value. Use a null [0 x i8] constant for the empty string.
 pub fun str_lit_global(lib: Lib, ctx: u64, cache: Map<str, u64>, text: str): Throw<u64, FfiError> {
     val key = "strlit:{text}"
     match str_consts.get(key) {
@@ -39,8 +39,8 @@ pub fun str_lit_global(lib: Lib, ctx: u64, cache: Map<str, u64>, text: str): Thr
     Ok(g)
 }
 
-// 返回 UTF-8 字符串的码点数，而非字节数。遍历时统计非 continuation byte。
-// 循环变量使用栈槽，以便 LLVM 的 mem2reg pass 将其提升为 SSA 值。
+// Count Unicode code points in a UTF-8 string rather than bytes by counting non-continuation bytes.
+// Use a stack slot for the loop variable so LLVM’s mem2reg pass can promote it to SSA.
 pub fun str_len_chars(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     fref: u64, sp: u64): Throw<u64, FfiError> {
     val i64ty = llty_for(lib, ctx, cache, TI64)?
@@ -57,7 +57,7 @@ pub fun str_len_chars(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     val inc_blk = Llvm.append_block(lib, ctx, fref, "slen.inc")?
     val step_blk = Llvm.append_block(lib, ctx, fref, "slen.step")?
     val end_blk = Llvm.append_block(lib, ctx, fref, "slen.end")?
-    // 字节区 offset 8(str 块 {i64, [N x i8]} 头 8 字节)。
+    // The byte region starts at offset 8 after the string block’s i64 length header.
     val c8 = Llvm.const_int(lib, i64ty, 8u64, false)?
     Llvm.build_br(lib, builder, loop_blk)?
     Llvm.position_builder_at_end(lib, builder, loop_blk)?
@@ -65,14 +65,14 @@ pub fun str_len_chars(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     val more = Llvm.build_icmp(lib, builder, iv, nbytes, 36u32, "more")?
     Llvm.build_cond_br(lib, builder, more, body_blk, end_blk)?
     Llvm.position_builder_at_end(lib, builder, body_blk)?
-    // i8 基型仅容单索引:头 8 + i 先加总再 gep。
+    // The i8 base type supports one index only. Add the header and index offsets before the GEP.
     val boff = Llvm.build_add(lib, builder, c8, iv, "boff")?
     val baddr = Llvm.build_inbounds_gep2(lib, builder, i8ty, sp, [boff], "bp")?
     val bv = Llvm.build_load(lib, builder, i8ty, baddr, "b")?
     val mask = Llvm.const_int(lib, i8ty, 192u64, false)?
     val contb = Llvm.const_int(lib, i8ty, 128u64, false)?
     val masked = Llvm.build_and(lib, builder, bv, mask, "m")?
-    // UTF-8 continuation byte 满足 (b & 0xC0) == 0x80，不增加码点计数。
+    // A UTF-8 continuation byte satisfies (b & 0xC0) == 0x80 and does not increment the code-point count.
     val iscont = Llvm.build_icmp(lib, builder, masked, contb, 32u32, "iscont")?
     Llvm.build_cond_br(lib, builder, iscont, step_blk, inc_blk)?
     Llvm.position_builder_at_end(lib, builder, inc_blk)?
@@ -285,7 +285,7 @@ fun emit_str_append(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, f: u64): T
     Ok(void)
 }
 
-// 按 Unicode 码点索引 UTF-8 字符串，并将目标码点解码为 i32。
+// Index a UTF-8 string by Unicode code point and decode the selected point to i32.
 pub fun str_index_char(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     fref: u64, sp: u64, idx: u64): Throw<u64, FfiError> {
     val i64ty = llty_for(lib, ctx, cache, TI64)?
@@ -303,7 +303,7 @@ pub fun str_index_char(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     val step_blk = Llvm.append_block(lib, ctx, fref, "si.step")?
     val oob_blk = Llvm.append_block(lib, ctx, fref, "si.oob")?
     Llvm.build_br(lib, builder, loop_blk)?
-    // 索引超出码点数量时触发 trap。
+    // Trap when the index is outside the number of code points.
     Llvm.position_builder_at_end(lib, builder, oob_blk)?
     emit_trap(lib, builder)?
     Llvm.build_unreachable(lib, builder)?
@@ -333,8 +333,8 @@ pub fun str_index_char(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     val iv2 = Llvm.build_load(lib, builder, i64ty, islot, "i2")?
     Llvm.build_store(lib, builder, Llvm.build_add(lib, builder, iv2, one, "i2n")?, islot)?
     Llvm.build_br(lib, builder, loop_blk)?
-    // UTF-8 解码(四路链,每块恰一定位):b0<0x80→1B;(b0&0xE0)==0xC0
-    // →2B;(b0&0xF0)==0xE0→3B;否则 4B。
+    // Decode UTF-8 through four paths, each with one insertion point: b0 < 0x80 uses 1 byte; (b0 & 0xE0) == 0xC0
+    // uses 2 bytes; (b0 & 0xF0) == 0xE0 uses 3 bytes; all other leading bytes use 4 bytes.
     Llvm.position_builder_at_end(lib, builder, dec_blk)?
     val b0v = Llvm.build_load(lib, builder, i8ty,
         Llvm.build_inbounds_gep2(lib, builder, i8ty, sp, [boff], "b0p")?, "b0")?
@@ -358,7 +358,7 @@ pub fun str_index_char(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         Llvm.const_int(lib, i32ty, 192u64, false)?, 32u32, "is2")?
     Llvm.build_cond_br(lib, builder, is2, d2_blk, c3_blk)?
     Llvm.position_builder_at_end(lib, builder, d2_blk)?
-    // 2 字节:cp = ((b0&0x1F)<<6) | (b1&0x3F)。
+    // For a 2-byte sequence, cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F).
     val b1a = Llvm.build_zext(lib, builder, Llvm.build_load(lib, builder, i8ty,
         Llvm.build_inbounds_gep2(lib, builder, i8ty, sp, [Llvm.build_add(lib, builder, boff, one, "b1o")?], "b1p")?, "b1l")?, i32ty, "b1z")?
     val cp2 = Llvm.build_or(lib, builder,
@@ -373,7 +373,7 @@ pub fun str_index_char(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         Llvm.const_int(lib, i32ty, 224u64, false)?, 32u32, "is3")?
     Llvm.build_cond_br(lib, builder, is3, d3_blk, d4_blk)?
     Llvm.position_builder_at_end(lib, builder, d3_blk)?
-    // 3 字节:cp = ((b0&0x0F)<<12) | ((b1&0x3F)<<6) | (b2&0x3F)。
+    // For a 3-byte sequence, cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F).
     val two = Llvm.const_int(lib, i64ty, 2u64, false)?
     val b1b = Llvm.build_zext(lib, builder, Llvm.build_load(lib, builder, i8ty,
         Llvm.build_inbounds_gep2(lib, builder, i8ty, sp, [Llvm.build_add(lib, builder, boff, one, "b1o2")?], "b1p2")?, "b1l2")?, i32ty, "b1z2")?
@@ -389,7 +389,7 @@ pub fun str_index_char(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Llvm.build_store(lib, builder, cp3, res_slot)?
     Llvm.build_br(lib, builder, dend_blk)?
     Llvm.position_builder_at_end(lib, builder, d4_blk)?
-    // 4 字节:cp = ((b0&0x07)<<18) | ((b1&0x3F)<<12) | ((b2&0x3F)<<6) | (b3&0x3F)。
+    // For a 4-byte sequence, cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F).
     val three = Llvm.const_int(lib, i64ty, 3u64, false)?
     val b1c = Llvm.build_zext(lib, builder, Llvm.build_load(lib, builder, i8ty,
         Llvm.build_inbounds_gep2(lib, builder, i8ty, sp, [Llvm.build_add(lib, builder, boff, one, "b1o3")?], "b1p3")?, "b1l3")?, i32ty, "b1z3")?
@@ -430,8 +430,8 @@ pub fun slice_error_text(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
     str_concat(lib, ctx, b, cache, message, str_lit_global(lib, ctx, cache, "))")?)
 }
 
-// 按码点区间截取 UTF-8 字符串。单次遍历计算边界对应的字节偏移，再将
-// 选定字节区间复制到新分配的字符串块中。
+// Slice a UTF-8 string by code-point range. One pass finds the byte offsets for both boundaries, then
+// copy the selected byte range into a newly allocated string block.
 pub fun str_slice(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     fref: u64, sp: u64, lo: u64, hi: u64, render: bool): Throw<u64, FfiError> {
     val i64ty = llty_for(lib, ctx, cache, TI64)?

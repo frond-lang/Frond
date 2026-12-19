@@ -1,18 +1,18 @@
-// 将通过语义检查的模块降为 LLVM IR 并生成目标文件。
-// 标量使用 SSA 值或栈槽，记录、字符串、数组等聚合值使用不透明指针。
-// 记录字段按构造器声明顺序布局。字符串字面量引用私有常量全局变量。
-// 用户对象使用 LXR，自举编译器使用任务区域。外部调用临时缓冲区单独分配。
+// Lower semantically checked modules to LLVM IR and emit object files.
+// Scalars use SSA values or stack slots. Records, strings, arrays, and other aggregates use opaque pointers.
+// Lay out record fields in constructor declaration order. String literals refer to private constant globals.
+// User objects use LXR. The bootstrap compiler uses task regions. Foreign calls allocate temporary buffers separately.
 //
-// LLVM 句柄以 u64 表示。跨越 FFI 调用的记录字段不会保留句柄类型，因此不得将
-// 句柄保存在这类记录中。不支持的 AST 节点和类型转换通过 FfiError 报告，并附带
-// 对应节点及模块信息。
+// LLVM handles use u64. Record fields passed across FFI calls lose their handle types, so do not store handles in these records.
+// Report unsupported AST nodes and type conversions through FfiError, including the relevant node and module.
+// AST node and module metadata.
 //
-// 整数运算不设置 nsw/nuw 标记，溢出按环绕语义处理。整数除零和越界移位
-// 在 Throw-returning 函数中返回 ArithmeticError，并运行已登记的 defer。
-// 普通返回函数没有错误通道，这两种错误仍触发 llvm.trap。
-// 浮点字面量使用源码文本直接传递给 LLVM。
+// Integer operations omit nsw and nuw flags, so overflow wraps. Division by zero and out-of-range shifts
+// return ArithmeticError from Throw-returning functions after running registered defer blocks.
+// Functions without an error channel trap on these errors with llvm.trap.
+// Pass floating-point literal text directly to LLVM.
 
-import std.io.Console.{eprintln}
+import std.io.Console.{eprintln, println}
 import backend.Llvm
 import backend.Toolchain
 import syntax.Ast
@@ -32,18 +32,45 @@ import backend.lower.Strings.{reset_string_constants}
 import backend.runtime.Regions.{select_regions, uses_regions}
 import backend.runtime.Tracing.{finish_gc, prepare_gc, tracing}
 import backend.runtime.System.{emit_rt_instant_now_ns}
+import std.time.Instant.{now}
 import backend.runtime.Emit.{emit_runtime}
 import backend.runtime.Sources.{load_runtime, lower_runtime, package_runtime}
 import backend.runtime.Externals.{begin_module, has_pending_runtime}
 import backend.runtime.System.{reset_process_runtime, uses_process_runtime}
 import std.ffi.FfiError
 
-pub type NativeOptions = NativeOptions(pub triple: str, pub cpu: str, pub opt: str, pub object_only: bool)
+pub type NativeOptions = NativeOptions(pub triple: str, pub cpu: str, pub opt: str,
+    pub object_only: bool, pub linkview: str)
+
+fun backend_stage_start(label: str): i128 {
+    println("  backend: {label}")
+    now().ns()
+}
+
+fun backend_stage_finish(label: str, started: i128): void {
+    val elapsed_ns = now().ns() - started
+    val elapsed = if elapsed_ns < (1_000_000 as i128) {
+        "{(elapsed_ns / (1_000 as i128)) as i64} us"
+    } else {
+        "{(elapsed_ns / (1_000_000 as i128)) as i64} ms"
+    }
+    println("  backend: {label} done in {elapsed}")
+}
 
 pub fun default_target(): str {
     // The Windows link view provides MinGW startup code and stack probes.
     val host = Llvm.host_triple()
     if Str.starts_with(host, "x86_64-pc-windows") { "x86_64-w64-windows-gnu" } else { host }
+}
+
+pub fun target_os(triple: str): str {
+    if Str.contains(triple, "windows") { "windows" }
+    else if Str.contains(triple, "apple") { "macos" }
+    else { "linux" }
+}
+
+pub fun target_arch(triple: str): str {
+    if Str.starts_with(triple, "aarch64-") { "aarch64" } else { "x86_64" }
 }
 
 pub fun validate_options(options: NativeOptions): str? {
@@ -53,8 +80,9 @@ pub fun validate_options(options: NativeOptions): str? {
         t != "x86_64-apple-darwin" && t != "aarch64-apple-darwin" {
         return "unsupported native target '" + t + "'"
     }
-    if t != default_target() && !options.object_only {
-        return "cross-target compilation requires --emit-obj (host linker targets " + default_target() + ")"
+    if t != default_target() && !options.object_only &&
+        options.linkview == "" && t != "x86_64-w64-windows-gnu" {
+        return "cross-target linking requires --linkview <target runtime directory> or --emit-obj"
     }
     if options.cpu == "native" && t != default_target() {
         return "--cpu native requires the host target"
@@ -65,12 +93,15 @@ pub fun validate_options(options: NativeOptions): str? {
     null
 }
 
-// 成功 = obj 已落盘;入口形状不符→ FfiError。
+// Success writes an object file. An invalid entry-point shape returns FfiError.
 pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
     dep_mods: List<ModuleAst>, obj_path: str,
     root_env: u32, std_root: str, entry_path: str, options: NativeOptions): Async<Throw<void, FfiError>> {
+    var stage = backend_stage_start("collect declarations")
     val declarations = collect_declarations(entry, dep_mods, false)?
-    // 先声明所有函数原型，再生成函数体，以支持互递归调用。
+    backend_stage_finish("collect declarations", stage)
+    // Declare every function prototype before emitting bodies to support mutual recursion.
+    stage = backend_stage_start("initialize LLVM target")
     val lib = Toolchain.open_llvm()?
     defer lib.close()
     val triple = options.triple
@@ -79,8 +110,8 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
     defer Llvm.dispose_context(lib, ctx)
     val module = Llvm.create_module(lib, "frondc_out", ctx)?
     defer Llvm.dispose_module(lib, module)
-    // TargetData 与代码发射共用同一目标布局。
-    // 使用 PIC 重定位以支持 x86-64 ELF PIE 链接，并保持跨平台重定位兼容。
+    // Use the same target layout for TargetData queries and code generation.
+    // Use PIC relocations for x86-64 ELF PIE linking and cross-platform compatibility.
     val target = Llvm.get_target(lib, triple)?
     val cpu = if options.cpu == "native" { Llvm.host_cpu(lib, false)? } else { options.cpu }
     val features = if options.cpu == "native" { Llvm.host_cpu(lib, true)? } else { "" }
@@ -90,6 +121,9 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
     init_target(lib, ctx, module, tm, triple)?
     defer Llvm.dispose_target_data(lib, target_data())
     Llvm.set_module_target(lib, module, triple, target_data())?
+    backend_stage_finish("initialize LLVM target", stage)
+
+    stage = backend_stage_start("register declarations and runtime support")
     begin_module()
     reset_process_runtime()
     reset_type_overlays()
@@ -104,14 +138,23 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
     prepare_gc(lib, ctx, module, cache, uses_regions(), concurrent, layouts)?
     emit_runtime(lib, ctx, module, cache, a, triple)?
     if concurrent { emit_rt_instant_now_ns(lib, ctx, cache)? }
+    backend_stage_finish("register declarations and runtime support", stage)
+
+    stage = backend_stage_start("lower reachable program functions")
     emit_reachable(lib, ctx, module, a, s, cache, entry, dep_mods, ftab, false)?
+    backend_stage_finish("lower reachable program functions", stage)
+
     val managed = tracing()
     if managed { finish_gc(lib)? }
     if managed || uses_regions() || has_pending_runtime() {
+        stage = backend_stage_start("check and lower target runtime")
         val source = load_runtime(std_root, triple, uses_regions(), managed, uses_process_runtime(), target_windows(), default_target()).await()?
         lower_runtime(lib, ctx, module, source)?
+        backend_stage_finish("check and lower target runtime", stage)
     }
-    // 验证生成的 LLVM 模块，运行所选优化流水线并输出目标文件。
+
+    // Verify the generated LLVM module, run the selected optimization pipeline, and emit the object file.
+    stage = backend_stage_start("verify LLVM module")
     if !(Llvm.verify_module(lib, module)?) {
         match Llvm.print_module_ir(lib, module) {
             Ok(text) => { eprintln(text) }
@@ -119,6 +162,7 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
         }
         throw FfiError(Other, "slice 0: emitted module failed LLVM verification")
     }
+    backend_stage_finish("verify LLVM module", stage)
     // FROND_NATIVE_DUMP_IR selects pre-pass (1) or optimized (2) IR.
     val dump_ir = Env.get("FROND_NATIVE_DUMP_IR")
     if dump_ir == "1" {
@@ -128,14 +172,18 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
         }
     }
     val optimization = "default<O" + options.opt + ">"
+    stage = backend_stage_start("optimize LLVM module at " + optimization)
     Llvm.run_passes(lib, module, optimization, tm)?
+    backend_stage_finish("optimize LLVM module", stage)
     if dump_ir == "2" {
         match Llvm.print_module_ir(lib, module) {
             Ok(text) => { eprintln(text) }
             Error(_) => {}
         }
     }
+    stage = backend_stage_start("emit object file")
     Llvm.emit_to_file(lib, tm, module, obj_path, true)?
+    backend_stage_finish("emit object file", stage)
     Ok(void)
 }
 

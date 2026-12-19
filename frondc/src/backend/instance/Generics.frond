@@ -10,7 +10,7 @@ import std.collections.List
 import std.collections.Map
 import backend.layout.Types.{sanitize_arg}
 
-// 提取由标识符和字段访问组成的接收者路径，并保留源代码中的段顺序。
+// Extract a receiver path made of identifiers and field accesses, preserving source order.
 pub fun recv_segs(ast: AstArena, recv0: i64): str[]? {
     val rev = List.empty<str>()
     var recv = recv0
@@ -41,22 +41,22 @@ pub fun recv_segs(ast: AstArena, recv0: i64): str[]? {
     }
 }
 
-// 泛型实例代换——声明位类型(ctor 字段/方法签名)的
-// TAdt("T") 名字占位按 type_params → type_args 代换;结构族(数组/
-// nullable/throw/泛型聚合实参)递归;标量与无参聚合原样。代换键 =
-// 声明中的类型参数以同名 TAdt 占位表示，按 type_params 与 type_args 对应项替换。
+// Generic-instance substitution for types appearing in declarations, including constructor fields and method signatures.
+// Replace TAdt("T") name placeholders using the corresponding type_params and type_args entries.
+// Recurse into structural types such as arrays, nullable types, throws, and generic aggregate arguments.
+// Leave scalars and non-generic aggregates unchanged.
 pub fun subst_ty(a: TypeArena, tps: str[], args: u32[], h: u32): u32 {
     subst_ty_d(a, tps, args, h, (a.types.len() as i64) + 1)
 }
 
-// 深度上限只保护损坏的循环 arena 图，不限制合法的嵌套类型。
+// The depth limit protects against corrupt cyclic arena graphs; it does not restrict valid nested types.
 fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
     if depth <= 0 {
         return h
     }
     val r = Arena.resolve(a, h)
     val raw = Arena.get(a, r)
-    // 名字命中。
+    // Match by name.
     var hit: i64 = -1
     match raw {
         TAdt(_) => {
@@ -88,11 +88,15 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
     if hit >= 0 && (hit as usize) < args.len() {
         return args[hit as usize]
     }
-    // 结构族递归。
+    // Recurse through structural types.
     match raw {
         TArray(_) => {
             val pp = Arena.array_parts(a, r)
-            Arena.make_array(a, subst_ty_d(a, tps, args, pp.a, depth - 1), pp.b)
+            if Arena.array_is_fixed(a, r) {
+                Arena.make_fixed_array(a, subst_ty_d(a, tps, args, pp.a, depth - 1), pp.b)
+            } else {
+                Arena.make_array(a, subst_ty_d(a, tps, args, pp.a, depth - 1), pp.b)
+            }
         },
         TNullable(_) => {
             Arena.make_nullable(a, subst_ty_d(a, tps, args, Arena.nullable_inner(a, r), depth - 1))
@@ -130,8 +134,8 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
     }
 }
 
-// 泛型聚合句柄的 (type_params, 实参) 对——TAdt(canonical,
-// args);canonical 取 TDef 查 type_params。非泛型/非 TAdt = null。
+// Return (type_params, arguments) for a generic aggregate handle represented as TAdt(canonical, args).
+// Read canonical from TDef. Return null for non-generic types and non-TAdt handles.
 fun generic_bind_of(a: TypeArena, s: SemaRes, h: u32): TPair? {
     val r = Arena.resolve(a, h)
     match Arena.get(a, r) {
@@ -152,8 +156,8 @@ fun generic_bind_of(a: TypeArena, s: SemaRes, h: u32): TPair? {
     null
 }
 
-// 根据构造器字段类型和实参类型结构推导泛型实参。未能从字段中推导出的
-// 类型参数以 0 表示，由调用方决定是否报告类型信息不足。
+// Infer generic arguments by matching constructor field types against argument-type structure. Arguments that cannot be
+// inferred from fields are represented by 0; the caller decides whether to report insufficient type information.
 pub fun infer_ctor_args(a: TypeArena, s: SemaRes, tps: str[], fts: u32[], arghs: u32[]): u32[] {
     var args: u32[] = []
     var ti: usize = 0
@@ -172,17 +176,17 @@ pub fun infer_ctor_args(a: TypeArena, s: SemaRes, tps: str[], fts: u32[], arghs:
     args
 }
 
-// 将字段类型中的泛型占位与实参类型递归匹配，返回推导出的类型参数；
-// 0 表示没有可用于推导的信息。
+// Recursively match generic placeholders in field types against argument types and return the inferred type arguments.
+// Return 0 when the argument provides no inference information.
 pub fun match_param_arg(a: TypeArena, tp: str, param_h: u32, arg_h: u32): u32 {
     match_type_param(a, tp, param_h, arg_h) ?? 0
 }
 
-// 泛型绑定对载体(免 Map 双型)。
+// Container for generic bindings without a Map allocation.
 pub type TPair = TPair(pub tps: str[], pub args: u32[])
 
-// 按名称将类型参数替换为实例实参。其他类型节点使用常规解析，数组、nullable
-// 和泛型聚合递归解析。
+// Substitute instance arguments by name. Resolve other type nodes normally, recursively handling arrays, nullable types,
+// and generic aggregates.
 pub fun inst_param_ty(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64?,
     tps: str[], type_args: u32[]): u32 {
     match tn {
@@ -208,14 +212,14 @@ pub fun inst_param_ty(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64?,
                     Arena.make_array(a, eh, null)
                 },
                 TGeneric(gname, gargs) => {
-                    // 实参递归代换先行(多参通用)。
+                    // Substitute nested arguments first; this handles generics with multiple type parameters.
                     var ghs: u32[] = []
                     var gi: usize = 0
                     while gi < gargs.len() {
                         ghs = ghs ++ [inst_param_ty(a, s, ast, gargs[gi], tps, type_args)]
                         gi = gi + 1
                     }
-                    // 内建泛型类型使用专用结构变体，并保留全部类型实参。
+                    // Built-in generics use dedicated structural variants and retain every type argument.
                     if gname == "Throw" && ghs.len() == 2 {
                         return Arena.make_throw(a, ghs[0], ghs[1])
                     }
@@ -240,7 +244,7 @@ pub fun inst_param_ty(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64?,
                     if gname == "ForeignFn" && ghs.len() == 1 {
                         return Arena.make_foreign_fn(a, ghs[0])
                     }
-                    // 用户泛型聚合按规范名称和替换后的实参构造 TAdt 实例。
+                    // Construct a user generic aggregate instance as TAdt using its canonical name and substituted arguments.
                     val gcanon = Semares.resolve_type_key(s, gname)
                     match Semares.declared_type(s, gcanon) {
                         null => {}
@@ -283,14 +287,14 @@ pub fun inst_param_ty(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64?,
     }
 }
 
-// 实例实参可解性门 —— check 期为泛型体内嵌套调用创建的
-// 自引用实例(实参 = 未解类型参 K/V,Adt 无 TDef 或开放 var)在
-// native 不可布局;重放产出的具体实例接管调用点,未解析实例不注册。
+// Gate on whether instance arguments are fully resolved. During checking, nested calls in a generic body may create
+// self-referential instances whose arguments still contain parameters such as K or V, or whose ADT lacks a TDef.
+// These instances have no native layout. Replay registers the concrete instance; unresolved instances are not registered.
 pub fun args_resolvable(a: TypeArena, s: SemaRes, args: u32[]): bool {
     var i: usize = 0
     while i < args.len() {
-        // 先归一(sanitize):嵌套泛型聚合的 TGeneric 句柄可归一为 TAdt,
-        // 归一后再判形(误杀 = 调用点找不到实例行)。
+        // Normalize first: nested generic aggregates may use TGeneric handles that normalize to TAdt.
+        // Check the normalized shape to avoid rejecting an instance needed at the call site.
         val r = Arena.resolve(a, sanitize_arg(a, s, args[i]))
         match Arena.get(a, r) {
             TTypeVar(_) | TUnknown | TVoid | TGeneric(_) => { return false }
@@ -324,7 +328,7 @@ pub fun args_resolvable(a: TypeArena, s: SemaRes, args: u32[]): bool {
     true
 }
 
-// 注解 AST → 句柄(注册期;inst_param_ty 空 tps/args = 名字占位解析)。
+// Convert a type annotation AST node to a handle during registration with no type parameters or explicit arguments in scope.
 pub fun type_repr_h(a: TypeArena, s: SemaRes, ast: AstArena, tn: i64): u32 {
     sanitize_arg(a, s, inst_param_ty(a, s, ast, tn, [], []))
 }

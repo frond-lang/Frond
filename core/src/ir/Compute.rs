@@ -40,6 +40,37 @@ pub(crate) const CTOR_OK: &str = "Ok";
 pub(crate) const CTOR_ERR: &str = "Error";
 pub(crate) const CTOR_ERR_ALT: &str = "Err";
 
+fn error_val_matches_ctor(
+    error: &crate::value::ErrorValue,
+    ctor_name: &str,
+    type_name: Option<&str>,
+) -> bool {
+    if ctor_name == CTOR_ERR {
+        return error.type_name == CTOR_ERR
+            || error.is_error_subtype
+                && type_name.map_or(true, |name| name == CTOR_ERR || name == error.type_name);
+    }
+    if ctor_name == CTOR_ERR_ALT {
+        // Err is a Throw variant. An ErrorVal is the payload of that variant,
+        // rather than a Throw value itself.
+        return false;
+    }
+    error.type_name == ctor_name
+        && type_name.map_or(true, |name| {
+            name == error.type_name
+                || name == CTOR_ERR
+                || name.rsplit('.').next() == Some(error.type_name.as_str())
+        })
+}
+
+fn error_val_pattern_field(error: &crate::value::ErrorValue, index: usize) -> Value {
+    if index == 0 {
+        Value::str_from_string(error.message.clone())
+    } else {
+        Value::VOID
+    }
+}
+
 /// reflect type-name constants (single source of truth, shared by
 /// `reflect_type_name` / `compute_cast_to_str`).
 const TYPE_NAME_NULL: &str = "null";
@@ -1082,6 +1113,12 @@ pub fn compute_thread_current_id(_: &mut Frame, _: NodeId, _: &EvalContext) -> V
 pub fn compute_thread_yield_now(_: &mut Frame, _: NodeId, _: &EvalContext) -> Value {
     std::thread::yield_now();
     Value::VOID
+}
+
+pub fn compute_thread_is_finished(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
+    read_node_inputs!(frame, node, ctx, graph, n, inputs);
+    let handle = force_input(frame, inputs[0]);
+    thread_result(crate::engine::Thread::is_finished(&handle))
 }
 
 /// lib_ret_kinds tag ↔ AbiType. The tag is the single-source encoding of the
@@ -2226,6 +2263,8 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
             }
         }
         None => match val.heap_obj() {
+            Some(crate::value::HeapObj::ErrorVal(error)) =>
+                error_val_matches_ctor(error, ctor_name, type_name),
             Some(crate::value::HeapObj::ThrowVal(tv)) => match &tv.payload {
                 crate::value::ThrowPayload::Ok(_) => ctor_name == CTOR_OK,
             crate::value::ThrowPayload::Err(payload) => {
@@ -2283,6 +2322,7 @@ pub fn compute_pattern_adt_field_get(frame: &mut Frame, node: NodeId, ctx: &Eval
         return if idx < r.field_count() { r.field(idx) } else { Value::VOID };
     }
     match val.heap_obj() {
+        Some(crate::value::HeapObj::ErrorVal(error)) => error_val_pattern_field(error, idx),
         Some(crate::value::HeapObj::ThrowVal(tv)) => {
             if idx == 0 {
                 match &tv.payload {
@@ -2297,6 +2337,44 @@ pub fn compute_pattern_adt_field_get(frame: &mut Frame, node: NodeId, ctx: &Eval
             }
         }
         _ => Value::VOID,
+    }
+}
+
+#[cfg(test)]
+mod runtime_error_pattern_tests {
+    use super::{error_val_matches_ctor, error_val_pattern_field, CTOR_ERR, CTOR_ERR_ALT};
+    use crate::value::ErrorValue;
+
+    fn arithmetic_error() -> ErrorValue {
+        ErrorValue {
+            type_name: "ArithmeticError".to_string(),
+            message: "integer divide by zero".to_string(),
+            is_error_subtype: true,
+        }
+    }
+
+    #[test]
+    fn runtime_error_matches_its_concrete_type_and_error_base() {
+        let error = arithmetic_error();
+        assert!(error_val_matches_ctor(&error, CTOR_ERR, Some(CTOR_ERR)));
+        assert!(error_val_matches_ctor(&error, "ArithmeticError", Some("ArithmeticError")));
+        assert!(error_val_matches_ctor(
+            &error,
+            "ArithmeticError",
+            Some("std.core.error.Error.ArithmeticError"),
+        ));
+        assert!(!error_val_matches_ctor(&error, "FieldError", Some("FieldError")));
+        assert!(!error_val_matches_ctor(&error, CTOR_ERR_ALT, Some(CTOR_ERR_ALT)));
+    }
+
+    #[test]
+    fn runtime_error_patterns_extract_the_message_only() {
+        let error = arithmetic_error();
+        assert_eq!(error_val_pattern_field(&error, 0).as_str(), Some("integer divide by zero"));
+        assert!(error_val_pattern_field(&error, 1).is_void());
+        let value = crate::value::HeapObj::ErrorVal(error).field_get("message").unwrap();
+        assert_eq!(value.as_str(), Some("integer divide by zero"));
+        assert!(crate::value::HeapObj::ErrorVal(arithmetic_error()).field_get("unknown").is_none());
     }
 }
 
@@ -3975,10 +4053,16 @@ pub fn compute_cancel_async_handle(frame: &mut Frame, node: NodeId, ctx: &EvalCo
         return NodeResult::Value(Value::Null);
     }
     match handle_val.heap_obj() {
-        Some(crate::value::HeapObj::AsyncVal(task)) => match task.task_id {
-            Some(id) => NodeResult::Cancel(crate::ir::Ir::AsyncHandleId(id)),
-            None => NodeResult::Value(Value::VOID),
-        },
+        Some(crate::value::HeapObj::AsyncVal(task)) => {
+            if task.cancel_if_cold() {
+                NodeResult::Value(Value::VOID)
+            } else {
+                match task.task_id() {
+                    Some(id) => NodeResult::Cancel(crate::ir::Ir::AsyncHandleId(id)),
+                    None => NodeResult::Value(Value::VOID),
+                }
+            }
+        }
         // Older graphs can produce an already-completed inline value.
         _ => NodeResult::Value(Value::VOID),
     }

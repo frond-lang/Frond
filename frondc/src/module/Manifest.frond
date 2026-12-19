@@ -1,5 +1,5 @@
-// 查找入口文件所属的 Root.toml，并解析标准库根目录配置。
-// 项目发现沿入口文件的父目录向上搜索，直到文件系统根目录。
+// Find the Root.toml that owns an entry file and resolve the configured standard-library root.
+// Discover a project by searching upward from the entry file’s parent directory to the filesystem root.
 
 import std.os.Env
 import std.os.Os
@@ -20,7 +20,7 @@ fun parent_dir_of(p: str): str {
     }
 }
 
-// 从入口文件的父目录向上查找 Root.toml。
+// Search upward from the entry file’s parent directory for Root.toml.
 async fun find_root_toml(entry: str): Async<str?> {
     var dir = parent_dir_of(entry)
     while dir != "" {
@@ -37,7 +37,7 @@ async fun find_root_toml(entry: str): Async<str?> {
     null
 }
 
-// "! manifest" 节:root=no / root=bad / root=yes + 四字段。
+// Manifest status section: root=no, root=bad, or root=yes followed by four fields.
 async fun render_manifest(entry: str): Async<str> {
     val header = "! manifest\n"
     match find_root_toml(entry).await() {
@@ -59,9 +59,9 @@ async fun render_manifest(entry: str): Async<str> {
     }
 }
 
-// std 根解析:--std 旗标 > FRONDC_STD_ROOT 环境变量 > 从 CWD 向上
-// 探 <dir>/std/builtin/io/Raw.frond。空串 = 未提供(Env.get
-// 约定)。
+// Resolve the standard-library root in this order: --std, FRONDC_STD_ROOT, then an upward search from CWD for
+// // <dir>/std/builtin/io/Raw.frond. An empty string means the value was not provided.
+// // This follows the convention used by Env.get.
 async fun resolve_std_root(flag: str): Async<str?> {
     if flag != "" {
         return norm_path(flag)

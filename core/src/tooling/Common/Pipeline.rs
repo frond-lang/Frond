@@ -494,3 +494,89 @@ pub fn run_sema_incremental(
         rechecked: dirty_closure.clone(),
     }
 }
+
+#[cfg(test)]
+mod pair_diagnostics {
+    use super::*;
+
+    fn check(source: &str, dependency: &str) -> Vec<(String, u32, u32, String)> {
+        let arena = Bump::new();
+        let entry = "Main.frond";
+        let parsed = parse_entry_module_lsp(&arena, source, entry);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let (mut loader, std, mut deps) = load_all_modules(&parsed.module, entry, None);
+        assert!(loader.replace_module("Other.frond", dependency));
+        deps.push("Other.frond".into());
+        let (_, _, diagnostics) = check_modules(&loader, &std, &deps, &parsed.module, entry);
+        let mut errors: Vec<_> = diagnostics.into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| (d.source_file, d.range.start.line, d.range.start.col, d.message))
+            .collect();
+        errors.sort();
+        errors
+    }
+
+    fn mismatch(file: &str, line: u32, col: u32, kind: &str) -> (String, u32, u32, String) {
+        (file.into(), line, col, format!(
+            "sync and async overloads of {kind} 'f' must have matching parameter and generic signatures"
+        ))
+    }
+
+    #[test]
+    fn reports_each_pair_once_at_its_second_declaration() {
+        let errors = check(
+            "type A = A() {
+    fun f(x: i32): i32 { x }
+    async fun f(x: str): Async<i32> { 1 }
+}
+type Child(A) = Child()
+type Leaf(Child) = Leaf()
+trait B {
+    async fun f(x: i32): Async<i32>
+    fun f(x: str): i32
+}
+fun main(): void {}",
+            "fun f(x: i32): i32 { x }
+async fun f(x: str): Async<i32> { 1 }
+type C = C() {
+    async fun f<T>(x: i32): Async<i32> { x }
+    fun f(x: i32): i32 { x }
+}",
+        );
+        assert_eq!(errors, [
+            mismatch("Main.frond", 3, 15, "method"),
+            mismatch("Main.frond", 9, 9, "trait method"),
+            mismatch("Other.frond", 2, 7, "function"),
+            mismatch("Other.frond", 5, 9, "method"),
+        ]);
+    }
+
+    #[test]
+    fn checks_new_inherited_pairs_after_substitution() {
+        let errors = check(
+            "type Base<T> = Base() {
+    fun f(x: T): i32 { 1 }
+}
+type Good(Base<i32>) = Good() {
+    async fun f(x: i32): Async<i32> { x }
+}
+type Bad(Base<i32>) = Bad() {
+    async fun f(x: str): Async<i32> { 1 }
+}
+type Leaf(Bad) = Leaf()
+type OtherBase = OtherBase() {
+    async fun f(x: str): Async<i32> { 1 }
+}
+type Both(Base<i32>, OtherBase) = Both()
+fun main(): void {}",
+            "trait Matching {
+    async fun f<T>(x: T): Async<T>
+    fun f<T>(value: T): T
+}",
+        );
+        assert_eq!(errors, [
+            mismatch("Main.frond", 8, 15, "method"),
+            mismatch("Main.frond", 14, 1, "method"),
+        ]);
+    }
+}

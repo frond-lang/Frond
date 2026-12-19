@@ -10,8 +10,8 @@ import sema.inference.Members.{try_implicit_this_field}
 import sema.inference.Privacy.{private_std_function}
 import sema.inference.Subst.{freshen_type}
 
-// 标识符解析、局部绑定和模块函数查找。
-// want_fn 为 true 时，仅接受函数类型绑定。
+// Resolve identifiers, local bindings, and module functions.
+// When want_fn is true, accept only bindings with function types.
 pub fun env_lookup_with_pred(s: SemaRes, a: TypeArena, env: u32, name: str, want_fn: bool): u32? {
     var cur = env
     var guard: i64 = 0
@@ -78,8 +78,8 @@ pub fun capture_ident(ctx: ICtx, s: SemaRes, env: u32, name: str): void {
     }
 }
 
-// 标识符推断(解析序:流窄化 → 局部 → 隐式 this 字段 → 全链 →
-// trait 默认方法字段回退;未定义报错)。
+// Resolve identifiers in this order: flow narrowing, local binding, implicit this field, parent scopes, then
+// trait-default field fallback. Report an error if the name remains undefined.
 pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32): u32 {
     match ast.expr(expr).node {
@@ -90,7 +90,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                     sp.line, sp.column)
                 return fresh_type_var(a)
             }
-            // 流窄化优先。
+            // Check flow-narrowing facts first.
             match flow_lookup_narrowed(ctx, name) {
                 null => {}
                 narrowed => { return narrowed ?? 0 }
@@ -99,7 +99,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
             match current_this_type(ctx) {
                 null => {}
                 this_ty => {
-                    // 当前作用域的局部绑定优先于隐式的 this 字段。
+                    // A local binding in the current scope takes precedence over an implicit this field.
                     if scope == env {
                         return ident_binding_type(ctx, a, s, env, name)
                     }
@@ -108,7 +108,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                         TTypeVar(_) => { is_typevar = true }
                         _ => {},
                     }
-                    // 接收者类型已知时，优先查找字段，再查找外层绑定。
+                    // When the receiver type is known, look for its field before searching outer scopes.
                     if !is_typevar {
                         match try_implicit_this_field(ctx, a, s, this_ty ?? 0, name) {
                             null => {}
@@ -118,7 +118,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                             }
                         }
                     }
-                    // 在 trait 默认方法中，只有找不到同名绑定时才尝试解析为 this 的字段。
+                    // Inside a trait default method, resolve a this field only when no same-named binding exists.
                     if is_typevar && scope == null {
                         match try_implicit_this_field(ctx, a, s, this_ty ?? 0, name) {
                             null => {}
@@ -134,11 +134,11 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                 null => {}
                 owner => { return ident_binding_type(ctx, a, s, owner ?? 0, name) }
             }
-            // 泛型实例重放优先使用已收集的表达式类型；缺项时创建新的类型变量。
+            // During generic-instance replay, prefer the collected expression type. Create a fresh type variable only if none was recorded.
             match ctx.inst {
                 null => {}
                 inst => {
-                    // 依赖先前推断上下文的结果必须在发射时重新解析。
+                    // Results that depend on earlier inference context must be resolved again during emission.
                     inst.reusable = false
                     match get_expr(s, ctx.current_module_name, expr) {
                         null => {}
@@ -153,7 +153,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                 add_error_at(s, "'{name}' is @internal (a stdlib implementation primitive)", sp.line, sp.column)
                 return fresh_type_var(a)
             }
-            // 名称未解析时检查函数和构造器注册表，以区分未知名称与缺少导入。
+            // If a name is unresolved, check function and constructor registries to distinguish an unknown name from a missing import.
             val diag = {
                 var msg = "undefined variable '{name}'"
                 var found = false
@@ -179,7 +179,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                     },
                 }
                 if !found {
-                    // 检查模块名称的尾段是否匹配当前标识符。
+                    // Check whether the final component of a module name matches the current identifier.
                     var tail_mods: str[] = []
                     val all_env_keys = s.module_envs.keys()
                     var tk: usize = 0
@@ -217,7 +217,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
     }
 }
 
-// 目录模块语义:同目录兄弟模块 env 里查自由函数。
+// For modules in the same directory, look for free functions in sibling module environments.
 pub fun lookup_sibling_module_fn(ctx: ICtx, s: SemaRes, mod_path: str, self_env: u32, method: str): u32? {
     val dot_pos = find_last_sub(mod_path, ".")
     if dot_pos < 0 {

@@ -49,6 +49,8 @@ Rust 宿主的 [Value](../core/src/value/Value.rs) 和 [Registry](../core/src/va
 
 [Loader](src/module/Loader.frond) 在持久区复制缓存键和源文本并构造模块，禁止写入指向任务区或词法临时区的引用。后端在任务内重建有可变内容的表，LLVM 上下文、模块、目标机、布局和库句柄仍按各自协议释放。[Semares](src/sema/Semares.frond) 在单次语义分析内缓存限定名拼写，并用现有尾名索引避开重复拼接。声明和导入的解析仍读取当前索引。
 
+自举 `native` 编译会输出标准库缓存、入口解析、模块加载、语义检查、函数发射、LLVM 优化和目标文件生成的耗时。自举运行时源码打包后，当前编译直接复用刚读取的源码片段来检查和发射，跳过对刚生成 bundle 的再次拆分与指纹计算。生成的 bundle 仍保留版本和源码指纹，供后续编译验证。标准库 `Str.split` 用动态列表收集结果，避免每个分隔符都复制已有结果数组。
+
 ## M3　托管堆和精确根
 
 [Tracing](src/backend/runtime/Tracing.frond) 与 [Immix](src/memory/target/heap/Immix.frond) 共享 64 位 ABI。
@@ -63,13 +65,13 @@ Rust 宿主的 [Value](../core/src/value/Value.rs) 和 [Registry](../core/src/va
 
 ## 并发程序的所有权与调度
 
-[Concurrent](src/backend/lower/Concurrent.frond) 将参数和闭包捕获值放入带布局描述的对象。LLVM 为每个入口生成调用函数，按原签名调用函数体，并把返回值装箱。只有异步声明的调用才创建任务，普通函数可以直接返回已有的 `Async<T>`。
+[Concurrent](src/backend/lower/Concurrent.frond) 将参数和闭包捕获值放入带布局描述的对象。LLVM 为每个入口生成调用函数，按原签名调用函数体，并把返回值装箱。只有异步声明的调用才创建任务，普通函数不能返回 `Async<T>`。
 
 [Tasks](src/memory/target/concurrent/Tasks.frond) 在每个系统线程上维护独立队列。等待时，协程切回线程入口栈，由调度器选择下一项。排队和挂起的任务通过根帧保留参数、局部变量及等待目标，完成后任务句柄保留结果。取消只改变所属线程的状态。清理执行期间屏蔽外部取消，若清理本身等待了已取消的任务，则跳过本条清理的剩余部分并继续下一条。
 
-[Threads](src/memory/target/concurrent/Threads.frond) 分别管理工作线程和连接句柄对控制块的引用。每个系统线程有独立的 LXR 堆、根链和协程调度器。LXR 收集任务通过进程级有界工作池执行，任务保存所属堆的状态上下文。`FRONDC_GC=off` 仍保留跨线程复制需要的布局和分配信息，关闭运行期收集。其他程序沿用下面的收集策略。
+[Threads](src/memory/target/concurrent/Threads.frond) 分别管理工作线程和连接句柄对控制块的引用。可传递的 `JoinHandle` 副本共享一次 join 权限，原生实现用单独的所有者计数在最后一个权限释放时分离工作线程。每个系统线程有独立的 LXR 堆、根链和协程调度器。LXR 收集任务通过进程级有界工作池执行，任务保存所属堆的状态上下文。`FRONDC_GC=off` 仍保留跨线程复制需要的布局和分配信息，关闭运行期收集。其他程序沿用下面的收集策略。
 
-[Transfer](src/memory/target/concurrent/Transfer.frond) 按描述符遍历对象图，用重定位表保留别名。接收线程先分配所有节点，再修复引用。[Shared](src/memory/target/concurrent/Shared.frond) 在共享对象首次跨线程时检查队列和原子值，全部可传递后才发布快照。图更新和环检查在同一把锁内完成。等待期间不持锁。[Events](src/memory/target/concurrent/Events.frond) 在休眠前重新核对消息版本，防止错过检查与休眠之间到达的通知。没有就绪任务时线程等待通道通知或最近的计时器。
+[Transfer](src/memory/target/concurrent/Transfer.frond) 按描述符遍历对象图，用重定位表保留别名。接收线程先分配所有节点，再修复引用。Async 任务和原生资源保留线程亲和性或原生所有权，传递时会返回线程错误。[Shared](src/memory/target/concurrent/Shared.frond) 在共享对象首次跨线程时检查队列和原子值，全部可传递后才发布快照。图更新和环检查在同一把锁内完成。等待期间不持锁。[Events](src/memory/target/concurrent/Events.frond) 在休眠前重新核对消息版本，防止错过检查与休眠之间到达的通知。没有就绪任务时线程等待通道通知或最近的计时器。
 
 ## M4　LXR 的引用计数和并发追踪
 
@@ -127,7 +129,7 @@ python tests/scripts/native_memory.py Frond/frondc/out/memory/fronc.exe --host-f
 
 原生回归覆盖 87 个程序，每个程序运行默认 O0、O1、`O2` 和 `O2` 下的五种回收配置，共 696 次。编译器入口、99 个功能样例和 72 个负例的 `loadmany` 与 `checkmany` 均通过旧版迁移对照。对照还检查变化符号的签名和出现次数，以及两项旧版曾放行的私有函数调用现在会被拒绝。原生契约测试在 Windows 工作线程和线程创建失败的同步回退下均通过。
 
-Linux 与 macOS 的 x86_64、AArch64 目标上，进程、`Point` 和 LXR 契约程序共 12 个 LLVM 目标文件成功生成并交叉链接。没有在这四种目标系统上执行它们。
+历史验证曾用 Zig 驱动 Linux 与 macOS 的 x86_64、AArch64 目标，将进程、`Point` 和 LXR 契约程序的 12 个 LLVM 目标文件交叉链接。该记录不验证当前 `fronc native --linkview` 路径。当前环境的端到端交叉链接与运行仍待验证。
 
 ### 引用日志、分配和释放
 
@@ -204,7 +206,7 @@ Linux 与 macOS 的 x86_64、AArch64 目标上，进程、`Point` 和 LXR 契约
 
 ### 源码、兼容和重现
 
-生产分配与回收策略位于 Frond 的 `frondc/src` 和 `std/core`，普通程序的回收代码随可达的目标模块一起进入一个 LLVM 模块和一个 `.o`。`std/builtin` 只保留 `Raw` 原语与必要的 pack。Rust 宿主的 `@extern("C")` 适配实现位于 `core/src/ffi/host/`，仅供 Rust 宿主构建使用，不会进入原生 Frond 程序。Rust 宿主在标量数组排序之后新增了四个线程操作，计算函数表从 `352` 项增加到 `356` 项，旧 `.fndo` 文件需要用新宿主重新构建。
+生产分配与回收策略位于 Frond 的 `frondc/src` 和 `std/core`，普通程序的回收代码随可达的目标模块一起进入一个 LLVM 模块和一个 `.o`。`std/builtin` 只保留 `Raw` 原语与必要的 pack。Rust 宿主的 `@extern("C")` 适配实现位于 `core/src/ffi/host/`，仅供 Rust 宿主构建使用，不会进入原生 Frond 程序。Rust 宿主的线程操作现在共占五项，计算函数表从 `352` 项增加到 `357` 项，旧 `.fndo` 文件需要用新宿主重新构建。
 
 可在工作区根目录运行以下命令。
 
@@ -212,4 +214,4 @@ Linux 与 macOS 的 x86_64、AArch64 目标上，进程、`Point` 和 LXR 契约
     python tests/scripts/native_selfhost.py Frond/frondc/out/memory/fronc.exe
     python tests/scripts/native_memory.py Frond/frondc/out/memory/fronc.exe --full --runtime --benchmark --rounds 5 --baseline <旧编译器> --baseline-std <旧标准库> --baseline-runtime <旧源码根>
 
-向 `native_memory.py` 传入 `--host-frond` <Rust 宿主> 可检查 Rust 宿主的标准库可见性、`Raw` 契约与私有模块边界。交叉链接使用临时目标副本和 Zig。
+向 `native_memory.py` 传入 `--host-frond` <Rust 宿主> 可检查 Rust 宿主的标准库可见性、`Raw` 契约与私有模块边界。较早的交叉链接记录使用临时目标副本和 Zig。当前 `fronc native --linkview` 的端到端验证仍待完成。

@@ -10,15 +10,15 @@ import backend.instance.Generics.{inst_param_ty}
 import backend.layout.Types.{sanitize_arg, ty_generic_poisoned}
 import std.ffi.FfiError
 
-// 高 32 位标识实例发射批次，低 32 位保存类型句柄。批次从 1 开始，零槽始终未命中。
+// The upper 32 bits identify the instance-emission batch; the lower 32 bits store a type handle. Batches start at 1, so zero always means a miss.
 var type_overlays: Map<str, u64[]> = Map.empty<str, u64[]>()
 var overlay_module: str = ""
 var overlay_slots: u64[] = []
 var overlay_epoch: u32 = 1
 var cur_this_h: u32 = 0
 
-// 保存泛型实例重放时解析嵌套调用所需的函数声明。
-// lower_entry 初始化该表，类型查询据此读取具体实例类型。
+// Keep function declarations needed to resolve nested calls during generic-instance replay.
+// lower_entry initializes this table, and type queries use it to read concrete instance types.
 var cur_ftab: Mono.FTabs? = null
 
 pub fun reset_type_overlays(): void {
@@ -61,13 +61,13 @@ pub fun set_type_overlay(name: str, ast: AstArena, eid: i64, ty: u32): void {
     slots[index] = ((overlay_epoch as u64) << 32u64) | (ty as u64)
 }
 
-// ── sema 类型查询 ──────────────────────────────────────────────────
+// ── Semantic type lookup ─────────────────────────────────────────────────────
 
-// 表达式的解析后类型句柄(经 Arena.resolve;悬空 TypeVar = 报错——
-// 只吃类型完备的程序)。
-// 泛型调用点的物化返回型——call_instantiations 路由到
-// 泛型实例时,用声明返回 AST + 实例 type_args 经 inst_param_ty 重建
-// (非泛型/未路由 → null,回落记录型)。
+// Resolved semantic type handle for an expression, obtained through Arena.resolve. An unresolved TypeVar is an error because
+// only programs with complete types reach this stage.
+// Materialize a generic call site’s return type. When call_instantiations routes it to
+// a generic instance, rebuild the type from the declaration return AST and instance type_args through inst_param_ty.
+// Return null for non-generic or unrouted calls so callers can use the recorded type.
 fun instance_call_ret(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
     mname: str, eid: i64): u32? {
     match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
@@ -81,11 +81,10 @@ fun instance_call_ret(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
             if inst.type_args.len() == 0 {
                 return null
             }
-            val key = "{inst.module_name}\u{0}{inst.func_name}"
-            match ftab.decls.get(key) {
+            match Mono.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
                 null => null
                 sd0 => {
-                    match ftab.arenas.get(key) {
+                    match Mono.ftabs_arena_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
                         null => null
                         ast0 => {
                             val astv = ast0 ?? Arena.new_arena()
@@ -120,8 +119,8 @@ fun instance_call_ret(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
 
 pub fun expr_ty(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiError> {
     val raw = expr_ty_raw(a, s, mname, eid)?
-    // 出口归一 —— sema 全局位(局部声明/方法糖调用)的嵌套
-    // 泛型聚合是 TGeneric 句柄,消费面(conv/布局/代换)统一 TAdt。
+    // Normalize the result. Nested generic aggregates in semantic-analysis tables for local declarations or method-sugar calls
+    // may use TGeneric handles; consumers such as conversion, layout, and substitution use TAdt.
     Ok(sanitize_arg(a, s, raw))
 }
 
@@ -136,8 +135,8 @@ fun expr_ty_raw(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiE
         null => throw FfiError(Other, "slice 0: no sema type for expr {eid} in module '{mname}'")
         h => {
             val rh = Arena.resolve(a, h ?? 0)
-            // 嵌套泛型调用点——记录型 open(悬空 var 或壳内
-            // open elem)且路由到泛型实例 → 物化重建。
+            // At a nested generic call site, an open recorded type with an unresolved variable or open inner element
+            // is materialized from the routed generic instance.
             var open_ty = false
             match Arena.get(a, rh) {
                 TTypeVar(_) | TUnknown => { open_ty = true }
@@ -150,8 +149,8 @@ fun expr_ty_raw(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiE
                 },
                 _ => {}
             }
-            // 方法体 this 表达式——sema 记录占位 Adt("This"),
-            // 发射期以行 this 型(cur_this_h)替换。
+            // In a method body, sema records the this expression with the placeholder Adt("This");
+            // during emission, replace it with the row’s this type in cur_this_h.
             match Arena.get(a, rh) {
                 TAdt(_) => {
                     if Arena.adt_parts(a, rh).a == "This" && cur_this_h != 0 {
@@ -179,7 +178,7 @@ fun expr_ty_raw(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiE
     }
 }
 
-// 泛型表达式包含未解析实参时，局部标识符使用实例重放写入 tyslots 的具体槽类型。
+// When a generic expression contains unresolved type arguments, local identifiers use the concrete slot type that replay stored in tyslots.
 pub fun expr_ty_sl(a: TypeArena, s: SemaRes, mname: str, eid: i64, ast: AstArena,
     tyslots: Map<str, u32>): Throw<u32, FfiError> {
     // A callback in a generic body can be queried by its enclosing
@@ -230,7 +229,7 @@ pub fun expr_ty_sl(a: TypeArena, s: SemaRes, mname: str, eid: i64, ast: AstArena
     Ok(h0)
 }
 
-// ── 表达式部件 ──────────────────────────────────────────────
+// ── Expression components ─────────────────────────────────────────────
 
 pub fun source_type_name(a: TypeArena, h: u32): str {
     val ty = Arena.resolve(a, h)

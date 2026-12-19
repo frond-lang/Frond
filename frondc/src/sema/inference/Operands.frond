@@ -7,7 +7,7 @@ import sema.Relate.{ty_is_float, ty_is_int, types_equal}
 import sema.inference.Diagnostics.{add_error_at}
 import sema.inference.FlowNarrow.{arr_has_str}
 
-// 字面量范围、数值运算和迭代器元素类型。
+// Literal ranges, numeric operations, and iterator element types.
 pub fun expr_is_literal(ast: AstArena, expr: i64): bool {
     match ast.expr(expr).node {
         IntLit(_, _) => { true }
@@ -30,7 +30,7 @@ fun expr_is_explicitly_typed_numeric(ast: AstArena, expr: i64): bool {
     }
 }
 
-// ref/nullable 解包(SafeAccess 与数值检查用)。
+// Unwrap Ref and nullable types for safe access and numeric checks.
 pub fun unwrap_ref(a: TypeArena, ty: u32): u32 {
     val resolved = resolve(a, ty)
     match Arena.get(a, resolved) {
@@ -40,7 +40,7 @@ pub fun unwrap_ref(a: TypeArena, ty: u32): u32 {
     }
 }
 
-// 整数与浮点数混用时必须显式转换。同类数值的类型不同，只有双方都显式指定了类型才报错。
+// Require explicit conversion when mixing integers and floating-point values. For different types in the same numeric family, report an error only when both operands have explicit type annotations.
 pub fun check_numeric_binop_compat(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena,
     lhs: i64, rhs: i64, left_ty0: u32, right_ty0: u32, line: i64, column: i64): void {
     val left_ty = unwrap_ref(a, left_ty0)
@@ -65,7 +65,7 @@ pub fun check_numeric_binop_compat(ctx: ICtx, a: TypeArena, s: SemaRes, ast: Ast
     }
 }
 
-// 迭代器元素类型结构提取。
+// Extract an iterator’s element type from its structure.
 pub fun extract_iterator_element(a: TypeArena, ty: u32): u32? {
     match Arena.get(a, ty) {
         TArray(_) => {
@@ -101,7 +101,7 @@ pub fun extract_iterator_element(a: TypeArena, ty: u32): u32? {
     }
 }
 
-// 整数后缀 → 类型(数值名单内且 int 族)。
+// Map an integer suffix to a type when it names an integer type in the numeric type set.
 pub fun int_suffix_to_type(a: TypeArena, suffix: str): u32? {
     match from_type_name_full(suffix) {
         null => { null }
@@ -128,7 +128,7 @@ pub fun float_suffix_to_type(a: TypeArena, suffix: str): u32? {
     }
 }
 
-// 注解显示(:命名 alias 注解保留别名拼写)。
+// Display the annotation. Preserve an alias spelling for a named alias annotation.
 pub fun display_type_annotation(ctx: ICtx, a: TypeArena, s: SemaRes, ta: i64, ast: AstArena,
     annot_ty: u32): str {
     match ast.ty(ta).node {
@@ -150,7 +150,7 @@ pub fun display_type_annotation(ctx: ICtx, a: TypeArena, s: SemaRes, ta: i64, as
 // Check the magnitude before each multiply and add, including the entire u128 range.
 pub fun check_int_literal_range(raw: str, suffix: str): str? {
     val b = raw.bytes()
-    // 去 '_'。
+    // Remove underscores.
     var digits_b: u8[] = []
     var i: usize = 0
     while i < b.len() {
@@ -226,7 +226,7 @@ pub fun check_int_literal_range(raw: str, suffix: str): str? {
     null
 }
 
-// 前 n 字节截除。
+// Remove the first n bytes.
 fun arr_drop(b: u8[], n: usize): u8[] {
     var out: u8[] = []
     var i: usize = n
@@ -237,12 +237,12 @@ fun arr_drop(b: u8[], n: usize): u8[] {
     out
 }
 
-// 数值后缀名单匹配(i8..f128/bool/char)。
+// Check whether a suffix names a numeric type from i8 through f128, bool, or char.
 pub fun is_numeric_ctor_name(name: str): bool {
     arr_has_str(numeric_builtin_names(), name)
 }
 
-// range 操作数整型判定。
+// Check whether a range operand has an integer type.
 pub fun range_side_is_int(a: TypeArena, ty: u32): bool {
     match Arena.get(a, resolve(a, ty)) {
         TI8 => { true }

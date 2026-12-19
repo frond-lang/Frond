@@ -34,6 +34,16 @@ pub struct InferContext<'a> {
     pub pending_implicit_this: Option<(ExprId, crate::sema::Sema::ImplicitThisAccess)>,
     /// Expected return type of the current function (used for reverse inference of throw expressions, etc.).
     pub expected_return: Option<TypeHandle>,
+    /// True while inferring a defer body. Propagation failure exits the cleanup body
+    /// without replacing the enclosing function's already computed return value.
+    pub in_defer: bool,
+    pub(super) pending_return_requirements: Vec<(
+        TypeHandle,
+        PropagationReturnRequirement,
+        u32,
+        u32,
+    )>,
+    pub(super) pending_propagation_operands: Vec<DeferredPropagation>,
     /// sema v2: constraint solver (lazy solving + snapshot/rollback).
     pub solver: ConstraintSolver,
     /// sema v2: flow-sensitive narrowing context (path-sensitive type refinement).
@@ -73,6 +83,11 @@ pub struct InferContext<'a> {
     /// resolution: super statically targets the bound trait-default layer of the
     /// enclosing type (explicit delegate or unique provider).
     pub current_type_decl_traits: Option<Vec<Box<str>>>,
+    /// The direct call expression awaited by an enclosing `.await()`. This
+    /// selects an async overload without affecting calls nested in arguments.
+    pub async_call_target: Option<ExprId>,
+    /// Whether the method lookup in progress should prefer the async overload.
+    pub prefer_async_method: bool,
     /// S5 (ambiguity hardening): true while inferring the RECEIVER of a
     /// member access (recv.method / recv.field / field-assign target).
     /// Receiver position is adjudicated loudly downstream (path 0a/0b,
@@ -100,6 +115,9 @@ impl<'a> InferContext<'a> {
             this_binding_stack: ThisBindingStack::new(),
             pending_implicit_this: None,
             expected_return: None,
+            in_defer: false,
+            pending_return_requirements: Vec::new(),
+            pending_propagation_operands: Vec::new(),
             solver: ConstraintSolver::new(),
             flow_ctx: FlowContext::new(),
             current_module_logical_path: None,
@@ -112,6 +130,8 @@ impl<'a> InferContext<'a> {
             local_mutability: FxHashMap::default(),
             current_trait_name: None,
             current_type_decl_traits: None,
+            async_call_target: None,
+            prefer_async_method: false,
         }
     }
 
@@ -430,7 +450,7 @@ impl<'a> InferContext<'a> {
         self.process_import_decls(module, root_env);
 
         // 4. Predeclare functions and type constructors (including extern functions).
-        self.predeclare_declarations(module, root_env);
+        self.predeclare_module(module, root_env, true);
 
         // 5. Populate the witness table (iterate trait impls).
         self.populate_witness_table(module);
@@ -467,7 +487,7 @@ impl<'a> InferContext<'a> {
         // to bind to multiple distinct concrete types). "type mismatch" errors from
         // the fixpoint loop are NOT reported — they are often false positives because
         // `unify_or_constrain` does strict unify only, while other paths use
-        // `try_widen_unify` (widening/nullable/async unfolding) which accepts those
+        // `try_widen_unify` (widening/nullable conversions) which accepts those
         // same type pairs.
         {
             let solver_errors: Vec<ConstraintError> = solver.errors().to_vec();
@@ -520,7 +540,10 @@ impl<'a> InferContext<'a> {
             self.deferred_method_calls.clear();
         }
 
-        let arena = &mut *self.arena;
+        // Resolve return requirements whose inferred return type became
+        // concrete. In particular this lets a propagated error bind an open
+        // Throw error parameter before unconstrained variables default to void.
+        self.resolve_concrete_pending_return_requirements();
 
         // 9.4 Default unbound non-rigid TypeVars to void (root cause F).
         //
@@ -536,13 +559,23 @@ impl<'a> InferContext<'a> {
         // error fallback.
         // Real type errors are caught by unify failures and ambiguity detection, independent of
         // this diagnostic.
-        let void_ty = arena.make(Type::Void);
-        for i in type_vars_baseline..arena.type_vars.len() {
-            let tv = &mut arena.type_vars[i];
-            if !tv.is_rigid && tv.bound.is_none() {
-                tv.bound = Some(void_ty);
+        {
+            let arena = &mut *self.arena;
+            let void_ty = arena.make(Type::Void);
+            for i in type_vars_baseline..arena.type_vars.len() {
+                let tv = &mut arena.type_vars[i];
+                if !tv.is_rigid && tv.bound.is_none() {
+                    tv.bound = Some(void_ty);
+                }
             }
         }
+
+        // Propagation requirements can refer to an inferred return TypeVar.
+        // Validate only after solving and defaulting so a return that resolves
+        // to Throw/Nullable/Void is judged from its final type.
+        self.validate_pending_return_requirements();
+
+        let arena = &mut *self.arena;
 
         // 9.5 Global residual TypeVar diagnostic: unbound non-rigid TypeVars after solving indicate
         // type inference failure.
@@ -581,6 +614,9 @@ impl<'a> InferContext<'a> {
     /// Resets the check state (env is not reset; the shared root_env is preserved).
     pub fn reset_state(&mut self) {
         self.expected_return = None;
+        self.in_defer = false;
+        self.pending_return_requirements.clear();
+        self.pending_propagation_operands.clear();
         self.type_binding_stack = TypeBindingStack::new();
         self.this_binding_stack = ThisBindingStack::new();
         self.solver.reset();

@@ -335,6 +335,9 @@ fn write_registry_rs(out_dir: &str, funcs: &[gen::ExternCFunc]) {
 
 pub const FROND_EXTERN_REGISTRY_LEN: usize = {n};
 
+// The whole-archive arguments target the CLI only. Engine unit tests also
+// use the registry, whose table references pull in the host adapters.
+#[cfg_attr(test, link(name = "frond_extern", kind = "static"))]
 extern "C" {{
     static frond_extern_registry: [*mut core::ffi::c_void; {n}];
     static frond_extern_registry_names: [*const core::ffi::c_char; {n}];

@@ -6,14 +6,14 @@
 #   <workspace>/tests   frond-lang/tests
 #   <workspace>/apps    frond-lang/apps
 name: 'Setup Frond engine'
-description: 'Checkouts + toolchain + build the engine; optional cross target and LLVM asset prefetch'
+description: 'Check out test data, set up the platform compiler, build Frond, and optionally fetch LLVM assets'
 
 inputs:
   rust-target:
     description: 'rustup target triple (empty = host build, e.g. x86_64-apple-darwin / x86_64-unknown-linux-musl / aarch64-pc-windows-msvc)'
     default: ''
   msvc-arch:
-    description: 'ilammy/msvc-dev-cmd arch (x64 native, amd64_arm64 for windows-arm64 cross)'
+    description: 'MSVC command target architecture (x64 or amd64_arm64)'
     default: 'x64'
   prefetch:
     description: 'Prefetch LLVM toolchain assets (llvm_bind/llvm_probe/crypto_primitives)'

@@ -11,9 +11,31 @@ import sema.inference.Diagnostics.{add_error_at}
 import sema.inference.Privacy.{field_privacy_error, method_privacy_error, private_std_function}
 import sema.inference.Signatures.{ctor_field_type_sub, type_repr_to_handle_ctx}
 
-// ─── 方法签名查找(见证表 → TraitObject → 类型方法表)─────────────
+fun no_other_method_mode(methods: Data.MSig[], index: usize, method: str): bool {
+    var i: usize = 0
+    while i < methods.len() {
+        if i != index && methods[i].name == method && methods[i].is_async != methods[index].is_async {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
 
-// 方法签名恢复(reprs → 句柄;this 由 this 栈解析)。
+fun no_other_trait_method_mode(methods: TMS[], index: usize, method: str): bool {
+    var i: usize = 0
+    while i < methods.len() {
+        if i != index && methods[i].name == method && methods[i].is_async != methods[index].is_async {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// ── Method signature lookup: witness table, TraitObject, then type method table ──
+
+// Reconstruct a method signature from its representations. Resolve this from the this stack.
 fun build_fn_type_from_sig(ctx: ICtx, a: TypeArena, s: SemaRes, param_type_reprs: TR[],
     return_type_repr: TR?): u32 {
     var params: u32[] = []
@@ -30,23 +52,30 @@ fun build_fn_type_from_sig(ctx: ICtx, a: TypeArena, s: SemaRes, param_type_reprs
     make_fn(a, params, rt)
 }
 
-// 接收者归一(Nullable 非 is_null 转发内型;Ref 自动解引用)+ 签名
-// 模块上下文切换(签名在声明模块解析)。
+// Normalize the receiver by forwarding non-is_null nullable accesses to the inner type and automatically dereferencing Ref;
+// switch to the declaration module while resolving the signature.
 pub fun lookup_method_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, method: str,
     line: i64, column: i64): u32? {
+    lookup_method_type_mode(ctx, a, s, recv_ty, method, line, column, false)
+}
+
+pub fun lookup_method_type_mode(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, method: str,
+    line: i64, column: i64, prefer_async: bool): u32? {
     val resolved = resolve(a, recv_ty)
     match Arena.get(a, resolved) {
         TNullable(_) => {
             if method != "is_null" {
-                return lookup_method_type(ctx, a, s, nullable_inner(a, resolved), method, line, column)
+                return lookup_method_type_mode(ctx, a, s, nullable_inner(a, resolved), method,
+                    line, column, prefer_async)
             }
         },
         TRef(_) => {
-            return lookup_method_type(ctx, a, s, ref_parts(a, resolved).a, method, line, column)
+            return lookup_method_type_mode(ctx, a, s, ref_parts(a, resolved).a, method,
+                line, column, prefer_async)
         },
         _ => {},
     }
-    // 签名模块:接收者类型定义首个 ctor 的 def_module。
+    // Resolve the signature in the module that declared the receiver type, taken from its first constructor.
     var sig_module: str? = null
     match Relate.type_name(a, resolved) {
         null => {}
@@ -75,25 +104,25 @@ pub fun lookup_method_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, me
         null => {}
         m => { s.current_module_name = m ?? "" }
     }
-    val result = lookup_method_type_impl(ctx, a, s, resolved, method, line, column)
+    val result = lookup_method_type_impl(ctx, a, s, resolved, method, line, column, prefer_async)
     s.current_module_name = saved_module_ctx
     result
 }
 
 fun lookup_method_type_impl(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32, method: str,
-    line: i64, column: i64): u32? {
-    // 隐私门:报错但继续解析签名。
+    line: i64, column: i64, prefer_async: bool): u32? {
+    // Report a privacy error and continue resolving the signature.
     match Relate.type_name(a, resolved) {
         null => {}
         tn => {
-            match method_privacy_error(ctx, s, tn ?? "", method) {
+            match method_privacy_error(ctx, s, tn ?? "", method, prefer_async) {
                 null => {}
                 msg => { add_error_at(s, msg ?? "", line, column) }
             }
         },
     }
     push_this_type(ctx, resolved)
-    // 泛型绑定:类型定义形参 ← 接收者实参。
+    // Bind generic parameters from the type definition to the receiver’s type arguments.
     var pushed_bindings = false
     var bind_name = ""
     var bind_args: u32[] = []
@@ -164,7 +193,7 @@ fun lookup_method_type_impl(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32, 
             },
         }
     }
-    val result = lookup_method_type_inner(ctx, a, s, resolved, method)
+    val result = lookup_method_type_inner(ctx, a, s, resolved, method, prefer_async)
     if pushed_bindings {
         pop_frame(ctx)
     }
@@ -173,7 +202,7 @@ fun lookup_method_type_impl(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32, 
 }
 
 fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
-    method: str): u32? {
+    method: str, prefer_async: bool): u32? {
     match Arena.get(a, resolved) {
         TTrait(_) | TTraitObject(_) => {
             val name = match Arena.get(a, resolved) {
@@ -182,48 +211,71 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
             }
             val methods = trait_effective_methods(s, name)
             var mi: usize = 0
+            var first: ET? = null
+            var selected: ET? = null
+            var count: usize = 0
             while mi < methods.len() {
                 val entry = methods.get(mi)!
                 if entry.m.name == method {
-                    val decl = s.trait_methods.get(Semares.trait_method_key(entry.origin, method))
-                    if decl != null {
-                        val rt = if entry.m.is_async { Arena.make_async(a, entry.m.return_type) } else { entry.m.return_type }
-                        return make_fn(a, [resolved] ++ decl.args, rt)
-                    }
+                    if first == null { first = if true { entry } else { null } }
+                    count = count + 1
+                    if entry.m.is_async == prefer_async { selected = if true { entry } else { null } }
                 }
                 mi = mi + 1
             }
+            val chosen = if count <= 1 { first } else { selected }
+            if chosen != null {
+                val entry = chosen!
+                val decl = s.trait_methods.get(Semares.trait_method_key(entry.origin, method, entry.m.is_async))
+                if decl != null {
+                    return make_fn(a, [resolved] ++ decl.args, entry.m.return_type)
+                }
+            }
         },
         TTypeVar(idx) => {
-            // trait 默认方法内的刚性 Self:查当前 trait 方法面。
+            // Inside a trait default method, resolve rigid Self against the current trait’s method surface.
             if tvar_is_rigid(a, idx) {
                 match ctx.current_trait_name {
                     null => {}
                     trait_name0 => {
                         val trait_name = trait_name0 ?? ""
                         var sig: TMS? = null
+                        var first_sig: TMS? = null
+                        var selected_sig: TMS? = null
+                        var sig_count: usize = 0
                         match get_trait_def(s, trait_name) {
                             null => {}
                             td => {
                                 var mi: usize = 0
-                                while mi < td.methods.len() && sig == null {
+                                while mi < td.methods.len() {
                                     if td.methods[mi].name == method {
-                                        sig = if true { td.methods[mi] } else { null }
+                                        if first_sig == null { first_sig = if true { td.methods[mi] } else { null } }
+                                        sig_count = sig_count + 1
+                                        if td.methods[mi].is_async == prefer_async {
+                                            selected_sig = if true { td.methods[mi] } else { null }
+                                        }
                                     }
                                     mi = mi + 1
                                 }
+                                sig = if sig_count <= 1 { first_sig } else { selected_sig }
                             },
                         }
                         if sig == null {
                             val eff = trait_effective_methods(s, trait_name)
                             var ei: usize = 0
-                            while ei < eff.len() && sig == null {
+                            first_sig = null
+                            selected_sig = null
+                            sig_count = 0
+                            while ei < eff.len() {
                                 val pair = eff.get(ei) ?? ET("", TMS("", 0, 0, false, false))
                                 if pair.m.name == method {
-                                    sig = if true { pair.m } else { null }
+                                    if first_sig == null { first_sig = if true { pair.m } else { null } }
+                                    sig_count = sig_count + 1
+                                    if pair.m.is_async == prefer_async { selected_sig = if true { pair.m } else { null } }
                                 }
                                 ei = ei + 1
                             }
+                            sig = if sig_count <= 1 { first_sig } else { selected_sig }
                         }
                         match sig {
                             null => {}
@@ -244,7 +296,7 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
         },
         _ => {},
     }
-    // 统一类型名(Array/Str/Nullable/Throw 映射合成名)。
+    // Map built-in type names such as Array, Str, Nullable, and Throw to their synthesized names.
     var type_name: str? = null
     match Arena.get(a, resolved) {
         TArray(_) => { type_name = if true { "array" } else { null } }
@@ -253,7 +305,7 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
         TThrow(_) => { type_name = if true { "Throw" } else { null } }
         _ => { type_name = Relate.type_name(a, resolved) }
     }
-    // 通过具体类型的见证表查找 trait 方法。
+    // Look up trait methods through the concrete type’s witness table.
     match type_name {
         null => {}
         name => {
@@ -266,14 +318,16 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
                     while wi < s.witness_entries.len() && !done {
                         val ent = s.witness_entries.get(wi) ?? WEnt("", 0, Map.empty<str, i64>(), "")
                         if ent.type_id == tid {
-                            // 类型方法表优先。
+                            // Prefer the type method table.
                             match get_type_def(s, name ?? "") {
                                 null => {}
                                 def => {
                                     val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
                                     var mi: usize = 0
                                     while mi < target.methods.len() && !done {
-                                        if target.methods[mi].name == method {
+                                        if target.methods[mi].name == method &&
+                                            (target.methods[mi].is_async == prefer_async ||
+                                             no_other_method_mode(target.methods, mi, method)) {
                                             return build_fn_type_from_sig(ctx, a, s,
                                                 target.methods[mi].param_type_reprs,
                                                 target.methods[mi].return_type_repr)
@@ -282,14 +336,15 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
                                     }
                                 },
                             }
-                            // trait 默认方法签名。
+                            // Resolve a trait default-method signature.
                             match get_trait_def(s, ent.trait_name) {
                                 null => {}
                                 td => {
                                     var mi: usize = 0
                                     while mi < td.methods.len() && !done {
                                         val sig = td.methods[mi]
-                                        if sig.name == method {
+                                        if sig.name == method &&
+                                            (sig.is_async == prefer_async || no_other_trait_method_mode(td.methods, mi, method)) {
                                             var params: u32[] = [resolved]
                                             var k: i64 = 1
                                             while k < sig.param_count {
@@ -310,7 +365,7 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
             }
         },
     }
-    // 最后查找类型自身声明或继承的方法。
+    // Finally, look for methods declared on the type itself or inherited from a parent type.
     match type_name {
         null => {}
         name => {
@@ -320,7 +375,9 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
                     val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
                     var mi: usize = 0
                     while mi < target.methods.len() {
-                        if target.methods[mi].name == method {
+                        if target.methods[mi].name == method &&
+                            (target.methods[mi].is_async == prefer_async ||
+                             no_other_method_mode(target.methods, mi, method)) {
                             return build_fn_type_from_sig(ctx, a, s,
                                 target.methods[mi].param_type_reprs,
                                 target.methods[mi].return_type_repr)
@@ -334,7 +391,7 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
     null
 }
 
-// 隐式 this 字段解析(方法体内裸字段名)。
+// Resolve an implicit this field reference from a bare field name in a method body.
 pub fun try_implicit_this_field(ctx: ICtx, a: TypeArena, s: SemaRes, this_ty: u32, name: str): u32? {
     val resolved = resolve(a, this_ty)
     var inner = resolved
@@ -342,7 +399,7 @@ pub fun try_implicit_this_field(ctx: ICtx, a: TypeArena, s: SemaRes, this_ty: u3
         TRef(_) => { inner = ref_parts(a, resolved).a }
         _ => {},
     }
-    // trait 默认方法内刚性 Self:宽容新 var。
+    // Inside a trait default method, replace rigid Self with a permissive fresh type variable.
     match Arena.get(a, inner) {
         TTypeVar(_) => { return fresh_type_var(a) }
         _ => {},
@@ -396,8 +453,8 @@ pub fun try_implicit_this_field(ctx: ICtx, a: TypeArena, s: SemaRes, this_ty: u3
     }
 }
 
-// 字段类型查找(Ref 解引用 → ModuleRef 模块 env → 命名类型 ctor reprs →
-// record 字段 → Channel sender/receiver → 诊断回退)。
+// Find a field type by dereferencing Ref, checking a ModuleRef environment, resolving named-type constructor
+// representations or record fields, checking Channel sender and receiver members, then falling back to diagnostics.
 // Indexed and nested receivers also carry their type arguments. Bind
 // them for the duration of a composite field type, keeping the outer scope.
 pub fun receiver_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
@@ -498,7 +555,7 @@ pub fun lookup_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fie
             }
         },
     }
-    // record 结构字段。
+    // Resolve a structural record field.
     val ct = Arena.get(a, resolved)
     match ct {
         TRecord(_) => {
@@ -527,7 +584,7 @@ pub fun lookup_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fie
         },
         _ => {},
     }
-    // 未命中诊断(record 报字段;注册 Adt 报字段;pending 静默)。
+    // On a miss, report a missing field for records and registered ADTs. Stay silent while the receiver is pending.
     match ct {
         TRecord(_) => {
             add_error_at(s, "no such field '{field}' on this type", line, column)

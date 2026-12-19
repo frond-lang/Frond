@@ -1,5 +1,6 @@
 import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
 import builtin.atomics.Raw.{raw_fetch_add}
+import builtin.atomics.Raw.{raw_cas_acquire, raw_load_atomic, raw_store_atomic}
 import builtin.thread.Raw.{raw_invoke, raw_thread_entry}
 import memory.target.concurrent.Tasks.{rt_frond_task_cancelled, rt_frond_task_shutdown}
 import memory.target.concurrent.Transfer.{free_packet, thaw}
@@ -17,18 +18,40 @@ fun rt_frond_thread_error(): u64 { tls_thread_error }
 fun rt_frond_thread_id(): u64 { thread_id() }
 fun rt_frond_thread_yield(): void { yield_thread() }
 
-// Two independent references, one for the running worker and one for
-// the managed join right. Only the parent may inspect or clear the token.
+// The reference count covers the worker, live join rights and transfer
+// packets. The separate owner count lets the final right detach the worker.
+fun destroy_job(job: u64): void {
+    val reply = raw_load(job + 24)
+    if reply != 0 { free_packet(reply) }
+    raw_os_free(job)
+}
+
 fun release_job(job: u64): void {
     if raw_fetch_add(job, 0xffffffffffffffffu64) == 1 {
-        free_packet(raw_load(job + 24))
-        raw_os_free(job)
+        destroy_job(job)
     }
 }
 
-fun drop_join(job: u64): void {
-    val thread = raw_load(job + 8)
-    if thread != 0 { detach_thread(thread) }
+pub fun retain_join(job: u64): void {
+    if job != 0 {
+        raw_fetch_add(job, 1)
+        raw_fetch_add(job + 48, 1)
+    }
+}
+
+pub fun drop_join(job: u64): void {
+    if job == 0 { return }
+    val owners = raw_fetch_add(job + 48, 0xffffffffffffffffu64)
+    if owners == 1 {
+        var token = raw_load_atomic(job + 8)
+        while token != 0 {
+            val observed = raw_cas_acquire(job + 8, token, 0)
+            if observed == token {
+                detach_thread(token)
+                token = 0
+            } else { token = observed }
+        }
+    }
     release_job(job)
 }
 
@@ -54,7 +77,11 @@ fun run_thread(job: u64): void {
     if cancelled == 0 {
         val reply = freeze(result)
         raw_store(job + 24, reply)
-        if reply == 0 && last_transfer_error() == 2 { raw_store(job + 40, 4) }
+        if reply == 0 {
+            val failure = last_transfer_error()
+            raw_store(job + 40, if failure == 2 { 4u64 } else if failure == 3 { 5u64 }
+                else if failure == 5 { 6u64 } else { 4u64 })
+        }
     }
     else { raw_store(job + 40, 1) }
     rt_frond_gc_pop(frame)
@@ -66,6 +93,7 @@ fun run_thread(job: u64): void {
         raw_os_free(root)
     }
     rt_frond_gc_shutdown()
+    raw_store_atomic(job + 56, 1)
     release_job(job)
 }
 
@@ -75,12 +103,17 @@ fun rt_frond_thread_spawn(handle: u64, packet: u64, entry: u64): u64 {
     tls_thread_error = 2
     val request = freeze(packet)
     if request == 0 {
-        if last_transfer_error() == 2 { tls_thread_error = 4 }
+        val failure = last_transfer_error()
+        if failure == 2 { tls_thread_error = 4 }
+        else if failure == 3 { tls_thread_error = 5 }
+        else if failure == 5 { tls_thread_error = 6 }
         return 0u64
     }
     tls_thread_error = 3
-    val job = zeroed(48)
+    val job = zeroed(64)
     raw_store(job, 2)
+    raw_store(job + 48, 1)
+    raw_store_atomic(job + 56, 0)
     raw_store(job + 16, request)
     raw_store(job + 32, entry)
     val token = start_thread(raw_thread_entry(), job)
@@ -95,16 +128,31 @@ fun rt_frond_thread_spawn(handle: u64, packet: u64, entry: u64): u64 {
     handle
 }
 
+fun rt_frond_thread_is_finished(handle: u64): u64 {
+    tls_thread_error = 1
+    val job = raw_load(handle)
+    if job == 0 { return 0u64 }
+    if raw_load_atomic(job + 56) == 0 { return 0u64 }
+    1u64
+}
+
 fun rt_frond_thread_join(handle: u64): u64 {
     tls_thread_error = 1
     val job = raw_load(handle)
     if job == 0 { return 0u64 }
-    val token = raw_load(job + 8)
+    var token = raw_load_atomic(job + 8)
+    while token != 0 {
+        val observed = raw_cas_acquire(job + 8, token, 0)
+        if observed == token { break }
+        token = observed
+    }
     if token == 0 { return 0u64 }
-    raw_store(job + 8, 0)
     thread_join(token)
     val status = raw_load(job + 40)
-    tls_thread_error = if status == 1 { 2u64 } else if status == 4 { 4u64 } else { 3u64 }
+    tls_thread_error = if status == 1 { 2u64 }
+        else if status == 4 { 4u64 }
+        else if status == 5 { 5u64 }
+        else if status == 6 { 6u64 } else { 3u64 }
     val reply = raw_load(job + 24)
     raw_store(job + 24, 0)
     val result = thaw(reply)

@@ -183,11 +183,12 @@ impl<'a> IrBuilder<'a> {
             call_expr_id.0 as u64,
         );
         let is_generic_call = self.sema.call_instantiations.contains_key(&call_inst_key);
+        let paired_target = self.sema.paired_call_targets.get(&call_inst_key).cloned();
 
         // -- Inline expansion: call sites flagged by the analyzer compile the callee body directly instead of launching a subgraph --
         // pure function + small body + non-recursive -> bind actuals to formals, compile body, avoid call overhead
         // generic calls skip inlining (type parameters need replacement via the monomorph instance subgraph)
-        if !is_generic_call {
+        if !is_generic_call && paired_target.is_none() {
             if let Some(callee_func) = self.inline_target(call_expr_id) {
                 if let crate::ast::Ast::Decl::FunDecl { params, body, name, return_type, .. } =
                     &self.current_module().declarations[callee_func.0 as usize].node
@@ -779,7 +780,9 @@ impl<'a> IrBuilder<'a> {
         // package key → bare (builtin/user only, collision-checked).
         if let crate::ast::Ast::Expr::Ident(name) = &callee_expr.node {
             let inst_id = self.sema.call_instantiations.get(&call_inst_key);
-            let mangled = inst_id.map(|&id| format!("{}#{}", name, id));
+            let paired_async = paired_target.as_ref().is_some_and(|target| target.ends_with("$async"));
+            let mode_suffix = if paired_async { "$async" } else { "" };
+            let mangled = inst_id.map(|&id| format!("{}{}#{}", name, mode_suffix, id));
             // S2c: sema's selective-import ruling is AUTHORITATIVE for bare
             // calls — bind by the full mangled key (monomorph instance
             // preferred), bypassing the string-key families entirely: the
@@ -803,12 +806,17 @@ impl<'a> IrBuilder<'a> {
             if bare_sema_target.is_some() && self.internal_access_blocked(name) {
                 self.errors.push(self.internal_access_diag(name));
             }
-            let resolved: Option<Result<SubGraphId, String>> = match bare_sema_target {
+            let resolved: Option<Result<SubGraphId, String>> = if let Some(target) = paired_target {
+                let target_key = mangled.as_deref().unwrap_or(target.as_ref());
+                self.func_subgraphs.get(target_key).copied().map(Ok).or_else(|| {
+                    Some(Err(format!("paired function target '{}' was not registered", target_key)))
+                })
+            } else { match bare_sema_target {
                 Some((_, _, sg)) => {
                     Some(Ok(sg))
                 }
                 None => self.resolve_func("compile_call", name, mangled.as_deref(), None),
-            };
+            }};
             match resolved {
                 Some(Ok(target_sg)) => {
                     self.graph.set_call_target(call_node, target_sg);
@@ -1395,7 +1403,7 @@ pub(super) fn compile_method_call(
             );
             self.sema.method_dispatches.get(&key).and_then(|d| d.intrinsic)
         };
-        let intrinsic = dispatch_intrinsic.or_else(|| self.lookup_intrinsic(recv, method));
+        let intrinsic = dispatch_intrinsic.or_else(|| self.lookup_intrinsic(recv, method, call_expr_id));
         if let Some(intrinsic) = intrinsic {
             if let Some(node) = self.try_lower_intrinsic(recv, recv_node, args, intrinsic) {
                 return node;
@@ -1514,7 +1522,10 @@ pub(super) fn compile_method_call(
                     call_expr_id.0 as u64,
                 );
                 let inst_id = self.sema.call_instantiations.get(&call_inst_key);
-                let mangled = inst_id.map(|&id| format!("{}#{}", method, id));
+                let paired_target = self.sema.paired_call_targets.get(&call_inst_key).cloned();
+                let paired_async = paired_target.as_ref().is_some_and(|target| target.ends_with("$async"));
+                let mode_suffix = if paired_async { "$async" } else { "" };
+                let mangled = inst_id.map(|&id| format!("{}{}#{}", method, mode_suffix, id));
                 // Qualified-first: Sema classified the receiver as a module
                 // namespace, so the qualifier it carries must reach
                 // resolve_func — including DOTTED receivers. A bare Ident
@@ -1537,21 +1548,29 @@ pub(super) fn compile_method_call(
                     .module_func_call_targets
                     .get(&recv_key)
                     .cloned();
-                let authoritative = sema_target.as_ref().and_then(|mp| {
+                let paired_authoritative = paired_target.as_ref().and_then(|target| {
+                    let key = mangled.as_deref().unwrap_or(target.as_ref());
+                    let module = target.rsplit_once('.').map(|(module, _)| module.to_string()).unwrap_or_default();
+                    self.func_subgraphs.get(key).map(|&sg| (module, key.to_string(), sg))
+                });
+                let authoritative = paired_authoritative.or_else(|| sema_target.as_ref().and_then(|mp| {
                     // Generic calls prefer the sema-chosen monomorphization.
                     if let Some(m) = mangled.as_deref() {
                         if let Some(&sg) = self.func_subgraphs.get(m) {
-                            return Some((mp.clone(), m.to_string(), sg));
+                        return Some((mp.to_string(), m.to_string(), sg));
                         }
                     }
                     let full = format!("{}.{}", mp, method);
                     self.func_subgraphs
                         .get(full.as_str())
-                        .map(|&sg| (mp.clone(), full, sg))
-                });
-                let recv_qualifier = sema_target
+                        .map(|&sg| (mp.to_string(), full, sg))
+                }));
+                let recv_qualifier = paired_target
+                    .as_ref()
+                    .map(|target| target.rsplit_once('.').map(|(module, _)| module.to_string()).unwrap_or_default())
+                    .or_else(|| sema_target
                     .map(|p| p.to_string())
-                    .or_else(|| self.dotted_qualifier_of(recv));
+                    .or_else(|| self.dotted_qualifier_of(recv)));
                 // @internal guard must cover the authoritative fast path too —
                 // resolve_func's entry check never runs when we bind directly,
                 // and the qualified form (Recv.__helper) must stay closed to
@@ -1664,9 +1683,14 @@ pub(super) fn compile_method_call(
             if self.is_trait_object_recv(recv) {
                 // Look up method_idx from trait_def.methods (consistent with TraitValue.method_values index)
                 let trait_name = self.expr_type_name(recv).unwrap_or("").to_string();
-                let method_idx = self.sema.get_trait_def(&trait_name)
-                    .and_then(|td| td.methods.iter().position(|m| m.name.as_ref() == method))
-                    .map(|i| i as u16);
+                let target_key = crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
+                let method_idx = self.sema.trait_dispatch_targets.get(&target_key).map(|(_, i)| *i)
+                    .or_else(|| self.sema.get_trait_def(&trait_name)
+                        .and_then(|td| {
+                            let is_async = self.sema.method_async_calls.get(&target_key).copied().unwrap_or(false);
+                            td.methods.iter().position(|m| m.name.as_ref() == method && m.is_async == is_async)
+                        })
+                        .map(|i| i as u16));
                 match method_idx {
                     Some(idx) => {
                         self.graph.set_vtable_call(call_node, idx);
@@ -1706,12 +1730,18 @@ pub(super) fn compile_method_call(
                 self.expr_type_name(recv).map(|n| n.to_string()).zip(self.expr_type_id(recv))
             };
             if let Some((type_name, type_id)) = recv_type {
+                let selected_mode = self.sema.method_async_calls.get(&dkey).copied().unwrap_or_else(|| {
+                    s4_target
+                        .and_then(|(tidx, midx)| self.sema.type_defs.get(&tidx).and_then(|d| d.methods.get(midx as usize)))
+                        .map(|m| m.is_async)
+                        .unwrap_or(false)
+                });
                 let method_idx = match s4_target.map(|(_, midx)| midx) {
                     Some(midx) => Some(midx),
                     None => self
                         .sema
-                        .lookup_method_idx_by_type_id(type_id, method)
-                        .or_else(|| self.sema.lookup_method_idx(type_name.as_str(), method)),
+                        .lookup_method_idx_by_type_id_mode(type_id, method, selected_mode)
+                        .or_else(|| self.sema.lookup_method_idx_mode(type_name.as_str(), method, selected_mode)),
                 };
                 if let Some(method_idx) = method_idx {
                     if let Some(&target_sg) = self.method_subgraphs.get(&(type_id, method_idx)) {
@@ -1743,7 +1773,7 @@ pub(super) fn compile_method_call(
                                 .filter_map(|(&idx, d)| {
                                     let did = crate::types::dynamic_type_id(idx);
                                     self.sema
-                                        .lookup_method_idx(d.name.as_ref(), method)
+                                        .lookup_method_idx_mode(d.name.as_ref(), method, selected_mode)
                                         .map(|mi| (d.name.clone(), did, mi))
                                 })
                                 .collect();
@@ -1769,6 +1799,9 @@ pub(super) fn compile_method_call(
                 self.expr_type_id(recv)
             };
             if let Some(type_id) = path3_type_id {
+                let selected_mode = self.sema.method_async_calls.get(&crate::sema::Sema::module_expr_key(
+                    self.expr_key_module(), call_expr_id.0 as u64,
+                )).copied().unwrap_or(false);
                 // Collect every implementing trait that provides a specialized
                 // default for this method, then select deterministically: a
                 // trait that is a DESCENDANT of all other providers wins
@@ -1783,7 +1816,7 @@ pub(super) fn compile_method_call(
                     if let Some(method_idx) = trait_def
                         .methods
                         .iter()
-                        .position(|m| m.name.as_ref() == method && m.has_body)
+                        .position(|m| m.name.as_ref() == method && m.is_async == selected_mode && m.has_body)
                     {
                         if let Some(trait_idx) = self.sema.trait_def_idx(trait_def.name.as_ref()) {
                             if let Some(&target_sg) = self.trait_default_subgraphs.get(&(type_id, trait_idx, method_idx as u16)) {
@@ -1829,12 +1862,16 @@ pub(super) fn compile_method_call(
                 self.expr_key_module(),
                 call_expr_id.0 as u64,
             );
-            let inst_mangled = self
-                .sema
-                .call_instantiations
-                .get(&call_inst_key)
-                .map(|&id| format!("{}#{}", method, id));
-            if let Some(Ok(target_sg)) = self.resolve_func("path4_free_fn", method, inst_mangled.as_deref(), None) {
+            let paired_target = self.sema.paired_call_targets.get(&call_inst_key);
+            let paired_async = paired_target.is_some_and(|target| target.ends_with("$async"));
+            let mode_suffix = if paired_async { "$async" } else { "" };
+            let inst_mangled = self.sema.call_instantiations.get(&call_inst_key)
+                .map(|&id| format!("{}{}#{}", method, mode_suffix, id));
+            let target = paired_target.and_then(|target| {
+                let key = inst_mangled.as_deref().unwrap_or(target.as_ref());
+                self.func_subgraphs.get(key).copied()
+            }).or_else(|| self.resolve_func("path4_free_fn", method, inst_mangled.as_deref(), None).and_then(Result::ok));
+            if let Some(target_sg) = target {
                 self.graph.set_call_target(call_node, target_sg);
                 return call_node;
             }
@@ -1884,13 +1921,14 @@ pub(super) fn compile_method_call(
         // over the trait-default layer — target is the BASE's own method
         // subgraph, receiver is the enclosing `this` (child values are
         // layout-prefix compatible with the base's field ids).
-        if let Some((base_name, base_method)) = self.sema.super_base_dispatches.get(&key) {
+        if let Some((base_name, base_method, is_async)) = self.sema.super_base_dispatches.get(&key) {
             let base_tid = self.sema.type_def_idx(base_name.as_ref())
                 .map(|idx| crate::types::dynamic_type_id(idx));
-            let base_mi = self.sema.lookup_method_idx_in(
+            let base_mi = self.sema.lookup_method_idx_in_mode(
                 self.current_module().name,
                 base_name.as_ref(),
                 base_method.as_ref(),
+                *is_async,
             );
             if let (Some(tid), Some(mi)) = (base_tid, base_mi) {
                 if let Some(&sg) = self.method_subgraphs.get(&(tid, mi)) {
@@ -2033,7 +2071,10 @@ pub(super) fn compile_method_call(
         &self,
         recv: crate::ast::Ast::ExprId,
         method: &str,
+        call_expr_id: crate::ast::Ast::ExprId,
     ) -> Option<crate::sema::Sema::IntrinsicKind> {
+        let call_key = crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
+        let is_async = self.sema.method_async_calls.get(&call_key).copied().unwrap_or(false);
         // First: reflect trait methods (auto-impl). Recognized structurally by
         // method name, so every type — including builtins and generic type vars —
         // gets reflect methods without needing witness-table registration.
@@ -2041,7 +2082,7 @@ pub(super) fn compile_method_call(
             // Guard: only lower as reflect intrinsic if the receiver's type does
             // NOT already define a real method of the same name (user override wins).
             let shadows = self.expr_type_name(recv)
-                .and_then(|tn| self.sema.lookup_method_idx_in(self.current_module().name, tn, method))
+                .and_then(|tn| self.sema.lookup_method_idx_in_mode(self.current_module().name, tn, method, is_async))
                 .is_some();
             if !shadows {
                 return Some(kind);
@@ -2062,7 +2103,7 @@ pub(super) fn compile_method_call(
         }
         let type_name = self.expr_type_name(recv)?;
         let type_id = self.expr_type_id(recv)?;
-        let method_idx = self.sema.lookup_method_idx_in(self.current_module().name, type_name, method)?;
+        let method_idx = self.sema.lookup_method_idx_in_mode(self.current_module().name, type_name, method, is_async)?;
         let sig = self.sema.get_method_sig(type_id, method_idx)?;
         sig.intrinsic
     }
@@ -2162,29 +2203,25 @@ pub(super) fn compile_method_call(
         // slots only carry the type's own methods) resolves to the
         // specialized trait-default subgraph; the structural scan remains
         // the last resort for undeclared implementations.
-        let trait_idx_and_mpos: Option<(u16, u16)> = self
-            .sema
+        let trait_idx_and_mpos: Option<(u16, u16, bool)> = self.sema
             .trait_def_idx(trait_name)
-            .zip(
-                self.sema
-                    .get_trait_def(trait_name)
-                    .and_then(|td| {
-                        td.methods
-                            .iter()
-                            .position(|m| m.name.as_ref() == method_name)
-                            .map(|p| p as u16)
-                    }),
-            );
+            .zip(self.sema.get_trait_def(trait_name).and_then(|td| {
+                td.methods.get(vtable_idx as usize)
+                    .filter(|m| m.name.as_ref() == method_name)
+                    .map(|m| (vtable_idx, m.is_async))
+            }))
+            .map(|(trait_idx, (method_idx, is_async))| (trait_idx, method_idx, is_async));
+        let is_async = trait_idx_and_mpos.map(|(_, _, mode)| mode).unwrap_or(false);
         let mut entries: Vec<(u16, u16)> = Vec::new();
         let mut resolved_any = false;
         for entry in self.sema.witness_table.entries() {
             if entry.trait_name.as_ref() != trait_name {
                 continue;
             }
-            if let Some(type_method_idx) = self.sema.witness_table.resolve_method(trait_name, entry.type_id, method_name) {
+            if let Some(type_method_idx) = self.sema.witness_table.resolve_method_mode(trait_name, entry.type_id, method_name, is_async) {
                 entries.push((entry.type_id, type_method_idx));
                 resolved_any = true;
-            } else if let Some((trait_idx, trait_mpos)) = trait_idx_and_mpos {
+            } else if let Some((trait_idx, trait_mpos, _)) = trait_idx_and_mpos {
                 // Trait-default method: the specialized subgraph compiled for
                 // this (type, trait, method) triple.
                 if let Some(&sg) = self
@@ -2215,7 +2252,7 @@ pub(super) fn compile_method_call(
         // being passed as `Animal` without an explicit `: Animal` declaration.
         for (&type_idx, type_def) in &self.sema.type_defs {
             for (m_idx, m) in type_def.methods.iter().enumerate() {
-                if m.name.as_ref() == method_name {
+                if m.name.as_ref() == method_name && m.is_async == is_async {
                     let tid = crate::types::dynamic_type_id(type_idx);
                     if let Some(&sg) = self.method_subgraphs.get(&(tid, m_idx as u16)) {
                         if let Some(name) = self.type_name_from_id(tid) {

@@ -69,13 +69,13 @@ Imports use dotted paths. Selective imports use `.{...}`, with optional member a
 
 Attributes are parsed on function declarations. `@extern`, `@c_include`, `@internal`, and raw C bodies have additional builtin-module restrictions enforced by semantic analysis.
 
-Top-level functions must declare a return type. `async fun f(): T` and `async fun f(): Async<T>` are both accepted. In an async declaration, the written return type denotes the value produced by awaiting the function.
+Top-level functions must declare a return type. An `async fun` must declare its result as `Async<T>`, and an ordinary `fun` cannot return `Async<T>`. Calling an async function evaluates its arguments and creates a cold task. Its body starts on the first `.await()`.
 
 ```frond
 import std.time
 import std.io.File.{read_file as read}
 
-pub async fun fetch(): i32 {
+pub async fun fetch(): Async<i32> {
     Timer(1_000_000).await()
     42
 }
@@ -198,7 +198,7 @@ The lambda syntax accepted by the parser is `fun(params): ReturnType body` and `
 ```frond
 val double = fun(x: i32): i32 { x * 2 }
 val add = fun(a: i32, b: i32): i32 a + b
-val async_value = async fun(): i32 { 42 }
+val async_value = async fun(): Async<i32> { 42 }
 ```
 
 Expressions include literals, names, calls, member access, method calls, arrays, record values, blocks, conditionals, matches, lambdas, casts, propagation, and operators.
@@ -268,11 +268,34 @@ record_pattern_fields = identifier ":" pattern
 pattern_list    = pattern { "," pattern } [ "," ] ;
 ```
 
-Patterns support wildcard and variable bindings, literal values, constructors, nested patterns, record fields, or-patterns, and `if` guards on match arms. A negative numeric literal is not a direct pattern. Use a guard such as `n if n < 0`. Positional record patterns parse, but named-field patterns or constructor patterns should be used where correct field binding matters.
+Patterns support wildcard and variable bindings, literal values, constructors, nested patterns, record fields, or-patterns, and `if` guards on match arms. A negative numeric literal is not a direct pattern. Use a guard such as `n if n < 0`. Positional patterns such as `(a, b)` destructure every record field in declaration order, while named patterns such as `(x: a)` select fields by name. Both forms require an anonymous record or a declared `record` type. The empty pattern `()` matches `void`. ADT constructors use constructor patterns such as `Pair(a, b)`. Matching a record pattern against another type, using the wrong number of positional fields, or referring to an unknown field is a semantic error.
 
 ## Coroutine handles
 
-Calling an `async fun` returns an `Async<T>` handle. The Rust host and the LLVM backend schedule the task on the current thread. `task.await()` returns `T` on completion and propagates cancellation if the task was cancelled. `task.cancel()` returns `void` and requests cooperative cancellation. Both use ordinary method-call syntax. See [coroutines](README.md#coroutines) for scheduling, cleanup and thread boundaries.
+Calling an `async fun` evaluates its arguments and returns a cold `Async<T>` handle. The Rust host and LLVM backend start the task on the current thread when `task.await()` is first called. Await returns `T` on completion and propagates cancellation if the task was cancelled. The task runs at most once, and repeated awaits share its result. Inside an async function, another async call stays cold unless explicitly awaited. Returning that handle requires a nested result type such as `Async<Async<T>>`. `task.cancel()` returns `void` and requests cooperative cancellation. See [coroutines](README.md#coroutines) for scheduling, cleanup and thread boundaries.
+
+## Throw and propagation rules
+
+The `?` operator accepts a nullable value or a `Throw<T, E>` value. Nullable propagation requires the current function body to return a nullable value or `void`. Throw propagation requires a `Throw<T, E>` or `void` result. In a `Throw`-returning function, the propagated error type must be compatible with its declared error type. The `Error` interface accepts concrete error types, and error subtypes may propagate to a compatible base type. An async function is checked against the result produced by its body after removing exactly one `Async<T>` callable wrapper. An explicitly nested `Async<Async<T>>` therefore leaves an `Async<T>` body result.
+
+A `throw expr` statement is valid only when the current function body returns `Throw<T, E>`, and `expr` must be compatible with `E`. The built-in `Error` type accepts concrete error values, and an error subtype may be thrown into a compatible base error type. This applies to async functions after their single callable wrapper is removed. `Throw<T, E>` is a value and cannot itself be awaited. To propagate an async result, await the task first, then apply `?` to the resulting `Throw` value.
+
+Inside `defer`, a failing `?` exits that cleanup body, skips its remaining statements, and leaves the function's pending return value unchanged. Other registered cleanups still run. A nested function or lambda has its own return type checks, including when it is declared inside a defer body.
+
+A module may pair a synchronous top-level function with an `async fun` of the same name when their parameter and generic signatures match. Their result types may differ. A bare call selects the synchronous function. Writing `.await()` directly on the call selects the asynchronous function, then starts its task. Same-mode duplicate declarations are errors, and `main` cannot be paired. The same rule applies to methods on types and traits.
+
+```frond
+fun read(id: i32): str { "cached" }
+
+async fun read(id: i32): Async<str> {
+    "disk"
+}
+
+fun main(): void {
+    val immediate = read(1)
+    val deferred = read(1).await()
+}
+```
 
 ## Async selection
 
@@ -286,8 +309,10 @@ Receive arms are normally written as `ch.recv() => value => body`. Their event-s
 
 ## Support boundaries
 
-This reference documents parser syntax. The interpreter, type checker, and native backend have separate support boundaries. The Rust interpreter supports a wider feature set than the current `frondc native` backend. A native-backend limitation does not make the syntax invalid.
+This reference documents parser syntax. The interpreter, type checker, and native backend have separate support boundaries. The native backend and Rust host share the language checker, while native lowering still has fewer supported AST forms and conversions. A program may pass parsing and type checking, then receive a native `FfiError` during lowering. The feature and memory regression suites exercise distinct execution paths, so a passing feature suite does not establish complete backend parity.
 
-Current semantic restrictions include rejecting explicit nested nullable types (`T??`), requiring `for` values to implement `Iterator`, and rejecting iteration over nullable elements because `null` marks the end of iteration. Array size annotations such as `i32[8]` parse, but their declared size is not currently enforced. Attributes and inline C blocks have builtin-module permission rules. See [the syntax and typing restrictions](../tests/BUG_REPORT.md#已知语法与类型限制) and the test suites for the current behavior.
+Integer overflow wraps to the operand width, including the minimum signed integer divided by `-1`. Integer division by zero, remainder by zero, and shifts beyond the operand width follow the same rules in the Rust host and native backend. A non-entry function whose result is `Throw<T, E>` returns `ArithmeticError` when `E` can accept it. Registered `defer` blocks run before that return. If the function has no compatible `Throw` result, or is an entry function, the process traps. See the [native compiler notes](frondc/README.md) for details.
 
-To inspect each compiler phase, use `frond debug --stage ast`, `frond debug --stage check`, and `frond run`. `debug --stage ast` shows parse acceptance, `debug --stage check` shows type checking, and `run` also exercises IR construction and execution.
+Current semantic restrictions include rejecting explicit nested nullable types (`T??`), requiring `for` values to implement `Iterator`, and rejecting iteration over nullable elements because `null` marks the end of iteration. A fixed array annotation such as `i32[8]` requires a statically known value of exactly that length. A dynamically sized `i32[]` cannot satisfy a fixed-length annotation, while a fixed array can be used where `i32[]` is expected. Attributes and inline C blocks have builtin-module permission rules. See [the syntax and typing restrictions](../tests/BUG_REPORT.md#已知语法与类型限制) and the test suites for the current behavior.
+
+To inspect each Rust-host compiler phase, use `frond debug --stage ast`, `frond debug --stage check`, and `frond run`. For native compilation, use `fronc check` before `fronc native`. `--emit-obj` exercises target code generation without invoking the linker. The native regression suite is listed in [frondc/README.md](frondc/README.md#代码布局).

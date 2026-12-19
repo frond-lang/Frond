@@ -4,7 +4,7 @@ import sema.Semares.{SemaRes}
 import sema.Ictx.{ICtx}
 import sema.inference.Unify.{unify_or_constrain}
 
-// reflect 自动实现方法返回类型(空参方法须 arg_count==0;field_name 一参)。
+// Return types for reflect methods synthesized automatically. Zero-argument methods require arg_count == 0; field_name takes one argument.
 pub fun reflect_method_return_type(a: TypeArena, method: str, arg_count: i64, recv_ty: u32): u32? {
     match method {
         "repr" => { if arg_count == 0 { make(a, TStr) } else { null } }
@@ -24,7 +24,7 @@ pub fun ffi_error_ty(a: TypeArena): u32 {
     make_adt(a, "FfiError", [])
 }
 
-// Lib/ForeignFn 内建方法返回类型(lookup 的 R 为新 var,由下游求解)。
+// Return types for builtin Lib and ForeignFn methods. Lookup creates a fresh result variable that later inference resolves.
 pub fun lib_method_return_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ct: Ty, recv_h: u32,
     method: str, arg_count: i64, expected: u32?): u32? {
     match recv_ct {

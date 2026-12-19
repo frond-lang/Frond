@@ -7,9 +7,9 @@ import std.collections.Map
 import backend.layout.Scalar.{is_agg_kind, llty_for, llty_key, opaque_ptr, ty_kind, ty_variant_name}
 import std.ffi.FfiError
 
-// 将名义类型分类为后端聚合表示。单构造器 record 和 ADT 使用记录布局，
-// 多构造器 ADT 使用带标签的构造器布局，nullable 使用标签与载荷布局。
-// newtype 使用单字段布局，仍以其名义类型区分。匿名记录由 ty_kind 直接处理。
+// Classify nominal types by their aggregate backend representation. Single-constructor records and ADTs use record layout,
+// multi-constructor ADTs use tagged constructor layouts, and nullable types use a tag plus payload.
+// A newtype uses a single-field layout while retaining its nominal identity. Anonymous records are handled by ty_kind.
 pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
     val rh = Arena.resolve(a, h)
     val raw = Arena.get(a, rh)
@@ -23,14 +23,14 @@ pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
         TTrait(_) | TTraitObject(_) => 16
         TNullable(_) => 9
         TThrow(_) => 10
-        // 动态库及外部函数句柄按不透明指针传参和存储。
+        // Dynamic-library and foreign-function handles are passed and stored as opaque pointers.
         TLib => 11
         TForeignFn(_) => 12
         TAsync(_) | TFn(_) | TAtomic(_) | TChannel(_) | TSender(_) | TReceiver(_) | TTimer(_) => 13
-        // TGeneric(用户泛型聚合)≡ TAdt —— 声明位 List<Se> 可被
-        // 存成 TGeneric(Typeast 回落:canonical 解析在模块名==类型名时
-        // 拼错键,has_params 误判)。值形态同为 ptr;名字经 glob/双键表
-        // 可查,分类与 TAdt 同径。
+        // TGeneric for a user generic aggregate is equivalent to TAdt. A declaration-side List<Se> can be
+        // stored as TGeneric when Typeast falls back because a canonical lookup uses the module name where the type name is expected.
+        // In that case, has_params may be incorrect. Both forms have pointer representation; resolve names through the global or dual-key table
+        // and classify TGeneric the same way as TAdt.
         TGeneric(_) => {
             val gparts = Arena.generic_parts(a, rh)
             match Semares.declared_type(s, gparts.a) {
@@ -55,8 +55,8 @@ pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
         },
         TAdt(_) => {
             val parts = Arena.adt_parts(a, rh)
-            // 扁平解析器的数组形(Mono.resolve_tn_flat 的
-            // TArray → Adt("array"))—— 签名存储形,值 = ptr。
+            // The flat parser may represent an array as Adt("array") in Mono.resolve_tn_flat.
+            // This is the signature representation; array values use pointers.
             if parts.a == "array" && parts.b.len() == 0 {
                 return 6
             }
@@ -90,8 +90,8 @@ pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
     }
 }
 
-// 将类型句柄映射为 LLVM 值类型。聚合值使用不透明指针，标量由 llty_for
-// 处理。数组值表示不依赖元素长度，元素访问单独校验布局信息。
+// Map a type handle to its LLVM value type. Aggregates use opaque pointers; llty_for handles scalars.
+// Array value representation does not depend on length. Validate layout information separately when accessing elements.
 pub fun llty_for_h(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes, h: u32): Throw<u64, FfiError> {
     if is_agg_kind(agg_kind(a, s, h)) {
         return opaque_ptr(lib, ctx, cache)
@@ -107,8 +107,8 @@ pub fun llty_for_h(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: Se
     llty_for(lib, ctx, cache, t)
 }
 
-// record 名义类型句柄的 ADT 名(record 布局/字段访问的公用入口):
-// 从名义 ADT 和泛型类型中提取类型名。匿名结构体没有名义类型，返回 null。
+// Extract the ADT name for a nominal record handle, shared by record layout and field access.
+// Nominal ADT and generic types have names. Anonymous records have no nominal name and return null.
 pub fun record_name_of(a: TypeArena, h: u32): str? {
     val rh = Arena.resolve(a, h)
     match Arena.get(a, rh) {
@@ -122,15 +122,15 @@ pub fun record_name_of(a: TypeArena, h: u32): str? {
     }
 }
 
-// ── 动态聚合部件───────────────────────────────
+// ── Dynamic aggregate components ──
 
-// 数组元素型(resolve 到底:++ 表达式的 sema 型 elem 是经 unify 绑定
-// 的 TypeVar,裸 array_parts.a 拿到 var 句柄)。
+// Resolve the array element type fully. The semantic type of `++` may be a bound TypeVar, while array_parts.a
+// still returns the variable handle.
 pub fun arr_elem_of(a: TypeArena, h: u32): u32 {
     Arena.resolve(a, (Arena.array_parts(a, Arena.resolve(a, h))).a)
 }
 
-// 开放类型变量(悬空 TypeVar/Unknown):NullLit 的 nullable inner 形态。
+// Open type variables (unbound TypeVar or Unknown), as used by the inner type of NullLit.
 pub fun is_open_var(a: TypeArena, h: u32): bool {
     match Arena.get(a, Arena.resolve(a, h)) {
         TTypeVar(_) | TUnknown => true
@@ -138,11 +138,11 @@ pub fun is_open_var(a: TypeArena, h: u32): bool {
     }
 }
 
-// 实例实参归一 —— sema 的 type_args/接收者 TAdt 实参里嵌套
-// 泛型聚合是 arena TGeneric 句柄(Typeast 回落路径;TAdt 实参面只在
-// 推断主径),签名代换/布局键/字段代换统一消费 TAdt——先归一:
-// 用户泛型 → TAdt(canonical, 归一实参);内建泛型 → 结构变体;
-// 其余原样。
+// Normalize instance arguments. Nested generic aggregates in semantic type_args or receiver TAdt arguments
+// may be arena TGeneric handles from the Typeast fallback path; the primary inference path uses TAdt arguments.
+// Signature substitution, layout keys, and field substitution all consume TAdt, so normalize first.
+// Convert user generics to TAdt(canonical, normalized arguments) and built-in generics to structural variants.
+// Leave all other types unchanged.
 pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
     val r = Arena.resolve(a, h)
     match Arena.get(a, r) {
@@ -175,7 +175,7 @@ pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
             r
         },
         TAdt(_) => {
-            // 实参位嵌套归一(List<TGeneric> → List<TAdt>)。
+            // Normalize nested generic arguments, such as List<TGeneric> to List<TAdt>.
             val p2 = Arena.adt_parts(a, r)
             if p2.b.len() == 0 {
                 return r
@@ -198,7 +198,7 @@ pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
     }
 }
 
-// 检测泛型 ADT 是否包含 void、unknown 或未解析的类型实参，导致后端无法确定其静态布局。
+// Check whether a generic ADT contains void, unknown, or unresolved type arguments that prevent static layout.
 pub fun ty_generic_poisoned(a: TypeArena, s: SemaRes, h: u32): bool {
     ty_gp_depth(a, s, h, (a.types.len() as i64) + 1)
 }
@@ -238,8 +238,8 @@ fun ty_gp_depth(a: TypeArena, s: SemaRes, h: u32, depth: i64): bool {
     }
 }
 
-// 类型结构键(nullable 布局/null 常量的缓存键:句柄 id 不稳定——
-// TAdt/TNullable 每次推断新分配,双份句柄同型不同 id)。
+// Build a structural key for nullable layouts and null constants. Handle IDs are unstable because inference may allocate
+// multiple handles for equivalent TAdt or TNullable types.
 pub fun ty_key(a: TypeArena, s: SemaRes, h: u32): str {
     ty_key_d(a, s, h, (a.types.len() as i64) + 1)
 }
@@ -316,13 +316,13 @@ fun ty_key_d(a: TypeArena, s: SemaRes, h: u32, depth: i64): str {
     }
 }
 
-// ── 结构同型判定─────────────────────────────────────────
-// conv_value 聚合恒等的公用:detail id 每次推断新分配,裸句柄比较不可
-// 靠(TAdt/TArray 双份句柄同型不同 id)。str 恒同;数组 = size 相等 +
-// elem 递归;record = TAdt 同名(零类型参)或 TRecord 同 detail;标量
-// = 同 LLVM 表示键;其余(-1 族)= false。
-// 深解析——数组/nullable 壳内的 var 经 unify 已绑定,浅
-// resolve 不入 detail;递归重建到底(elem resolve 后重组)。Throw/Adt
+// ── Structural type equivalence ──
+// Shared structural comparison for aggregate identity conversion. Inference allocates fresh detail IDs, so raw handle
+// comparison is insufficient: equivalent TAdt and TArray values may have different IDs. Strings are always equivalent.
+// Arrays require equal lengths and recursively equivalent elements. Records match by nominal TAdt name or TRecord detail.
+// Scalars match by LLVM representation key; the remaining -1 variants are not equivalent.
+// Resolve nested arrays and nullable wrappers fully because unification may bind variables inside them.
+// Rebuild each type recursively after resolving its children. Throw and ADT arguments follow the same rule.
 pub fun deep_resolve(a: TypeArena, h: u32): u32 {
     val rh = Arena.resolve(a, h)
     match Arena.get(a, rh) {
@@ -344,7 +344,7 @@ pub fun deep_resolve(a: TypeArena, h: u32): u32 {
     }
 }
 
-// 数组壳内 elem 是否 open(悬空 var)。
+// Check whether the element type inside an array wrapper is open (contains an unbound variable).
 pub fun has_open_elem(a: TypeArena, h: u32): bool {
     val rh = Arena.resolve(a, h)
     match Arena.get(a, rh) {
@@ -385,7 +385,7 @@ pub fun ty_same(a: TypeArena, s: SemaRes, h1: u32, h2: u32): bool {
         return true
     }
     if k1 == 6 {
-        // 数组长度保存在运行时值中；兼容性由元素类型决定。
+        // Array length is stored at runtime, so compatibility depends on the element type.
         val q1 = Arena.array_parts(a, r1)
         val q2 = Arena.array_parts(a, r2)
         return ty_same(a, s, q1.a, q2.a)
@@ -420,18 +420,18 @@ pub fun ty_same(a: TypeArena, s: SemaRes, h1: u32, h2: u32): bool {
         }
     }
     if k1 == 8 {
-        // 多 ctor ADT:非泛型面同名即同型(tag/字段布局由 TDef 决定)。
+        // Non-generic multi-constructor ADTs with the same name are equivalent; TDef determines their tag and field layout.
         val n1 = record_name_of(a, r1)
         val n2 = record_name_of(a, r2)
         return n1 != null && n2 != null && (n1 ?? "") == (n2 ?? "")
     }
     if k1 == 9 {
-        // nullable:inner 递归(T?[] 的元素形态与 T 一致,折叠嵌套同键)。
+        // Compare nullable inner types recursively. T?[] retains the element shape of T, and nested wrappers share a key.
         return ty_same(a, s, Arena.nullable_inner(a, r1), Arena.nullable_inner(a, r2))
     }
     if k1 == 10 {
-        // Throw——V/E 递归同型即同型(Ok/Err 两臂布局各自
-        // 按 payload 型键,同型必同键)。
+        // Throw types are equivalent when their value and error types are recursively equivalent. Each Ok and Err branch
+        // uses a payload-type key, so equivalent payloads produce matching layouts.
         val q1 = Arena.thr_parts(a, r1)
         val q2 = Arena.thr_parts(a, r2)
         return ty_same(a, s, q1.a, q2.a) && ty_same(a, s, q1.b, q2.b)

@@ -14,8 +14,8 @@ import backend.lower.Strings.{str_eq}
 import backend.lower.Variants.{adt_tag_index, nullable_tag, nullable_unbox_val, throw_unbox_val}
 import std.ffi.FfiError
 
-// 深相等对字符串比较字节，对数组和 record 递归比较元素或字段。
-// 数组元素先转换到统一类型，标量按左侧操作数类型比较。其他聚合类型返回错误。
+// Deep equality compares strings byte by byte and recursively compares array elements and record fields.
+// Convert array elements to a common type and compare scalars using the left operand type. Other aggregate types return an error.
 pub fun deep_eq(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     fref: u64, a: TypeArena, s: SemaRes, lv: u64, rv: u64,
     lh: u32, rh: u32): Throw<u64, FfiError> {
@@ -149,8 +149,8 @@ fun compare_values(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         return Llvm.build_load(lib, builder, i1ty, res_slot, "dev")
     }
     if k == 8 {
-        // 多 ctor ADT 深相等——tag 相等后按 tag 走 per-ctor
-        // 字段比较(字段型 = adt_ctor_fields;布局 gep 1..n 同构造)。
+        // Deep equality for a multi-constructor ADT first compares tags, then checks fields for the selected constructor
+        // using adt_ctor_fields. Field GEP indexes 1..n match the constructor layout.
         val tn = record_name_of(a, lh) ?? "?"
         val definition = Semares.get_type_def(s, tn)
         if definition == null {
@@ -211,7 +211,7 @@ fun compare_values(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
             Llvm.position_builder_at_end(lib, builder, cn_blk)?
             ci = ci + 1
         }
-        // 全部 ctor 未命中(tag 越界,不可达)→ false。
+        // Return false if no constructor tag matched. This path is unreachable for valid values.
         Llvm.build_store(lib, builder, f, res_slot)?
         Llvm.build_br(lib, builder, end8_blk)?
         Llvm.position_builder_at_end(lib, builder, end8_blk)?
@@ -261,7 +261,7 @@ fun compare_values(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         Llvm.position_builder_at_end(lib, builder, done)?
         return Llvm.build_load(lib, builder, i1ty, res_slot, "throw.equal")
     }
-    // 标量叶:同 llty 键直 icmp;异宽/异号先 conv RHS 到 LHS 型。
+    // For scalar leaves, use icmp when LLVM types match. Otherwise convert the RHS to the LHS type first.
     if llty_key(Arena.get(a, Arena.resolve(a, lh))) == llty_key(Arena.get(a, Arena.resolve(a, rh))) {
         return cmp_build(lib, builder, Arena.get(a, Arena.resolve(a, lh)), lv, rv, 32u32, 1u32)
     }

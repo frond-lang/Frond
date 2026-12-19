@@ -1,24 +1,3 @@
-# CI — 跨平台一致性的执法者(BOOTSTRAP_PLAN.md 4d):
-#   suite          五平台矩阵跑 functional + negative + await_loop 稳定性电池
-#                  (linux-x64/linux-arm64/macos-arm64/macos-x64[Rosetta]/windows-x64)
-#                  调度器 = 确定性事件循环(M3b 起唯一,worker 池已删除,
-#                  offload 亦已物理删除 — 单核 JS 式协程切片)
-#   differential   四平台跑镜像差分 diff_lex/diff_ast/diff_load(Rust 引擎
-#                  vs frondc 逐字节);differential-heavy 在 linux-x64 加
-#                  diff_tyops + diff_sema(重负载)
-#   native-selfhost 从 Rust 宿主构建 frondc 字节码，在五个平台验边界运算、原生功能集和固定点。
-#   suite-musl     linux musl 静态链接:套件(FROND_SKIP 掉无 LLVM 发行物
-#                  的三套)——libc/分配器面差异的额外覆盖
-#   build-windows-arm64  aarch64-pc-windows-msvc 交叉构建(实验性,只验编译)
-#
-# release.yml 只构建打包;同源同行为由本矩阵保证。
-# 布局约定(与本地开发一致,scripts 以 ../../Frond/... 定位二进制):
-#   <workspace>/Frond   本仓库(checkout 默认)
-#   <workspace>/tests   frond-lang/tests
-#   <workspace>/apps    frond-lang/apps(llvmfetch 预取 + 差分语料)
-# 所有 runner 经 FROND 环境变量指定引擎二进制(脚本默认找 frond.exe);
-# 公共 checkout/构建步骤收拢在 .github/actions/setup-frond。
-
 name: CI
 
 on:
@@ -26,236 +5,172 @@ on:
     branches: [bootstrap, main]
   pull_request:
     branches: [bootstrap, main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────
-  # 五平台回归矩阵(默认调度器 = 确定性事件循环,M3 起为默认)
-  # macos-x64:arm64 runner 交叉编译 x86_64-apple-darwin,Rosetta 真跑套件。
-  # ─────────────────────────────────────────────────────────────────────
-  suite:
-    name: suite (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix: &native-platforms
-        include:
-          - { name: linux-x64,   os: ubuntu-latest,    cc: clang, cxx: clang++, target: '',                   llvm: x86_64-unknown-linux-gnu }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, cc: clang, cxx: clang++, target: '',                   llvm: aarch64-unknown-linux-gnu }
-          - { name: macos-arm64, os: macos-latest,      cc: clang, cxx: clang++, target: '',                   llvm: aarch64-apple-darwin }
-          - { name: macos-x64,   os: macos-latest,      cc: clang, cxx: clang++, target: x86_64-apple-darwin,  llvm: x86_64-apple-darwin }
-          - { name: windows-x64, os: windows-latest,    cc: cl,    cxx: cl,      target: '',                   llvm: x86_64-pc-windows-msvc }
-    env:
-      CC: ${{ matrix.cc }}
-      CXX: ${{ matrix.cxx }}
-
-    steps:
-      # 本地 action 的元数据在自身步骤执行前解析——Frond 仓必须先于
-      # `uses` 检出(workspace 根 = $GITHUB_WORKSPACE,Frond 在子目录)。
-      - uses: actions/checkout@v5
-        with:
-          path: Frond
-      - id: setup
-        uses: ./Frond/.github/actions/setup-frond
-        with:
-          rust-target: ${{ matrix.target }}
-          prefetch: true
-          prefetch-triple: ${{ matrix.llvm }}
-
-      - name: Functional suite
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/run_functional.sh
-
-      - name: Negative suite
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/negative/run.sh
-
-      # Stage 2 切片 0 native 验收(BOOTSTRAP_PLAN 附二):frondc(镜像)
-      # → LLVM lower → .obj → 资产 lld 链接 → 原生 exe 退出码断言。
-      # 资产 = setup-frond 预取的 llvm_probe 布局(脚本默认 TC 路径)。
-      - name: Stage 2 native slice0
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice0.sh
-
-      # 切片 1:控制流(if 值/while/loop+break+continue)+ 多函数递归调用。
-      - name: Stage 2 native slice1
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice1.sh
-
-      # 切片 2:record/数组/str 三聚合(bump arena @frond_heap 分配,
-      # 值 = ptr 引用语义)+ 嵌套组合(附八)。
-      - name: Stage 2 native slice2
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice2.sh
-
-      # 切片 3:和类型一刀切(多 ctor ADT tagged-union + match 全模式族 +
-      # nullable;附九)。
-      - name: Stage 2 native slice3
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice3.sh
-
-      # 切片 4:Throw 两态值直落 + async 直通降级(附十)。
-      - name: Stage 2 native slice4
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice4.sh
-
-      # 切片 5:动态聚合(拼接/码点索引/切片/深相等/defer;附十一)。
-      - name: Stage 2 native slice5
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice5.sh
-
-      # 切片 6a:跨模块(多模块 mangled 收集/裸名解析/跨模块类型;
-      # 附十二)。用例 = 目录项目形态(driver 兼容单文件)。
-      - name: Stage 2 native slice6
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice6.sh
-
-      # 切片 6e:std 泛型(List/Map)——std 进收集面 + 命名空间实例
-      # 分派 + 泛型聚合代换/构造反推 + 方法实例(this 重放)+ rt 原语
-      # (mem_copy 族/hash_key_str/fnv1a_bytes)+ type_name/bytes/
-      # StrInterp + 动态 fill。keys()/values() 留洞(HM 回流绑定)。
-      - name: Stage 2 native slice6e
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/native_slice6e.sh
-
-      # 调度稳定性哨兵:历史上 Multi 模式挂死/抖动的专项电池。
-      - name: await_loop stability battery (x30)
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: bash tests/scripts/await_loop_battery.sh 30
-
-  native-selfhost:
-    name: native self-host (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix: *native-platforms
-    env:
-      CC: ${{ matrix.cc }}
-      CXX: ${{ matrix.cxx }}
-      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          path: Frond
-      - id: setup
-        uses: ./Frond/.github/actions/setup-frond
-        with:
-          rust-target: ${{ matrix.target }}
-          prefetch: true
-          prefetch-triple: ${{ matrix.llvm }}
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-
-      - name: Bootstrap, run native boundary and functional checks, verify the fixed point
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
-        run: |
-          set -euxo pipefail
-          seed="$(mktemp -d)/frondc.fndo"
-          (cd Frond/frondc && "$FROND" build -O 2 -o "$seed")
-          test -s "$seed"
-          python tests/scripts/native_selfhost.py "$seed" --host-frond "$FROND" --functional
-
-  # ─────────────────────────────────────────────────────────────────────
-  # 镜像差分(Rust 引擎 vs frondc,逐字节)— 四平台(macos-x64 走
-  # Rosetta 与 macos-arm64 同二进制语义,不重复;重差分单列)。
-  # ─────────────────────────────────────────────────────────────────────
-  differential:
-    name: differential (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+  # Run the host engine on each OS and CPU architecture. frondc's native
+  # backend currently has no Windows ARM64 target or matching LLVM bundle.
+  platform:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64,   os: ubuntu-latest,    cc: clang, cxx: clang++ }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, cc: clang, cxx: clang++ }
-          - { name: macos-arm64, os: macos-latest,      cc: clang, cxx: clang++ }
-          - { name: windows-x64, os: windows-latest,    cc: cl,    cxx: cl }
+          - name: linux-x64
+            runner: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            msvc-arch: x64
+            llvm: x86_64-unknown-linux-gnu
+            native-backend: true
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            cc: clang
+            cxx: clang++
+            msvc-arch: x64
+            llvm: aarch64-unknown-linux-gnu
+            native-backend: true
+          - name: macos-arm64
+            runner: macos-15
+            cc: clang
+            cxx: clang++
+            msvc-arch: x64
+            llvm: aarch64-apple-darwin
+            native-backend: true
+          - name: macos-x64
+            runner: macos-15-intel
+            cc: clang
+            cxx: clang++
+            msvc-arch: x64
+            llvm: x86_64-apple-darwin
+            native-backend: true
+          - name: windows-x64
+            runner: windows-2025
+            cc: cl
+            cxx: cl
+            msvc-arch: x64
+            llvm: x86_64-pc-windows-msvc
+            native-backend: true
+          - name: windows-arm64
+            runner: windows-11-arm
+            cc: cl
+            cxx: cl
+            msvc-arch: amd64_arm64
+            llvm: ''
+            native-backend: false
+            skip-functional: crypto_primitives llvm_bind llvm_probe
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
+      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
+      FROND_SKIP: ${{ matrix.skip-functional }}
 
     steps:
-      # 本地 action 的元数据在自身步骤执行前解析——Frond 仓必须先于
-      # `uses` 检出(workspace 根 = $GITHUB_WORKSPACE,Frond 在子目录)。
       - uses: actions/checkout@v5
         with:
           path: Frond
+
       - id: setup
         uses: ./Frond/.github/actions/setup-frond
+        with:
+          msvc-arch: ${{ matrix.msvc-arch }}
+          prefetch: ${{ matrix.native-backend }}
+          prefetch-triple: ${{ matrix.llvm }}
 
-      - name: diff lex (tokens)
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
+      - name: Set up Python
+        if: matrix.native-backend
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Rust tests
+        working-directory: Frond/core
+        run: cargo test --release
+
+      - name: Functional tests
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/run_functional.sh
+
+      - name: Negative tests
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/negative/run.sh
+
+      - name: Lexer differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/scripts/diff_lex.sh
-        timeout-minutes: 30
 
-      - name: diff ast
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
+      - name: Parser differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/scripts/diff_ast.sh
-        timeout-minutes: 30
 
-      - name: diff load (load-dump v1)
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
+      - name: Module loader differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/scripts/diff_load.sh
-        timeout-minutes: 30
 
-  # 重差分(全语料批解析分钟级):linux-x64 单平台先覆盖。
+      - name: Native backend regression suite
+        if: matrix.native-backend
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash Frond/.github/scripts/native-backend-suite.sh
+
+      - name: Self-hosting fixed point
+        if: matrix.native-backend
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: |
+          set -euo pipefail
+          seed_dir="$(mktemp -d)"
+          trap 'rm -rf "$seed_dir"' EXIT
+          seed="$seed_dir/frondc.fndo"
+          (cd Frond/frondc && "$FROND" build -O 2 -o "$seed")
+          test -s "$seed"
+          python tests/scripts/native_selfhost.py "$seed" --host-frond "$FROND" --functional
+
   differential-heavy:
-    name: differential-heavy (linux-x64)
-    runs-on: ubuntu-latest
+    name: Differential checks (Linux x64)
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CC: clang
       CXX: clang++
     steps:
-      # 本地 action 的元数据在自身步骤执行前解析——Frond 仓必须先于
-      # `uses` 检出(workspace 根 = $GITHUB_WORKSPACE,Frond 在子目录)。
       - uses: actions/checkout@v5
         with:
           path: Frond
+
       - id: setup
         uses: ./Frond/.github/actions/setup-frond
 
-      - name: diff tyops
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
+      - name: Type operation differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/scripts/diff_tyops.sh
-        timeout-minutes: 45
 
-      - name: diff sema
-        shell: bash
-        env: { FROND: '${{ steps.setup.outputs.frond-bin }}' }
+      - name: Semantic analysis differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/scripts/diff_sema.sh
-        timeout-minutes: 45
 
-  suite-musl:
-    name: suite (linux-x64-musl)
-    runs-on: ubuntu-latest
+  linux-musl:
+    name: Linux x64 musl
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CC: clang
@@ -267,10 +182,12 @@ jobs:
       - uses: actions/checkout@v5
         with:
           path: Frond
+
       - uses: actions/checkout@v5
         with:
           repository: frond-lang/tests
           path: tests
+
       - uses: actions/checkout@v5
         with:
           repository: frond-lang/apps
@@ -287,44 +204,12 @@ jobs:
         with:
           workspaces: Frond/core
 
-      - name: Build engine (musl static)
-        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Build engine
         working-directory: Frond/core
+        run: cargo build --release --target x86_64-unknown-linux-musl
 
-      - name: Functional suite (musl)
-        shell: bash
+      - name: Functional tests
         run: bash tests/scripts/run_functional.sh
 
-      - name: Negative suite (musl)
-        shell: bash
+      - name: Negative tests
         run: bash tests/negative/run.sh
-
-  # ─────────────────────────────────────────────────────────────────────
-  # windows-arm64 交叉构建(aarch64-pc-windows-msvc):仅验编译(build.rs
-  # C 内核/蹦床表在第五平台的编译面);GH runner 无 ARM64 执行环境。
-  # 实验性:runner VS 镜像的 ARM64 构建工具如缺失,此 job 允许失败。
-  # ─────────────────────────────────────────────────────────────────────
-  build-windows-arm64:
-    name: build (windows-arm64)
-    runs-on: windows-latest
-    timeout-minutes: 45
-    continue-on-error: true
-    steps:
-      # 本地 action 的元数据在自身步骤执行前解析——Frond 仓必须先于
-      # `uses` 检出(workspace 根 = $GITHUB_WORKSPACE,Frond 在子目录)。
-      - uses: actions/checkout@v5
-        with:
-          path: Frond
-      - id: setup
-        uses: ./Frond/.github/actions/setup-frond
-        with:
-          rust-target: aarch64-pc-windows-msvc
-          msvc-arch: amd64_arm64
-
-      - name: Smoke-check artifact
-        shell: bash
-        run: |
-          set -euxo pipefail
-          bin="${{ steps.setup.outputs.frond-bin }}"
-          test -f "$bin"
-          file "$bin" || true

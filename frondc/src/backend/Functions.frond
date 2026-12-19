@@ -22,11 +22,11 @@ import backend.lower.Lower.{begin_body, emit_body, reset_namespace_cache}
 import backend.lower.Returns.{set_return_target}
 import std.ffi.FfiError
 
-// 逐个生成可达函数。在生成普通函数体之前处理需要专门实现的标准库函数。
+// Emit each reachable function. Handle standard-library functions with specialized implementations before ordinary bodies.
 pub fun emit_reachable(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
     entry: ModuleAst, dep_mods: List<ModuleAst>, ftab: Mono.FTabs, runtime: bool): Throw<void, FfiError> {
-    // 从入口函数开始遍历可达函数。调用和方法分派将新函数加入 worklist，
-    // builtin 函数仅在可达时生成函数体。
+    // Traverse reachable functions starting at the entry point. Calls and method dispatch add discovered functions to the worklist,
+    // and emit builtin bodies only when they are reachable.
     reset_dispatch()
     start_reachable(runtime)
     if runtime { bind_exports(lib, ctx)? }

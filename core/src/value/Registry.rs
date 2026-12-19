@@ -91,9 +91,7 @@ pub fn for_each_child(obj: &HeapObj, f: &mut dyn FnMut(&Value)) {
         // Shared payloads are snapshots. Only local storage has GC edges.
         HeapObj::AtomicVal(a) => a.each_local(f),
         HeapObj::AsyncVal(task) => {
-            if let Some(value) = task.value() {
-                f(value);
-            }
+            task.for_each_child(f);
         }
         HeapObj::Closure(cl) => {
             for u in &cl.upvalues {

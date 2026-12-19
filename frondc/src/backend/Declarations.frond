@@ -3,14 +3,14 @@ import std.collections.List
 import std.collections.Map
 import std.ffi.FfiError
 
-// 只收集需要立即注册的函数。泛型实例与方法在确定签名后另行注册。
+// Collect only functions that must be registered immediately. Register generic instances and methods after their signatures are known.
 pub type Declarations = Declarations(
     pub main_body: i64, pub main_params: Prm[], pub bodies: List<i64>,
     pub ast_params: List<Prm[]>, pub names: List<str>, pub mods: List<str>,
     pub masts: List<ModuleAst>, pub asynchronous: List<bool>)
 
 pub fun collect_declarations(entry: ModuleAst, dep_mods: List<ModuleAst>, runtime: bool): Throw<Declarations, FfiError> {
-    // 收集入口模块及依赖模块中的函数声明，并保留每个函数所属模块和 AST arena。
+    // Collect declarations from the entry module and its dependencies, preserving each function’s module and AST arena.
     var main_body: i64? = null
     var main_params: Prm[] = []
     val asynchronous = List.empty<bool>()
@@ -36,7 +36,7 @@ pub fun collect_declarations(entry: ModuleAst, dep_mods: List<ModuleAst>, runtim
                     if extern_c != null {
                         throw FfiError(Other, "slice 1: extern-C main is not supported")
                     }
-                    // 赋值不会将 T 自动提升为 T?；需要通过 if 表达式显式合并两种结果。
+                    // Assignment does not implicitly widen T to T?. Use an if expression to combine both result types explicitly.
                     main_body = if true { body } else { null }
                     main_params = params
                 } else {
@@ -57,7 +57,7 @@ pub fun collect_declarations(entry: ModuleAst, dep_mods: List<ModuleAst>, runtim
     if !runtime && main_body == null {
         throw FfiError(Other, "slice 1: entry module has no 'main' function")
     }
-    // 依赖用户模块(去重;std/builtin 由调用方过滤)。
+    // Collect dependency user modules without duplicates. The caller filters std and builtin modules.
     var di: usize = 0
     while di < dep_mods.len() {
         val dm = dep_mods.get(di) ?? entry

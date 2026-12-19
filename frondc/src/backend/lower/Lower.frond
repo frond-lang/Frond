@@ -1,5 +1,5 @@
-// 表达式、语句、模式和调用在生成 IR 时相互递归，共享当前函数的控制流状态。
-// 不依赖递归遍历的布局、转换和运行时操作分别由对应模块处理。
+// Expression, statement, pattern, and call lowering recurse into one another while sharing the current function’s control-flow state.
+// Layout, conversion, and runtime operations that do not depend on recursive traversal live in dedicated modules.
 
 import backend.Llvm
 import syntax.Ast
@@ -17,7 +17,7 @@ import backend.Target.{array_length, begin_loop_array_lengths, current_module, e
 import backend.instance.Dispatch.{method_handle, record_address}
 import backend.instance.Derive.{derive_ghost_instance}
 import backend.instance.Generics.{infer_ctor_args, recv_segs, subst_ty}
-import backend.instance.Registry.{function_row, instance_row, mark_reachable, receiver_method_row, record_upcast, register_local_type, registered_modules, row_async, row_body, row_handle, row_instance, row_module, row_name, row_params, row_result, row_type}
+import backend.instance.Registry.{function_row, function_row_mode, instance_row, mark_reachable, method_base_mode, receiver_method_row, receiver_method_row_mode, record_upcast, register_local_type, registered_modules, row_async, row_body, row_handle, row_instance, row_module, row_name, row_params, row_result, row_type}
 import backend.layout.Aggregate.{error_field, init_record, record_header, record_tag, adt_ctor_layout, ctor_fields, field_index, record_fields_h, load_at, record_layout_h}
 import backend.layout.Scalar.{cmp_build, conv_to_bool, conv_to_i32, cop_apply_unchecked, is_agg_kind, llty_for, opaque_ptr, tmp, ty_bits, ty_kind, ty_signed, void_ir_value}
 import backend.layout.Types.{agg_kind, arr_elem_of, has_open_elem, is_open_var, llty_for_h, record_name_of, sanitize_arg, trait_name, ty_generic_poisoned, ty_same}
@@ -47,23 +47,23 @@ import backend.runtime.Externals.{external_handle, external_params, external_ret
 import backend.runtime.System.{declare_data_primitive, declare_process_primitive, emit_clock, is_process_primitive}
 import std.ffi.FfiError
 
-// 方法体 this 上下文(发射期置位;expr_ty/Ident/lower_call
-// 查询位消费)。
+// The this context for the current method body is set during emission. expr_ty, identifier lowering, and lower_call
+// read it when needed.
 var cur_this_slot: u64 = 0
 
-// namespace 归属缓存(路径 → 模块名;"" = miss)。
+// Cache namespace ownership by path. An empty module name means the lookup missed.
 var ns_mod_cache: Map<str, str> = Map.empty<str, str>()
 
-// lower_place 写入后立即读取。LLVM 句柄不能通过记录字段传递。
+// lower_place writes its result for immediate use. LLVM handles cannot be passed through record fields.
 var place_ptr: u64 = 0
 var place_base: u64 = 0
 var place_ty: u32 = 0
 
-// 当前基本块已发出终结指令时设为 true。后续发射逻辑必须跳过该路径，
-// 避免在已终止的基本块上继续构造指令。
+// Set this when the current basic block has a terminator. Skip later emission on this path
+// to avoid appending instructions to a terminated block.
 var flow_stopped: bool = false
 
-// 循环嵌套栈分别保存 break 和 continue 的目标基本块。
+// Track the break and continue destination blocks for each nested loop.
 var loop_breaks: List<u64> = List.empty<u64>()
 var loop_conts: List<u64> = List.empty<u64>()
 var deferred_loop_poll_depth: usize = 0
@@ -172,7 +172,7 @@ var safe_recv_override_type: u32 = 0
 var append_site: i64 = -1
 var append_capacity: u64 = 0
 
-// 当前函数体的 AST 和表达式位置，以及调用解析所需的扫描结果。
+// The current function body, expression position, and scan results used to resolve calls.
 var cur_body_eid: i64 = 0
 var cur_farena: AstArena? = null
 
@@ -181,8 +181,8 @@ fun lower_slice(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
     eid: i64, base: i64, lo: i64, hi: i64, incl: bool, as_text: bool, render: bool): Throw<u64, FfiError> {
-    // [a..b](incl = [a..=b] → hi+1)——str 按码点 /
-    // 数组按元素;新块拷贝。
+    // [a..b], or [a..=b] with the upper bound incremented by one. Strings use code points;
+    // arrays use elements. Copy the selected range into a new block.
     val base_h = expr_ty_sl(a, s, mname, base, ast, tyslots)?
     val bk = agg_kind(a, s, base_h)
     if bk != 6 && bk != 5 {
@@ -324,10 +324,10 @@ fun reference_place(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
     Ok(void)
 }
 
-// 写目标定位(赋值/复合赋值共用):target 表达式 → place_ptr(存储
-// 地址)/place_ty(类型)。Ident → 栈槽;FieldAccessE → record 字段
-// 地址(聚合字段 = 存 ptr 的槽位);IndexE → 数组元素地址(越界 trap)。
-// 出参即读即用;嵌套赋值表达式会覆盖,调用方须先拷贝局部。
+// Resolve an assignment target for both simple and compound assignments. Store its address in place_ptr
+// and its type in place_ty. Ident uses a stack slot, FieldAccessE uses a record-field address
+// (aggregate fields are slots containing pointers), and IndexE uses an array-element address with bounds checks.
+// The output is consumed immediately. Nested assignment expressions can overwrite it, so copy it before use.
 fun lower_place(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -336,7 +336,7 @@ fun lower_place(lib: Lib, ctx: u64, builder: u64, fref: u64,
         Ident(name) => {
             match slots.get(name) {
                 null => {
-                    // 模块级 var/val place(复合赋值/取址面)。
+                    // A module-level var or val place, used by compound assignment and address-taking.
                     if find_gvar(mname, name) {
                         var gth3 = global_type(resolved_global_key())
                         if gth3 == null {
@@ -399,8 +399,8 @@ fun lower_place(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
 }
 
-// 复合赋值先解析目标位置，再读取旧值、执行运算并写回结果。当前仅支持
-// 标量目标，聚合目标返回 FfiError。
+// Resolve the target place, load its old value, apply the operation, and store the result. Only scalar
+// targets are supported; aggregate targets return FfiError.
 fun lower_comp_place(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -510,14 +510,14 @@ fun checked_cop_apply(lib: Lib, ctx: u64, builder: u64, fref: u64,
     cop_apply_unchecked(lib, ctx, builder, cache, op, old, rhs, ty_raw, shift_amount, shift_raw, name)
 }
 
-// 数组字面量分配 16 字节长度头和连续元素存储区。fill 形式逐项写入
-// 元素值，重复聚合元素时复制其内容。fill 数量必须是整数字面量。
+// Array literals allocate a 16-byte length header followed by contiguous element storage. Fill forms write each
+// element, copying repeated aggregate values. The fill count must be an integer literal.
 fun lower_array_lit(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
     eid: i64, my_h: u32, elements: i64[], fv: i64, fc: i64,
     has_fill: bool): Throw<u64, FfiError> {
-    // 先解析数组元素类型。若元素类型仍未确定，则根据首个元素的具体类型推导布局。
+    // Resolve the array element type first. If it is still unknown, infer the layout from the first concrete element.
     var elem_h = arr_elem_of(a, my_h)
     if has_open_elem(a, my_h) {
         if has_fill {
@@ -751,8 +751,8 @@ fun finish_loop(lib: Lib, ctx: u64, b: u64, fref: u64, a: TypeArena, s: SemaRes,
     Ok(void)
 }
 
-// main 入口序:按收集序求值各 init 并 store(模块切换上下文 ——
-// init 里的裸名/实例调用按声明模块解析)。
+// Initialize main in collection order by evaluating each initializer and storing its value. Switch module context so
+// unqualified names and instance calls in an initializer resolve in the declaring module.
 fun emit_gvar_inits(lib: Lib, ctx: u64, builder: u64, fref: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, mods: List<ModuleAst>): Throw<void, FfiError> {
     var mi: usize = 0
@@ -818,8 +818,8 @@ fun emit_one_gvar_init(lib: Lib, ctx: u64, builder: u64, fref: u64, a: TypeArena
     Ok(void)
 }
 
-// 返回值 = LLVM 值句柄;类型 = 该表达式的 sema 类型。slots(name→栈槽
-// 句柄)/tyslots(name→类型句柄)/cache(LLVM 类型缓存)均为句柄安全通道。
+// Return an LLVM value handle and use the expression’s semantic type. The slots, tyslots, and cache maps
+// carry handles safely for local names, type handles, and cached LLVM types.
 fun lower_expr(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -884,7 +884,7 @@ fun lower_safe_access(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Llvm.phi_pair(lib, builder, ptr, "safe.field", null_value, null_from, some_value, some_from)
 }
 
-// 只有控制流表达式把外层的值需求传给分支。条件、匹配对象和调用实参始终求值。
+// Only control-flow expressions pass the outer value requirement to their branches. Conditions, match subjects, and call arguments are always evaluated.
 fun lower_expr_result(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -892,7 +892,7 @@ fun lower_expr_result(lib: Lib, ctx: u64, builder: u64, fref: u64,
     lower_expr_use(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, eid, need_value, false, 0u64)
 }
 
-// consume 只描述当前节点。接收者、参数和子表达式仍按普通值求值。
+// consume applies only to the current node. Receivers, arguments, and child expressions are still evaluated as ordinary values.
 fun lower_expr_use(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -997,13 +997,13 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
         },
         VoidLit => { Ok(void_ir_value(lib, ctx, cache)?) },
         StrLit(text) => {
-            // str 字面量 = 私有全局常量块地址(值 = ptr)。
+            // A string literal is the address of a private global constant block.
             str_lit_global(lib, ctx, cache, text)
         },
         StrInterp(parts) => {
-            // 字符串插值 "{k}"(Hash.key 打印形路径)——逐段
-            // repr 后 concat。本片段面:str(恒等)/整型族(itoa)/bool
-            // (true/false);其余复合 repr = repr 扩面(质量项)。
+            // String interpolation such as "{k}" uses Hash.key-style formatting. Format each segment
+            // and concatenate them. Strings pass through unchanged; integers use itoa and booleans use true or false.
+            // Other aggregate values use the general repr formatter.
             var acc: u64 = 0
             // Only fresh decimal conversions and intermediate concatenations
             // belong to this interpolation. Never free literals, user strings
@@ -1017,7 +1017,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                         lit = lit + txt
                     },
                     IpExpr(pe) => {
-                        // 累积字面量先落段。
+                        // Flush the accumulated literal before adding the next segment.
                         if lit.len() > 0 {
                             val lp = str_lit_global(lib, ctx, cache, lit)?
                             if acc == 0 {
@@ -1066,7 +1066,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             }
         },
         NullLit => {
-            // 裸 null 使用共享的零初始化 {i64, i64} 全局块。标签为 0 时不读取载荷。
+            // Bare null uses a shared zero-initialized {i64, i64} global block. Its payload is never read when the tag is 0.
             null_global_canon(lib, ctx, cache)
         },
         Ident(name) => {
@@ -1076,7 +1076,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             }
             match slots.get(name) {
                 null => {
-                    // 方法体中的未限定字段名解析为 this.field；模块级变量在此之前已检查。
+                    // Resolve an unqualified field in a method body as this.field after checking for a module-level variable.
                     if find_gvar(mname, name) {
                         val gth = global_type(resolved_global_key()) ?? (expr_ty(a, s, mname, eid)?)
                         if global_type(resolved_global_key()) == null {
@@ -1085,7 +1085,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                         return load_binding(lib, ctx, builder, cache, a, s,
                             resolved_global_address(lib, ctx, builder)?, gth, my_ty)
                     }
-                    // 记录 ptr,先装载再定位字段。
+                    // Load the record pointer before computing the field address.
                     if receiver_type() != 0 {
                         val fdecl_h = Arena.resolve(a, receiver_type())
                         if agg_kind(a, s, fdecl_h) == 7 {
@@ -1118,8 +1118,8 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                         }
                         _ => {}
                     }
-                    // 零参 ADT 构造器(parser 裸名形态,如 Nil/Red;
-                    // 局部绑定优先,ctor 次之——同名遮蔽由 sema 保证)。
+                    // A bare-name form of a zero-argument ADT constructor, such as Nil or Red.
+                    // Local bindings take precedence over constructors; semantic analysis has already checked shadowing.
                     match value_ctor_def(a, s, my_ty, name) {
                         null => throw FfiError(Other, "slice 0: identifier '{name}' is not a local (params/globals arrive in later slices)")
                         cd => {
@@ -1146,10 +1146,9 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                     }
                 },
                 slot => {
-                    // 流窄化读取——声明槽 T? 而使用点 T(sema 经
-                    // != null / match null-arm 窄化):槽装 nullable ptr,
-                    // load ptr → unbox(inner)。其余按使用类型装载(聚合
-                    // 变量槽存 ptr,llty_for_h 统一二形)。
+                    // Read through flow narrowing when a slot has type T? but the use site has type T, as proven by sema
+                    // after a null check or a match null arm. Load the nullable pointer from the slot, then unbox the inner value.
+                    // Otherwise, load using the use-site type. Aggregate slots store pointers, and llty_for_h handles both forms.
                     val decl_h = tyslots.get(name) ?? my_ty
                     if decl_h != my_ty && agg_kind(a, s, decl_h) != 9 &&
                         (agg_kind(a, s, my_ty) == 4 || ty_generic_poisoned(a, s, my_ty)) {
@@ -1231,7 +1230,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                     _ => {}
                 }
             }
-            // 目标类型 = 本表达式 sema 类型;操作数按自身类型 lower 后转型。
+            // Use the semantic type of this expression as the target type. Lower each operand with its own type, then convert it.
             val v = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, sub)?
             if flow_stopped {
                 return Ok(void_ir_value(lib, ctx, cache)?)
@@ -1243,7 +1242,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             lower_if(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, eid, cond, then_e, else_e, need_value)
         },
         MatchE(scrut, arms) => {
-            // match 值表达式(全模式族 + guard)。
+            // A match value expression, including every pattern form and guard.
             lower_match(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, eid, scrut, arms, need_value)
         },
         BlockE(stmts, tail) => {
@@ -1270,7 +1269,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             while i < order.len() {
                 val entry = order.get(i)!
                 val sig = entry.m
-                val found = s.trait_methods.get(Semares.trait_method_key(entry.origin, sig.name))
+                val found = s.trait_methods.get(Semares.trait_method_key(entry.origin, sig.name, sig.is_async))
                 if found == null { throw FfiError(Other, "missing declaration for {name}.{sig.name}") }
                 val def = found!
                 var md = def.method
@@ -1279,11 +1278,11 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 var key = ""
                 var j: usize = 0
                 while j < methods.len() {
-                    if methods[j].name == sig.name {
+                    if methods[j].name == sig.name && methods[j].is_async == sig.is_async {
                         md = methods[j]
                         owner = mname
                         arena = ast
-                        key = Semares.inline_method_key(mname, eid, md.name)
+                        key = Semares.inline_method_key(mname, eid, md.name, md.is_async)
                         break
                     }
                     j = j + 1
@@ -1392,13 +1391,16 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 Ident("super") => {
                     val origin = s.super_traits.get(Semares.module_expr_key(mname, eid))
                     if origin != null {
-                        val ri = Registry.default_method_row(lib, ctx, a, s, cache, receiver_type(), origin!, method)? as usize
+                        val async_mode = s.method_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
+                        val ri = Registry.default_method_row_mode(lib, ctx, a, s, cache,
+                            receiver_type(), origin!, method, async_mode)? as usize
                         return lower_method_call(lib, ctx, builder, fref, a, s, mname, ast,
                             slots, tyslots, cache, eid, ri, -2i64, receiver_type(), args, consume)
                     }
-                    val base = Registry.method_base(a, s, receiver_type(), method)
+                    val async_mode = s.method_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
+                    val base = method_base_mode(a, s, receiver_type(), method, async_mode)
                     if base != null {
-                        val ri = receiver_method_row(lib, ctx, a, s, cache, base!, method, eid)? as usize
+                        val ri = receiver_method_row_mode(lib, ctx, a, s, cache, base!, method, eid, async_mode)? as usize
                         return lower_method_call(lib, ctx, builder, fref, a, s, mname, ast,
                             slots, tyslots, cache, eid, ri, -2i64, receiver_type(), args, consume)
                     }
@@ -1453,10 +1455,10 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 if box == 0 { return void_ir_value(lib, ctx, cache) }
                 unbox_value(lib, ctx, builder, cache, a, s, my_ty, box)
             } else {
-            // 命名空间接收者(List.empty / Hash.key(k) 形)——
-            // sema 已标 module_func_recv_exprs;泛型实例经
-            // call_instantiations 分派(sema 实例化在先;std 命名规则 =
-            // 模块路径接收者不作为方法的首个参数。值接收者参与实参类型推导。
+            // A namespace receiver such as List.empty or Hash.key(k).
+            // Semantic analysis marks these in module_func_recv_exprs. Generic instances are dispatched through
+            // call_instantiations because semantic analysis has already instantiated them. Standard-library naming rules apply.
+            // A module-path receiver is not passed as the method’s first argument. A value receiver participates in type inference.
             val recv_key = Semares.module_expr_key(mname, recv)
             if s.module_func_recv_exprs.has(recv_key) {
                 if method == "embed" && s.module_func_recv_exprs.get(recv_key) == false {
@@ -1501,7 +1503,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                         match inference_tables() {
                             null => {}
                             ft0 => {
-                                // 后缀索引按路径缓存模块归属，避免逐模块扫描。
+                                // Cache module ownership for a qualified lookup instead of scanning every module.
                                 var pkey = mname + "\u{0}"
                                 var pk2: usize = 0
                                 while pk2 < segs.len() {
@@ -1540,10 +1542,10 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                                             val task = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, args[0])?
                                             return thread_call(lib, ctx, builder, cache, a, s, fref, method, task, my_ty)
                                         }
-                                        val okey = fn_key(owner, method)
-                                        match function_row(okey) {
+                                        val async_mode = s.function_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
+                                        match function_row_mode(owner, method, async_mode) {
                                             null => {
-                                                if !ft0.decls.has(okey) {
+                                                if Mono.ftabs_decl_mode(ft0 ?? Mono.ftabs_new(), owner, method, async_mode) == null {
                                                     val cd = value_ctor_def(a, s, my_ty, method)
                                                     if cd != null && cd.def_module == owner {
                                                         return lower_ctor(lib, ctx, builder, fref, a, s, mname, ast,
@@ -1562,7 +1564,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                         }
                     },
                 }
-                // 零参工厂的类型实参可能在检查时仍未确定。尝试用当前泛型实例的绑定推导。
+                // A zero-argument factory may still have unresolved type arguments after checking. Try to infer them from the current generic instance.
 match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                     null => {}
                     gid0 => {
@@ -1637,7 +1639,8 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 val object = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
                 if flow_stopped { return void_ir_value(lib, ctx, cache) }
                 return lower_trait_call(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache,
-                    object, recv_h, method, args)
+                    object, recv_h, method, args,
+                    s.method_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false)
             }
             if rk == 13 {
                 val r = Arena.resolve(a, recv_h)
@@ -1659,7 +1662,14 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 }
                 return shared_method(lib, ctx, builder, cache, a, s, fref, method, handle, elem, my_ty, values)
             }
-            if method == "join" && args.len() == 0 && rk == 7 {
+            val sync_join = if method == "join" {
+                match Arena.get(a, Arena.resolve(a, my_ty)) {
+                    TAsync(_) => false
+                    _ => true
+                }
+            } else { false }
+            if (sync_join || method == "is_finished") &&
+                args.len() == 0 && rk == 7 {
                 val def = Semares.get_type_def(s, record_name_of(a, recv_h) ?? "")
                 if def != null && def.constructors.len() != 0 && thread_module(def.constructors[0].def_module) {
                     val handle = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
@@ -1690,7 +1700,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 }
                 return Llvm.build_icmp(lib, builder, addr, Llvm.const_null(lib, opaque_ptr(lib, ctx, cache)?)?, 33u32, tmp())
             }
-            // repr 通过接收者的类型选择对应的格式化路径。
+            // Choose the formatting path for repr from the receiver type.
             if method == "repr" && args.len() == 0 {
                 return lower_repr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv, recv_h)
             }
@@ -1702,7 +1712,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 }
                 copy_byte_payload(lib, ctx, builder, cache, sp, true)
             } else
-            // 将接收者类型名作为字符串字面量生成，类型实参已由实例化重放代换。
+            // Emit the receiver type name as a string literal. Instance replay has already substituted its type arguments.
             if method == "type_name" && args.len() == 0 {
                 if rk == 6 {
                     val array = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
@@ -1725,10 +1735,11 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 }
                 Ok(str_lit_global(lib, ctx, cache, ExprTypes.source_type_name(a, recv_h))?)
             } else
-            // 按接收者的类型查找方法，优先选择类型自身的实现，其次才是 trait 默认实现。
-            // 泛型方法实例在首次调用时注册，发射方法体时再根据 this 的具体类型推断。
+            // Look up the method on the receiver type, preferring the type’s own implementation over a trait default.
+            // Register a generic method instance on first use, then infer its body from the concrete this type during emission.
             if rk == 7 || rk == 8 {
-                val row = receiver_method_row(lib, ctx, a, s, cache, recv_h, method, eid)?
+                val async_mode = s.method_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
+                val row = receiver_method_row_mode(lib, ctx, a, s, cache, recv_h, method, eid, async_mode)?
                 lower_method_call(lib, ctx, builder, fref, a, s, mname, ast,
                     slots, tyslots, cache, eid, row as usize, recv, recv_h, args, consume)
             } else if method == "len" && args.len() == 0 && (rk == 5 || rk == 6) {
@@ -1749,7 +1760,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                     array_length(lib, builder, i64ty, sp)
                 }
             } else if rk == 5 || rk == 6 {
-                // 值接收者占首参。沿用语义分析已经决定的泛型实例。
+                // The value receiver occupies the first parameter. Reuse the generic instance selected by semantic analysis.
                 match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                     null => {}
                     iid => {
@@ -1762,14 +1773,15 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                         }
                     },
                 }
-                var row: i64? = function_row(fn_key(mname, method))
+                val async_mode = s.function_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
+                var row: i64? = function_row_mode(mname, method, async_mode)
                 var target_name = method
                 if row == null {
                     match resolve_cross_module(s, mname, method) {
                         null => {}
                         target => {
                             target_name = target.name
-                            row = function_row(fn_key(target.module_name, target.name))
+                            row = function_row_mode(target.module_name, target.name, async_mode)
                         }
                     }
                 }
@@ -1819,7 +1831,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                     _ => {}
                 }
             }
-            // record 字段读(标量 load 本体/聚合 load ptr)。
+            // Read a record field. Load scalars directly and load aggregate pointers for aggregate fields.
             var recv_h = expr_ty(a, s, mname, recv)?
             if ty_generic_poisoned(a, s, recv_h) {
                 match ast.expr(recv).node {
@@ -1832,7 +1844,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                     _ => {},
                 }
             }
-            // 模块限定名可能指向零参构造器或模块级变量。前者直接构造值，后者读取全局槽。
+            // A module-qualified name can refer to a zero-argument constructor or a module-level variable. Construct the former and load the latter from its global slot.
             val rhr2 = Arena.resolve(a, recv_h)
             match Arena.get(a, rhr2) {
                 TModuleRef(_) => {
@@ -1891,8 +1903,8 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
             load_binding(lib, ctx, builder, cache, a, s, place_ptr, place_ty, my_ty)
         },
         IndexE(arr, idx) => {
-            // 数组元素读(越界 trap;标量/聚合按元素类型装载)。
-            // 字符串下标按 Unicode 码点解释，越界时触发 trap。
+            // Read an array element, trapping on out-of-bounds access. Load scalars and aggregates according to the element type.
+            // String indexing uses Unicode code points and traps when the index is out of bounds.
             val arr_h = expr_ty(a, s, mname, arr)?
             val ak = agg_kind(a, s, arr_h)
             if ak != 6 && ak != 5 {
@@ -1954,7 +1966,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
             Ok(vc)
         },
         CompAssignE(op, target, value) => {
-            // 表达式位复合赋值(load-op-store;值 = 新值)。
+            // Lower a compound assignment expression with load, operation, and store. Its value is the new value.
             lower_comp_place(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache,
                 eid, op, target, value)
         },
@@ -2034,7 +2046,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
     }
 }
 
-// 仅合并能到达汇合块的分支。单个前驱的结果直接支配汇合块。
+// Merge only branches that can reach the join block. A single incoming value directly dominates the join.
 fun lower_if(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -2056,7 +2068,7 @@ fun lower_if(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
     val cond_h = expr_ty(a, s, mname, cond)?
     val cvb = conv_to_bool(lib, ctx, builder, cache, a, cv, cond_h, tmp())?
-    // 结果类型:缺表项或 TVoid → void。
+    // The result type is void when there is no table entry or the type is TVoid.
     var is_void = true
     var my_h = return_type()
     match Semares.get_expr(s, mname, eid) {
@@ -2073,7 +2085,7 @@ fun lower_if(lib: Lib, ctx: u64, builder: u64, fref: u64,
     var then_end = 0u64
     var else_value = 0u64
     var else_end = 0u64
-    // 无 else 时条件的假分支直接进入合并块，避免生成未终结的 else 块。
+    // Without an else branch, send the false edge directly to the merge block instead of creating an unterminated else block.
     val then_blk = Llvm.append_block(lib, ctx, fref, "if.then")?
     val merge_blk = Llvm.append_block(lib, ctx, fref, "if.end")?
     var else_blk = 0u64
@@ -2122,7 +2134,7 @@ fun lower_if(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
     Llvm.position_builder_at_end(lib, builder, merge_blk)?
     if then_stopped && else_stopped {
-        // 双臂死路:merge 无前驱,仍需终结指令保 verifier。
+        // When both branches terminate, the merge block has no predecessors. Terminate it so the verifier accepts the function.
         Llvm.build_unreachable(lib, builder)?
         flow_stopped = true
         return Ok(void_ir_value(lib, ctx, cache)?)
@@ -2137,13 +2149,13 @@ fun lower_if(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Llvm.phi_pair(lib, builder, lt, "", then_value, then_end, else_value, else_end)
 }
 
-// ── match 编译 ─────────────────────────────────────
-// scrutinee 只计算一次。各臂依次检查模式和 guard，再进入对应分支。
-// 语义分析已证明模式穷尽，因此默认分支生成 unreachable。构造器字段只在标签
-// 匹配后读取，以避免访问其他构造器布局中的无效字段。
-// 模式绑定使用 alloca 槽保存。nullable 分支中的非空绑定在读取时解包。
+// ── Match lowering ─────────────────────────────────────────────
+// Evaluate the scrutinee once. Check each pattern and guard in order, then branch to its body.
+// Semantic analysis has proved the patterns exhaustive, so the default block is unreachable. Read constructor fields
+// only after checking the tag to avoid accessing a layout that belongs to another constructor.
+// Store pattern bindings in alloca slots. Unbox non-null bindings from nullable branches when loading them.
 
-// 模式变量绑定:槽类型 = 绑定位置类型(scrut/ctor 字段/record 字段)。
+// Pattern binding slot type is the type at its binding site: the scrutinee, a constructor field, or a record field.
 fun pat_bind(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     a: TypeArena, s: SemaRes, name: str, v: u64, v_h: u32,
     aslots: Map<str, u64>, atys: Map<str, u32>): Throw<void, FfiError> {
@@ -2155,8 +2167,8 @@ fun pat_bind(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Ok(void)
 }
 
-// 依次读取构造器或 record 字段，并递归测试对应的子模式。
-// record_h 为空表示带标签的多构造器 ADT。
+// Read constructor or record fields in order and recursively test the corresponding subpatterns.
+// An empty record_h identifies a tagged multi-constructor ADT.
 fun field_chain(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     aslots: Map<str, u64>, atys: Map<str, u32>, cache: Map<str, u64>,
@@ -2185,9 +2197,9 @@ fun field_chain(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Ok(void)
 }
 
-// 构造器模式:scrut 三形态——k8 ADT(tag 判别 + per-ctor 字段链)、
-// k9 nullable(tag==1 → unbox → inner k8/k7 递归)、k7 record(ctor 名
-// = 类型名,无 tag 直链)。PVar 形态的零参 ctor 由 pat_test 转入。
+// Constructor patterns have three scrutinee forms: k8 ADT uses a tag and per-constructor fields;
+// k9 nullable checks tag == 1, unboxes, and recurses into k8 or k7; k7 record uses the type name
+// as its constructor and reads fields directly without a tag. pat_test handles zero-argument constructors as PVar.
 fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     aslots: Map<str, u64>, atys: Map<str, u32>, cache: Map<str, u64>,
@@ -2212,7 +2224,7 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
     val i64ty = llty_for(lib, ctx, cache, TI64)?
     if k == 8 {
         val tn = record_name_of(a, sh) ?? "?"
-        // 同名构造器按被匹配值的类型取 tag 和字段布局。
+        // Resolve a same-named constructor using the matched value’s type to select its tag and field layout.
         val cidx = Semares.adt_ctor_index(s, tn, cname)
         if cidx < 0 {
             throw FfiError(Other, "slice 3: constructor '{cname}' not found on '{tn}'")
@@ -2231,7 +2243,7 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
         field_chain(lib, ctx, builder, fref, a, s, mname, ast, aslots, atys, cache,
             subpats, fts, lt, null, sv, ok_blk, fail_blk)
     } else if k == 9 {
-        // nullable 构造器模式先检查 Some 标签，再对载荷递归匹配。
+        // A nullable constructor pattern checks the Some tag before recursively matching its payload.
         val inner_h = Arena.nullable_inner(a, Arena.resolve(a, sh))
         val t = nullable_tag(lib, ctx, builder, cache, sv)?
         val one = Llvm.const_int(lib, i64ty, 1u64, false)?
@@ -2248,8 +2260,8 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
             throw FfiError(Other, "slice 3: constructor pattern on non-aggregate nullable inner ('{cname}')")
         }
     } else if k == 10 {
-        // Throw 使用 tag 0 表示 Ok，tag 1 表示 Error 或 Err。确认标签后解包载荷，
-        // 单值模式按载荷类型递归匹配。
+        // Throw uses tag 0 for Ok and tag 1 for Error or Err. Check the tag before loading the payload,
+        // then recursively match a single-value pattern against its type.
         val tp = Arena.thr_parts(a, Arena.resolve(a, sh))
         val error_type = record_name_of(a, tp.b) ?? ""
         val concrete_name = Semares.resolve_type_key_in(s, mname, cname)
@@ -2281,7 +2293,7 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
         pat_test(lib, ctx, builder, fref, a, s, mname, ast, aslots, atys, cache,
             subpats[0], pv, payload_h, ok_blk, fail_blk)
     } else if k == 7 {
-        // 单 ctor record:ctor 名即类型名,无 tag。
+        // A single-constructor record uses the type name as its constructor and has no tag.
         val rn = record_name_of(a, sh) ?? "?"
         if rn == "Error" && error_field(rn) != null && cname != "Error" {
             val concrete = Semares.resolve_type_key_in(s, mname, spelling)
@@ -2321,8 +2333,8 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
 }
 
-// 使用成功和失败两个后继块测试模式。支持通配、绑定、字面量、构造器、record、
-// or 和 guard 模式；复合模式通过控制流递归测试子模式。
+// Test a pattern with success and failure successor blocks. Supported forms include wildcard, binding, literal, constructor, record,
+// or, and guard patterns. Recurse through control flow to test each subpattern.
 fun pat_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     aslots: Map<str, u64>, atys: Map<str, u32>, cache: Map<str, u64>,
@@ -2334,7 +2346,7 @@ fun pat_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
             Ok(void)
         },
         PVar(name) => {
-            // 名称匹配构造器时按构造器模式处理，否则绑定为变量。
+            // If a name matches a constructor, lower it as a constructor pattern. Otherwise bind it as a variable.
             match value_ctor_def(a, s, sh, name) {
                 null => {
                     pat_bind(lib, ctx, builder, cache, a, s, name, sv, sh, aslots, atys)?
@@ -2441,6 +2453,11 @@ fun pat_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
         },
         PRecord(fields) => {
             val k = agg_kind(a, s, sh)
+            if fields.len() == 0 && k == 4 {
+                Llvm.build_br(lib, builder, ok_blk)?
+                Llvm.position_builder_at_end(lib, builder, ok_blk)?
+                return Ok(void)
+            }
             if k != 7 {
                 throw FfiError(Other, "slice 3: record pattern on non-record scrutinee")
             }
@@ -2524,7 +2541,7 @@ fun pat_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 p, sv, sh, gok, fail_blk)?
             val gv = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, aslots, atys, cache, cond)?
             if flow_stopped {
-                // guard 内终止(罕见):补 br ok 保 verifier;stopped 传播。
+                // If a guard terminates control flow, add a branch to ok for verifier validity and propagate stopped.
                 Llvm.build_br(lib, builder, ok_blk)?
                 Llvm.position_builder_at_end(lib, builder, ok_blk)?
                 return Ok(void)
@@ -2538,13 +2555,13 @@ fun pat_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
 }
 
-// 匹配表达式只计算一次 scrutinee，并按顺序测试模式、guard 和分支体。
-// 穷尽性检查保证有效程序不会到达无匹配分支；所有分支终止时合并块也标记为 unreachable。
+// Evaluate the match scrutinee once, then test patterns, guards, and branch bodies in order.
+// Exhaustiveness checking ensures valid programs cannot reach the fallback. If every branch terminates, mark the merge block unreachable.
 fun lower_match(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
     eid: i64, scrut: i64, arms: Marm[], need_value: bool): Throw<u64, FfiError> {
-    // 结果形态:缺表项或 TVoid → void(同 lower_if)。
+    // The result type is void when there is no table entry or the type is TVoid, as in lower_if.
     var is_void = true
     var my_h = return_type()
     match Semares.get_expr(s, mname, eid) {
@@ -2583,8 +2600,8 @@ fun lower_match(lib: Lib, ctx: u64, builder: u64, fref: u64,
     val blocks = [0u64, ..capacity]
     var incoming: usize = 0
     val merge_blk = Llvm.append_block(lib, ctx, fref, "m.end")?
-    // nullable 的非空分支将 scrutinee 转为内部类型，再用于变量绑定、构造器解构
-    // 或字面量比较。
+    // For a nullable non-null branch, convert the scrutinee to its inner type before using it for a variable binding,
+    // constructor destructuring, or literal comparison.
     val scrut_k = agg_kind(a, s, scrut_h)
     val scrut_inner = if scrut_k == 9 {
         Arena.nullable_inner(a, Arena.resolve(a, scrut_h))
@@ -2611,7 +2628,7 @@ fun lower_match(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 _ => {}
             }
         }
-        // 当前分支失败后进入下一分支的测试块；最后一个分支进入不可达回退块。
+        // After a branch fails, continue at the next pattern-test block. The final branch goes to an unreachable fallback.
         val next_blk = if i + 1 < arms.len() {
             Llvm.append_block(lib, ctx, fref, "m.arm{i + 1}")?
         } else {
@@ -2674,7 +2691,7 @@ fun lower_match(lib: Lib, ctx: u64, builder: u64, fref: u64,
         Llvm.position_builder_at_end(lib, builder, next_blk)?
         i = i + 1
     }
-    // 穷尽性检查保证有效程序不会到达此回退块。
+    // Exhaustiveness checking ensures valid programs cannot reach this fallback block.
     Llvm.build_unreachable(lib, builder)?
     Llvm.position_builder_at_end(lib, builder, merge_blk)?
     if all_stopped {
@@ -2690,7 +2707,7 @@ fun lower_match(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Llvm.phi_values(lib, builder, lt, "", values, blocks, incoming as u32)
 }
 
-// 只有局部声明会改变名称映射。首次声明前，子块共享外层绑定。
+// Only local declarations change the name map. Before the first declaration, nested blocks share outer bindings.
 // Reject escaping references, writes, calls and nested scopes. Only a
 // direct index may consume the array. Its index must obey the same rule.
 fun index_reads_only(ast: AstArena, eid: i64, name: str): bool {
@@ -2797,21 +2814,21 @@ fun bytes_source(a: TypeArena, s: SemaRes, mname: str, ast: AstArena, eid: i64):
     Ok(-1i64)
 }
 
-// 将调用降低为对函数表中已注册函数行的 LLVM 调用。
-// 本地和跨模块调用共用此路径；void 返回值不附加 LLVM 名称。
+// Lower a call to an LLVM call of a function row already registered in the function table.
+// Local and cross-module calls share this path. Do not attach an LLVM name to a void result.
 fun lower_call_row(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
     eid: i64, ri: usize, name: str, args: i64[], consume: bool): Throw<u64, FfiError> {
-    if thread_module(row_module(ri)) {
+    if thread_module(row_module(ri)) && row_name(ri) != "join" {
         val input = if args.len() == 0 { 0u64 } else {
             lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, args[0])?
         }
         return thread_call(lib, ctx, builder, cache, a, s, fref, row_name(ri), input, expr_ty(a, s, mname, eid)?)
     }
     mark_reachable(ri)
-    // 实例重放可能使共享表达式类型表中的构造器结果被其他实例覆盖。
-    // 调用点使用当前注册行的返回类型，并按其实例实参恢复具体类型。
+    // Instance replay can overwrite a constructor result in the shared expression-type table.
+    // Use the return type from the current registered row and recover its concrete type from the instance arguments.
     if (row_instance(ri)) != -1 && !(uses_concurrency() && row_async(ri)) {
         match row_result(ri) {
             null => {}
@@ -2861,8 +2878,8 @@ fun emit_call_row(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     }
     val ft = row_type(ri)
     val fr = row_handle(ri)
-    // void 返回 call 建后清名(带名 = verifier 拒;空串 cstr =
-    // Twine UB)。内部结果用非空零值承载,语句位会丢弃。
+    // After creating a void call, clear its name because the verifier rejects named void calls and an empty C string is invalid for Twine.
+    // Use a non-empty placeholder for internal results; statement lowering discards it.
     val ret_is_void = ty_kind(Arena.get(a, ret)) == 4
     if ret_is_void {
         val ch = if vals.len() == 0 {
@@ -2879,21 +2896,22 @@ fun emit_call_row(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     }
 }
 
-// 方法调用发射——[recv] + args 逐位 conv 到方法签名
-// (ph[0] = this 型;void 纪律同 lower_call_row)。
+// Emit a method call by converting the receiver and each argument to the corresponding method parameter type.
+// ph[0] is the this type. Handle void results as in lower_call_row.
 // Object fields follow the effective declaration order, including inherited
 // methods. Pass the object as this so defaults can dispatch back to overrides.
 fun lower_trait_call(lib: Lib, ctx: u64, b: u64, fref: u64,
     a: TypeArena, s: SemaRes, owner: str, ast: AstArena,
     slots: Map<str, u64>, tys: Map<str, u32>, cache: Map<str, u64>,
-    object: u64, receiver: u32, method: str, args: i64[]): Throw<u64, FfiError> {
+    object: u64, receiver: u32, method: str, args: i64[], async_mode: bool): Throw<u64, FfiError> {
     val name = trait_name(a, receiver)
     val order = Semares.trait_effective_methods(s, name)
     var index: usize = 0
-    while index < order.len() && order.get(index)!.m.name != method { index = index + 1 }
+    while index < order.len() && (order.get(index)!.m.name != method ||
+        order.get(index)!.m.is_async != async_mode) { index = index + 1 }
     if index == order.len() { throw FfiError(Other, "unknown trait method {name}.{method}") }
     val entry = order.get(index)!
-    val found = s.trait_methods.get(Semares.trait_method_key(entry.origin, method))
+    val found = s.trait_methods.get(Semares.trait_method_key(entry.origin, method, async_mode))
     if found == null { throw FfiError(Other, "missing declaration for {name}.{method}") }
     val decl = found!
     if args.len() != decl.args.len() { throw FfiError(Other, "invalid call to {name}.{method}") }
@@ -2923,8 +2941,8 @@ fun lower_method_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
     eid: i64, ri: usize, recv: i64, recv_h: u32, args: i64[], consume: bool): Throw<u64, FfiError> {
     mark_reachable(ri)
-    // 调用值型覆写(同 lower_call_row;方法实例行的返回 =
-    // 代换后签名返回)。
+    // Override the call result type as in lower_call_row. A method instance row returns the
+    // type from its signature after substitution.
     match row_result(ri) {
         null => {}
         r0m => {
@@ -2936,7 +2954,7 @@ fun lower_method_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
         throw FfiError(Other, "slice 6c: method arity mismatch (expr {eid}): expects {ph.len() - 1} args, got {args.len()}")
     }
     var vals: u64[] = []
-    // recv < 0 = 隐式 this(从 this 槽装载)。
+    // A negative recv denotes implicit this, which is loaded from the this slot.
     val rv = if recv < 0 {
         val pt = llty_for_h(lib, ctx, cache, a, s, recv_h)
         match pt {
@@ -3032,8 +3050,8 @@ fun lower_extern_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
         }
         ai = ai + 1
     }
-    // void 返回建后清名(verifier 拒带名 void call;空串 cstr =
-    // Twine UB——两不可,唯清名)。零参 extern 走 _0。
+    // After creating a void call, clear its name. The verifier rejects named void calls, and an empty C string is invalid for Twine.
+    // Neither form is valid, so clear the name. Use _0 for a zero-argument extern call.
     if external_returns_void(name) {
         val ch = if vals.len() == 0 {
             Llvm.build_call2_0(lib, builder, eft, efn, tmp())?
@@ -3374,7 +3392,7 @@ fun lower_ctor(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 (owner == "std/net/UdpSocket.frond" && ctor.name == "UdpSocket")
         }
     }
-    val p = if local { gc_tagged(lib, ctx, builder, cache, lt, sz, false, 1u64)? }
+    val p = if local { gc_tagged(lib, ctx, builder, cache, lt, sz, false, 5u64)? }
         else { alloc_record(lib, ctx, cache, builder, lt, sz, false)? }
     init_record(lib, ctx, builder, a, s, result, p)?
     var fi: usize = 0
@@ -3484,15 +3502,17 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 if agg_kind(a, s, receiver_type()) == 16 {
                     val thisv = Llvm.build_load(lib, builder, opaque_ptr(lib, ctx, cache)?, cur_this_slot, "this")?
                     return lower_trait_call(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache,
-                        thisv, receiver_type(), name, args)
+                        thisv, receiver_type(), name, args,
+                        s.method_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false)
                 }
-                val row = receiver_method_row(lib, ctx, a, s, cache, receiver_type(), name, eid)?
+                val async_mode = s.method_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
+                val row = receiver_method_row_mode(lib, ctx, a, s, cache, receiver_type(), name, eid, async_mode)?
                 return lower_method_call(lib, ctx, builder, fref, a, s, mname, ast,
                     slots, tyslots, cache, eid, row as usize, -1i64, receiver_type(), args, consume)
             }
-            // 泛型调用路由(sema 裁决的 call_instantiations,
-            // 键 = 调用表达式 id)优先于常规解析;空实参实例不进
-            // inst_rows(与常规收集重复),未命中自然回落。
+            // Prefer the generic-call route selected by semantic analysis in call_instantiations, keyed by call expression ID.
+            // Instances with no type arguments are omitted from inst_rows to avoid duplicating ordinary collection.
+            // If no instance is found, fall back to normal call resolution.
             match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 null => {}
                 inst_id0 => {
@@ -3518,7 +3538,7 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                     }
                 },
             }
-            // 只有标准库绑定到 Raw 原声明的调用可使用外部 ABI。
+            // Only calls in the standard library that bind to the original Raw declaration may use the external ABI.
             if !s.restricted && Str.starts_with(mname, "std/") && s.raw_owners.has(name)
                 && function_row(fn_key(mname, name)) == null && !s.import_alias_targets.has(fn_key(mname, name))
                 && has_external(name) && !is_process_primitive(name)
@@ -3526,9 +3546,9 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 return lower_extern_call(lib, ctx, builder, fref, a, s, mname, ast,
                     slots, tyslots, cache, eid, name, args)
             }
-            // 本地函数先行，跨模块按选择性导入或唯一签名绑定。
-            var idx_key = fn_key(mname, name)
-            match function_row(idx_key) {
+            // Resolve local functions first, then cross-module functions through selective imports or a unique signature.
+            val async_mode = s.function_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
+            match function_row_mode(mname, name, async_mode) {
                 null => {
                     match resolve_cross_module(s, mname, name) {
                         null => {}
@@ -3537,8 +3557,7 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                                 val task = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, args[0])?
                                 return thread_call(lib, ctx, builder, cache, a, s, fref, target.name, task, expr_ty(a, s, mname, eid)?)
                             }
-                            val okey = fn_key(target.module_name, target.name)
-                            match function_row(okey) {
+                            match function_row_mode(target.module_name, target.name, async_mode) {
                                 null => {
                                     if target.module_name == "builtin/os/Raw.frond" && is_process_primitive(target.name) {
                                         declare_process_primitive(lib, ctx, cache, a, target.name)?
@@ -3563,9 +3582,9 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                             }
                         },
                     }
-                    // Ok(v) 两态值构造(root builtin fn,fn_index
-                    // 不含)——按调用点 sema 型 TThrow 的 V 部装箱 tag=0。
-                    // Err-Throw 不经此路(仅 throw 语句构造)。
+                    // Construct an Ok(v) value for the root builtin function, which is absent from fn_index,
+                    // using the call-site semantic type TThrow to build a tag-0 payload.
+                    // Err-Throw values do not use this path; only a throw statement constructs them.
                     if name == "Ok" && args.len() == 1 {
                         val my_h = expr_ty(a, s, mname, eid)?
                         val mr = Arena.resolve(a, my_h)
@@ -3606,8 +3625,8 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
 }
 
-// Elvis(??):nullable 的 Some/Null 与 Throw 的 Ok/Err 都短路选择;
-// 其他左值恒返回自身,不求值右值。
+// For Elvis (??), unwrap Some or Ok and short-circuit on Null or Err.
+// For other left operands, return the value unchanged without evaluating the right operand.
 fun elvis_build(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -3618,7 +3637,7 @@ fun elvis_build(lib: Lib, ctx: u64, builder: u64, fref: u64,
     if flow_stopped {
         return Ok(void_ir_value(lib, ctx, cache)?)
     }
-    // 先 lowering 左操作数，使泛型方法重放写入类型 overlay，再查询其类型。
+    // Lower the left operand first so generic-method replay can write its type overlay before the type is read.
     val lh = expr_ty(a, s, mname, lhs)?
     val lk = agg_kind(a, s, lh)
     val is_throw = lk == 10
@@ -3658,7 +3677,7 @@ fun elvis_build(lib: Lib, ctx: u64, builder: u64, fref: u64,
     val fallback_blk = Llvm.append_block(lib, ctx, fref, "elv.default")?
     val merge_blk = Llvm.append_block(lib, ctx, fref, "elv.end")?
     Llvm.build_cond_br(lib, builder, needs_fallback, fallback_blk, value_blk)?
-    // nullable Some 或 Throw Ok：取出左值中的结果。
+    // For nullable Some or Throw Ok, extract the result from the left operand.
     Llvm.position_builder_at_end(lib, builder, value_blk)?
     if has_value {
         unboxed = if is_throw {
@@ -3669,7 +3688,7 @@ fun elvis_build(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
     val value_end = Llvm.insert_block(lib, builder)?
     Llvm.build_br(lib, builder, merge_blk)?
-    // 仅当左侧为 Null 或 Err 时求值右侧。
+    // Evaluate the right operand only when the left side is Null or Err.
     Llvm.position_builder_at_end(lib, builder, fallback_blk)?
     flow_stopped = false
     val rv = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, rhs)?
@@ -3755,20 +3774,20 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
     eid: i64, op: BOp, lhs: i64, rhs: i64): Throw<u64, FfiError> {
-    // 逻辑与和逻辑或使用短路求值，右操作数必须在通用操作数 lowering 前单独处理。
+    // Logical AND and OR use short-circuit evaluation, so lower the right operand separately before generic operand lowering.
     match op {
         And => { return short_circuit(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, lhs, rhs, true) }
         Or => { return short_circuit(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, lhs, rhs, false) }
         ElvisOp => {
-            // 默认值仅在 null 或 Err 分支执行。
+            // Evaluate the default only on the null or Err branch.
             return elvis_build(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache,
                 eid, lhs, rhs, expr_ty(a, s, mname, eid)?)
         }
         _ => {}
     }
     val my_ty = expr_ty(a, s, mname, eid)?
-    // nullable 相等族任一侧 nullable → 独立分派(null 形判
-    // tag/双 nullable tag+payload;不 peel)。
+    // If either side of a nullable equality operator is nullable, dispatch through a dedicated path.
+    // Compare null tags, or both tags and payloads for two nullable values, without unboxing.
     if op == Ast.Eq || op == Ast.Neq {
         val lh0 = expr_ty(a, s, mname, lhs)?
         val rh0 = expr_ty(a, s, mname, rhs)?
@@ -3797,7 +3816,7 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 }
             }
         }
-        // 数组、record、ADT 和 Throw 使用结构相等，字符串在后续分支处理。
+        // Arrays, records, ADTs, and Throw values use structural equality. String equality is handled below.
         if (lk0 == 6 || lk0 == 7 || lk0 == 8 || lk0 == 10) && lk0 == rk0 {
             val lv0 = lower_expr_use(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, lhs, true, true, 0u64)?
             if flow_stopped {
@@ -3817,14 +3836,14 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
             return Llvm.build_xor(lib, builder, eqv, tv, tmp())
         }
     }
-    // 比较族:操作数统一到 LHS 类型(sema peer 合一),产出 i1;
-    // 其余:操作数统一到表达式类型。
+    // For comparisons, convert operands to the LHS type after semantic peer unification and produce i1.
+    // For other operators, convert operands to the expression type.
     val is_cmp = match op {
         Eq | Neq | RefEq | RefNeq | Lt | Gt | LtEq | GtEq => true
         _ => false
     }
     val operand_h = if is_cmp { expr_ty(a, s, mname, lhs)? } else { my_ty }
-    // 数值和比较运算使用 nullable 操作数的内部类型，转换时解包非空值。
+    // Numeric and comparison operations use the nullable operand’s inner type and unbox non-null values during conversion.
     var op_h = operand_h
     if is_cmp && (op == Ast.Eq || op == Ast.Neq || op == Ast.Lt || op == Ast.LtEq ||
         op == Ast.Gt || op == Ast.GtEq) && agg_kind(a, s, op_h) == 3 {
@@ -3837,9 +3856,9 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
     if agg_kind(a, s, op_h) == 9 {
         op_h = Arena.nullable_inner(a, Arena.resolve(a, op_h))
     }
-    // 嵌套泛型体内非调用表达式(如 ++)的记录型 elem 悬空
-    // (inst 重放跳 unify);LHS 型已经 expr_ty 物化——open 时以 LHS
-    // 深解析型为操作数基准型。
+    // Inside a nested generic body, a non-call expression such as ++ can retain an unresolved record element type
+    // because instance replay skips unification. expr_ty materializes the LHS type, so when the other side is open, use the LHS
+    // deep-resolved type as the operand type.
     if has_open_elem(a, op_h) {
         val lh_m = Arena.resolve(a, expr_ty(a, s, mname, lhs)?)
         if !has_open_elem(a, lh_m) {
@@ -3887,7 +3906,7 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
         conv_value(lib, ctx, builder, cache, a, s, shift_amount, shift_type, op_h, tmp())?
     } else { conv_value(lib, ctx, builder, cache, a, s, rv, rhs_h, op_h, tmp())? }
     val opk = ty_kind(operand_raw)
-    // 字符串 Eq/Neq 按字节比较。RefEq/RefNeq 比较底层指针。
+    // Compare strings by bytes for Eq and Neq. Compare underlying pointers for RefEq and RefNeq.
     if opk == 5 {
         match op {
             Eq => { return str_eq(lib, ctx, builder, cache, lvc, rvc) }
@@ -3942,7 +3961,7 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
 }
 
-// 短路边携带已知布尔值。右操作数终止控制流时，短路边是唯一前驱。
+// Short-circuit edges carry a known Boolean value. If the right operand terminates, the short-circuit edge is the only predecessor.
 fun short_circuit(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
@@ -3980,7 +3999,7 @@ fun short_circuit(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Llvm.phi_pair(lib, builder, bty, "", short_v, lhs_end, rvc, rhs_end)
 }
 
-// ── 语句 lowering(返回 true = 已发出终止指令,调用方停止)────────
+// ── Statement lowering. Return true after emitting a terminator so the caller stops. ──
 
 // A for-in evaluates its iterator once. next() borrows one result slot for
 // the entire loop. Only the payload may escape into the body or a closure.
@@ -4091,21 +4110,21 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             }
         },
         ValDeclS(name, _, init, _) | VarDeclS(name, _, init, _) => {
-            // 初值先 lower(实例调用的返回型 overlay 在其内落
-            // 表),后取型 —— init_h/bind_h 才能吃到干净的实例返回。
+            // Lower the initializer first so any generic-call return-type overlay is recorded during replay,
+            // then read init_h and bind_h from the resolved instance return type.
             val v = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, init)?
             if flow_stopped {
                 return Ok(true)
             }
             val init_h = expr_ty(a, s, mname, init)?
-            // 绑定类型 = sema bind_ty(注解优先,键 = module+stmt;
-            // 无注解 = 初值类型)。槽位按绑定类型分配;初值 conv 到绑定
-            // 类型后入槽(T → T? = Some 包装 box;整型族同走拓窄)。
+            // The binding type is sema bind_ty: prefer an annotation, otherwise use the initializer type.
+            // Allocate the slot with that type and convert the initializer to it before storing.
+            // This wraps T as Some for T to T? and narrows integer types through the usual conversion path.
             var bind_h = Semares.get_local_decl(s, mname, sid) ?? init_h
             if ty_generic_poisoned(a, s, bind_h) {
                 bind_h = init_h
             }
-            // void 绑定无法表示为 LLVM 值，使用 i8 占位常量避免传递空句柄。
+            // Void cannot be represented as an LLVM value. Use an i8 placeholder constant instead of passing a null handle.
             var vc = v
             if ty_kind(Arena.get(a, Arena.resolve(a, bind_h))) == 4 {
                 vc = Llvm.const_int(lib, llty_for(lib, ctx, cache, TI8)?, 0u64, false)?
@@ -4133,7 +4152,7 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 Ident(name) => {
                     match slots.get(name) {
                         null => {
-                            // 模块级 var/val 写(全局槽)。
+                            // Write to a module-level var or val global slot.
                             if find_gvar(mname, name) {
                                 val addr = resolved_global_address(lib, ctx, builder)?
                                 var gth2 = global_type(resolved_global_key())
@@ -4150,8 +4169,8 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                                 Llvm.build_store(lib, builder, vc1, addr)?
                                 return Ok(false)
                             }
-                            // 隐式 this 字段赋值先查局部槽。未命中时检查 this 的
-                            // record 字段，并将赋值结果写入字段地址。
+                            // For an implicit this-field assignment, check local slots first. If there is no match, check this record’s
+                            // fields and store the assignment result through the selected field address.
                             var wrote = false
                             if receiver_type() != 0 {
                                 val fdecl_h = Arena.resolve(a, receiver_type())
@@ -4215,7 +4234,7 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                     }
                 },
                 _ => {
-                    // place 赋值(IndexE/FieldAccessE 深链写)。
+                    // Assign through a place, including chained IndexE and FieldAccessE expressions.
                     lower_place(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, target)?
                     if flow_stopped {
                         return Ok(true)
@@ -4236,8 +4255,8 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             }
         },
         FieldAssignS(object, field, value) => {
-            // record 字段写(object 任意表达式 → record ptr →
-            // 字段地址 store)。place 出参即读即拷。
+            // Write a record field by evaluating any object expression, obtaining its record pointer, then storing through the
+            // field address. The place result is read and copied immediately.
             val obj_h = expr_ty(a, s, mname, object)?
             if agg_kind(a, s, obj_h) != 7 {
                 throw FfiError(Other, "slice 2: field write on non-record (stmt {sid})")
@@ -4261,7 +4280,7 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             Ok(false)
         },
         CompAssignS(target, op, value) => {
-            // 复合赋值(place 定位 → load-op-store)。
+            // Lower a compound assignment by resolving the place and performing load, operation, and store.
             match lower_comp_place(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache,
                 sid, op, target, value) {
                 Ok(_) => {}
@@ -4277,8 +4296,8 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             Ok(false)
         },
         ThrowS(ve) => {
-            // throw 两态值直落——载荷 conv 到当前函数 Throw 的
-            // E 部,box tag=1,ret 早退(仅当前函数;调用方按数据消费)。
+            // Lower a throw directly as a two-state value. Convert the payload to the current function’s Throw error type,
+            // box it with tag 1, and return early from this function. The caller consumes it as data.
             val cr = Arena.resolve(a, return_type())
             match Arena.get(a, cr) {
                 TThrow(_) => {}
@@ -4570,7 +4589,7 @@ pub fun reset_namespace_cache(): void {
     ns_mod_cache = Map.empty<str, str>()
 }
 
-// 重置每个函数独有的局部状态，避免上一行的控制流和 this 绑定影响当前行。
+// Reset function-local state so control flow and this bindings from the previous function cannot affect the current one.
 pub fun begin_body(fref: u64, receiver: u32, slots: Map<str, u64>, body: i64, ast: AstArena): void {
     ExprTypes.reset_type_names()
     set_receiver_type(receiver)
@@ -4615,7 +4634,7 @@ pub fun emit_body(lib: Lib, ctx: u64, builder: u64, fref: u64, a: TypeArena, s: 
                 void_main = Arena.get(a, result) == TVoid
             }
         }
-        // 初始化式也会发射控制流，须使用本次入口的函数引用和终止状态。
+        // An initializer can emit control flow too, so use the function handle and termination state for this entry.
         emit_main_prologue(lib, ctx, builder, fref, cache)?
         emit_gvar_inits(lib, ctx, builder, fref, a, s, cache, registered_modules())?
     }

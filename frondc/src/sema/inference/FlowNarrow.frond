@@ -10,7 +10,7 @@ import sema.Ictx.{ICtx}
 import sema.Relate
 import sema.inference.Members.{receiver_field_type}
 
-// ─── Flow:流窄化上下文 ────────────────────────────────────────────
+// ── Flow-narrowing context ───────────────────────────────────────────────────
 
 pub fun flow_push_scope(ctx: ICtx): void {
     ctx.flow.scopes.push(FlowScope(List.empty<FFact>(), Map.empty<str, List<i64>>()))
@@ -43,7 +43,7 @@ pub fun flow_add_fact(ctx: ICtx, fact: FFact): void {
     }
 }
 
-// 从内向外查找窄化后的类型。模式绑定的同名变量会遮蔽被匹配的值。
+// Search from the innermost scope for a narrowed type. A pattern binding shadows the matched value with the same name.
 pub fun flow_lookup_narrowed(ctx: ICtx, path: str): u32? {
     var i: i64 = ctx.flow.scopes.len() as i64 - 1
     while i >= 0 {
@@ -60,7 +60,7 @@ pub fun flow_lookup_narrowed(ctx: ICtx, path: str): u32? {
                                 match fact.kind {
                                     NKCtorMatch(_, bound_vars) => {
                                         if arr_has_str(bound_vars, path) {
-                                        // 遮蔽:此 fact 不适用,继续向外层。
+                                        // This fact is shadowed and does not apply. Continue searching the outer scope.
                                         } else {
                                             return fact.narrowed_ty
                                         }
@@ -78,7 +78,7 @@ pub fun flow_lookup_narrowed(ctx: ICtx, path: str): u32? {
     null
 }
 
-// str[] 包含测试(流事实 bound_vars 为数组形态)。
+// Check whether a string array contains a value. Flow facts store bound_vars in array form.
 pub fun arr_has_str(arr: str[], key: str): bool {
     var i: usize = 0
     while i < arr.len() {
@@ -90,7 +90,7 @@ pub fun arr_has_str(arr: str[], key: str): bool {
     false
 }
 
-// 表达式规范路径:Ident → 名;FieldAccess → "recv.field";其余 null。
+// Canonical expression path: Ident becomes its name, FieldAccess becomes "recv.field", and other expressions return null.
 pub fun expr_path(ast: AstArena, expr: i64): str? {
     match ast.expr(expr).node {
         Ident(name) => { name }
@@ -104,7 +104,7 @@ pub fun expr_path(ast: AstArena, expr: i64): str? {
     }
 }
 
-// 点分路径字段类型静默解析(env 根变量 + 逐段字段)。
+// Resolve a dotted path’s field type silently, starting from a root environment binding and following each field.
 fun resolve_field_path(ctx: ICtx, a: TypeArena, s: SemaRes, env: u32, path: str): u32? {
     val pos = Str.index_of(path, ".")
     if pos < 0 {
@@ -129,7 +129,7 @@ fun resolve_field_path(ctx: ICtx, a: TypeArena, s: SemaRes, env: u32, path: str)
     cur
 }
 
-// 无诊断的字段类型解析(命名类型走 sema 定义;匿名 record 走字段表)。
+// Resolve a field type without diagnostics. Use semantic definitions for named types and the field table for anonymous records.
 fun try_field_type_quiet(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, field: str): u32? {
     val resolved = resolve(a, recv_ty)
     match Arena.get(a, resolved) {
@@ -205,10 +205,10 @@ fun try_field_type_quiet(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fiel
     }
 }
 
-// then/else 事实对。
+// Pair of facts for the then and else branches.
 pub type FF2 = FF2(pub then_facts: List<FFact>, pub else_facts: List<FFact>)
 
-// nullable 路径 + null 字面 → NonNull 事实。
+// Create a NonNull fact for a nullable path compared with the null literal.
 fun nonnull_fact(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena, env: u32,
     path_expr: i64, null_expr: i64): FFact? {
     val path = expr_path(ast, path_expr)
@@ -258,7 +258,7 @@ pub fun apply_condition_facts(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena
     }
 }
 
-// 构造器模式 → (ctor 名, 绑定变量名集)。
+// Extract a constructor name and bound-variable names from a constructor pattern.
 pub fun extract_constructor_pattern(ast: AstArena, pat: i64): PairCV? {
     match ast.pat(pat).node {
         PCtor(name, patterns) => {

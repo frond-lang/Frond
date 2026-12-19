@@ -1,4 +1,4 @@
-// 类型竞技场操作的稳定转储程序。操作顺序决定句柄编号和输出顺序。
+// A deterministic formatter for type-arena operations. Operation order determines handle IDs and output order.
 
 import std.collections.List
 import types.Ty
@@ -50,7 +50,7 @@ pub fun run(): str {
     n = 0
     val a = Arena.new_arena()
 
-    // 从名称构造标量类型，输出显示名和句柄。
+    // Construct a scalar type by name and print its display name and handle.
     val names = ["bool", "char", "i8", "i16", "i32", "i64", "i128", "u8", "u16",
         "u32", "u64", "u128", "isize", "usize", "f16", "f32", "f64", "f128",
         "str", "null", "void", "Lib"]
@@ -64,7 +64,7 @@ pub fun run(): str {
     val unknown = from_scalar_name(a, "not_a_type")
     line("scalar_unknown -> " + display(a, unknown))
 
-    // 变量绑定到另一个变量后，应解析为同一具体类型。
+    // After one variable is bound to another, both should resolve to the same concrete type.
     val v0 = fresh_type_var(a)
     val i32h = from_scalar_name(a, "i32")
     line("var fresh v0 -> " + display(a, v0))
@@ -72,16 +72,16 @@ pub fun run(): str {
     val v1 = fresh_type_var(a)
     run_unify_resolve(a, v1, v0, "unify v1 v0")
 
-    // 将 v 绑定到包含自身的数组会产生无限类型，合一必须失败。
+    // Binding a variable to an array that contains itself creates an infinite type and must fail unification.
     val v2 = fresh_type_var(a)
     val arr2 = make_array(a, v2, null)
     run_unify(a, v2, arr2, "unify v2 arr(v2)")
 
-    // 刚性类型变量不能绑定到具体类型。
+    // Rigid type variables cannot be bound to concrete types.
     val r0 = fresh_rigid_var(a)
     run_unify(a, r0, i32h, "unify rigid i32")
 
-    // never 和 unknown 合一后，原句柄应能读到新的类型。
+    // After unifying never or unknown, the original handle should resolve to the resulting type.
     val never = make(a, TNever)
     match unify(a, never, i32h) {
         Ok(_) => { line("unify never i32 -> ok display(never-slot)=" + display(a, never)) }
@@ -93,13 +93,13 @@ pub fun run(): str {
         Error(e) => { line("unify i32 unknown -> err " + unify_err_str(e)) }
     }
 
-    // 标量合一要求类型相同，句柄可以不同。
+    // Scalar types unify only when their kinds match, even when their handles differ.
     val i64h = from_scalar_name(a, "i64")
     run_unify(a, i32h, i64h, "unify i32 i64")
     val i32b = from_scalar_name(a, "i32")
     run_unify(a, i32h, i32b, "unify i32 i32")
 
-    // 函数类型合一要求参数数量和对应的参数类型匹配。
+    // Function types unify only when their arity and corresponding parameter types match.
     val strh = from_scalar_name(a, "str")
     val f1 = make_fn(a, [i32h, i64h], strh)
     val f2 = make_fn(a, [i32h, i64h], strh)
@@ -110,7 +110,7 @@ pub fun run(): str {
     val f4 = make_fn(a, [i32h, strh], strh)
     run_unify(a, f1, f4, "unify fn fn_param")
 
-    // 比较字段相同和字段数量不同的记录。
+    // Compare records with matching fields and with different field counts.
     val rec1 = make_record(a, [FT("x", i32h), FT(null, strh)], "Pt")
     val rec2 = make_record(a, [FT("x", i32h), FT(null, strh)], null)
     line("record display -> " + display(a, rec1))
@@ -118,14 +118,14 @@ pub fun run(): str {
     val rec3 = make_record(a, [FT("x", i32h)], null)
     run_unify(a, rec1, rec3, "unify rec rec1")
 
-    // 嵌套的可空类型应折叠为一层。
+    // Nested nullable types should collapse to a single nullable layer.
     val n1 = make_nullable(a, i32h)
     val n2 = make_nullable(a, i32h)
     run_unify(a, n1, n2, "unify nullable")
     val nn = make_nullable(a, n1)
     line("nullable collapse -> " + display(a, nn) + " {nn}")
 
-    // 普通引用与原始指针不能合一。
+    // Ordinary references and raw pointers cannot be unified.
     val rf1 = make_ref(a, i32h, false)
     val rf2 = make_ref(a, i32h, false)
     line("ref display -> " + display(a, rf1))
@@ -133,7 +133,7 @@ pub fun run(): str {
     val rf3 = make_ref(a, i32h, true)
     run_unify(a, rf1, rf3, "unify ref raw")
 
-    // 命名类型合一时需要比较名称和类型实参。
+    // Named types unify only when both their names and type arguments match.
     val adt1 = make_adt(a, "Option", [i32h])
     val adt2 = make_adt(a, "Option", [i32h])
     line("adt display -> " + display(a, adt1))
@@ -150,14 +150,14 @@ pub fun run(): str {
     line("trait display -> " + display(a, t1))
     run_unify(a, t1, t2, "unify trait")
 
-    // 数组比较同时处理元素类型和可选长度。
+    // Array unification checks both the element type and the optional length.
     val as1 = make_array(a, i32h, null)
     val as2 = make_array(a, i32h, 4 as i64)
     line("array display -> " + display(a, as1) + " " + display(a, as2))
     val as3 = make_array(a, i32h, null)
     run_unify(a, as1, as3, "unify array")
 
-    // Throw 的值类型和错误类型都参与合一。
+    // Throw types unify both their value type and error type.
     val th1 = make_throw(a, i32h, strh)
     line("throw display -> " + display(a, th1))
     val th2 = make_throw(a, i32h, strh)
@@ -165,7 +165,7 @@ pub fun run(): str {
     val th3 = make_throw(a, strh, strh)
     run_unify(a, th1, th3, "unify throw value")
 
-    // 单参数内建泛型按内部类型合一。
+    // Single-parameter built-in generics unify their inner types.
     val ch1 = make_channel(a, i32h)
     val asy1 = make_async(a, strh)
     val lz1 = make_lazy(a, i32h)
@@ -193,7 +193,7 @@ pub fun run(): str {
     val ff2 = make_foreign_fn(a, i32h)
     run_unify(a, ff1, ff2, "unify foreignfn")
 
-    // trait 与同名的 trait 对象可以合一。
+    // A trait and a trait object with the same name can be unified.
     val to1 = make_trait_object(a, "Ord", [
         TMS("lt", 1, i32h, false, true),
         TMS("cmp", 2, i32h, true, false),
@@ -203,11 +203,11 @@ pub fun run(): str {
     val t3 = make_trait(a, "Eq", [])
     run_unify(a, t3, to1, "unify trait traitobject_name")
 
-    // 输出模块引用的显示名。
+    // Print the display name of a module reference.
     val mr = make_module_ref(a, "std.io.File", 0)
     line("moduleref display -> " + display(a, mr))
 
-    // 检查 kind 变量的绑定，以及箭头 kind 的结构匹配。
+    // Check kind-variable bindings and structural matches between arrow kinds.
     val kv = fresh_kind_var(a)
     run_kind_resolve(a, kv, SKStar, "unify_kind var star")
     val vk = fresh_type_var_with_kind(a, SKArrow(SKStar, SKStar))
@@ -220,7 +220,7 @@ pub fun run(): str {
     val kv2 = fresh_kind_var(a)
     run_kind_resolve(a, kv2, k1, "unify_kind var arrow")
 
-    // 普通类型变量与箭头 kind 的变量不能合一。
+    // An ordinary type variable cannot unify with a variable of arrow kind.
     val vstar = fresh_type_var(a)
     val varrow = fresh_type_var_with_kind(a, SKArrow(SKStar, SKStar))
     run_unify(a, vstar, varrow, "unify vstar varrow")
