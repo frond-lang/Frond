@@ -114,8 +114,16 @@ runs:
             test -s "$root/linkview/$file"
           done
         fi
-        lib="$(find "$root/lib" -maxdepth 1 -name 'llvm.*' ! -name '*.lib' | head -1)"
-        test -n "$lib"
+        case "$TRIPLE" in
+          *windows-gnu|*windows-msvc) lib="$root/lib/llvm.dll"; lld="$root/bin/lld.exe" ;;
+          *apple-darwin) lib="$root/lib/llvm.dylib"; lld="$root/bin/lld" ;;
+          *linux-gnu) lib="$root/lib/llvm.so"; lld="$root/bin/lld" ;;
+          *) echo "unsupported LLVM asset target: $TRIPLE" >&2; exit 1 ;;
+        esac
+        test -s "$lib"
+        test -s "$lld"
+        test -s "$root/VERSION"
+        if [ "$RUNNER_OS" = Windows ]; then test -s "$root/lib/llvm.lib"; fi
         cp "$lib" tests/functional/llvm_bind/src/assets/llvm-native.bin
         if [ "$RUNNER_OS" = Windows ]; then
           cp "$lib" tests/functional/llvm_smoke/src/assets/LLVM-C.dll
@@ -123,7 +131,7 @@ runs:
         dest="tests/functional/llvm_probe/assets/toolchain"
         mkdir -p "$dest/lib" "$dest/bin"
         cp "$lib" "$dest/lib/"
-        cp "$root"/bin/lld* "$dest/bin/"
+        cp "$lld" "$dest/bin/"
         cp -R "$root/linkview" "$dest/"
         # libgcc is supplied by the current Linux runner. Keeping it beside
         # the packaged CRT lets the Linux probe link on both runner arches.
