@@ -84,7 +84,9 @@ fun __os_system(cmd: str): i32
 @export
 fun __os_arg_count(): i32
 
-// UTF-8 bytes of argument i copied into buf. -1 = out of range, -2 = buffer too small.
+// Copy the UTF-8 bytes of argument i and return their count. The buffer
+// must have one spare byte, which remains untouched. Return -1 for an
+// invalid index or -2 for insufficient capacity without modifying buf.
 @internal
 @extern("C")
 @export

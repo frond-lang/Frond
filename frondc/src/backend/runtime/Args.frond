@@ -7,11 +7,9 @@ import backend.runtime.Externals.{external_fn, has_external, register_external}
 import backend.Target.{current_module, target_windows}
 import std.ffi.FfiError
 
-// ── Runtime command-line argument channel ──────────────────────────────
-// Emit the main(i32 argc, ptr argv) ABI and store argc and argv in private globals at entry.
-// __os_arg_count returns the number of arguments excluding the program name. __os_arg_get_into
-// follows the builtin/os/Raw contract: -1 for an out-of-range index, -2 when the buffer is too small, and n after copying n bytes.
-// The C ABI expands the buffer into a data pointer and element count.
+// Store the CRT argument vector once, before any worker can read it.
+// Windows uses wide arguments to preserve characters outside the active
+// code page. Proc.args() exposes UTF-8 bytes and omits the program name.
 var rt_argc_g: u64 = 0
 var rt_argv_g: u64 = 0
 
@@ -30,7 +28,7 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     rt_argv_g = Llvm.add_global(lib, module, ptrty, "frond_rt_argv")?
     Llvm.set_linkage_private(lib, rt_argv_g)?
     Llvm.set_initializer(lib, rt_argv_g, Llvm.const_null(lib, ptrty)?)?
-    // __os_arg_count: i32 = max(argc - 1, 0)。
+    // Clamp the argument count to zero if the CRT supplies no program name.
     val cnt_ft = Llvm.function_type0(lib, i32ty, false)?
     val cnt_fn = Llvm.add_function(lib, module, "__os_arg_count", cnt_ft)?
     Llvm.set_linkage_private(lib, cnt_fn)?
@@ -48,7 +46,7 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
         Llvm.dispose_builder(lib, builder)
     }
     register_external("__os_arg_count", cnt_fn, cnt_ft, [], false)
-    // __os_arg_get_into(i: i32, buf: ptr, buf_len: i64) -> i64。
+    // The C ABI passes the byte slice as a pointer and a length.
     val get_ft = Llvm.function_type(lib, i64ty, [i32ty, ptrty, i64ty], false)?
     val get_fn = Llvm.add_function(lib, module, "__os_arg_get_into", get_ft)?
     Llvm.set_linkage_private(lib, get_fn)?
@@ -79,7 +77,7 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
         Llvm.position_builder_at_end(lib, builder, oob_blk)?
         Llvm.build_ret(lib, builder, m1)?
         Llvm.position_builder_at_end(lib, builder, ok_blk)?
-        // argp is argv[i + 1]. Scan the C string to find its byte length before the NUL terminator.
+        // Skip argv[0], which holds the program name.
         val argvp = Llvm.build_load(lib, builder, ptrty, rt_argv_g, "argvp")?
         val idx64 = Llvm.build_add(lib, builder, iv64, one64, "idx")?
         // Each char* entry occupies 8 bytes. GEP on the i8 base type therefore uses a byte offset of index times 8.
@@ -87,29 +85,40 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
         val byteoff = Llvm.build_mul(lib, builder, idx64, c8i, "bo")?
         val argvp8 = Llvm.build_inbounds_gep2(lib, builder, i8ty, argvp, [byteoff], "av8")?
         val argp = Llvm.build_load(lib, builder, ptrty, argvp8, "argp")?
-        // Limit the search to the destination capacity. A terminator must
-        // fit too. Do not modify the caller's buffer on either error path.
+        // Reserve room for a terminator, but only write the argument bytes.
+        // Leave the destination untouched for empty arguments and errors.
         val buflen = Llvm.get_param(lib, fref, 2u32)?
         if target_windows() {
-            // The CRT's narrow argv has already lost characters outside
-            // the active code page. Convert each wide argument to UTF-8.
+            // An explicit UTF-16 length keeps WideCharToMultiByte from
+            // writing the trailing NUL. It rejects zero-length input.
+            val len_ft = Llvm.function_type(lib, i64ty, [ptrty], false)?
+            val wcslen = external_fn(lib, module, cache, "wcslen", len_ft)?
+            val units = Llvm.build_call2(lib, builder, len_ft, wcslen, [argp], "units")?
+            val empty = Llvm.append_block(lib, ctx, fref, "empty")?
+            val measure = Llvm.append_block(lib, ctx, fref, "measure")?
+            val is_empty = Llvm.build_icmp(lib, builder, units, zero64, 32u32, "")?
+            Llvm.build_cond_br(lib, builder, is_empty, empty, measure)?
+            Llvm.position_builder_at_end(lib, builder, empty)?
+            val no_space = Llvm.build_icmp(lib, builder, buflen, zero64, 32u32, "")?
+            Llvm.build_ret(lib, builder, Llvm.build_select(lib, builder, no_space, m2, zero64, "")?)?
+            Llvm.position_builder_at_end(lib, builder, measure)?
             val ft = Llvm.function_type(lib, i32ty, [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty, ptrty, ptrty], false)?
             val encode = external_fn(lib, module, cache, "WideCharToMultiByte", ft)?
             val cp = Llvm.const_int(lib, i32ty, 65001u64, false)?
             val nil = Llvm.const_null(lib, ptrty)?
-            val all = Llvm.const_int(lib, i32ty, 4294967295u64, false)?
-            val size = Llvm.build_call2(lib, builder, ft, encode, [cp, zero32, argp, all, nil, zero32, nil, nil], "size")?
-            val wide_size = Llvm.build_zext(lib, builder, size, i64ty, "")?
-            val fits = Llvm.build_icmp(lib, builder, wide_size, buflen, 37u32, "")?
+            val len = Llvm.build_trunc(lib, builder, units, i32ty, "len")?
+            val size = Llvm.build_call2(lib, builder, ft, encode, [cp, zero32, argp, len, nil, zero32, nil, nil], "size")?
+            val bytes = Llvm.build_zext(lib, builder, size, i64ty, "")?
+            val fits = Llvm.build_icmp(lib, builder, bytes, buflen, 36u32, "fits")?
             val copy = Llvm.append_block(lib, ctx, fref, "copy")?
             val overflow = Llvm.append_block(lib, ctx, fref, "overflow")?
             Llvm.build_cond_br(lib, builder, fits, copy, overflow)?
             Llvm.position_builder_at_end(lib, builder, overflow)?
             Llvm.build_ret(lib, builder, m2)?
             Llvm.position_builder_at_end(lib, builder, copy)?
-            val n = Llvm.build_call2(lib, builder, ft, encode, [cp, zero32, argp, all, buf, size, nil, nil], "bytes")?
-            val bytes = Llvm.build_zext(lib, builder, n, i64ty, "")?
-            Llvm.build_ret(lib, builder, Llvm.build_sub(lib, builder, bytes, one64, "length")?)?
+            val n = Llvm.build_call2(lib, builder, ft, encode, [cp, zero32, argp, len, buf, size, nil, nil], "written")?
+            val failed = Llvm.build_icmp(lib, builder, n, zero32, 32u32, "")?
+            Llvm.build_ret(lib, builder, Llvm.build_select(lib, builder, failed, m1, bytes, "")?)?
         } else {
             val islot = Llvm.build_alloca(lib, builder, i64ty, "k")?
             Llvm.build_store(lib, builder, zero64, islot)?
