@@ -1,7 +1,7 @@
 // Privileged only during the second lowering pass. Source-level addresses are
 // machine words. Actual pointer ABI types never escape into user declarations.
 import backend.Llvm
-import backend.Target.{target_windows, target_macos}
+import backend.Target.{target_windows, target_macos, target_aarch64}
 import backend.runtime.Externals.{check_runtime_bindings, take_runtime_fn}
 import backend.runtime.Tracing.{uses_concurrency}
 import backend.runtime.System.{uses_network_runtime}
@@ -362,9 +362,13 @@ fun native_call(lib: Lib, ctx: u64, module: u64, b: u64, r: usize, name: str): T
         i = i + 1
     }
     val ft = if types.len() == 0 { Llvm.function_type0(lib, ret, false)? } else { Llvm.function_type(lib, ret, types, name == "fcntl" || name == "open" || name == "makecontext")? }
-    // Bind only the target's thread-local errno accessor, even at O0.
+    // On x86_64 macOS, the unsuffixed functions use 32-bit inodes.
+    // Select the 64-bit stat and dirent layouts expected by the POSIX runtime.
     val symbol = if name == "errno_location" {
         if target_macos() { "__error" } else { "__errno_location" }
+    } else if target_macos() && !target_aarch64() &&
+        (name == "fstat" || name == "opendir" || name == "readdir") {
+        name + "$INODE64"
     } else { name }
     var f = Llvm.named_function(lib, module, symbol)?
     if f == 0 { f = Llvm.add_function(lib, module, symbol, ft)? }
