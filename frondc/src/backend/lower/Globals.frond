@@ -1,5 +1,5 @@
 import backend.Llvm
-import backend.Target.{target_data}
+import backend.Target.{set_local_tls, target_data}
 import backend.runtime.Tracing.{uses_concurrency}
 import syntax.Ast
 import sema.Semares
@@ -156,15 +156,13 @@ fun finish_heap_state(lib: Lib, ctx: u64, module: u64): Throw<void, FfiError> {
     if heap_state_fields.len() == 0 { return Ok(void) }
     heap_state_type = Llvm.struct_type(lib, ctx, heap_state_fields.as_array())?
     heap_state_tls = Llvm.add_global(lib, module, heap_state_type, ".frond.heap.state")?
-    Llvm.set_linkage_private(lib, heap_state_tls)?
     Llvm.set_initializer(lib, heap_state_tls, Llvm.const_struct(lib, ctx, heap_state_values.as_array())?)?
     Llvm.set_alignment(lib, heap_state_tls, 128u32)?
-    Llvm.set_thread_local(lib, heap_state_tls)?
+    set_local_tls(lib, heap_state_tls)?
     val ptr = Llvm.ptr_type(lib, ctx)?
     heap_context_override = Llvm.add_global(lib, module, ptr, ".frond.heap.override")?
-    Llvm.set_linkage_private(lib, heap_context_override)?
     Llvm.set_initializer(lib, heap_context_override, Llvm.const_null(lib, ptr)?)?
-    Llvm.set_thread_local(lib, heap_context_override)?
+    set_local_tls(lib, heap_context_override)?
     Ok(void)
 }
 
@@ -241,12 +239,13 @@ fun collect_one_gvar(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
         val g = Llvm.add_global(lib, module, lt, symbol)?
         if runtime && (Str.starts_with(name, "tls_") ||
             (uses_concurrency() && Str.starts_with(m.name, "memory/target/") && !Str.starts_with(name, "shared_"))) {
-            Llvm.set_thread_local(lib, g)?
+            set_local_tls(lib, g)?
+        } else {
+            Llvm.set_linkage_private(lib, g)?
         }
         // The collector updates line accounting while the mutator advances
         // the allocation counters. Keep these hot words off shared cache lines.
         if runtime && heap_state_aligned(name) { Llvm.set_alignment(lib, g, 128u32)? }
-        Llvm.set_linkage_private(lib, g)?
         Llvm.set_initializer(lib, g, initial)?
         if Str.starts_with(m.name, "backend/") {
             val saved = Llvm.add_global(lib, module, lt, "frond_saved{gvar_n}")?

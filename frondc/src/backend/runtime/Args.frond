@@ -4,7 +4,7 @@ import types.Ty
 import std.collections.Map
 import backend.layout.Scalar.{llty_for, opaque_ptr}
 import backend.runtime.Externals.{external_fn, has_external, register_external}
-import backend.Target.{current_module, target_aarch64, target_windows}
+import backend.Target.{current_module, target_windows}
 import std.ffi.FfiError
 
 // ── Runtime command-line argument channel ──────────────────────────────
@@ -90,9 +90,9 @@ pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
         // Limit the search to the destination capacity. A terminator must
         // fit too. Do not modify the caller's buffer on either error path.
         val buflen = Llvm.get_param(lib, fref, 2u32)?
-        if target_windows() && !target_aarch64() {
-            // x86_64 uses the wide argv produced by __wgetmainargs. Convert
-            // each argument to UTF-8 after the CRT has parsed the command line.
+        if target_windows() {
+            // The CRT's narrow argv has already lost characters outside
+            // the active code page. Convert each wide argument to UTF-8.
             val ft = Llvm.function_type(lib, i32ty, [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty, ptrty, ptrty], false)?
             val encode = external_fn(lib, module, cache, "WideCharToMultiByte", ft)?
             val cp = Llvm.const_int(lib, i32ty, 65001u64, false)?
@@ -153,11 +153,7 @@ pub fun emit_main_prologue(lib: Lib, ctx: u64, builder: u64, fref: u64,
     }
     val i32ty = llty_for(lib, ctx, cache, TI32)?
     val ptrty = opaque_ptr(lib, ctx, cache)?
-    // LLVM-MinGW's ARM64 UCRT startup passes the narrow argv pair to main,
-    // while calling __wgetmainargs here faults before the user body starts.
-    // Keep the CRT-provided pair on ARM64. x86_64 retains the wide argv path
-    // so its existing UTF-8 command-line conversion remains unchanged.
-    if target_windows() && !target_aarch64() {
+    if target_windows() {
         // Initialize once, before any Frond thread can read the arguments.
         val ft = Llvm.function_type(lib, i32ty, [ptrty, ptrty, ptrty, i32ty, ptrty], false)?
         val wide_args = external_fn(lib, current_module(), cache, "__wgetmainargs", ft)?

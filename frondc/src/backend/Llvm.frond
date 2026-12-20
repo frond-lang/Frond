@@ -702,6 +702,12 @@ pub fun set_linkage_private(lib: Lib, global: u64): Throw<void, FfiError> {
     f.call(global, 9u32)
 }
 
+// LLVMInternalLinkage retains a local symbol in the object file.
+pub fun set_linkage_internal(lib: Lib, global: u64): Throw<void, FfiError> {
+    val f: ForeignFn<void> = lib.lookup("LLVMSetLinkage", "u64, u32")?
+    f.call(global, 8u32)
+}
+
 pub fun set_noinline(lib: Lib, ctx: u64, func: u64): Throw<void, FfiError> {
     val lookup: ForeignFn<u32> = lib.lookup("LLVMGetEnumAttributeKindForName", "cstr, usize")?
     val create: ForeignFn<u64> = lib.lookup("LLVMCreateEnumAttribute", "u64, u32, u64")?

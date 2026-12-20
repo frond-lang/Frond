@@ -5,7 +5,7 @@ import sema.Semares
 import types.Arena
 import types.Ty
 import std.collections.Map
-import backend.Target.{current_module, target_data}
+import backend.Target.{current_module, set_local_tls, target_data}
 import backend.layout.Scalar.{is_agg_kind, llty_for, opaque_ptr, tmp}
 import backend.layout.Types.{agg_kind, llty_for_h}
 import backend.runtime.Console.{emit_rt_write}
@@ -93,10 +93,8 @@ pub fun emit_record_allocator(lib: Lib, ctx: u64, module: u64, cache: Map<str, u
     val space = Llvm.add_global(lib, module, size_ty, "record.space")?
     Llvm.set_initializer(lib, cursor, Llvm.const_null(lib, ptrty)?)?
     Llvm.set_initializer(lib, space, Llvm.const_null(lib, size_ty)?)?
-    Llvm.set_linkage_private(lib, cursor)?
-    Llvm.set_linkage_private(lib, space)?
-    Llvm.set_thread_local(lib, cursor)?
-    Llvm.set_thread_local(lib, space)?
+    set_local_tls(lib, cursor)?
+    set_local_tls(lib, space)?
     val page_size = Llvm.const_int(lib, size_ty, 65536u64, false)?
     val alloc = Llvm.add_function(lib, module, "frond_alloc_record", arena_ft)?
     record_alloc_fn = alloc

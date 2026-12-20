@@ -1966,6 +1966,11 @@ Windows ARM64 的 Rust 宿主目标是 `aarch64-pc-windows-msvc`，原生编译�
 可执行文件和目标文件的机器类型均为 `0xaa64`。原生执行和三代自举由
 CI 的 `windows-arm64` 作业单独验证。
 
+Windows ARM64 的线程局部变量在 COFF 中保留本地符号。这样
+`SECREL_HIGH12A` 的指令加数为零，避免 lld 21.1.8 将字节偏移当作页数。
+第三代编译器在 O0 和 O2 下编译并运行 `tests/fixtures/native_startup`，
+检查 Unicode、空参数、含空格的参数，以及工作线程与主线程之间的全局变量隔离。
+
 六个平台的 `Self-hosting fixed point` 步骤从 Rust 宿主构建 O2 字节码，再以
 该字节码生成首代原生编译器。可在含 `Frond/` 和 `tests/` 的工作区
 运行同样的检查。以下命令适用于 Linux 和 macOS，Windows 的宿主文件名为

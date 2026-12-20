@@ -4,7 +4,7 @@ import backend.Llvm
 import backend.lower.Globals.{application_globals, global_address, global_type}
 import backend.lower.Strings.{str_lit_global}
 import backend.lower.Variants.{build_throw}
-import backend.Target.{current_module, target_data}
+import backend.Target.{current_module, set_local_tls, target_data}
 import backend.instance.Dispatch.{method_handle}
 import backend.layout.Aggregate.{record_header, record_tag}
 import backend.instance.Registry.{row_async, row_handle, row_module, row_name, row_params, row_result, row_type}
@@ -255,7 +255,7 @@ fun spawn_worker(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena,
         if global_type(key) != null {
             val slot = global_address(lib, ctx, b, key)?
             val lt = llty_for_h(lib, ctx, cache, a, s, global_type(key) ?? 0u32)?
-            Llvm.set_thread_local(lib, slot)?
+            set_local_tls(lib, slot)?
             slots = slots ++ [slot]
             types = types ++ [lt]
             values = values ++ [Llvm.build_load(lib, b, lt, slot, "snapshot")?]

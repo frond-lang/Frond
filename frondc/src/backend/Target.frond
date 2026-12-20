@@ -86,5 +86,18 @@ pub fun target_aarch64(): bool { cur_is_aarch64 }
 pub fun target_data(): u64 { cur_td }
 pub fun current_module(): u64 { cur_module }
 
+// On Windows ARM64, private TLS symbols become section-relative addends.
+// lld 21 interprets the byte addend in SECREL_HIGH12A as a page count.
+// Keep a local symbol for each slot so the linker computes both halves of
+// its offset from the symbol address with a zero addend.
+pub fun set_local_tls(lib: Lib, slot: u64): Throw<void, FfiError> {
+    if target_windows() && target_aarch64() {
+        Llvm.set_linkage_internal(lib, slot)?
+    } else {
+        Llvm.set_linkage_private(lib, slot)?
+    }
+    Llvm.set_thread_local(lib, slot)
+}
+
 pub fun set_current_function(fref: u64): void { cur_fn_ref = fref }
 pub fun current_function(): u64 { cur_fn_ref }
