@@ -1961,10 +1961,10 @@ Windows x86_64 从 Rust 宿主构建的 O2 `.fndo` 重新生成首代原生编�
 三代完成源码自检；相同目标文件链接的本地编译器通过全部 66 个原生样例。
 
 Windows ARM64 的 Rust 宿主目标是 `aarch64-pc-windows-msvc`，原生编译器
-使用 `aarch64-w64-windows-gnu`。在 Windows x86_64 上交叉编译时，107 个
-原生样例、106 个功能项目和编译器自身均已在 O0、O2 下链接成功。每个
-可执行文件和目标文件的机器类型均为 `0xaa64`。原生执行和三代自举由
-CI 的 `windows-arm64` 作业单独验证。
+使用 `aarch64-w64-windows-gnu`。[Windows ARM64 实机验证](https://github.com/frond-lang/Frond/actions/runs/50661331391/job/156324566414)
+通过了 107 个原生样例和 30 轮 `await_loop`。三代编译器的 PE 和 COFF
+机器类型均为 `0xaa64`，三代 `Main.o` 的 SHA-256 一致。第三代自检零错误，
+4 个 O0 项目和 106 个 O2 项目全部通过，零跳过。
 
 Windows ARM64 的线程局部变量在 COFF 中保留本地符号。这样
 `SECREL_HIGH12A` 的指令加数为零，避免 lld 21.1.8 将字节偏移当作页数。
