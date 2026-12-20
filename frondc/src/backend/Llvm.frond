@@ -29,6 +29,9 @@ pub fun host_triple(): str {
     val os = Info.os_name()
     val arch = Info.arch()
     if os == "windows" {
+        if arch == "aarch64" {
+            return "aarch64-w64-windows-gnu"
+        }
         return "x86_64-pc-windows-msvc"
     }
     if os == "linux" {

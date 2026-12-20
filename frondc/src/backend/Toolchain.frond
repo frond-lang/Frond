@@ -64,7 +64,8 @@ async fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkvie
     }
     if os == "windows" {
         val sockets: str[] = if uses_network_runtime() { [view + "/libws2_32.a"] } else { [] }
-        return ["-flavor", "link", obj,
+        // MinGW startup code expects lld to define the constructor and destructor lists.
+        return ["-flavor", "link", "/lldmingw", obj,
                 view + "/crt2.o",
                 view + "/libmingw32.a",
                 view + "/libmingwex.a",

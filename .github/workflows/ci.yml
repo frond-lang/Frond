@@ -18,8 +18,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Run the host engine on each OS and CPU architecture. frondc's native
-  # backend currently has no Windows ARM64 target or matching LLVM bundle.
+  # Run the host engine on each OS and CPU architecture, including native
+  # backend tests where a matching LLVM bundle is available.
   platform:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -66,18 +66,16 @@ jobs:
             llvm: x86_64-pc-windows-msvc
             native-backend: true
           - name: windows-arm64
-            runner: windows-11-arm
+            runner: windows-11-vs2026-arm
             cc: cl
             cxx: cl
             msvc-arch: amd64_arm64
-            llvm: ''
-            native-backend: false
-            skip-functional: crypto_primitives ffi_lib llvm_bind llvm_probe llvm_smoke
+            llvm: aarch64-w64-windows-gnu
+            native-backend: true
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
       FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
-      FROND_SKIP: ${{ matrix.skip-functional }}
 
     steps:
       - uses: actions/checkout@v5

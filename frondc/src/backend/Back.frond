@@ -58,9 +58,9 @@ fun backend_stage_finish(label: str, started: i128): void {
 }
 
 pub fun default_target(): str {
-    // The Windows link view provides MinGW startup code and stack probes.
+    // The Windows link view provides MinGW startup code and runtime helpers.
     val host = Llvm.host_triple()
-    if Str.starts_with(host, "x86_64-pc-windows") { "x86_64-w64-windows-gnu" } else { host }
+    if host == "x86_64-pc-windows-msvc" { "x86_64-w64-windows-gnu" } else { host }
 }
 
 pub fun target_os(triple: str): str {
@@ -76,12 +76,12 @@ pub fun target_arch(triple: str): str {
 pub fun validate_options(options: NativeOptions): str? {
     val t = options.triple
     if t != "x86_64-w64-windows-gnu" && t != "x86_64-pc-windows-msvc" &&
+        t != "aarch64-w64-windows-gnu" &&
         t != "x86_64-unknown-linux-gnu" && t != "aarch64-unknown-linux-gnu" &&
         t != "x86_64-apple-darwin" && t != "aarch64-apple-darwin" {
         return "unsupported native target '" + t + "'"
     }
-    if t != default_target() && !options.object_only &&
-        options.linkview == "" && t != "x86_64-w64-windows-gnu" {
+    if t != default_target() && !options.object_only && options.linkview == "" {
         return "cross-target linking requires --linkview <target runtime directory> or --emit-obj"
     }
     if options.cpu == "native" && t != default_target() {

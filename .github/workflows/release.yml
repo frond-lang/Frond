@@ -36,7 +36,7 @@ jobs:
             archive: tar.gz
             cc: clang
             cxx: clang++
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: frond
             archive: tar.gz
@@ -48,6 +48,13 @@ jobs:
             archive: zip
             cc: cl
             cxx: cl
+          - os: windows-11-vs2026-arm
+            target: aarch64-pc-windows-msvc
+            artifact: frond.exe
+            archive: zip
+            cc: cl
+            cxx: cl
+            msvc_arch: amd64_arm64
 
     runs-on: ${{ matrix.os }}
     env:
@@ -78,7 +85,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: x64
+          arch: ${{ matrix.msvc_arch || 'x64' }}
 
       - name: Verify C toolchain (Windows)
         if: runner.os == 'Windows'

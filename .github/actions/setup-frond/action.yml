@@ -100,15 +100,21 @@ runs:
         rm -rf "$tmp" && mkdir -p "$tmp"
         curl -fsSL --retry 3 -o "$tmp/tc.tar.gz" \
           "https://github.com/frond-lang/llvm/releases/download/llvm-static-21.1.8/llvm-static-$TRIPLE.tar.gz"
+        curl -fsSL --retry 3 -o "$tmp/tc.tar.gz.sha256" \
+          "https://github.com/frond-lang/llvm/releases/download/llvm-static-21.1.8/llvm-static-$TRIPLE.tar.gz.sha256"
         tar -xzf "$tmp/tc.tar.gz" -C "$tmp"
         root="$(find "$tmp" -maxdepth 2 -type d -name "llvm-static-$TRIPLE" | head -1)"
         test -n "$root"
         # Preserve the original archive for the checksum fixture.
         mkdir -p .llvm-dist
         cp "$tmp/tc.tar.gz" ".llvm-dist/llvm-static-$TRIPLE.tar.gz"
+        cp "$tmp/tc.tar.gz.sha256" ".llvm-dist/llvm-static-$TRIPLE.tar.gz.sha256"
         lib="$(find "$root/lib" -maxdepth 1 -name 'llvm.*' ! -name '*.lib' | head -1)"
         test -n "$lib"
         cp "$lib" tests/functional/llvm_bind/src/assets/llvm-native.bin
+        if [ "$RUNNER_OS" = Windows ]; then
+          cp "$lib" tests/functional/llvm_smoke/src/assets/LLVM-C.dll
+        fi
         dest="tests/functional/llvm_probe/assets/toolchain"
         mkdir -p "$dest/lib" "$dest/bin"
         cp "$lib" "$dest/lib/"
@@ -138,3 +144,13 @@ runs:
         fi
         cp "$root/VERSION" "$dest/"
         rm -rf "$tmp"
+
+    - name: Build native ARM64 DLL fixture
+      if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      shell: pwsh
+      run: |
+        $source = Join-Path $env:GITHUB_WORKSPACE 'tests/functional/ffi_lib/src/assets/arm64-msimg32.c'
+        $dll = Join-Path $env:GITHUB_WORKSPACE 'tests/functional/ffi_lib/src/assets/msimg32.dll'
+        $import = Join-Path $env:RUNNER_TEMP 'arm64-msimg32.lib'
+        & cl.exe /nologo /LD "/Fe$dll" $source "/link" "/IMPLIB:$import"
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to build ARM64 embed-test DLL' }

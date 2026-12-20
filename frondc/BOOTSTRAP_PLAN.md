@@ -8,7 +8,7 @@ Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。�
 
 Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与 O2 三代自举。两种优化级别下，第二、三代的 `Main` 和 `Main.o` 均逐字节一致。进程路径、网络、TLS 握手和四倍精度测试也在两个优化级别下运行通过。
 
-[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows x86_64、Linux x86_64/ARM64 和 macOS x86_64/ARM64 上分别验证自举固定点与原生功能。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows ARM64 目前只运行 Rust 宿主检查，尚缺原生目标和配套 LLVM 工具链。Stage 4 的 Rust 引擎退役尚未开始。
+[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 已配置 Windows x86_64/ARM64、Linux x86_64/ARM64 和 macOS x86_64/ARM64 的原生功能与自举固定点任务。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows ARM64 的 CI 与 `aarch64-w64-windows-gnu` UCRT 链接视图正在接入，尚待 LLVM 资产发布和 ARM64 runner 验证。Stage 4 的 Rust 引擎退役尚未开始。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
