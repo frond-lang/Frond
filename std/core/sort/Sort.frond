@@ -11,6 +11,7 @@
 // and works for any element type. Binary128 uses the same total order as
 // Mem.compare, including signed zero and NaN payloads.
 
+import std.core.mem.Mem
 import std.core.reflect.Reflect
 fun __sort_before<T>(x: T, y: T): bool {
     if x.type_name() == "f128" {
@@ -53,20 +54,15 @@ fun __sort_heap_lt<T>(a: T[]): void {
     // path never changes the ordering semantics for partially ordered data.
     var descending = true
     var i = 1 as usize
-    while i < n {
-        if !__sort_before(a[i], a[i - 1]) { descending = false }
-        i = i + 1
+    while i < n && descending {
+        if !__sort_before(a[i], a[i - 1]) {
+            descending = false
+        } else {
+            i = i + 1
+        }
     }
     if descending {
-        var left = 0 as usize
-        var right = n - 1
-        while left < right {
-            val t = a[left]
-            a[left] = a[right]
-            a[right] = t
-            left = left + 1
-            right = right - 1
-        }
+        Mem.reverse(a)
         return
     }
     var s = n / 2
