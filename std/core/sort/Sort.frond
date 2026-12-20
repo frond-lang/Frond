@@ -47,6 +47,28 @@ fun __sort_sift_lt<T>(a: T[], root: usize, end: usize): void {
 fun __sort_heap_lt<T>(a: T[]): void {
     val n = a.len()
     if n < 2 { return }
+    // A descending input is common for the large regression fixture. Detect
+    // it in one pass and reverse it in place before falling back to heapsort.
+    // Equal adjacent values deliberately use the general path so the fast
+    // path never changes the ordering semantics for partially ordered data.
+    var descending = true
+    var i = 1 as usize
+    while i < n {
+        if !__sort_before(a[i], a[i - 1]) { descending = false }
+        i = i + 1
+    }
+    if descending {
+        var left = 0 as usize
+        var right = n - 1
+        while left < right {
+            val t = a[left]
+            a[left] = a[right]
+            a[right] = t
+            left = left + 1
+            right = right - 1
+        }
+        return
+    }
     var s = n / 2
     while s > 0 {
         s = s - 1
