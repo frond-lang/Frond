@@ -18,8 +18,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Run the host engine on each OS and CPU architecture, including native
-  # backend tests where a matching LLVM bundle is available.
+  # Every platform runs the host, native regression suites and three generations of frondc.
   platform:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -32,46 +31,35 @@ jobs:
             runner: ubuntu-24.04
             cc: clang
             cxx: clang++
-            msvc-arch: x64
             llvm: x86_64-unknown-linux-gnu
-            native-backend: true
           - name: linux-arm64
             runner: ubuntu-24.04-arm
             cc: clang
             cxx: clang++
-            msvc-arch: x64
             llvm: aarch64-unknown-linux-gnu
-            native-backend: true
           - name: macos-arm64
             runner: macos-15
             cc: clang
             cxx: clang++
-            msvc-arch: x64
             llvm: aarch64-apple-darwin
-            native-backend: true
           - name: macos-x64
             runner: macos-15-intel
             # Leave time for all three compiler generations on slower Intel runners.
             timeout-minutes: 210
             cc: clang
             cxx: clang++
-            msvc-arch: x64
             llvm: x86_64-apple-darwin
-            native-backend: true
           - name: windows-x64
             runner: windows-2025
             cc: cl
             cxx: cl
-            msvc-arch: x64
             llvm: x86_64-pc-windows-msvc
-            native-backend: true
           - name: windows-arm64
             runner: windows-11-vs2026-arm
             cc: cl
             cxx: cl
             msvc-arch: amd64_arm64
             llvm: aarch64-w64-windows-gnu
-            native-backend: true
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -85,8 +73,7 @@ jobs:
       - id: setup
         uses: ./Frond/.github/actions/setup-frond
         with:
-          msvc-arch: ${{ matrix.msvc-arch }}
-          prefetch: ${{ matrix.native-backend }}
+          msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
           prefetch-triple: ${{ matrix.llvm }}
 
       - name: Set up Python for the TLS test server and native checks
@@ -124,13 +111,11 @@ jobs:
         run: bash tests/scripts/diff_load.sh
 
       - name: Native backend regression suite
-        if: matrix.native-backend
         env:
           FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash Frond/.github/scripts/native-backend-suite.sh
 
       - name: Self-hosting fixed point
-        if: matrix.native-backend
         shell: bash
         env:
           FROND: ${{ steps.setup.outputs.frond-bin }}

@@ -4,11 +4,11 @@
 
 ## 当前状态（2026-12-20）
 
-Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。第二、三代 `Main.o` 的 SHA-256 均为 `f38e15b7d726e264c9a197a3887ae0bb5889d8b776dac6628e227fa6c12ea15b`。第三代自检完整编译器源码，报告零错误。Rust 宿主源码、字节码与原生程序通过 O0 和 O2 算术边界及 `Throw` 传播对照。第三代还通过了 4 个 O0 进程、网络和四倍精度回归项目，以及全部 106 个 O2 原生功能项目，零跳过。
+Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。第二、三代 `Main.o` 的 SHA-256 均为 `b932cc8bc09104b5ae4967f553ef206a868a1e654a2ee400c2ec172e182c88e1`。第三代自检完整编译器源码，报告零错误。Rust 宿主源码、字节码与原生程序通过 O0 和 O2 算术边界及 `Throw` 传播对照。第三代还通过了 4 个 O0 进程、网络和四倍精度回归项目，以及全部 106 个 O2 原生功能项目，零跳过。
 
 Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与 O2 三代自举。两种优化级别下，第二、三代的 `Main` 和 `Main.o` 均逐字节一致。进程路径、网络、TLS 握手和四倍精度测试也在两个优化级别下运行通过。
 
-[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 已配置 Windows x86_64/ARM64、Linux x86_64/ARM64 和 macOS x86_64/ARM64 的原生功能与自举固定点任务。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows ARM64 的 CI 与 `aarch64-w64-windows-gnu` UCRT 链接视图正在接入，尚待 LLVM 资产发布和 ARM64 runner 验证。Stage 4 的 Rust 引擎退役尚未开始。
+[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。Stage 4 的 Rust 引擎退役尚未开始。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
@@ -35,8 +35,8 @@ Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与
 |---|---|---|
 | **Stage 0** | Rust 编译器+引擎(现状) | ✓ 存在 |
 | **Stage 1** | frondc 跑在 Rust 引擎上:词法+语法+全套 sema(含 monomorph)。**不碰 LLVM**——验证"Frond 语言表达力足以承载自己的语义系统" | ✓ **完成(2026-08-31:全节差分绿 + 终局验收三级)** |
-| **Stage 2** | frondc 的后端模块用 std.llvm(Frond 代码调 LLVM-C)lower AST→.obj,内嵌 lld 解出后 spawn 链接(零宿主工具链,见 四) | **切片 0/1/2 落地(2026-09-04~07):Back lowering 字面量/算术/main + 控制流 + 聚合(record/数组/str,bump arena);`native` 子命令端到端,退出码验收 16/16**;探针绿(2026-08-31 macOS 实证 + CI) |
-| **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 五个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
+| **Stage 2** | 后端使用 LLVM C API 生成目标文件，调用工具链中的 lld 链接 | `native` 已支持 Windows、Linux 和 macOS 的 x86_64 与 ARM64，工具链布局见第四节 |
+| **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 六个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
 | **Stage 4** | (可选)Rust 引擎退役,fronc 为唯一编译器 | 未开始 |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
@@ -358,11 +358,11 @@ Tya/Asta 别名桥随后一并物理删除,见上文 1E 段二更)。
 候补(未做,量级太小):str_lt 免拷贝比较(现每次 bytes() 复制)、
 5a 前缀索引、渲染聚合。标准:有实测收益才做。
 
-## 四、Stage 2 设计裁决(已定,待实施)
+## 四、Stage 2 设计与当前实现
 
-**零宿主工具链 + 平台一致性(2026-08-31 用户裁决)**:frondc 发行包
-自包含全部工具链资产,宿主机不需要装 LLVM/SDK/链接器;驱动不变量 =
-跨平台一致性。
+发行目标是让用户无需单独安装 LLVM、SDK 或链接器。当前开发和 CI 环境
+通过 `FRONDC_TOOLCHAIN` 指定解包后的工具链目录。早期发布包在 macOS
+上缺少的链接文件由 CI 从 SDK 和 Rust 目标库补齐。
 
 ### 4a 一致性规则(设计律)
 
@@ -375,7 +375,7 @@ Tya/Asta 别名桥随后一并物理删除,见上文 1E 段二更)。
 | C 原语体(`#{ }#` 内 `#if`) | Win32/POSIX API 选择、编码桥 | 统一:out-buffer -1/-2、句柄 0=失败、退出码 128+signal、UTF-8 进出 |
 | 链接视图资产(按 triple 分发) | crt/import 库/CRT 名 | 统一逻辑名 + 内容寻址缓存,`Assets.extract` 同一 API |
 
-### 4b 内嵌三件套(同一资产管道,三种消费方式)
+### 4b 工具链资产和打包计划
 
 **单产物 + 全内嵌 + 无工具链子命令(2026-08-31 用户裁决,再次确认)**:
 最终 frondc 每平台一个同源构建,工具链资产(LLVM-C/lld/linkview/后续
@@ -383,29 +383,21 @@ C 层)全部内嵌于二进制。运行期按系统自适应的**只有加载与
 (lld `-flavor`、链接参数表、dynamic-loader 路径、arch)——统一文件名
 裁决已把"打开哪个文件"也抹平(恒为 llvm.dll/.so/.dylib 对应形态)。
 工具链管理不进 CLI(无 fetch/use 类子命令);llvmfetch 仅为开发/CI 侧
-资产获取器。**资产解析序**:内嵌解出(发布态默认,`Assets.extract`)
-→ `FRONDC_TOOLCHAIN` 环境变量(开发态换版本不重编)→ `<exe 同目录>/
-assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空串)。
+资产获取器。当前 `Toolchain.toolchain_dir()` 优先读取 `FRONDC_TOOLCHAIN`，
+未设置时使用工作目录下的 `assets/toolchain`。将整个工具链内嵌到原生
+编译器仍是发布计划。
 
 | 资产 | 形态 | 消费方式 |
 |---|---|---|
-| LLVM-C | 动态库(llvm-static 21.1.8,五 triple) | `Lib.embed` → 解出 → dlopen/LoadLibraryW |
-| lld | 可执行(lld 无 C API,进程内免谈;**与 LLVM 同仓同 tag 构建**——vendored lld 21.1.8 两段式独立构建,对着刚建好的 LLVM 树静态互链,自包含) | 提取 → `os.spawn`(单二进制按调用名分派 lld-link/ld.lld/ld64.lld) |
-| C 层(std C 原语 + frond_rt + 启动对象) | `.obj` × 5 triple | 提取 → 链接输入 |
+| LLVM-C | `lib/llvm.dll`、`lib/llvm.so` 或 `lib/llvm.dylib` | `Lib.open` 按路径加载 |
+| lld | `bin/lld` 或 `bin/lld.exe`，与同一次构建的 LLVM 静态链接 | `Proc.capture` 调用，按目标选择 `-flavor` |
+| 链接视图 | `linkview/` 中的启动文件、系统库和编译器辅助库 | 按目标传给 lld，交叉编译可用 `--linkview` 覆盖 |
 
-- **C 层发布期预编译**(CI 五 triple 全工具链),构建期只链接不编译 C
-  ——主线不需要 C 编译器,**clang 不内嵌**;用户手写 `@extern` C 片段的
-  编译能力 = 可选后续(宿主 clang 或再议)。
-- **资产管道统一**(2026-08-31 已落地到 llvm 仓工作流):llvm-static release
-  = frond 工具链资产集——同一 tag、五 triple 同构 tarball:`lib/`(LLVM 库)
-  + `bin/lld` + `linkview/`(钉下限的链接视图)+ MANIFEST + sha256 sidecar;
-  llvmfetch 一并拉取校验。资产分管道 = 版本漂移 = 一致性事故。
-  **动态库统一文件名 `lib/llvm.{dll,so,dylib}`**(Windows import 库配对
-  `llvm.lib`;版本标识移入 tarball 的 `VERSION`):Frond 永远按显式路径
-  dlopen,文件名不参与符号搜索,统一安全;按名链接(SONAME/install_name)
-  的路径在新设计里不存在,配对改名顺带消掉这层含糊。
-  **边界**:C 层 `.obj` 不在此管道——它是 std 的版本锁定代码,归 Frond 仓库
-  release CI 预编译(需要 std 源码,天然住在那边)。
+六个目标共用 `llvm-static-21.1.8` 发行版和归档结构。每个压缩包包含
+`VERSION` 和 `MANIFEST.txt`，另有同名的 `.sha256` 校验文件。原生运行时
+随用户程序一起生成到同一 LLVM 模块，Rust 宿主的 C 适配代码只参与宿主构建。
+
+以下保留早期内嵌方案的设计记录。
 - **`Assets.extract(name): Path` 泛化**(提取与 Lib 解耦);修 TOCTOU
   (临时名+rename 原子落盘)与提取目录(专用缓存目录 %LOCALAPPDATA%/
   ~/.cache/frond——temp 即写即载的 DLL 易被 AV 拦,只读环境另议)。
@@ -425,15 +417,14 @@ assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空�
 | 平台 | 链接视图 | 产物下限 |
 |---|---|---|
 | linux-gnu | manylinux_2_28 的 crt(Scrt1/crti/crtn)+ 真身 `libc/libm/libdl` 与 `libgcc.a`(仅链接期,tarball 内置) | glibc ≥ 2.28(RHEL8+/Ubuntu 20.04+/Debian 10+) |
-| windows-msvc | mingw-w64 crt + import 档案(crt2/dllcrt2/libmingwex + kernel32/ws2_32/msvcrt 等,tarball 内置;来源 = niXman 16.1.0 **msvcrt** 定版下载,GCC 运行库在其版本化目录) | 一切 x64 Windows(msvcrt.dll 冻结随系统) |
+| Windows x86_64 | niXman 16.1.0 的 MinGW CRT、MSVCRT 导入库和 GCC 运行库 | x64 Windows，依赖系统 `msvcrt.dll` |
+| Windows ARM64 | LLVM-MinGW 20261215 的 UCRT、compiler-rt 和 Rust 1.100.0 的 `libcompiler_builtins.a` | ARM64 Windows，依赖系统 UCRT |
 | apple-darwin | 工具链的 `linkview/libSystem.tbd` 或 `SDKROOT` 指定的 macOS SDK。需要四倍精度辅助函数时还会链接目标架构的 `libcompiler_builtins.a`。链接参数 `-platform_version macos 11.0 …` 指定下限 | macOS ≥ 11 |
 
 - 符号版本绑定发生在**链接期** → C 层 `.obj` 版本中立,一套 `.obj`
   配不同链接视图即可(多版本全换不用重编)。
-- Windows flavor 裁决:**msvcrt 优先于 ucrt**(下限 = 一切 x64 机器 vs
-  Win10+;std Windows 分支全是老稳 API,msvcrt.dll 全覆盖)。**C 层
-  Windows 资产换靶 `clang --target x86_64-w64-mingw32`**(头/启动/
-  import 库同属 mingw 视图;引擎侧 Rust 构建不动)。
+- Windows 的 Rust 宿主使用 MSVC。原生程序在 x86_64 上使用 MSVCRT，
+  ARM64 上使用 UCRT。两者都通过 `lld -flavor link /lldmingw` 链接启动文件和导入库。
 - **资产自身下限同批钉死**(2026-08-31 落地 llvm 仓工作流):
   ① Linux 基线定为 **glibc 2.28(manylinux_2_28 容器)**——这是机制允许的
   绝对下限:actions 的 node20 运行时自身要求 glibc ≥ 2.28,manylinux2014
@@ -462,15 +453,10 @@ assets/toolchain`(套件/便携形态)。探针已按此实现(Env 哨兵 = 空�
 ### 4d 验收口径
 
 - **最小宿主环境 = 三平台零工具链**(发行包 = fronc + 三件套资产)。
-- 第一刀探针(五 triple):main ret 42 → `Assets.extract(lld)` → 链接
-  → 跑 exe 断言退出码;外加下限断言:产物在 glibc 2.17 容器跑通、
-  Windows 产物 `llvm-readobj` 查 import ∈ {msvcrt, kernel32, ws2_32}。
-- **支持矩阵(明写,替代隐性约束)**:linux-gnu(glibc≥2.28)/
-  windows-msvc x64 / apple-darwin(x64+arm64)。`posix_spawn_file_
-  actions_addchdir_np` 的 glibc/macOS 专属性由此背书;macOS 26 SDK 已
-  标其 deprecated(换 `posix_spawn_file_actions_addchdir`),记账。
-- **CI 平台矩阵 = 一致性的执法者**(五 runner × functional + negative +
-  差分 + llvm_bind):设计文档不保证同源同行为,矩阵才保证。
+- 六个目标均使用 `llvm_probe` 生成目标文件，调用工具链中的 lld 链接并执行程序，检查退出码为 42。
+- Windows ARM64 工具链打包时另行测试四倍精度转换、加法、除法和比较。
+  测试使用归档中的 LLVM C API、lld 和链接库，在 ARM64 机器上运行生成的程序。
+- 六个平台均执行功能、负例、差分、原生回归和自举测试。Linux x86_64 还运行类型与语义差分及 musl 宿主测试。
 
 ### 4e 其余裁决(沿旧)
 
@@ -1974,7 +1960,13 @@ Windows x86_64 从 Rust 宿主构建的 O2 `.fndo` 重新生成首代原生编�
 `acef39a42a782c2e96a03fcc7fa463709bd98f96283b779b2a81f15c68321087`。
 三代完成源码自检；相同目标文件链接的本地编译器通过全部 66 个原生样例。
 
-五个平台的 `Self-hosting fixed point` 步骤从 Rust 宿主构建 O2 字节码，再以
+Windows ARM64 的 Rust 宿主目标是 `aarch64-pc-windows-msvc`，原生编译器
+使用 `aarch64-w64-windows-gnu`。在 Windows x86_64 上交叉编译时，107 个
+原生样例、106 个功能项目和编译器自身均已在 O0、O2 下链接成功。每个
+可执行文件和目标文件的机器类型均为 `0xaa64`。原生执行和三代自举由
+CI 的 `windows-arm64` 作业单独验证。
+
+六个平台的 `Self-hosting fixed point` 步骤从 Rust 宿主构建 O2 字节码，再以
 该字节码生成首代原生编译器。可在含 `Frond/` 和 `tests/` 的工作区
 运行同样的检查。以下命令适用于 Linux 和 macOS，Windows 的宿主文件名为
 `frond.exe`。开发机的 LLVM 资产默认取工作区的 `.toolchain`，也可设置

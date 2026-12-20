@@ -11,9 +11,12 @@
 | 目标 | 链接所需文件 |
 |---|---|
 | Linux GNU | `Scrt1.o`、`crti.o`、`crtn.o`、`libc.so.6`、`libc_nonshared.a`、`libgcc.a` 和 `libdl.so.2` |
-| Windows GNU | MinGW CRT 和导入库，网络程序还需要 `libws2_32.a` |
-| Windows MSVC | `libcmt.lib`、`libvcruntime.lib`、`libucrt.lib` 和 `kernel32.lib` |
+| Windows x86_64 GNU | MinGW 的 MSVCRT 启动文件、导入库和 `libgcc.a` |
+| Windows ARM64 GNU | LLVM-MinGW 的 UCRT 启动文件、导入库、以 `libgcc.a` 命名的 compiler-rt 和提供 `f128` 运算的 `libcompiler_builtins.a` |
+| Windows x86_64 MSVC | `libcmt.lib`、`libvcruntime.lib`、`libucrt.lib` 和 `kernel32.lib` |
 | macOS | `libSystem.tbd` 或由 `SDKROOT` 指定的 macOS SDK。使用 `f128` 运行时运算的程序还需要对应架构的 `libcompiler_builtins.a` |
+
+Windows 上的 Rust 宿主使用 MSVC。原生后端默认选择 `x86_64-w64-windows-gnu` 或 `aarch64-w64-windows-gnu`，两个架构的网络程序都需要 `libws2_32.a`。从 [LLVM 21.1.8 发行版](https://github.com/frond-lang/llvm/releases/tag/llvm-static-21.1.8) 获取工具链时，x86_64 使用 `llvm-static-x86_64-pc-windows-msvc.tar.gz`，ARM64 使用 `llvm-static-aarch64-w64-windows-gnu.tar.gz`。将 `FRONDC_TOOLCHAIN` 指向解包后包含 `bin`、`lib` 和 `linkview` 的目录。
 
 macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。CI 从目标 Rust 工具链复制该静态库，生成的程序无需安装 Rust。旧版 LLVM 工具链缺少该文件时，可用以下命令补齐。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
 

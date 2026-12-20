@@ -36,6 +36,16 @@ pub fun open_llvm(): Throw<Lib, FfiError> {
     Lib.open(toolchain_dir() + "/lib/" + file)
 }
 
+// Neither libSystem nor the Windows ARM64 MinGW runtime provides every
+// binary128 helper. Smaller link views can omit this archive when unused.
+async fun float_builtins(view: str): Async<str[]> {
+    val archive = view + "/libcompiler_builtins.a"
+    match Fs.exists(Path.from(archive)).await() {
+        Ok(true) => [archive],
+        _ => [],
+    }
+}
+
 async fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): Async<str[]> {
     val view = if linkview == "" { tc + "/linkview" } else { linkview }
     val os = if Str.contains(target, "windows") { "windows" }
@@ -51,19 +61,14 @@ async fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkvie
         // Older toolchain packages only contain a README in linkview.
         val sdk = Env.get("SDKROOT")
         val sdk_args: str[] = if sdk == "" { [] } else { ["-syslibroot", sdk] }
-        // LLVM lowers f128 operations to compiler builtins outside libSystem.
-        // SDK-only link views still work for programs that need no helpers.
-        val archive = view + "/libcompiler_builtins.a"
-        val builtins: str[] = match Fs.exists(Path.from(archive)).await() {
-            Ok(true) => [archive],
-            _ => [],
-        }
+        val builtins = float_builtins(view).await()
         return ["-flavor", "darwin", obj,
                 "-arch", a, "-platform_version", "macos", "11.0", "15.0"]
                 ++ sdk_args ++ ["-L", view, "-lSystem"] ++ builtins ++ ["-o", exe]
     }
     if os == "windows" {
         val sockets: str[] = if uses_network_runtime() { [view + "/libws2_32.a"] } else { [] }
+        val builtins: str[] = if arch == "aarch64" { float_builtins(view).await() } else { [] }
         // MinGW startup code expects lld to define the constructor and destructor lists.
         return ["-flavor", "link", "/lldmingw", obj,
                 view + "/crt2.o",
@@ -71,7 +76,7 @@ async fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkvie
                 view + "/libmingwex.a",
                 view + "/libgcc.a",
                 view + "/libmsvcrt.a",
-                view + "/libkernel32.a"] ++ sockets ++ [
+                view + "/libkernel32.a"] ++ builtins ++ sockets ++ [
                 "/entry:mainCRTStartup", "/subsystem:console",
                 "/out:" + exe]
     }

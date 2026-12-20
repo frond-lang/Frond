@@ -10,11 +10,8 @@ inputs:
   msvc-arch:
     description: 'MSVC command target architecture (x64 or amd64_arm64)'
     default: 'x64'
-  prefetch:
-    description: 'Prefetch LLVM toolchain assets (llvm_bind/llvm_probe/crypto_primitives)'
-    default: 'false'
   prefetch-triple:
-    description: 'LLVM release triple for the prefetch (e.g. aarch64-unknown-linux-gnu)'
+    description: 'LLVM release triple to fetch. Leave empty for host-only jobs.'
     default: ''
 
 outputs:
@@ -89,26 +86,34 @@ runs:
 
     # Fetch the release once for all probes. Keep its path in POSIX form
     # because MSYS tar interprets a Windows drive prefix as a remote host.
-    - name: Prefetch toolchain assets (llvm_bind + llvm_probe + crypto)
-      if: inputs.prefetch == 'true'
+    - name: Download and verify the LLVM toolchain
+      if: inputs.prefetch-triple != ''
       shell: bash
       env:
         TRIPLE: ${{ inputs.prefetch-triple }}
       run: |
         set -euxo pipefail
-        tmp="$(pwd)/.tmp-tc"
-        rm -rf "$tmp" && mkdir -p "$tmp"
-        curl -fsSL --retry 3 -o "$tmp/tc.tar.gz" \
-          "https://github.com/frond-lang/llvm/releases/download/llvm-static-21.1.8/llvm-static-$TRIPLE.tar.gz"
-        curl -fsSL --retry 3 -o "$tmp/tc.tar.gz.sha256" \
-          "https://github.com/frond-lang/llvm/releases/download/llvm-static-21.1.8/llvm-static-$TRIPLE.tar.gz.sha256"
-        tar -xzf "$tmp/tc.tar.gz" -C "$tmp"
-        root="$(find "$tmp" -maxdepth 2 -type d -name "llvm-static-$TRIPLE" | head -1)"
-        test -n "$root"
-        # Preserve the original archive for the checksum fixture.
+        tmp="$(mktemp -d)"
+        trap 'rm -rf -- "$tmp"' EXIT
+        name="llvm-static-$TRIPLE"
+        archive=".llvm-dist/$name.tar.gz"
+        url="https://github.com/frond-lang/llvm/releases/download/llvm-static-21.1.8/$name.tar.gz"
+        # Reuse both downloads in the functional checksum test.
         mkdir -p .llvm-dist
-        cp "$tmp/tc.tar.gz" ".llvm-dist/llvm-static-$TRIPLE.tar.gz"
-        cp "$tmp/tc.tar.gz.sha256" ".llvm-dist/llvm-static-$TRIPLE.tar.gz.sha256"
+        curl -fsSL --retry 3 -o "$archive" "$url"
+        curl -fsSL --retry 3 -o "$archive.sha256" "$url.sha256"
+        read -r digest _ < "$archive.sha256"
+        [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+        printf '%s *%s\n' "$digest" "$archive" | sha256sum --check -
+        tar -xzf "$archive" -C "$tmp"
+        root="$tmp/$name"
+        if [ "$TRIPLE" = aarch64-w64-windows-gnu ]; then
+          test "$RUNNER_ARCH" = ARM64
+          for file in crt2.o libmingw32.a libmingwex.a libgcc.a libcompiler_builtins.a \
+                      libmsvcrt.a libkernel32.a libws2_32.a; do
+            test -s "$root/linkview/$file"
+          done
+        fi
         lib="$(find "$root/lib" -maxdepth 1 -name 'llvm.*' ! -name '*.lib' | head -1)"
         test -n "$lib"
         cp "$lib" tests/functional/llvm_bind/src/assets/llvm-native.bin
@@ -143,7 +148,6 @@ runs:
           fi
         fi
         cp "$root/VERSION" "$dest/"
-        rm -rf "$tmp"
 
     - name: Build native ARM64 DLL fixture
       if: runner.os == 'Windows' && runner.arch == 'ARM64'

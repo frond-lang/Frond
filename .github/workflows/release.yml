@@ -89,31 +89,31 @@ jobs:
 
       - name: Verify C toolchain (Windows)
         if: runner.os == 'Windows'
-        run: |
-          cl 2>&1 | head -1
-          where cl
-        shell: bash
+        shell: pwsh
+        run: Get-Command cl.exe -ErrorAction Stop
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
 
       - name: Build
+        working-directory: core
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package (unix)
         if: matrix.archive == 'tar.gz'
-        run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../frond-${{ matrix.target }}.tar.gz ${{ matrix.artifact }}
+        run: tar czf frond-${{ matrix.target }}.tar.gz -C core/target/${{ matrix.target }}/release ${{ matrix.artifact }}
 
       - name: Package (windows)
         if: matrix.archive == 'zip'
+        shell: pwsh
         run: |
-          cd target/${{ matrix.target }}/release
-          7z a ../../../frond-${{ matrix.target }}.zip ${{ matrix.artifact }}
+          Compress-Archive -LiteralPath 'core/target/${{ matrix.target }}/release/${{ matrix.artifact }}' `
+            -DestinationPath 'frond-${{ matrix.target }}.zip'
 
       - name: Generate checksum
         run: |
@@ -124,25 +124,11 @@ jobs:
           fi
         shell: bash
 
-      # ── 上传当前平台产物到 Release ────────────────────────────────────
-      # 每个 matrix job 成功后立即上传自己的 artifact；
-      # softprops/action-gh-release@v2 会在 release 不存在时自动创建，
-      # 已存在时只追加 files，内置并发冲突重试，无需独立 release job。
-      - name: Extract tag name
-        id: tag
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "name=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "name=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-        shell: bash
-
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
-          prerelease: ${{ contains(steps.tag.outputs.name, '-') }}
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           files: |
             frond-${{ matrix.target }}.*
