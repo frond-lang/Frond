@@ -35,8 +35,8 @@ fronc native path/to/Main.frond
 
 The compiler finds the bundled standard library and link view beside its own
 executable. `--std`, `FRONDC_STD_ROOT` and `FRONDC_TOOLCHAIN` remain available
-for development and cross-target builds. The Rust `frond` binary is still the
-bootstrap seed and the interpreter-compatible development host.
+for development and cross-target builds. The Rust `frond` binary remains available for legacy `.fndo` artifacts and
+interpreter-compatible development. New native releases bootstrap from the previous native release and do not require Rust.
 
 ## Build the Rust host
 
