@@ -38,6 +38,12 @@ executable. `--std`, `FRONDC_STD_ROOT` and `FRONDC_TOOLCHAIN` remain available
 for development and cross-target builds. The Rust `frond` binary remains available for legacy `.fndo` artifacts and
 interpreter-compatible development. New native releases bootstrap from the previous native release and do not require Rust.
 
+## Branch policy
+
+`dev` is the development branch. New work and pull requests target `dev`, and
+its pushes run the full CI matrix. `main` is the default and release branch.
+Changes reach `main` through a reviewed merge from `dev`.
+
 ## Build the Rust host
 
 ```bash

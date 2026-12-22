@@ -1,14 +1,14 @@
 # 自举计划(BOOTSTRAP_PLAN)
 
-> 2026-12-20 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
+> 2026-12-22 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
 
-## 当前状态（2026-12-20）
+## 当前状态（2026-12-22）
 
 Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。第二、三代 `Main.o` 逐字节一致，各代的 SHA-256 由 `native_selfhost.py` 输出。第三代自检完整编译器源码，报告零错误。Rust 宿主源码、字节码与原生程序通过 O0 和 O2 算术边界及 `Throw` 传播对照。第三代还通过了 4 个 O0 进程、网络和四倍精度回归项目，以及全部 106 个 O2 原生功能项目，零跳过。
 
 Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与 O2 三代自举。两种优化级别下，第二、三代的 `Main` 和 `Main.o` 均逐字节一致。进程路径、网络、TLS 握手和四倍精度测试也在两个优化级别下运行通过。
 
-[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。Stage 4 的宿主完全退役尚未开始。
+[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。GitHub 默认分支是 `main`，日常开发和 CI 入口是 `dev`，旧的 `bootstrap` 分支已退役。Stage 4 的 Rust 宿主完全退役尚未开始。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
@@ -37,9 +37,9 @@ Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与
 | **Stage 1** | frondc 跑在 Rust 引擎上:词法+语法+全套 sema(含 monomorph)。**不碰 LLVM**——验证"Frond 语言表达力足以承载自己的语义系统" | ✓ **完成(2026-08-31:全节差分绿 + 终局验收三级)** |
 | **Stage 2** | 后端使用 LLVM C API 生成目标文件，调用工具链中的 lld 链接 | `native` 已支持 Windows、Linux 和 macOS 的 x86_64 与 ARM64，工具链布局见第四节 |
 | **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 六个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
-| **Stage 4a** | 原生 `fronc` 发行物包含自托管编译器、标准库和 LLVM/lld 资产，运行时不依赖 Rust | **发行实现完成，待全平台 CI 验证**：release workflow 配置六个平台的 `fronc-<target>`、SHA-256 清单和许可证；打包的是通过固定点检查的第 3 代编译器。Windows x64 GNU 包已在本地完成三代自举及压缩包解压冒烟 |
-| **Stage 4b** | 开发流程切换到原生编译器，Rust 仅保留可复现 bootstrap 和差分 oracle | **进行中**：发行脚本可由 Rust 宿主或现有 `fronc` 起步，要求原生编译器生成三代并达到目标文件固定点、通过第三代源码检查，再把第 3 代提升为发行编译器。CI 另会从实际压缩包解压后做独立编译冒烟；当前 release workflow 仍使用 Rust 宿主，下一步可在有首个原生发行版后切换为 `--seed-fronc` |
-| **Stage 4c** | Rust 引擎退役，`fronc` 成为唯一编译器 | 未开始 |
+| **Stage 4a** | 原生 `fronc` 发行物包含自托管编译器、标准库和 LLVM/lld 资产，运行时不依赖 Rust | **完成**：release workflow 已发布六个平台的 `fronc-<target>`、SHA-256 清单和许可证。`v0.2.0-beta` 的发布任务全部通过，发行包来自原生编译器并通过固定点和解压冒烟验证 |
+| **Stage 4b** | 开发流程切换到原生编译器，Rust 仅保留可复现 bootstrap 和差分 oracle | **进行中**：发布工作流已从上一版原生 `fronc` 起步。`dev` 是开发分支，`main` 是默认和发布分支，CI 在两者上运行。下一步是让常规 CI 的自举固定点也从匹配的原生发行包开始，并稳定 Windows TLS 与 Intel macOS 的长时回归 |
+| **Stage 4c** | Rust 引擎退役，`fronc` 成为唯一编译器 | **未开始**：Rust 宿主仍负责旧 `.fndo`、差分 oracle 和部分 CI 准备工作。需先定义 `.fndo` 兼容期，并证明干净环境下的编译、回归和发行流程均不再需要 Rust |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
 (经 std.llvm),不用先写 Rust 后端再移植(双写税 ×2);std.llvm 已趟平
