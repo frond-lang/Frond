@@ -6,6 +6,7 @@ import std.os.Os
 import std.io.Fs
 import std.io.Path
 import std.core.types.Str
+import std.os.Proc
 import module.Loader.{join_path, read_text}
 import module.Toml.{manifest_from}
 
@@ -59,9 +60,47 @@ async fun render_manifest(entry: str): Async<str> {
     }
 }
 
-// Resolve the standard-library root in this order: --std, FRONDC_STD_ROOT, then an upward search from CWD for
-// // <dir>/std/builtin/io/Raw.frond. An empty string means the value was not provided.
-// // This follows the convention used by Env.get.
+// Look beside a packaged native compiler. Standalone releases contain
+// `bin/fronc` and `std/` at the package root, so the compiler can be invoked
+// from any working directory without an environment variable.
+fun is_standalone_compiler(exe: Path): bool {
+    match exe.filename() {
+        "fronc" => true,
+        "fronc.exe" => true,
+        "fronc.bin" => true,
+        _ => false,
+    }
+}
+
+async fun bundled_std_root(): Async<str?> {
+    match Proc.executable() {
+        Error(_) => null,
+        Ok(exe) => {
+            if !is_standalone_compiler(exe) {
+                return null
+            }
+            match exe.parent() {
+                null => null,
+                bin => match bin.parent() {
+                    null => null,
+                    root => {
+                        val candidate = root.join_str("std")
+                        val probe = candidate.join_str("builtin/io/Raw.frond")
+                        match Fs.exists(probe).await() {
+                            Ok(true) => candidate.to_str(),
+                            _ => null,
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+// Resolve the standard-library root in this order: --std, FRONDC_STD_ROOT,
+// the package beside the running compiler, then an upward search from CWD for
+// <dir>/std/builtin/io/Raw.frond. An empty string means the value was not
+// provided. This follows the convention used by Env.get.
 async fun resolve_std_root(flag: str): Async<str?> {
     if flag != "" {
         return norm_path(flag)
@@ -69,6 +108,10 @@ async fun resolve_std_root(flag: str): Async<str?> {
     val env = Env.get("FRONDC_STD_ROOT")
     if env != "" {
         return norm_path(env)
+    }
+    match bundled_std_root().await() {
+        null => {}
+        root => { return root }
     }
     match Os.current_dir() {
         Error(_) => { null }

@@ -13,10 +13,36 @@ import std.core.types.Str
 import backend.runtime.System.{uses_network_runtime}
 import std.ffi.FfiError
 
+fun is_standalone_compiler(exe: Path): bool {
+    match exe.filename() {
+        "fronc" => true,
+        "fronc.exe" => true,
+        "fronc.bin" => true,
+        _ => false,
+    }
+}
+
 pub fun toolchain_dir(): str {
     val env = Env.get("FRONDC_TOOLCHAIN")
     if env != "" {
         return env
+    }
+    // Standalone releases contain `bin/fronc` and `assets/toolchain` at the
+    // package root. Resolve that location from the executable so callers do
+    // not need to run the compiler from the distribution directory.
+    match Proc.executable() {
+        Ok(exe) => {
+            if is_standalone_compiler(exe) {
+                match exe.parent() {
+                    null => {}
+                    bin => match bin.parent() {
+                        null => {}
+                        root => { return root.join_str("assets/toolchain").to_str() }
+                    }
+                }
+            }
+        }
+        Error(_) => {}
     }
     "assets/toolchain"
 }

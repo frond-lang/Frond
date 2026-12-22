@@ -124,11 +124,146 @@ jobs:
           fi
         shell: bash
 
-      - name: Upload to release
+      - name: Upload Rust host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-${{ matrix.target }}-release
+          path: frond-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  # Build the self-hosted compiler and publish a runtime tree that contains no
+  # Rust executable. The Rust host remains a CI-only bootstrap seed.
+  native:
+    name: native (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            rust_target: x86_64-unknown-linux-gnu
+            llvm: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            rust_target: aarch64-unknown-linux-gnu
+            llvm: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
+            llvm: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            rust_target: x86_64-apple-darwin
+            llvm: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-2025
+            target: x86_64-w64-windows-gnu
+            rust_target: x86_64-pc-windows-msvc
+            llvm: x86_64-pc-windows-msvc
+            archive: zip
+            msvc_arch: x64
+          - os: windows-11-vs2026-arm
+            target: aarch64-w64-windows-gnu
+            rust_target: aarch64-pc-windows-msvc
+            llvm: aarch64-w64-windows-gnu
+            archive: zip
+            msvc_arch: amd64_arm64
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/llvm
+          ref: d011b746219a5a770aeb1616a4236e438bfc61db
+          path: llvm
+          sparse-checkout: |
+            llvm/LICENSE.TXT
+          sparse-checkout-cone-mode: false
+
+      - id: setup
+        uses: ./Frond/.github/actions/setup-frond
+        with:
+          rust-target: ${{ matrix.rust_target }}
+          msvc-arch: ${{ matrix.msvc_arch || 'x64' }}
+          prefetch-triple: ${{ matrix.llvm }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install Rust built-ins license source (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: rustup component add rust-src
+
+      - name: Build standalone native compiler
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python Frond/.github/scripts/build-native-release.py \
+            --host "${{ steps.setup.outputs.frond-bin }}" \
+            --toolchain "$FRONDC_TOOLCHAIN" \
+            --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
+            --target "${{ matrix.target }}" \
+            --source-root "$GITHUB_WORKSPACE/Frond" \
+            --output "$GITHUB_WORKSPACE/dist/fronc-${{ matrix.target }}" \
+            --version "${{ inputs.tag || github.ref_name }}"
+
+      - name: Package native compiler (unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: tar czf "fronc-${{ matrix.target }}.tar.gz" -C "dist/fronc-${{ matrix.target }}" .
+
+      - name: Package native compiler (windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/fronc-${{ matrix.target }}/*" -DestinationPath "fronc-${{ matrix.target }}.zip"
+
+      - name: Generate native checksum
+        shell: bash
+        run: |
+          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
+            shasum -a 256 "fronc-${{ matrix.target }}.tar.gz" > "fronc-${{ matrix.target }}.tar.gz.sha256"
+          else
+            sha256sum "fronc-${{ matrix.target }}.zip" > "fronc-${{ matrix.target }}.zip.sha256"
+          fi
+
+      - name: Upload native compiler artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}-release
+          path: fronc-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release assets
+    needs: [build, native]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-release'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish one GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
-          files: |
-            frond-${{ matrix.target }}.*
+          files: release-assets/*

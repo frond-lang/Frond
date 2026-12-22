@@ -17,6 +17,27 @@ fronc native --std std path/to/Main.frond
 
 The [standard library](frondc/STDLIB_ARCHITECTURE_PLAN.md) supplies storage, atomics and platform primitives. The compiler selects [LXR or regions](frondc/MEMORY_ARCHITECTURE.md) and emits the selected code into the same LLVM module as the program. Each entry produces one object file.
 
+## Standalone native compiler releases
+
+Release archives named `fronc-<target>` contain `bin/fronc`, `std/` and the
+matching LLVM/lld assets under `assets/toolchain/`. `MANIFEST.sha256` records
+hashes for all other packaged files. The packaged compiler is the self-hosted
+native compiler and does not need Rust at runtime. Add `bin` to `PATH` and
+invoke it from any directory.
+
+Linux needs glibc 2.28 or newer and a system C++ runtime providing
+`GLIBCXX_3.4.22`. macOS uses the system `libSystem`. Windows archives include
+the native link-view files used by lld.
+
+```bash
+fronc native path/to/Main.frond
+```
+
+The compiler finds the bundled standard library and link view beside its own
+executable. `--std`, `FRONDC_STD_ROOT` and `FRONDC_TOOLCHAIN` remain available
+for development and cross-target builds. The Rust `frond` binary is still the
+bootstrap seed and the interpreter-compatible development host.
+
 ## Build the Rust host
 
 ```bash
