@@ -105,6 +105,14 @@ jobs:
           echo "fronc=$seed_root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
           echo "toolchain=$seed_root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"
 
+      - name: Select macOS SDK for native linking
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ ! -f "${{ steps.seed.outputs.toolchain }}/linkview/libSystem.tbd" ]; then
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
+
       - name: Build standalone native compiler
         shell: bash
         run: |
