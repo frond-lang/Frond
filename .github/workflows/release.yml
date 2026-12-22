@@ -6,133 +6,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build and release (e.g. v0.1.0)'
+        description: 'Tag to build and release (e.g. v0.3.0-beta)'
         required: true
+      seed_tag:
+        description: 'Existing native release used to bootstrap this release'
+        required: false
+        default: 'v0.2.0-beta'
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: frond
-            archive: tar.gz
-            cc: clang
-            cxx: clang++
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            artifact: frond
-            archive: tar.gz
-            cc: clang
-            cxx: clang++
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: frond
-            archive: tar.gz
-            cc: clang
-            cxx: clang++
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact: frond
-            archive: tar.gz
-            cc: clang
-            cxx: clang++
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: frond.exe
-            archive: zip
-            cc: cl
-            cxx: cl
-          - os: windows-11-vs2026-arm
-            target: aarch64-pc-windows-msvc
-            artifact: frond.exe
-            archive: zip
-            cc: cl
-            cxx: cl
-            msvc_arch: amd64_arm64
-
-    runs-on: ${{ matrix.os }}
-    env:
-      CC: ${{ matrix.cc }}
-      CXX: ${{ matrix.cxx }}
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.inputs.tag || github.ref }}
-
-      # ── C/C++ toolchain setup ─────────────────────────────────────────
-      - name: Install C toolchain (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm build-essential
-          clang --version
-
-      - name: Verify C toolchain (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          clang --version
-          xcrun --find clang
-
-      - name: Setup MSVC (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc_arch || 'x64' }}
-
-      - name: Verify C toolchain (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Get-Command cl.exe -ErrorAction Stop
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: core
-
-      - name: Build
-        working-directory: core
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package (unix)
-        if: matrix.archive == 'tar.gz'
-        run: tar czf frond-${{ matrix.target }}.tar.gz -C core/target/${{ matrix.target }}/release ${{ matrix.artifact }}
-
-      - name: Package (windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          Compress-Archive -LiteralPath 'core/target/${{ matrix.target }}/release/${{ matrix.artifact }}' `
-            -DestinationPath 'frond-${{ matrix.target }}.zip'
-
-      - name: Generate checksum
-        run: |
-          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            shasum -a 256 frond-${{ matrix.target }}.tar.gz > frond-${{ matrix.target }}.tar.gz.sha256
-          else
-            sha256sum frond-${{ matrix.target }}.zip > frond-${{ matrix.target }}.zip.sha256
-          fi
-        shell: bash
-
-      - name: Upload Rust host artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: rust-${{ matrix.target }}-release
-          path: frond-${{ matrix.target }}.*
-          if-no-files-found: error
-
-  # Build the self-hosted compiler and publish a runtime tree that contains no
-  # Rust executable. The Rust host remains a CI-only bootstrap seed.
+  # Each release is bootstrapped by the matching native compiler from the
+  # previous release. Rust is not installed or used in this workflow.
   native:
     name: native (${{ matrix.target }})
     strategy:
@@ -141,41 +27,25 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            rust_target: x86_64-unknown-linux-gnu
-            llvm: x86_64-unknown-linux-gnu
             archive: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            rust_target: aarch64-unknown-linux-gnu
-            llvm: aarch64-unknown-linux-gnu
             archive: tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
-            rust_target: aarch64-apple-darwin
-            llvm: aarch64-apple-darwin
             archive: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            rust_target: x86_64-apple-darwin
-            llvm: x86_64-apple-darwin
             archive: tar.gz
           - os: windows-2025
             target: x86_64-w64-windows-gnu
-            rust_target: x86_64-pc-windows-msvc
-            llvm: x86_64-pc-windows-msvc
             archive: zip
-            msvc_arch: x64
           - os: windows-11-vs2026-arm
             target: aarch64-w64-windows-gnu
-            rust_target: aarch64-pc-windows-msvc
-            llvm: aarch64-w64-windows-gnu
             archive: zip
-            msvc_arch: amd64_arm64
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
-    env:
-      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
 
     steps:
       - uses: actions/checkout@v5
@@ -192,30 +62,56 @@ jobs:
             llvm/LICENSE.TXT
           sparse-checkout-cone-mode: false
 
-      - id: setup
-        uses: ./Frond/.github/actions/setup-frond
-        with:
-          rust-target: ${{ matrix.rust_target }}
-          msvc-arch: ${{ matrix.msvc_arch || 'x64' }}
-          prefetch-triple: ${{ matrix.llvm }}
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
-      - name: Install Rust built-ins license source (macOS)
-        if: runner.os == 'macOS'
+      - name: Download native bootstrap package
+        id: seed
         shell: bash
-        run: rustup component add rust-src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_TAG: ${{ inputs.seed_tag || 'v0.2.0-beta' }}
+        run: |
+          set -euxo pipefail
+          archive="fronc-${{ matrix.target }}.${{ matrix.archive }}"
+          seed_root="$RUNNER_TEMP/frond-native-seed"
+          mkdir -p "$seed_root/archive" "$seed_root/tree"
+          gh release download "$SEED_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" \
+            --dir "$seed_root/archive"
+          python - "$seed_root/archive/$archive" "$seed_root/tree" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2])
+          if archive.name.endswith('.tar.gz'):
+              with tarfile.open(archive) as package:
+                  package.extractall(destination, filter='data')
+          elif archive.name.endswith('.zip'):
+              with zipfile.ZipFile(archive) as package:
+                  package.extractall(destination)
+          else:
+              raise SystemExit(f'unsupported native seed archive: {archive}')
+          PY
+          suffix=''
+          if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
+          test -s "$seed_root/tree/bin/fronc$suffix"
+          test -s "$seed_root/tree/assets/toolchain/VERSION"
+          echo "fronc=$seed_root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$seed_root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"
 
       - name: Build standalone native compiler
         shell: bash
         run: |
           set -euxo pipefail
           python Frond/.github/scripts/build-native-release.py \
-            --host "${{ steps.setup.outputs.frond-bin }}" \
-            --toolchain "$FRONDC_TOOLCHAIN" \
+            --seed-fronc "${{ steps.seed.outputs.fronc }}" \
+            --toolchain "${{ steps.seed.outputs.toolchain }}" \
             --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
             --target "${{ matrix.target }}" \
             --source-root "$GITHUB_WORKSPACE/Frond" \
@@ -235,6 +131,7 @@ jobs:
       - name: Generate native checksum
         shell: bash
         run: |
+          set -euxo pipefail
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then
             shasum -a 256 "fronc-${{ matrix.target }}.tar.gz" > "fronc-${{ matrix.target }}.tar.gz.sha256"
           else
@@ -250,7 +147,7 @@ jobs:
 
   publish:
     name: Publish release assets
-    needs: [build, native]
+    needs: [native]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all release assets
