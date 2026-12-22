@@ -1,0 +1,170 @@
+// Atomic.compare_exchange needs structural equality. Keep it above the
+// closure and conversion layers used to implement that comparison.
+import backend.Llvm
+import backend.layout.Scalar.{cmp_build, opaque_ptr, void_ir_value}
+import backend.layout.Types.{agg_kind, llty_for_h}
+import backend.lower.Concurrent.{box_value, managed_pack, runtime_call, unbox_value}
+import backend.lower.Equality.{deep_eq}
+import backend.lower.Variants.{null_global_canon}
+import backend.lower.Variants.{build_throw}
+import backend.lower.Strings.{str_lit_global}
+import backend.layout.Aggregate.{field_index, init_record, record_header, record_layout_h}
+import backend.layout.Scalar.{tmp}
+import backend.Target.{target_data}
+import backend.runtime.Alloc.{alloc_record}
+import backend.runtime.Tracing.{root_value}
+import sema.Semares
+import std.collections.Map
+import types.Arena
+import types.Ty
+import backend.layout.Types.{record_name_of}
+import std.ffi.FfiError
+
+fun result_error(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    result_h: u32, message: u64): Throw<u64, FfiError> {
+    val parts = Arena.thr_parts(a, Arena.resolve(a, result_h))
+    val error_h = Arena.resolve(a, parts.b)
+    var error_name = ""
+    match Arena.get(a, error_h) {
+        TAdt(_) | TGeneric(_) => { error_name = record_name_of(a, error_h) ?? "" }
+        _ => {}
+    }
+    if error_name != "Error" {
+        throw FfiError(Other, "shared operations require Throw<_, Error> to report failures")
+    }
+    val layout = record_layout_h(lib, ctx, cache, a, s, error_h)?
+    val size = Llvm.abi_size_of_type(lib, target_data(), layout)?
+    val error = alloc_record(lib, ctx, cache, b, layout, size, false)?
+    init_record(lib, ctx, b, a, s, error_h, error)?
+    val name = record_name_of(a, error_h) ?? ""
+    val index = field_index(a, s, error_h, "message")
+    if index < 0 {
+        throw FfiError(Other, "error type '{name}' has no message field")
+    }
+    val field = Llvm.build_struct_gep(lib, b, layout, error,
+        record_header(a, error_h) + index as u32, tmp())?
+    Llvm.build_store(lib, b, message, field)?
+    root_value(lib, error)?
+    build_throw(lib, ctx, b, cache, a, s, error, parts.b, true, false, 0u64)
+}
+
+fun fallible_result(lib: Lib, ctx: u64, b: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, result_h: u32, payload: u64, payload_h: u32,
+    failed: u64, message: u64): Throw<u64, FfiError> {
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val slot = Llvm.build_alloca(lib, b, ptr, "shared.result")?
+    val error_block = Llvm.append_block(lib, ctx, fref, "shared.error")?
+    val success_block = Llvm.append_block(lib, ctx, fref, "shared.ok")?
+    val done_block = Llvm.append_block(lib, ctx, fref, "shared.done")?
+    Llvm.build_cond_br(lib, b, failed, error_block, success_block)?
+    Llvm.position_builder_at_end(lib, b, error_block)?
+    val error = result_error(lib, ctx, b, cache, a, s, result_h, message)?
+    Llvm.build_store(lib, b, error, slot)?
+    Llvm.build_br(lib, b, done_block)?
+    Llvm.position_builder_at_end(lib, b, success_block)?
+    val wrapped = build_throw(lib, ctx, b, cache, a, s, payload, payload_h, false, false, 0u64)?
+    Llvm.build_store(lib, b, wrapped, slot)?
+    Llvm.build_br(lib, b, done_block)?
+    Llvm.position_builder_at_end(lib, b, done_block)?
+    val result = Llvm.build_load(lib, b, ptr, slot, "shared.return")?
+    root_value(lib, result)?
+    Ok(result)
+}
+
+pub fun shared_new(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, capacity: u64, value: u64): Throw<u64, FfiError> {
+    val word = Llvm.i64_type(lib, ctx)?
+    val handle = managed_pack(lib, ctx, b, cache, [word], [Llvm.const_null(lib, word)?], 3u64)?
+    runtime_call(lib, ctx, b, "shared_new", "vpwp", [handle, capacity, value])?
+    Ok(handle)
+}
+
+pub fun empty_message(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    elem: u32): Throw<u64, FfiError> {
+    val lt = llty_for_h(lib, ctx, cache, a, s, elem)?
+    val value = if agg_kind(a, s, elem) == 9 { null_global_canon(lib, ctx, cache)? }
+        else { Llvm.const_null(lib, lt)? }
+    box_value(lib, ctx, b, cache, a, s, elem, value)
+}
+
+fun channel_error_message(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, status: u64): Throw<u64, FfiError> {
+    val word = Llvm.i64_type(lib, ctx)?
+    val closed = Llvm.build_icmp(lib, b, status, Llvm.const_int(lib, word, 1u64, false)?, 32u32, "send.closed")?
+    val full = Llvm.build_icmp(lib, b, status, Llvm.const_int(lib, word, 2u64, false)?, 32u32, "send.full")?
+    val cyclic = Llvm.build_icmp(lib, b, status, Llvm.const_int(lib, word, 4u64, false)?, 32u32, "send.cyclic")?
+    val message = Llvm.build_select(lib, b, cyclic,
+        str_lit_global(lib, ctx, cache, "cyclic shared value")?,
+        str_lit_global(lib, ctx, cache, "value cannot cross a shared channel")?, "send.error.message")?
+    val capacity_message = Llvm.build_select(lib, b, full,
+        str_lit_global(lib, ctx, cache, "channel full")?, message, "send.capacity.message")?
+    Llvm.build_select(lib, b, closed,
+        str_lit_global(lib, ctx, cache, "send on closed channel")?, capacity_message, "send.failure.message")
+}
+
+fun atomic_error_message(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, status: u64): Throw<u64, FfiError> {
+    val word = Llvm.i64_type(lib, ctx)?
+    val cyclic = Llvm.build_icmp(lib, b, status, Llvm.const_int(lib, word, 3u64, false)?, 32u32, "atomic.cyclic")?
+    Llvm.build_select(lib, b, cyclic,
+        str_lit_global(lib, ctx, cache, "cyclic shared value")?,
+        str_lit_global(lib, ctx, cache, "value cannot be shared between threads")?, "atomic.error.message")
+}
+
+pub fun shared_method(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    fref: u64, method: str, handle: u64, elem: u32, result_h: u32, args: u64[]): Throw<u64, FfiError> {
+    if method == "recv" {
+        val empty = empty_message(lib, ctx, b, cache, a, s, elem)?
+        val result = runtime_call(lib, ctx, b, "shared_recv", "ppp", [handle, empty])?
+        return unbox_value(lib, ctx, b, cache, a, s, elem, result)
+    }
+    if method == "close" {
+        runtime_call(lib, ctx, b, "shared_close", "vp", [handle])?
+        return void_ir_value(lib, ctx, cache)
+    }
+    val value = if args.len() == 0 { Llvm.const_null(lib, Llvm.ptr_type(lib, ctx)?)? }
+        else { box_value(lib, ctx, b, cache, a, s, elem, args[args.len() - 1])? }
+    if method == "send" {
+        val status = runtime_call(lib, ctx, b, "shared_send", "wpp", [handle, value])?
+        val word = Llvm.i64_type(lib, ctx)?
+        val failed = Llvm.build_icmp(lib, b, status, Llvm.const_null(lib, word)?, 33u32, "send.failed")?
+        val message = channel_error_message(lib, ctx, b, cache, status)?
+        val void_h = Arena.from_scalar_name(a, "void")
+        val empty = Llvm.const_null(lib, word)?
+        return fallible_result(lib, ctx, b, fref, cache, a, s, result_h,
+            empty, void_h, failed, message)
+    }
+    val word = Llvm.i64_type(lib, ctx)?
+    val box = runtime_call(lib, ctx, b, "shared_begin", "pp", [handle])?
+    val old = unbox_value(lib, ctx, b, cache, a, s, elem, box)?
+    var update = Llvm.const_int(lib, word, if method == "load" { 0u64 } else { 1u64 }, false)?
+    if method == "compare_exchange" {
+        val kind = agg_kind(a, s, elem)
+        val same = if kind >= 5 && kind <= 10 {
+            deep_eq(lib, ctx, b, cache, fref, a, s, old, args[0], elem, elem)?
+        } else {
+            cmp_build(lib, b, Arena.get(a, Arena.resolve(a, elem)), old, args[0], 32u32, 1u32)?
+        }
+        update = Llvm.build_zext(lib, b, same, word, "matched")?
+    }
+    val ok = runtime_call(lib, ctx, b, "shared_finish", "wppw", [handle, value, update])?
+    if method == "compare_exchange" {
+        val failed = Llvm.build_icmp(lib, b, ok, Llvm.const_int(lib, word, 1u64, false)?, 34u32, "atomic.error")?
+        val matched = Llvm.build_icmp(lib, b, ok, Llvm.const_int(lib, word, 1u64, false)?, 32u32, "atomic.matched")?
+        val result = Llvm.build_zext(lib, b, matched, word, "atomic.result")?
+        val message = atomic_error_message(lib, ctx, b, cache, ok)?
+        val bool_h = Arena.from_scalar_name(a, "bool")
+        return fallible_result(lib, ctx, b, fref, cache, a, s, result_h,
+            result, bool_h, failed, message)
+    }
+    if method == "store" || method == "swap" {
+        val failed = Llvm.build_icmp(lib, b, ok, Llvm.const_int(lib, word, 1u64, false)?, 34u32, "atomic.failed")?
+        val message = atomic_error_message(lib, ctx, b, cache, ok)?
+        if method == "store" {
+            val empty = Llvm.const_null(lib, word)?
+            val void_h = Arena.from_scalar_name(a, "void")
+            return fallible_result(lib, ctx, b, fref, cache, a, s, result_h,
+                empty, void_h, failed, message)
+        }
+        return fallible_result(lib, ctx, b, fref, cache, a, s, result_h,
+            old, elem, failed, message)
+    }
+    Ok(old)
+}

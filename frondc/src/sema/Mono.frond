@@ -1,0 +1,2023 @@
+// Collect instances for generic call sites, validate trait constraints, and restore type information for instantiated bodies.
+// Instance keys combine the module, function name, and displayed type arguments. While walking declaration bodies,
+// analyze local functions only within their enclosing function declaration.
+
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{array_parts, display, fresh_type_var, make, make_adt, make_fn, make_generic, make_record, new_arena, resolve}
+import types.Ty
+
+import sema.Data.{new_err_path}
+import sema.Envs.{define, root}
+import sema.Semares.{get_expr, get_trait_def, get_type_def, list_has_str, list_remove_str, module_expr_key, module_logical_path, put_dispatch, put_expr, resolve_method_binding, resolve_trait_key, resolve_type_key, trait_def_idx, trait_effective_methods, trait_parent_closure}
+import sema.Ictx.{insert_top, new_ictx, pop_this_type, push_this_type, push_type_bindings}
+import sema.Populate.{from_type_name_full, type_handle_name_matches, type_name_from_node}
+import sema.Typeast.{type_from_ast}
+import sema.Modenv.{str_list_sort}
+import sema.Infer.{infer_expr}
+import sema.Relate.{children}
+import sema.inference.Unify.{return_body_type}
+
+type TraitMethodMode = TraitMethodMode(pub name: str, pub is_async: bool)
+
+fun trait_method_mode_key(name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{name}\u{0}{mode}"
+}
+
+fun trait_method_mode_label(name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async " } else { "" }
+    "{mode}{name}"
+}
+
+// ── Monomorphized signature type resolution ──────────────────────────────────
+// Build a simplified type representation for a monomorphized instance signature. Strip Lazy, nullable,
+// and reference wrappers; represent arrays as bare array types and functions as zero-argument functions returning unknown.
+
+fun resolve_named_flat(a: TypeArena, s: SemaRes, name: str, type_args: u32[],
+    visiting: List<str>): u32 {
+    // First match the name against the current instance’s type arguments to resolve type-parameter placeholders.
+    var i: usize = 0
+    while i < type_args.len() {
+        if type_handle_name_matches(a, type_args[i], name) {
+            return type_args[i]
+        }
+        i = i + 1
+    }
+    // Then resolve builtin scalar names.
+    match from_type_name_full(name) {
+        null => {}
+        t => { return make(a, t) }
+    }
+    // Finally resolve canonical names and alias chains, detecting cycles and recursion deeper than 256 levels.
+    val canonical = resolve_type_key(s, name)
+    if list_has_str(visiting, canonical) {
+        return make_adt(a, canonical, [])
+    }
+    if visiting.len() >= 256 {
+        return make_adt(a, canonical, [])
+    }
+    visiting.push(canonical)
+    var target_ty: u32? = null
+    var target_name: str? = null
+    match get_type_def(s, canonical) {
+        null => {}
+        td => {
+            if td.kind == Data.TAlias {
+                target_ty = td.target_type
+                target_name = td.target_type_name
+            }
+        },
+    }
+    if target_ty != null {
+        list_remove_str(visiting, canonical)
+        return target_ty ?? 0
+    }
+    if target_name != null {
+        val result = resolve_named_flat(a, s, target_name ?? "", type_args, visiting)
+        list_remove_str(visiting, canonical)
+        return result
+    }
+    list_remove_str(visiting, canonical)
+    make_adt(a, canonical, [])
+}
+
+pub fun resolve_tn_flat(a: TypeArena, s: SemaRes, type_ref: i64?, type_args: u32[],
+    ast: AstArena): u32? {
+    match type_ref {
+        null => { return null }
+        tr => {
+            val tn = ast.ty(tr).node
+            match tn {
+                TNamed(name) => {
+                    val visiting = List.empty<str>()
+                    resolve_named_flat(a, s, name, type_args, visiting)
+                },
+                TGeneric(name, args) => {
+                    // Unwrap Lazy<T>. For other generic types, discard the arguments and use a bare Generic.
+                    if name == "Lazy" && args.len() > 0 {
+                        match resolve_tn_flat(a, s, args[0], type_args, ast) {
+                            null => {}
+                            inner => { return inner }
+                        }
+                    }
+                    make_generic(a, name, [])
+                },
+                TNullable(inner) => {
+                    resolve_tn_flat(a, s, inner, type_args, ast)
+                },
+                TRef(inner) => {
+                    var iname = "ref"
+                    match type_name_from_node(ast, inner) {
+                        null => {}
+                        n => { iname = n }
+                    }
+                    val canonical = resolve_type_key(s, iname)
+                    make_adt(a, canonical, [])
+                },
+                TRawPtr(inner) => {
+                    var iname = "ptr"
+                    match type_name_from_node(ast, inner) {
+                        null => {}
+                        n => { iname = n }
+                    }
+                    val canonical = resolve_type_key(s, iname)
+                    make_adt(a, canonical, [])
+                },
+                TRecord(_) => { make_record(a, [], null) },
+                TFunction(_, _) => {
+                    val ret = make(a, TUnknown)
+                    make_fn(a, [], ret)
+                },
+                TArray(_, _) => { make_adt(a, "array", []) },
+                TThis => {
+                    var i: usize = 0
+                    while i < type_args.len() {
+                        if type_handle_name_matches(a, type_args[i], "This") {
+                            return type_args[i]
+                        }
+                        i = i + 1
+                    }
+                    make_adt(a, "This", [])
+                },
+                TKindAnn(inner, _) => {
+                    resolve_tn_flat(a, s, inner, type_args, ast)
+                },
+            }
+        },
+    }
+}
+
+// ── Function declaration index ───────────────────────────────────────────────
+
+pub type FTabs = FTabs(
+    // Execution-mode keys use "module\0name\0sync|async". The unqualified key keeps the default declaration.
+    pub decls: Map<str, Sd>,
+    // Map "module\0name" to the declaration module arena.
+    pub arenas: Map<str, AstArena>,
+    // Record module names in registration order.
+    pub modules: List<str>,
+    // Map path suffixes to module indexes. Use -1 when multiple modules share a suffix.
+    pub suffix_owner: Map<str, i64>,
+    // Map bare names to their defining modules in registration order.
+    pub owners: Map<str, List<str>>,
+)
+
+pub fun ftabs_new(): FTabs {
+    FTabs(Map.empty<str, Sd>(), Map.empty<str, AstArena>(), List.empty<str>(),
+        Map.empty<str, i64>(), Map.empty<str, List<str>>())
+}
+
+fun ftabs_key(module: str, name: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{module}\u{0}{name}\u{0}{mode}"
+}
+
+fun ftabs_default_key(module: str, name: str): str {
+    "{module}\u{0}{name}"
+}
+
+pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
+    val row = t.modules.len() as i64
+    t.modules.push(m.name)
+    var base = m.name
+    if Str.ends_with(base, ".frond") {
+        base = Str.substring(base, 0, base.len() - 6)
+    }
+    val segments = Str.split(base, "/")
+    var suffix = ""
+    var n = segments.len()
+    loop {
+        match t.suffix_owner.get(suffix) {
+            null => { t.suffix_owner.set(suffix, row) }
+            prev => {
+                if prev >= 0 && (t.modules.get(prev as usize) ?? "") != m.name {
+                    t.suffix_owner.set(suffix, -1)
+                }
+            },
+        }
+        if n == 0 { break }
+        n = n - 1
+        suffix = segments[n] + "/" + suffix
+    }
+    var di: usize = 0
+    while di < m.decls.len() {
+        match m.decls[di].decl {
+            FunDeclD(_, name, _, _, _, _, asynchronous, _, _, _) => {
+                val key = ftabs_key(m.name, name, asynchronous)
+                t.decls.set(key, m.decls[di])
+                t.arenas.set(key, m.arena)
+                val default_key = ftabs_default_key(m.name, name)
+                if !asynchronous || !t.decls.has(default_key) {
+                    t.decls.set(default_key, m.decls[di])
+                    t.arenas.set(default_key, m.arena)
+                }
+                match t.owners.get(name) {
+                    null => {
+                        val bucket = List.empty<str>()
+                        bucket.push(m.name)
+                        t.owners.set(name, bucket)
+                    },
+                    l => {
+                        // Deduplicate same-named entries. A module can be loaded through both the builtin set and an explicit import under a dependency key,
+                        // so inserting it twice would make the len == 1 uniqueness check report multiple owners and suppress
+                        // instantiation of a bare-name call such as print.
+                        var dup = false
+                        var dk: usize = 0
+                        while dk < (l ?? List.empty<str>()).len() {
+                            if ((l ?? List.empty<str>()).get(dk) ?? "") == m.name {
+                                dup = true
+                            }
+                            dk = dk + 1
+                        }
+                        if !dup {
+                            (l ?? List.empty<str>()).push(m.name)
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+        di = di + 1
+    }
+}
+
+// Resolve a bare name to the caller’s own module or a unique defining module. Return null when ownership is ambiguous.
+pub fun ftabs_resolve_owner(t: FTabs, name: str, from: str): str? {
+    match t.owners.get(name) {
+        null => { return null }
+        owners => {
+            var i: usize = 0
+            while i < owners.len() {
+                if (owners.get(i) ?? "") == from {
+                    return owners.get(i)
+                }
+                i = i + 1
+            }
+            if owners.len() == 1 {
+                return owners.get(0)
+            }
+            null
+        },
+    }
+}
+
+// Resolve a namespace receiver path to one module name. Return null when the path is ambiguous.
+pub fun ftabs_module_by_path(t: FTabs, segs: str[]): str? {
+    var suffix = ""
+    var i: usize = 0
+    while i < segs.len() {
+        if Str.contains(segs[i], "/") { return null }
+        suffix = suffix + segs[i] + "/"
+        i = i + 1
+    }
+    val row = t.suffix_owner.get(suffix) ?? -1
+    if row < 0 { return null }
+    t.modules.get(row as usize)
+}
+
+// If two modules share a suffix, resolve the qualifier against the
+// caller's imports. The same decision is used at collection and emission.
+pub fun ftabs_qualified_module(t: FTabs, s: SemaRes, caller: str, segs: str[]): str? {
+    val unique = ftabs_module_by_path(t, segs)
+    if unique != null { return unique }
+    val path = Semares.str_join(segs, ".")
+    val anchor = Semares.resolve_module_qualifier(s, caller, path)
+    if anchor == null || anchor.is_std { return null }
+    val expected = anchor!.anchor + "._"
+    var i: usize = 0
+    var found: str? = null
+    while i < t.modules.len() {
+        val owner = t.modules.get(i)!
+        if Semares.canonical_type_key(owner, "_") == expected {
+            if found != null { return null }
+            found = t.modules.get(i)
+        }
+        i = i + 1
+    }
+    found
+}
+
+fun ftabs_decl(t: FTabs, module: str, name: str): Sd? {
+    t.decls.get(ftabs_default_key(module, name))
+}
+
+pub fun ftabs_decl_mode(t: FTabs, module: str, name: str, asynchronous: bool): Sd? {
+    match t.decls.get(ftabs_key(module, name, asynchronous)) {
+        null => t.decls.get(ftabs_default_key(module, name))
+        decl => decl
+    }
+}
+
+pub fun ftabs_arena_mode(t: FTabs, module: str, name: str, asynchronous: bool): AstArena? {
+    match t.arenas.get(ftabs_key(module, name, asynchronous)) {
+        null => t.arenas.get(ftabs_default_key(module, name))
+        arena => arena
+    }
+}
+
+fun ftabs_arena(t: FTabs, module: str, name: str): AstArena? {
+    t.arenas.get(ftabs_default_key(module, name))
+}
+
+// Return the path segments when the receiver is a plain module path made from Ident and FieldAccess nodes.
+fun recv_path_segments(ast: AstArena, recv0: i64): List<str>? {
+    val segs = List.empty<str>()
+    var recv = recv0
+    var go = true
+    while go {
+        match ast.expr(recv).node {
+            Ident(name) => {
+                segs.push(name)
+                go = false
+            },
+            FieldAccessE(r, field) => {
+                segs.push(field)
+                recv = r
+            },
+            _ => { return null }
+        }
+    }
+    // Return the segments in the original path order.
+    val out = List.empty<str>()
+    var i: i64 = segs.len() as i64 - 1
+    while i >= 0 {
+        out.push(segs.get(i as usize) ?? "")
+        i = i - 1
+    }
+    out
+}
+
+// ── Structural instance-cache keys ──────────────────────────────────────
+
+pub fun mono_cache_key(a: TypeArena, module_name: str, func_name: str, type_args: u32[], asynchronous: bool): str {
+    var key = "{module_name}\u{1}{func_name}"
+    if asynchronous { key = key + "\u{1}async" }
+    var i: usize = 0
+    while i < type_args.len() {
+        key = key + "\u{1}" + display(a, type_args[i])
+        i = i + 1
+    }
+    key
+}
+
+
+// String-array membership check.
+fun tp_has(arr: str[], key: str): bool {
+    var i: usize = 0
+    while i < arr.len() {
+        if arr[i] == key {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// ── Infer type arguments for a generic call ─────────────────────────────
+
+// Follow the declared shape instead of treating a container as its element.
+// This also handles arguments nested inside a record, reference or callback.
+fun bind_type_arguments(a: TypeArena, s: SemaRes, owner: str, ast: AstArena, id: i64, actual: u32,
+    names: str[], bindings: Map<str, u32>): void {
+    val h = resolve(a, actual)
+    val ty = Arena.get(a, h)
+    match ty { TUnknown | TTypeVar(_) | TVoid => { return } _ => {} }
+    match ast.ty(id).node {
+        TNamed(name) => {
+            if tp_has(names, name) && !bindings.has(name) { bindings.set(name, h) }
+        }
+        TGeneric(name, args) => {
+            // Alias parameters need not follow the order of the target's
+            // children. Resolve them in the callee's module before matching
+            // the caller's syntax, e.g. MapFn<A, B> = (A) -> B.
+            val td = Semares.get_type_def_in(s, owner, name)
+            if td != null && td!.kind == Data.TAlias && td!.target_type != null && td!.type_params.len() == args.len() {
+                var j: usize = 0
+                while j < args.len() {
+                    val found = Relate.match_type_param(a, td!.type_params[j], td!.target_type!, h)
+                    if found != null {
+                        bind_type_arguments(a, s, owner, ast, args[j], found!, names, bindings)
+                    }
+                    j = j + 1
+                }
+                return
+            }
+            var inner: u32[] = []
+            match ty {
+                TAdt(_) => {
+                    val parts = Arena.adt_parts(a, h)
+                    if Semares.tail_seg(parts.a) == Semares.tail_seg(name) { inner = parts.b }
+                }
+                TGeneric(_) => {
+                    val parts = Arena.generic_parts(a, h)
+                    if Semares.tail_seg(parts.a) == Semares.tail_seg(name) { inner = parts.b }
+                }
+                TThrow(_) => { val pair = Arena.thr_parts(a, h)
+                    inner = [pair.a, pair.b] }
+                TAsync(_) => { inner = [Arena.async_value(a, h)] }
+                TChannel(_) => { inner = [Arena.channel_elem(a, h)] }
+                TSender(_) => { inner = [Arena.sender_elem(a, h)] }
+                TReceiver(_) => { inner = [Arena.receiver_elem(a, h)] }
+                TAtomic(_) => { inner = [Arena.atomic_elem(a, h)] }
+                TLazy(_) => { inner = [Arena.lazy_value(a, h)] }
+                _ => {}
+            }
+            var i: usize = 0
+            while i < args.len() && i < inner.len() {
+                bind_type_arguments(a, s, owner, ast, args[i], inner[i], names, bindings)
+                i = i + 1
+            }
+        }
+        TArray(element, _) => {
+            match ty {
+                TArray(_) => { bind_type_arguments(a, s, owner, ast, element, array_parts(a, h).a, names, bindings) }
+                _ => {}
+            }
+        }
+        TRef(inner) | TRawPtr(inner) => {
+            match ty {
+                TRef(_) => { bind_type_arguments(a, s, owner, ast, inner, Arena.ref_parts(a, h).a, names, bindings) }
+                _ => {}
+            }
+        }
+        TNullable(inner) => {
+            val value = match ty { TNullable(_) => Arena.nullable_inner(a, h), _ => h }
+            bind_type_arguments(a, s, owner, ast, inner, value, names, bindings)
+        }
+        TFunction(ps, ret) => {
+            match ty {
+                TFn(_) => {
+                    val fn = Arena.fn_parts(a, h)
+                    var i: usize = 0
+                    while i < ps.len() && i < fn.ps.len() {
+                        bind_type_arguments(a, s, owner, ast, ps[i], fn.ps[i], names, bindings)
+                        i = i + 1
+                    }
+                    bind_type_arguments(a, s, owner, ast, ret, fn.ret, names, bindings)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64[],
+    type_args_hint: i64[], type_params: str[], fd_decl: Sd, fd_ast: AstArena,
+    ast: AstArena, module_name: str, owner: str): u32[] {
+    // Resolve explicit type arguments written at the call site first.
+    if type_args_hint.len() > 0 {
+        var args: u32[] = []
+        var i: usize = 0
+        while i < type_args_hint.len() {
+            match resolve_tn_flat(a, s, type_args_hint[i], [], ast) {
+                null => {
+                    Semares.add_error(s, new_err(
+                        "failed to resolve type argument in {func_name}", 0, 0))
+                    args = args ++ [make(a, TUnknown)]
+                },
+                h => { args = args ++ [h ?? 0] },
+            }
+            i = i + 1
+        }
+        return args
+    }
+    // If no explicit arguments are given, infer type parameters from parameter and argument types.
+    var params: Prm[] = []
+    var rt: i64? = null
+    match fd_decl.decl {
+        FunDeclD(_, _, _, ps, r0, _, _, _, _, _) => {
+            params = ps
+            rt = r0
+        },
+        _ => {},
+    }
+    val name_to_handle = Map.empty<str, u32>()
+    val param_count = if params.len() < arguments.len() { params.len() } else { arguments.len() }
+
+    // Build inferred substitutions from named type parameters and argument-expression types.
+    var i: usize = 0
+    while i < param_count {
+        match params[i].ta {
+            null => {}
+            pt => {
+                match get_expr(s, module_name, arguments[i]) {
+                    null => {}
+                    info => {
+                        // The null literal carries the shared nullable shape
+                        // inferred at the call site, even when a bare value
+                        // bound T first. A declared T? still binds its payload.
+                        match ast.expr(arguments[i]).node {
+                            NullLit => {
+                                match fd_ast.ty(pt).node {
+                                    TNamed(name) => {
+                                        if tp_has(type_params, name) {
+                                            name_to_handle.set(name, resolve(a, info ?? 0))
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                        bind_type_arguments(a, s, owner, fd_ast, pt, info ?? 0, type_params, name_to_handle)
+                    }
+                }
+            },
+        }
+        i = i + 1
+    }
+
+    // Infer array parameters from argument element types. Treat a string argument as a sequence of u8 elements.
+    i = 0
+    while i < param_count {
+        match params[i].ta {
+            null => {}
+            pt => {
+                match fd_ast.ty(pt).node {
+                    TArray(elem, _) => {
+                        match fd_ast.ty(elem).node {
+                            TNamed(pname) => {
+                                if tp_has(type_params, pname) && !name_to_handle.has(pname) {
+                                    match get_expr(s, module_name, arguments[i]) {
+                                        null => {}
+                                        info => {
+                                            val r = resolve(a, info ?? 0)
+                                            match Arena.get(a, r) {
+                                                TArray(_) => {
+                                                    name_to_handle.set(pname, array_parts(a, r).a)
+                                                },
+                                                TStr => {
+                                                    name_to_handle.set(pname, make(a, TU8))
+                                                },
+                                                _ => {},
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+        i = i + 1
+    }
+
+    // Use lambda parameter annotations and return annotations to infer function parameters.
+    i = 0
+    while i < param_count {
+        match params[i].ta {
+            null => {}
+            pt => {
+                match fd_ast.ty(pt).node {
+                    TFunction(fn_params, fn_ret) => {
+                        match ast.expr(arguments[i]).node {
+                            LambdaE(lambda_params, lambda_body, _, lambda_rt) => {
+                                // Match function parameters against lambda parameter annotations.
+                                val match_count = if fn_params.len() < lambda_params.len() { fn_params.len() } else { lambda_params.len() }
+                                var j: usize = 0
+                                while j < match_count {
+                                    match fd_ast.ty(fn_params[j]).node {
+                                        TNamed(fp_name) => {
+                                            if tp_has(type_params, fp_name) && !name_to_handle.has(fp_name) {
+                                                match lambda_params[j].ta {
+                                                    null => {}
+                                                    lt => {
+                                                        match resolve_tn_flat(a, s, lt, [], ast) {
+                                                            null => {}
+                                                            h => { name_to_handle.set(fp_name, h ?? 0) }
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                    j = j + 1
+                                }
+                                // Match a function return annotation against the lambda return annotation.
+                                match fd_ast.ty(fn_ret).node {
+                                    TNamed(ret_name) => {
+                                        if tp_has(type_params, ret_name) && !name_to_handle.has(ret_name) {
+                                            var got: u32? = null
+                                            match lambda_rt {
+                                                null => {
+                                                    got = infer_lambda_return_type(a, s, lambda_body, ast, module_name)
+                                                },
+                                                lrt => {
+                                                    match resolve_tn_flat(a, s, lrt, [], ast) {
+                                                        null => {}
+                                                        h => { got = if true { h } else { null } }
+                                                    }
+                                                },
+                                            }
+                                            match got {
+                                                null => {}
+                                                g => { name_to_handle.set(ret_name, g) }
+                                            }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+        i = i + 1
+    }
+
+    // A nullary variant (None, Nil, ...) carries no value of an otherwise
+    // unconstrained type parameter. Use the bottom type only for those holes.
+    i = 0
+    while i < param_count && name_to_handle.len() < type_params.len() {
+        match ast.expr(arguments[i]).node {
+            Ident(ctor_name) => {
+                val ctor = Semares.get_ctor_def(s, ctor_name)
+                if ctor != null && ctor.field_types.len() == 0 && params[i].ta != null {
+                    match fd_ast.ty(params[i].ta!).node {
+                        TGeneric(name, inner) => {
+                            if Semares.tail_seg(ctor.type_name) == Semares.tail_seg(name) {
+                                var j: usize = 0
+                                while j < inner.len() {
+                                    match fd_ast.ty(inner[j]).node {
+                                        TNamed(tp) => {
+                                            if tp_has(type_params, tp) && !name_to_handle.has(tp) {
+                                                name_to_handle.set(tp, make(a, TNever))
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    j = j + 1
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+    // Preserve type parameters that could not be inferred as same-named placeholder ADTs.
+    var args: u32[] = []
+    var ti: usize = 0
+    while ti < type_params.len() {
+        match name_to_handle.get(type_params[ti]) {
+            null => {
+                args = args ++ [make_adt(a, type_params[ti], [])]
+            },
+            h => { args = args ++ [h ?? 0] },
+        }
+        ti = ti + 1
+    }
+    args
+}
+
+// Determine the lambda return type from an explicit annotation, the body expression ExprInfo, or the block tail ExprInfo.
+fun infer_lambda_return_type(a: TypeArena, s: SemaRes,
+    body: LBody, ast: AstArena, module_name: str): u32? {
+    match body {
+        LExpr(body_expr) => {
+            get_expr(s, module_name, body_expr)
+        },
+        LBlock(block_expr) => {
+            match ast.expr(block_expr).node {
+                BlockE(_, trailing) => {
+                    match trailing {
+                        null => { null }
+                        t => {
+                            get_expr(s, module_name, t ?? 0)
+                        },
+                    }
+                },
+                _ => { null }
+            }
+        },
+    }
+}
+
+// ── Create monomorphized instances ──────────────────────────────────────────
+
+pub fun get_or_create_instance(a: TypeArena, s: SemaRes, func_name: str, type_args: u32[],
+    fd_decl: Sd, ast: AstArena, tables: FTabs, in_progress: Map<str, i64>,
+    module_name: str): i64 {
+    var is_async = false
+    match fd_decl.decl {
+        FunDeclD(_, _, _, _, _, _, asynchronous, _, _, _) => { is_async = asynchronous }
+        _ => {}
+    }
+    val cache_key = mono_cache_key(a, module_name, func_name, type_args, is_async)
+    // Reuse an existing instance when available.
+    match s.monomorph_index.get(cache_key) {
+        null => {}
+        idx => { return idx ?? 0 }
+    }
+    // Return an instance while it is being created so recursive references can resolve.
+    match in_progress.get(cache_key) {
+        null => {}
+        existing => { return existing ?? 0 }
+    }
+    if in_progress.len() >= 256 {
+        return -1
+    }
+    var type_params: str[] = []
+    var params: Prm[] = []
+    var rt: i64? = null
+    var body: i64 = 0
+    match fd_decl.decl {
+        FunDeclD(_, _, tps, ps, r0, b, _, _, _, _) => {
+            var k: usize = 0
+            while k < tps.len() {
+                type_params = type_params ++ [tps[k].name]
+                k = k + 1
+            }
+            params = ps
+            rt = r0
+            body = b
+        },
+        _ => {},
+    }
+    val instance_id = s.monomorph_instances.len() as i64
+    // Resolve the return type using the concrete type arguments.
+    var return_handle = make(a, TUnknown)
+    match resolve_tn_flat(a, s, rt, type_args, ast) {
+        null => {
+            Semares.add_error(s, new_err("failed to resolve return type of {func_name}", 0, 0))
+        },
+        h => { return_handle = h ?? 0 },
+    }
+    // Register the instance before replay so recursive calls can refer to it.
+    s.monomorph_instances.push(Mono(instance_id, func_name, module_name, type_args,
+        return_handle, is_async, 0))
+    in_progress.set(cache_key, instance_id)
+    // Replay the function body to create instance-specific expression types and discover nested calls.
+    val local_count = resolve_instance_body_types(a, s, type_params, params, rt, is_async, body,
+        type_args, ast, tables, in_progress, module_name, instance_id)
+    // Store the complete instance and index it by its canonical key.
+    s.monomorph_instances.set(instance_id as usize, Mono(instance_id, func_name, module_name,
+        type_args, return_handle, is_async, local_count))
+    s.monomorph_index.set(cache_key, instance_id)
+    instance_id
+}
+
+// The staging area belongs to the current function body. Collect nested instances only after commit; inference can still read the previously committed types.
+fun begin_replay(s: SemaRes, ast: AstArena): InstCtx {
+    val size = ast.exprs.len()
+    if size > s.replay_types.len() {
+        s.replay_types = [0u64, ..size]
+    }
+    InstCtx(s.replay_types, List.empty<i64>(), List.empty<i64>(), false)
+}
+
+// Cache only instances that do not depend on mutable type slots. Child handles refer to earlier slots by construction, so cyclic structures are rejected.
+fun stable_type(a: TypeArena, h: u32): bool {
+    val ty = Arena.get(a, h)
+    match ty {
+        TTypeVar(_) | TUnknown | TNever | TTraitObject(_) => { return false }
+        _ => {}
+    }
+    if Ty.is_atomic_unit(ty) { return true }
+    val parts = children(a, h)
+    var i: usize = 0
+    while i < parts.len() {
+        if parts[i] >= h || !stable_type(a, parts[i]) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fun save_body_types(a: TypeArena, s: SemaRes, instance_id: i64, module_name: str,
+    type_args: u32[], replay: InstCtx): void {
+    val cache = match s.instance_types {
+        null => { return }
+        table => { table }
+    }
+    var i: usize = 0
+    while i < type_args.len() {
+        if !stable_type(a, type_args[i]) { return }
+        i = i + 1
+    }
+    val n = replay.touched.len()
+    val handles = [0u32, ..(n + replay.locals.len())]
+    i = 0
+    while i < n {
+        val expr = replay.touched.get(i) ?? 0
+        val h = (replay.types[expr as usize] - 1u64) as u32
+        if !stable_type(a, h) { return }
+        handles[i] = h
+        i = i + 1
+    }
+    i = 0
+    while i < replay.locals.len() {
+        val stmt = replay.locals.get(i) ?? 0
+        match Semares.get_local_decl(s, module_name, stmt) {
+            null => { return }
+            ty => {
+                val h = ty ?? 0
+                if !stable_type(a, h) { return }
+                handles[n + i] = h
+            }
+        }
+        i = i + 1
+    }
+    cache.set("{instance_id}", BodyTypes(replay.touched, replay.locals, handles))
+}
+
+fun restore_body_types(s: SemaRes, inst: Mono, ast: AstArena): bool {
+    val cache = match s.instance_types {
+        null => { return false }
+        table => { table }
+    }
+    val saved = match cache.get("{inst.instance_id}") {
+        null => { return false }
+        hit => { hit }
+    }
+    val n = saved.expressions.len()
+    var i: usize = 0
+    while i < n {
+        put_expr(s, inst.module_name, saved.expressions.get(i) ?? 0, saved.handles[i], true, ast)
+        i = i + 1
+    }
+    i = 0
+    while i < saved.locals.len() {
+        Semares.put_local_decl(s, inst.module_name, saved.locals.get(i) ?? 0, saved.handles[n + i], ast)
+        i = i + 1
+    }
+    true
+}
+
+fun commit_replay(s: SemaRes, module_name: str, replay: InstCtx, ast: AstArena): void {
+    var i: usize = 0
+    while i < replay.touched.len() {
+        val expr = replay.touched.get(i) ?? 0
+        val index = expr as usize
+        put_expr(s, module_name, expr, (replay.types[index] - 1u64) as u32, true, ast)
+        replay.types[index] = 0u64
+        i = i + 1
+    }
+}
+
+// Re-infer the function body with concrete type arguments and collect nested generic calls.
+fun resolve_instance_body_types(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
+    rt: i64?, is_async: bool, body: i64, type_args: u32[], ast: AstArena, tables: FTabs,
+    in_progress: Map<str, i64>, module_name: str, instance_id: i64): i64 {
+    // Re-infer the body in a separate inference context using the instance arguments.
+    val saved_sema_module = s.current_module_name
+    val ictx2 = new_ictx()
+    ictx2.current_module_name = module_name
+    s.current_module_name = module_name
+    // Enter generic bindings as rigid variables, then replace them with concrete arguments through enter_instantiation_mode.
+    var tps: Tp[] = []
+    var k: usize = 0
+    while k < type_params.len() {
+        tps = tps ++ [Tp(type_params[k], null, [])]
+        k = k + 1
+    }
+    if tps.len() > 0 {
+        push_type_bindings(ictx2, a, tps)
+    }
+    val instc = begin_replay(s, ast)
+    instc.reusable = instance_id >= 0 && s.instance_types != null
+    ictx2.inst = instc
+    k = 0
+    while k < type_params.len() && k < type_args.len() {
+        insert_top(ictx2, type_params[k], type_args[k])
+        k = k + 1
+    }
+    // Use the declaration module environment as the parent so unqualified names resolve there first.
+    var parent_env = root(s.env)
+    match module_logical_path(module_name) {
+        null => {}
+        lp => {
+            match s.module_envs.get(lp) {
+                null => {}
+                me => { parent_env = me ?? 0 }
+            }
+        },
+    }
+    val fn_env = Envs.child(s.env, parent_env)
+    var pi: usize = 0
+    while pi < params.len() {
+        var h = fresh_type_var(a)
+        match params[pi].ta {
+            null => {}
+            ta => { h = type_from_ast(ictx2, a, s, ta, ast) }
+        }
+        define(s.env, fn_env, params[pi].name, h)
+        pi = pi + 1
+    }
+    var ret_ty = fresh_type_var(a)
+    match rt {
+        null => {}
+        r0 => { ret_ty = type_from_ast(ictx2, a, s, r0, ast) }
+    }
+    ictx2.expected_return = return_body_type(a, ret_ty, is_async)
+    val _bt = infer_expr(ictx2, a, s, body, ast, fn_env, ictx2.expected_return)
+    if instc.reusable { save_body_types(a, s, instance_id, module_name, type_args, instc) }
+    commit_replay(s, module_name, instc, ast)
+    s.current_module_name = saved_sema_module
+    // Walk inferred function bodies and collect nested generic call sites.
+    walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
+    instc.touched.len() as i64
+}
+
+// Replay generic type-method bodies for the backend. During checking, only free functions get instances;
+// type methods follow a shared subgraph with soft-value types. The backend needs substituted body types
+// for static layout. This replay follows the same structure as resolve_instance_body_types and also calls
+// push_this_type with the receiver instance type, because TThis parameters and bare fields are resolved through this.
+// Merge replayed types into expr_types, keyed by declaration module and expression ID. The backend consumes them
+// in an immediate replay-then-lower sequence.
+pub fun replay_method_body(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
+    rt: i64?, is_async: bool, body: i64, type_args: u32[], this_h: u32,
+    ast: AstArena, tables: FTabs, in_progress: Map<str, i64>, module_name: str): void {
+    replay_lexical_body(a, s, type_params, params, rt, is_async, body, type_args, this_h,
+        ast, tables, in_progress, module_name, [], [])
+}
+
+// Captures and the recursive binding belong to this particular lexical
+// instance. Recreate them before inferring its body and any nested calls.
+pub fun replay_lexical_body(a: TypeArena, s: SemaRes, type_params: str[], params: Prm[],
+    rt: i64?, is_async: bool, body: i64, type_args: u32[], this_h: u32,
+    ast: AstArena, tables: FTabs, in_progress: Map<str, i64>, module_name: str,
+    bindings: str[], types: u32[]): void {
+    val saved_sema_module = s.current_module_name
+    val ictx2 = new_ictx()
+    ictx2.current_module_name = module_name
+    s.current_module_name = module_name
+    var tps: Tp[] = []
+    var k: usize = 0
+    while k < type_params.len() {
+        tps = tps ++ [Tp(type_params[k], null, [])]
+        k = k + 1
+    }
+    if tps.len() > 0 {
+        push_type_bindings(ictx2, a, tps)
+    }
+    if this_h != 0 { push_this_type(ictx2, this_h) }
+    val instc = begin_replay(s, ast)
+    ictx2.inst = instc
+    k = 0
+    while k < type_params.len() && k < type_args.len() {
+        insert_top(ictx2, type_params[k], type_args[k])
+        k = k + 1
+    }
+    var parent_env = root(s.env)
+    match module_logical_path(module_name) {
+        null => {}
+        lp => {
+            match s.module_envs.get(lp) {
+                null => {}
+                me => { parent_env = me ?? 0 }
+            }
+        },
+    }
+    val fn_env = Envs.child(s.env, parent_env)
+    var pi: usize = 0
+    while pi < bindings.len() {
+        define(s.env, fn_env, bindings[pi], types[pi])
+        pi = pi + 1
+    }
+    pi = 0
+    while pi < params.len() {
+        var h = fresh_type_var(a)
+        match params[pi].ta {
+            null => {}
+            ta => { h = type_from_ast(ictx2, a, s, ta, ast) }
+        }
+        define(s.env, fn_env, params[pi].name, h)
+        pi = pi + 1
+    }
+    var ret_ty = fresh_type_var(a)
+    match rt {
+        null => {}
+        r0 => { ret_ty = type_from_ast(ictx2, a, s, r0, ast) }
+    }
+    ictx2.expected_return = return_body_type(a, ret_ty, is_async)
+    val _bt = infer_expr(ictx2, a, s, body, ast, fn_env, ictx2.expected_return)
+    commit_replay(s, module_name, instc, ast)
+    if this_h != 0 { pop_this_type(ictx2) }
+    s.current_module_name = saved_sema_module
+    walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
+}
+
+
+// Restore instance-specific types before emission. Multiple instances share the call-site table, so rebind nested calls for the current instance.
+pub fun replay_instance_types(a: TypeArena, s: SemaRes, inst: Mono,
+    tables: FTabs, in_progress: Map<str, i64>): void {
+    match ftabs_decl_mode(tables, inst.module_name, inst.func_name, inst.is_async) {
+        null => {}
+        sd0 => {
+            val sd = sd0 ?? m_decls_dummy()
+            var type_params: str[] = []
+            var params: Prm[] = []
+            var rt: i64? = null
+            var is_async = false
+            var body: i64 = 0
+            match sd.decl {
+                FunDeclD(_, _, tps, ps, r0, b, ia, _, _, _) => {
+                    var k: usize = 0
+                    while k < tps.len() {
+                        type_params = type_params ++ [tps[k].name]
+                        k = k + 1
+                    }
+                    params = ps
+                    rt = r0
+                    is_async = ia
+                    body = b
+                },
+                _ => { return },
+            }
+            match ftabs_arena_mode(tables, inst.module_name, inst.func_name, inst.is_async) {
+                null => {}
+                ast0 => {
+                    val ast = ast0 ?? new_arena()
+                    if restore_body_types(s, inst, ast) {
+                        walk_expr_m(a, body, ast, tables, in_progress, s, inst.module_name)
+                        return
+                    }
+                    val _ = resolve_instance_body_types(a, s, type_params, params, rt, is_async, body,
+                        inst.type_args, ast, tables, in_progress, inst.module_name, -1)
+                },
+            }
+        },
+    }
+}
+
+// Use an empty Sd fallback. This is unreachable for a non-null type because path validation has already rejected null.
+pub fun m_decls_dummy(): Sd {
+    Sd(Span(0, 0), FunDeclD(Priv, "", [], [], null, 0, false, false, [], null))
+}
+
+// ── Call-site handling ──────────────────────────────────────────────────────
+
+// Direct call with an identifier as the callee.
+fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i64[],
+    call_expr: i64, ast: AstArena, tables: FTabs, in_progress: Map<str, i64>,
+    s: SemaRes, module_name: str): void {
+    var func_name = ""
+    match ast.expr(callee).node {
+        Ident(name) => { func_name = name }
+        _ => { return }
+    }
+    // Resolve ownership to the caller’s module or a unique definition. Skip ambiguous names.
+    val own0 = ftabs_resolve_owner(tables, func_name, module_name)
+    if own0 == null {
+        return
+    }
+    val owner = own0 ?? ""
+    val asynchronous = s.function_async_calls.get(module_expr_key(module_name, call_expr)) ?? false
+    val fdd0 = ftabs_decl_mode(tables, owner, func_name, asynchronous)
+    if fdd0 == null {
+        return
+    }
+    val fd_decl = fdd0 ?? m_decls_dummy()
+    // Determine whether a function is generic from its declaration.
+    var type_params: str[] = []
+    match fd_decl.decl {
+        FunDeclD(_, _, tps, _, _, _, _, _, _, _) => {
+            if tps.len() == 0 {
+                return
+            }
+            var k: usize = 0
+            while k < tps.len() {
+                type_params = type_params ++ [tps[k].name]
+                k = k + 1
+            }
+        },
+        _ => { return },
+    }
+    val fd_ast = ftabs_arena_mode(tables, owner, func_name, asynchronous) ?? ast
+    val type_args = infer_type_args(a, s, func_name, arguments, type_args_hint, type_params,
+        fd_decl, fd_ast, ast, module_name, owner)
+    val instance_id = get_or_create_instance(a, s, func_name, type_args, fd_decl, fd_ast,
+        tables, in_progress, owner)
+    if instance_id < 0 {
+        return
+    }
+    s.call_instantiations.set(module_expr_key(module_name, call_expr), instance_id)
+}
+
+// Method-sugar call recv.method(args). A pure-path receiver qualifies a module; a value receiver occupies the first parameter.
+fun process_method_call(a: TypeArena, recv: i64, method: str, arguments: i64[],
+    type_args_hint: i64[], call_expr: i64, ast: AstArena, tables: FTabs,
+    in_progress: Map<str, i64>, s: SemaRes, module_name: str): void {
+    if method == "iter" && arguments.len() == 0 {
+        val ty = get_expr(s, module_name, recv)
+        if ty != null && Arena.get(a, resolve(a, ty!)) == TStr { return }
+    }
+    // For a pure-path receiver, match its suffix to a module that declares the method, then resolve it as a bare name.
+    var owner: str? = null
+    match recv_path_segments(ast, recv) {
+        null => {}
+        segs => {
+            match ftabs_qualified_module(tables, s, module_name, segs.as_array()) {
+                null => {}
+                m => {
+                    if ftabs_decl(tables, m, method) != null {
+                        owner = if true { m } else { null }
+                    }
+                },
+            }
+        },
+    }
+    if owner == null {
+        owner = ftabs_resolve_owner(tables, method, module_name)
+    }
+    if owner == null {
+        return
+    }
+    val owner2 = owner ?? ""
+    val asynchronous = s.function_async_calls.get(module_expr_key(module_name, call_expr)) ?? false
+    val fdd0 = ftabs_decl_mode(tables, owner2, method, asynchronous)
+    if fdd0 == null {
+        return
+    }
+    val fd_decl = fdd0 ?? m_decls_dummy()
+    var type_params: str[] = []
+    match fd_decl.decl {
+        FunDeclD(_, _, tps, _, _, _, _, _, _, _) => {
+            if tps.len() == 0 {
+                return
+            }
+            var k: usize = 0
+            while k < tps.len() {
+                type_params = type_params ++ [tps[k].name]
+                k = k + 1
+            }
+        },
+        _ => { return },
+    }
+    val fd_ast = ftabs_arena_mode(tables, owner2, method, asynchronous) ?? ast
+    // For method-sugar calls, the value receiver is the first parameter, except for namespace receivers.
+    val recv_is_namespace = s.module_func_recv_exprs.has(module_expr_key(module_name, recv))
+    var sugar_args: i64[] = []
+    if !recv_is_namespace {
+        sugar_args = sugar_args ++ [recv]
+    }
+    var ai: usize = 0
+    while ai < arguments.len() {
+        sugar_args = sugar_args ++ [arguments[ai]]
+        ai = ai + 1
+    }
+    val type_args = infer_type_args(a, s, method, sugar_args, type_args_hint, type_params,
+        fd_decl, fd_ast, ast, module_name, owner2)
+    val instance_id = get_or_create_instance(a, s, method, type_args, fd_decl, fd_ast,
+        tables, in_progress, owner2)
+    if instance_id < 0 {
+        return
+    }
+    s.call_instantiations.set(module_expr_key(module_name, call_expr), instance_id)
+    // Record method calls and ordinary generic calls under the same expression key for dispatch.
+    put_dispatch(s, module_expr_key(module_name, call_expr))
+}
+
+// ── Recursive AST traversal ─────────────────────────────────────────────────
+
+fun walk_expr_m(a: TypeArena, expr: i64, ast: AstArena, tables: FTabs,
+    in_progress: Map<str, i64>, s: SemaRes, module_name: str): void {
+    match ast.expr(expr).node {
+        CallE(callee, args, targs) => {
+            process_call(a, callee, args, targs, expr, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, callee, ast, tables, in_progress, s, module_name)
+            var i: usize = 0
+            while i < args.len() {
+                walk_expr_m(a, args[i], ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+        },
+        MethodCallE(recv, method, args, targs) => {
+            process_method_call(a, recv, method, args, targs, expr, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, recv, ast, tables, in_progress, s, module_name)
+            var i: usize = 0
+            while i < args.len() {
+                walk_expr_m(a, args[i], ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+        },
+        SafeMethodCallE(recv, method, args, targs) => {
+            process_method_call(a, recv, method, args, targs, expr, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, recv, ast, tables, in_progress, s, module_name)
+            var i: usize = 0
+            while i < args.len() {
+                walk_expr_m(a, args[i], ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+        },
+        BinaryE(_, l, r) => {
+            walk_expr_m(a, l, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, r, ast, tables, in_progress, s, module_name)
+        },
+        UnaryE(_, x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        AsCast(x, _) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        RefOfE(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        DerefE(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        AssignE(t, v) => {
+            walk_expr_m(a, t, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, v, ast, tables, in_progress, s, module_name)
+        },
+        CompAssignE(_, t, v) => {
+            walk_expr_m(a, t, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, v, ast, tables, in_progress, s, module_name)
+        },
+        NonNullAssertE(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        PropagateE(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        ElvisE(l, r) => {
+            walk_expr_m(a, l, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, r, ast, tables, in_progress, s, module_name)
+        },
+        FieldAccessE(recv, _) => { walk_expr_m(a, recv, ast, tables, in_progress, s, module_name) },
+        SafeAccessE(recv, _) => { walk_expr_m(a, recv, ast, tables, in_progress, s, module_name) },
+        IndexE(recv, idx) => {
+            walk_expr_m(a, recv, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, idx, ast, tables, in_progress, s, module_name)
+        },
+        SliceE(recv, start, end, _) => {
+            walk_expr_m(a, recv, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, start, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, end, ast, tables, in_progress, s, module_name)
+        },
+        ArrayLitE(elements, fv, fc, has_fill) => {
+            var i: usize = 0
+            while i < elements.len() {
+                walk_expr_m(a, elements[i], ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+            if has_fill {
+                walk_expr_m(a, fv, ast, tables, in_progress, s, module_name)
+                walk_expr_m(a, fc, ast, tables, in_progress, s, module_name)
+            }
+        },
+        RecordLitE(fields) => {
+            var i: usize = 0
+            while i < fields.len() {
+                walk_expr_m(a, fields[i].value, ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+        },
+        RecordExtendE(base, updates) => {
+            walk_expr_m(a, base, ast, tables, in_progress, s, module_name)
+            var i: usize = 0
+            while i < updates.len() {
+                walk_expr_m(a, updates[i].value, ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+        },
+        LambdaE(_, body, _, _) => {
+            match body {
+                LBlock(b) => { walk_expr_m(a, b, ast, tables, in_progress, s, module_name) }
+                LExpr(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) }
+            }
+        },
+        IfE(cond, then_b, else_b) => {
+            walk_expr_m(a, cond, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, then_b, ast, tables, in_progress, s, module_name)
+            match else_b {
+                null => {}
+                eb => { walk_expr_m(a, eb, ast, tables, in_progress, s, module_name) }
+            }
+        },
+        BlockE(stmts, trailing) => {
+            var i: usize = 0
+            while i < stmts.len() {
+                walk_stmt_m(a, stmts[i], ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+            match trailing {
+                null => {}
+                t => { walk_expr_m(a, t, ast, tables, in_progress, s, module_name) }
+            }
+        },
+        MatchE(scrut, arms) => {
+            walk_expr_m(a, scrut, ast, tables, in_progress, s, module_name)
+            var i: usize = 0
+            while i < arms.len() {
+                match arms[i].guard {
+                    null => {}
+                    g => { walk_expr_m(a, g, ast, tables, in_progress, s, module_name) }
+                }
+                walk_expr_m(a, arms[i].body, ast, tables, in_progress, s, module_name)
+                i = i + 1
+            }
+        },
+        AtomicE(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        LazyE(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        SelectE(arms) => {
+            var i: usize = 0
+            while i < arms.len() {
+                match arms[i] {
+                    SelRecv(channel_expr, _, body) => {
+                        walk_expr_m(a, channel_expr, ast, tables, in_progress, s, module_name)
+                        walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
+                    },
+                    SelTimeout(duration, body) => {
+                        walk_expr_m(a, duration, ast, tables, in_progress, s, module_name)
+                        walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
+                    },
+                }
+                i = i + 1
+            }
+        },
+        StrInterp(parts) => {
+            var i: usize = 0
+            while i < parts.len() {
+                match parts[i] {
+                    IpExpr(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) }
+                    IpLit(_) => {},
+                }
+                i = i + 1
+            }
+        },
+        InlineTraitE(methods) => {
+            var i: usize = 0
+            while i < methods.len() {
+                match methods[i].body {
+                    null => {}
+                    b => { walk_expr_m(a, b, ast, tables, in_progress, s, module_name) }
+                }
+                i = i + 1
+            }
+        },
+        _ => {},
+    }
+}
+
+fun walk_stmt_m(a: TypeArena, stmt: i64, ast: AstArena, tables: FTabs,
+    in_progress: Map<str, i64>, s: SemaRes, module_name: str): void {
+    match ast.stmt(stmt).node {
+        ValDeclS(_, _, value, _) => { walk_expr_m(a, value, ast, tables, in_progress, s, module_name) },
+        VarDeclS(_, _, value, _) => { walk_expr_m(a, value, ast, tables, in_progress, s, module_name) },
+        AssignS(t, v) => {
+            walk_expr_m(a, t, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, v, ast, tables, in_progress, s, module_name)
+        },
+        FieldAssignS(object, _, v) => {
+            walk_expr_m(a, object, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, v, ast, tables, in_progress, s, module_name)
+        },
+        CompAssignS(t, _, v) => {
+            walk_expr_m(a, t, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, v, ast, tables, in_progress, s, module_name)
+        },
+        ExprS(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        ReturnS(value) => {
+            match value {
+                null => {}
+                v => { walk_expr_m(a, v, ast, tables, in_progress, s, module_name) }
+            }
+        },
+        DeferS(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        ThrowS(x) => { walk_expr_m(a, x, ast, tables, in_progress, s, module_name) },
+        BreakS => {},
+        ContinueS => {},
+        ForS(_, iter, body) => {
+            walk_expr_m(a, iter, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
+        },
+        WhileS(c, b) => {
+            walk_expr_m(a, c, ast, tables, in_progress, s, module_name)
+            walk_expr_m(a, b, ast, tables, in_progress, s, module_name)
+        },
+        LoopS(b) => { walk_expr_m(a, b, ast, tables, in_progress, s, module_name) },
+        LocalDeclS(d) => {
+            match d {
+                FunDeclD(_, _, _, _, _, body, _, _, _, _) => {
+                    walk_expr_m(a, body, ast, tables, in_progress, s, module_name)
+                },
+                TypeDeclD(_, _, _, _, _, _, methods) => {
+                    var i: usize = 0
+                    while i < methods.len() {
+                        match methods[i].body {
+                            null => {}
+                            b => { walk_expr_m(a, b, ast, tables, in_progress, s, module_name) }
+                        }
+                        i = i + 1
+                    }
+                },
+                TraitDeclD(_, _, _, _, _, methods) => {
+                    var i: usize = 0
+                    while i < methods.len() {
+                        match methods[i].body {
+                            null => {}
+                            b => { walk_expr_m(a, b, ast, tables, in_progress, s, module_name) }
+                        }
+                        i = i + 1
+                    }
+                },
+                _ => {},
+            }
+        },
+    }
+}
+
+// ── Collect monomorphized instances ─────────────────────────────────────────
+
+pub fun collect_monomorph_instances(a: TypeArena, s: SemaRes, m: ModuleAst,
+    tables: FTabs): void {
+    val in_progress = Map.empty<str, i64>()
+    var di: usize = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        match sd.decl {
+            FunDeclD(_, name, tps, _, rt, body, is_async, _, _, _) => {
+                // For non-generic declarations, keep an empty-argument instance. Generic instances are driven by call sites, so do not create empty ones.
+                if tps.len() == 0 {
+                    var return_handle = make(a, TUnknown)
+                    match resolve_tn_flat(a, s, rt, [], m.arena) {
+                        null => {
+                            Semares.add_error(s, new_err("failed to resolve return type of {name}", 0, 0))
+                        },
+                        h => { return_handle = h ?? 0 },
+                    }
+                    val instance_id = s.monomorph_instances.len() as i64
+                    s.monomorph_instances.push(Mono(instance_id, name, m.name, [],
+                        return_handle, is_async, 0))
+                    walk_expr_m(a, body, m.arena, tables, in_progress, s, m.name)
+                }
+            },
+            TypeDeclD(_, _, _, _, _, _, methods) => {
+                var i: usize = 0
+                while i < methods.len() {
+                    if methods[i].tps.len() == 0 {
+                        match methods[i].body {
+                            null => {}
+                            b => { walk_expr_m(a, b, m.arena, tables, in_progress, s, m.name) }
+                        }
+                    }
+                    i = i + 1
+                }
+            },
+            ExprDeclD(expr, stmt) => {
+                walk_expr_m(a, expr, m.arena, tables, in_progress, s, m.name)
+                match stmt {
+                    null => {}
+                    st => { walk_stmt_m(a, st, m.arena, tables, in_progress, s, m.name) }
+                }
+            },
+            _ => {},
+        }
+        di = di + 1
+    }
+}
+
+// ── Trait method bindings, inheritance, and default-method instances ────────
+
+// The compiler provides reflection methods automatically, and declarations may override them directly.
+fun is_reflect_method_name(name: str): bool {
+    match name {
+        "repr" => { true }
+        "type_name" => { true }
+        "kind" => { true }
+        "constructor" => { true }
+        "size" => { true }
+        "alignment" => { true }
+        "field_count" => { true }
+        "field_name" => { true }
+        _ => { false }
+    }
+}
+
+// Check how a type selects or overrides default methods supplied by its implemented traits.
+pub fun validate_trait_method_bindings(a: TypeArena, s: SemaRes, m: ModuleAst): void {
+    var di: usize = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        match sd.decl {
+            TypeDeclD(_, name, _, _, implemented_traits, _, methods) => {
+                // Collect implemented traits in declaration order, deduplicate them, then add all direct and indirect parent traits.
+                val traits = List.empty<str>()
+                var ti: usize = 0
+                while ti < implemented_traits.len() {
+                    val t = implemented_traits[ti].trait_name
+                    if !list_has_str(traits, t) {
+                        traits.push(t)
+                    }
+                    val closure = trait_parent_closure(s, t)
+                    var ci: usize = 0
+                    while ci < closure.len() {
+                        val pt = closure.get(ci) ?? ""
+                        if !list_has_str(traits, pt) {
+                            traits.push(pt)
+                        }
+                        ci = ci + 1
+                    }
+                    ti = ti + 1
+                }
+                // Union of method names.
+                val method_names = List.empty<TraitMethodMode>()
+                ti = 0
+                while ti < traits.len() {
+                    match get_trait_def(s, traits.get(ti) ?? "") {
+                        null => {}
+                        td => {
+                            var mi: usize = 0
+                            while mi < td.methods.len() {
+                                var found_mode = false
+                                var mode_i: usize = 0
+                                while mode_i < method_names.len() && !found_mode {
+                                    val existing = method_names.get(mode_i) ?? TraitMethodMode("", false)
+                                    if existing.name == td.methods[mi].name && existing.is_async == td.methods[mi].is_async {
+                                        found_mode = true
+                                    }
+                                    mode_i = mode_i + 1
+                                }
+                                if !found_mode {
+                                    method_names.push(TraitMethodMode(td.methods[mi].name, td.methods[mi].is_async))
+                                }
+                                mi = mi + 1
+                            }
+                        },
+                    }
+                    ti = ti + 1
+                }
+                var ni: usize = 0
+                while ni < method_names.len() {
+                    val method_mode = method_names.get(ni) ?? TraitMethodMode("", false)
+                    val m_name = method_mode.name
+                    val async_mode = method_mode.is_async
+                    var declared: Md? = null
+                    var mi: usize = 0
+                    while mi < methods.len() && declared == null {
+                        if methods[mi].name == m_name && methods[mi].is_async == async_mode {
+                            declared = if true { methods[mi] } else { null }
+                        }
+                        mi = mi + 1
+                    }
+                    // Set of default providers.
+                    val providers = List.empty<str>()
+                    ti = 0
+                    while ti < traits.len() {
+                        val t = traits.get(ti) ?? ""
+                        var has_default = false
+                        match get_trait_def(s, t) {
+                            null => {}
+                            td => {
+                                var k: usize = 0
+                                while k < td.methods.len() && !has_default {
+                                    if td.methods[k].name == m_name && td.methods[k].is_async == async_mode && td.methods[k].has_body {
+                                        has_default = true
+                                    }
+                                    k = k + 1
+                                }
+                            },
+                        }
+                        if has_default {
+                            providers.push(t)
+                        }
+                        ti = ti + 1
+                    }
+                    val line = sd.span.line
+                    val column = sd.span.column
+                    match declared {
+                        null => {
+                            // If a trait inherits every other trait that provides the same method, use its implementation.
+                            // Otherwise, the type must explicitly override the method or select a delegation target.
+                            if providers.len() > 1 {
+                                var shadowed = false
+                                var pi: usize = 0
+                                while pi < providers.len() && !shadowed {
+                                    val c = providers.get(pi) ?? ""
+                                    var all_covered = true
+                                    var k: usize = 0
+                                    while k < providers.len() && all_covered {
+                                        val o = providers.get(k) ?? ""
+                                        if o != c {
+                                            if !list_has_str(trait_parent_closure(s, c), o) {
+                                                all_covered = false
+                                            }
+                                        }
+                                        k = k + 1
+                                    }
+                                    if all_covered {
+                                        shadowed = true
+                                    }
+                                    pi = pi + 1
+                                }
+                                if !shadowed {
+                                    var pnames: str[] = []
+                                    var k: usize = 0
+                                    while k < providers.len() {
+                                        pnames = pnames ++ [providers.get(k) ?? ""]
+                                        k = k + 1
+                                    }
+                                    Semares.add_error(s, new_err(
+                                        "ambiguous trait default '{m_name}': type '{name}' inherits conflicting defaults from [{Semares.str_join(pnames, ", ")}]; resolve with an explicit override or a delegate ('fun {m_name}(...): ... = {pnames[0]}.{m_name}')",
+                                        line, column))
+                                }
+                            }
+                        },
+                        dm => {
+                            val mm = dm ?? Md("", [], [], null, null, false, null, Priv, false)
+                            val has_body = mm.body != null
+                            val is_override = mm.is_override
+                            // A delegation target must be a same-named default method from an implemented trait.
+                            match mm.delegate {
+                                null => {}
+                                d => {
+                                    if !list_has_str(traits, d.trait_name) {
+                                        Semares.add_error(s, new_err(
+                                            "type '{name}' does not implement trait '{d.trait_name}'; cannot delegate '{m_name}'",
+                                            line, column))
+                                    } else {
+                                        if d.method_name != m_name {
+                                            Semares.add_error(s, new_err(
+                                                "delegate target must use the same method name: '{d.trait_name}.{d.method_name}' on '{name}.{m_name}'",
+                                                line, column))
+                                        } else {
+                                            var has_default2 = false
+                                            match get_trait_def(s, d.trait_name) {
+                                                null => {}
+                                                td => {
+                                                    var k: usize = 0
+                                                    while k < td.methods.len() && !has_default2 {
+                                                        if td.methods[k].name == m_name && td.methods[k].is_async == async_mode && td.methods[k].has_body {
+                                                            has_default2 = true
+                                                        }
+                                                        k = k + 1
+                                                    }
+                                                },
+                                            }
+                                            if !has_default2 {
+                                                Semares.add_error(s, new_err(
+                                                    "trait '{d.trait_name}' has no default implementation of '{m_name}'; a delegate must target a trait default",
+                                                    line, column))
+                                            }
+                                        }
+                                    }
+                                    if is_override && !has_body {
+                                        Semares.add_error(s, new_err(
+                                            "pure delegation of '{name}.{m_name}' inherits the default; remove 'override'",
+                                            line, column))
+                                    }
+                                },
+                            }
+                            // Except for reflection methods, override must refer to an existing default implementation.
+                            if is_override && providers.len() == 0 && !is_reflect_method_name(m_name) {
+                                Semares.add_error(s, new_err(
+                                    "'override' on '{name}.{m_name}' but no implemented trait provides a default '{m_name}'",
+                                    line, column))
+                            }
+                            // Require override when a method body replaces a default implementation.
+                            if has_body && !is_override && providers.len() > 0 {
+                                var pnames: str[] = []
+                                var k: usize = 0
+                                while k < providers.len() {
+                                    pnames = pnames ++ [providers.get(k) ?? ""]
+                                    k = k + 1
+                                }
+                                Semares.add_error(s, new_err(
+                                    "'{name}.{m_name}' overrides a trait default (from [{Semares.str_join(pnames, ", ")}]); mark it 'override'",
+                                    line, column))
+                            }
+                        },
+                    }
+                    ni = ni + 1
+                }
+            },
+            _ => {},
+        }
+        di = di + 1
+    }
+}
+
+// Validate trait inheritance for conflicting parent defaults and implementation requirements.
+pub fun validate_trait_inheritance(a: TypeArena, s: SemaRes, m: ModuleAst): void {
+    // Validate conflicts among parent defaults in a trait declaration and redeclaration rules for child traits.
+    var di: usize = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        match sd.decl {
+            TraitDeclD(_, name, _, parents, _, _) => {
+                if parents.len() > 0 {
+                    // Merge parent-trait default methods by method name and async mode.
+                    val names = List.empty<str>()
+                    val providers_map = Map.empty<str, List<str>>()
+                    val modes_map = Map.empty<str, TraitMethodMode>()
+                    var pi: usize = 0
+                    while pi < parents.len() {
+                        val pname = parents[pi].trait_name
+                        val eff = trait_effective_methods(s, pname)
+                        var ei: usize = 0
+                        while ei < eff.len() {
+                            val pair = eff.get(ei) ?? ET("", TMS("", 0, 0, false, false))
+                            if pair.m.has_body {
+                                val map_key = trait_method_mode_key(pair.m.name, pair.m.is_async)
+                                match providers_map.get(map_key) {
+                                    null => {
+                                        val bucket = List.empty<str>()
+                                        bucket.push(pname)
+                                        providers_map.set(map_key, bucket)
+                                        modes_map.set(map_key, TraitMethodMode(pair.m.name, pair.m.is_async))
+                                        names.push(map_key)
+                                    },
+                                    l => { l.push(pname) },
+                                }
+                            }
+                            ei = ei + 1
+                        }
+                        pi = pi + 1
+                    }
+                    // Keys include the execution mode so paired sync and async
+                    // defaults are checked independently.
+                    str_list_sort(names)
+                    // Index methods declared by the child trait by name and async mode.
+                    val own_has_body = Map.empty<str, bool>()
+                    match get_trait_def(s, name) {
+                        null => {}
+                        td => {
+                            var k: usize = 0
+                            while k < td.methods.len() {
+                                own_has_body.set(trait_method_mode_key(td.methods[k].name, td.methods[k].is_async), td.methods[k].has_body)
+                                k = k + 1
+                            }
+                        },
+                    }
+                    var ni: usize = 0
+                    while ni < names.len() {
+                        val mode_key = names.get(ni) ?? ""
+                        val method_mode = modes_map.get(mode_key) ?? TraitMethodMode("", false)
+                        val m_name = method_mode.name
+                        val display_name = trait_method_mode_label(m_name, method_mode.is_async)
+                        val prov = providers_map.get(mode_key) ?? List.empty<str>()
+                        val dedup = List.empty<str>()
+                        var k: usize = 0
+                        while k < prov.len() {
+                            if !list_has_str(dedup, prov.get(k) ?? "") {
+                                dedup.push(prov.get(k) ?? "")
+                            }
+                            k = k + 1
+                        }
+                        if dedup.len() > 1 {
+                            var pnames: str[] = []
+                            k = 0
+                            while k < dedup.len() {
+                                pnames = pnames ++ [dedup.get(k) ?? ""]
+                                k = k + 1
+                            }
+                            val joined = Semares.str_join(pnames, ", ")
+                            match own_has_body.get(mode_key) {
+                                null => {
+                                    Semares.add_error(s, new_err_path(
+                                        "trait '{name}' inherits conflicting defaults for '{display_name}' from [{joined}]; declare its own '{display_name}' (with a body) in the trait to resolve",
+                                        m.name, sd.span.line, sd.span.column))
+                                },
+                                hb => {
+                                    if !(hb ?? false) {
+                                        Semares.add_error(s, new_err_path(
+                                            "trait '{name}' re-declares '{display_name}' abstract while parents [{joined}] provide conflicting defaults; give '{display_name}' a default body in '{name}'",
+                                            m.name, sd.span.line, sd.span.column))
+                                    }
+                                },
+                            }
+                        }
+                        ni = ni + 1
+                    }
+                }
+            },
+            _ => {},
+        }
+        di = di + 1
+    }
+    // Check that the implementation type provides or inherits every required abstract method in its trait closure.
+    di = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        match sd.decl {
+            TypeDeclD(_, name, _, _, implemented_traits, _, methods) => {
+                if implemented_traits.len() > 0 {
+                    val closure = List.empty<str>()
+                    var ti: usize = 0
+                    while ti < implemented_traits.len() {
+                        val t = implemented_traits[ti].trait_name
+                        if !list_has_str(closure, t) {
+                            closure.push(t)
+                        }
+                        val pc = trait_parent_closure(s, t)
+                        var ci: usize = 0
+                        while ci < pc.len() {
+                            if !list_has_str(closure, pc.get(ci) ?? "") {
+                                closure.push(pc.get(ci) ?? "")
+                            }
+                            ci = ci + 1
+                        }
+                        ti = ti + 1
+                    }
+                    ti = 0
+                    while ti < closure.len() {
+                        val t = closure.get(ti) ?? ""
+                        match get_trait_def(s, t) {
+                            null => {}
+                            td => {
+                                var k: usize = 0
+                                while k < td.methods.len() {
+                                    val m_name = td.methods[k].name
+                                    val async_mode = td.methods[k].is_async
+                                    if !td.methods[k].has_body {
+                                        var own_has = false
+                                        var oi: usize = 0
+                                        while oi < methods.len() && !own_has {
+                                            if methods[oi].name == m_name && methods[oi].is_async == async_mode {
+                                                own_has = true
+                                            }
+                                            oi = oi + 1
+                                        }
+                                        if !own_has {
+                                            var defaulted = false
+                                            var ci: usize = 0
+                                            while ci < closure.len() && !defaulted {
+                                                match get_trait_def(s, closure.get(ci) ?? "") {
+                                                    null => {}
+                                                    ctd => {
+                                                        var q: usize = 0
+                                                        while q < ctd.methods.len() && !defaulted {
+                                                            if ctd.methods[q].name == m_name && ctd.methods[q].is_async == async_mode && ctd.methods[q].has_body {
+                                                                defaulted = true
+                                                            }
+                                                            q = q + 1
+                                                        }
+                                                    },
+                                                }
+                                                ci = ci + 1
+                                            }
+                                            if !defaulted {
+                                                Semares.add_error(s, new_err_path(
+                                                    "type '{name}' does not implement trait method '{t}.{trait_method_mode_label(m_name, async_mode)}' (required directly or through trait inheritance)",
+                                                    m.name, sd.span.line, sd.span.column))
+                                            }
+                                        }
+                                    }
+                                    k = k + 1
+                                }
+                            },
+                        }
+                        ti = ti + 1
+                    }
+                }
+            },
+            _ => {},
+        }
+        di = di + 1
+    }
+}
+
+// Collect trait default-method instances according to binding decisions, including parent-default super calls and overrides.
+pub fun collect_trait_default_instances(a: TypeArena, s: SemaRes, m: ModuleAst): void {
+    var di: usize = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        match sd.decl {
+            TraitDeclD(_, name, _, _, _, methods) => {
+                val canonical = resolve_trait_key(s, name)
+                match trait_def_idx(s, canonical) {
+                    null => {}
+                    trait_idx0 => {
+                        val trait_idx = trait_idx0 ?? 0
+                        // Implementation types from the witness table, deduplicated while preserving order.
+                        val impl_ids = List.empty<i64>()
+                        val impl_names = Map.empty<str, str>()
+                        var wi: usize = 0
+                        while wi < s.witness_entries.len() {
+                            val e = s.witness_entries.get(wi) ?? WEnt("", 0, Map.empty<str, i64>(), "")
+                            if e.trait_name == canonical {
+                                var seen = false
+                                var si: usize = 0
+                                while si < impl_ids.len() && !seen {
+                                    if (impl_ids.get(si) ?? 0) == e.type_id {
+                                        seen = true
+                                    }
+                                    si = si + 1
+                                }
+                                if !seen {
+                                    impl_ids.push(e.type_id)
+                                    impl_names.set("{e.type_id}", e.type_name)
+                                }
+                            }
+                            wi = wi + 1
+                        }
+                        // If the child trait or type overrides a parent default, specialize that parent default too so super can call it.
+                        val pc = trait_parent_closure(s, name)
+                        var ci: usize = 0
+                        while ci < pc.len() {
+                            val pt = pc.get(ci) ?? ""
+                            match trait_def_idx(s, pt) {
+                                null => {}
+                                parent_idx0 => {
+                                    val parent_idx = parent_idx0 ?? 0
+                                    match get_trait_def(s, pt) {
+                                        null => {}
+                                        ptd => {
+                                            var pm: usize = 0
+                                            while pm < ptd.methods.len() {
+                                                if ptd.methods[pm].has_body {
+                                                    val pm_name = ptd.methods[pm].name
+                                                    val pm_idx = pm as i64
+                                                    var child_overrides = false
+                                                    var k: usize = 0
+                                                    while k < methods.len() && !child_overrides {
+                                                        if methods[k].name == pm_name && methods[k].is_async == ptd.methods[pm].is_async && methods[k].body != null {
+                                                            child_overrides = true
+                                                        }
+                                                        k = k + 1
+                                                    }
+                                                    var ii: usize = 0
+                                                    while ii < impl_ids.len() {
+                                                        val tid = impl_ids.get(ii) ?? 0
+                                                        val tname = impl_names.get("{tid}") ?? ""
+                                                        var type_overrides = false
+                                                        match get_type_def(s, tname) {
+                                                            null => {}
+                                                            td => {
+                                                                var q: usize = 0
+                                                                while q < td.methods.len() && !type_overrides {
+                                                                    if td.methods[q].name == pm_name && td.methods[q].is_async == ptd.methods[pm].is_async {
+                                                                        type_overrides = true
+                                                                    }
+                                                                    q = q + 1
+                                                                }
+                                                            },
+                                                        }
+                                                        if child_overrides || type_overrides {
+                                                            var already = false
+                                                            var ai: usize = 0
+                                                            while ai < s.trait_default_instances.len() && !already {
+                                                                val inst = s.trait_default_instances.get(ai) ?? TDefI(0, "", 0, "", 0)
+                                                                if inst.type_id == tid && inst.trait_idx == parent_idx && inst.method_idx == pm_idx {
+                                                                    already = true
+                                                                }
+                                                                ai = ai + 1
+                                                            }
+                                                            if !already {
+                                                                s.trait_default_instances.push(TDefI(tid, tname, parent_idx, pt, pm_idx))
+                                                            }
+                                                        }
+                                                        ii = ii + 1
+                                                    }
+                                                }
+                                                pm = pm + 1
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                            ci = ci + 1
+                        }
+                        // Specialize a default method belonging to this trait when it is bound to the implementation. Skip an override
+                        // that has no super target.
+                        var mi: usize = 0
+                        while mi < methods.len() {
+                            if methods[mi].body != null {
+                                val method_name = methods[mi].name
+                                val method_idx = mi as i64
+                                var ii: usize = 0
+                                while ii < impl_ids.len() {
+                                    val tid = impl_ids.get(ii) ?? 0
+                                    val tname = impl_names.get("{tid}") ?? ""
+                                    val traits2 = List.empty<str>()
+                                    var wi2: usize = 0
+                                    while wi2 < s.witness_entries.len() {
+                                        val e = s.witness_entries.get(wi2) ?? WEnt("", 0, Map.empty<str, i64>(), "")
+                                        if e.type_id == tid {
+                                            if !list_has_str(traits2, e.trait_name) {
+                                                traits2.push(e.trait_name)
+                                            }
+                                        }
+                                        wi2 = wi2 + 1
+                                    }
+                                    val async_mode = methods[mi].is_async
+                                    match resolve_method_binding(s, traits2, tname, method_name, async_mode) {
+                                        MBBound(bt, overridden) => {
+                                            if bt == canonical {
+                                                val mode = if async_mode { "async" } else { "sync" }
+                                                val super_key = "{tname}\u{0}{bt}\u{0}{method_name}\u{0}{mode}"
+                                                if overridden && !s.super_targets.has(super_key) {
+                                                // A method overridden without a super call does not need a specialized default body.
+                                                } else {
+                                                    s.trait_default_instances.push(TDefI(tid, tname, trait_idx, canonical, method_idx))
+                                                }
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                    ii = ii + 1
+                                }
+                            }
+                            mi = mi + 1
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+        di = di + 1
+    }
+}

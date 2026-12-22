@@ -1,0 +1,614 @@
+import std.collections.Map
+import std.core.types.Str
+import types.Arena.{TypeArena, adt_parts, array_parts, async_value, atomic_elem, channel_elem, fresh_type_var, generic_parts, lazy_value, make, make_fn, make_receiver, make_sender, module_ref_parts, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_object_parts, trait_parts, tvar_is_rigid}
+import types.Ty.{ty_source_name}
+import sema.Data
+import sema.Envs.{lookup_local}
+import sema.Semares.{SemaRes, dynamic_type_id, get_trait_def, get_type_def, lookup_field_id, trait_effective_methods, type_def_idx}
+import sema.Ictx.{ICtx, insert_top, pop_frame, pop_this_type, push_frame, push_this_type}
+import sema.Relate
+import sema.inference.Diagnostics.{add_error_at}
+import sema.inference.Privacy.{field_privacy_error, method_privacy_error, private_std_function}
+import sema.inference.Signatures.{ctor_field_type_sub, type_repr_to_handle_ctx}
+
+fun no_other_method_mode(methods: Data.MSig[], index: usize, method: str): bool {
+    var i: usize = 0
+    while i < methods.len() {
+        if i != index && methods[i].name == method && methods[i].is_async != methods[index].is_async {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fun no_other_trait_method_mode(methods: TMS[], index: usize, method: str): bool {
+    var i: usize = 0
+    while i < methods.len() {
+        if i != index && methods[i].name == method && methods[i].is_async != methods[index].is_async {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// ── Method signature lookup: witness table, TraitObject, then type method table ──
+
+// Reconstruct a method signature from its representations. Resolve this from the this stack.
+fun build_fn_type_from_sig(ctx: ICtx, a: TypeArena, s: SemaRes, param_type_reprs: TR[],
+    return_type_repr: TR?): u32 {
+    var params: u32[] = []
+    var pi: usize = 0
+    while pi < param_type_reprs.len() {
+        params = params ++ [type_repr_to_handle_ctx(ctx, a, s, param_type_reprs[pi])]
+        pi = pi + 1
+    }
+    var rt = fresh_type_var(a)
+    match return_type_repr {
+        null => {}
+        repr => { rt = type_repr_to_handle_ctx(ctx, a, s, repr) }
+    }
+    make_fn(a, params, rt)
+}
+
+// Normalize the receiver by forwarding non-is_null nullable accesses to the inner type and automatically dereferencing Ref;
+// switch to the declaration module while resolving the signature.
+pub fun lookup_method_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, method: str,
+    line: i64, column: i64): u32? {
+    lookup_method_type_mode(ctx, a, s, recv_ty, method, line, column, false)
+}
+
+pub fun lookup_method_type_mode(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, method: str,
+    line: i64, column: i64, prefer_async: bool): u32? {
+    val resolved = resolve(a, recv_ty)
+    match Arena.get(a, resolved) {
+        TNullable(_) => {
+            if method != "is_null" {
+                return lookup_method_type_mode(ctx, a, s, nullable_inner(a, resolved), method,
+                    line, column, prefer_async)
+            }
+        },
+        TRef(_) => {
+            return lookup_method_type_mode(ctx, a, s, ref_parts(a, resolved).a, method,
+                line, column, prefer_async)
+        },
+        _ => {},
+    }
+    // Resolve the signature in the module that declared the receiver type, taken from its first constructor.
+    var sig_module: str? = null
+    match Relate.type_name(a, resolved) {
+        null => {}
+        tn => {
+            var def: TDef? = null
+            if Str.contains(tn ?? "", ".") {
+                def = get_type_def(s, tn ?? "")
+            } else {
+                match type_def_idx(s, tn ?? "") {
+                    null => {}
+                    idx => { def = s.type_defs.get((idx ?? 0) as usize) }
+                }
+            }
+            match def {
+                null => {}
+                d => {
+                    if d.constructors.len() > 0 {
+                        sig_module = if true { d.constructors[0].def_module } else { null }
+                    }
+                },
+            }
+        },
+    }
+    val saved_module_ctx = s.current_module_name
+    match sig_module {
+        null => {}
+        m => { s.current_module_name = m ?? "" }
+    }
+    val result = lookup_method_type_impl(ctx, a, s, resolved, method, line, column, prefer_async)
+    s.current_module_name = saved_module_ctx
+    result
+}
+
+fun lookup_method_type_impl(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32, method: str,
+    line: i64, column: i64, prefer_async: bool): u32? {
+    // Report a privacy error and continue resolving the signature.
+    match Relate.type_name(a, resolved) {
+        null => {}
+        tn => {
+            match method_privacy_error(ctx, s, tn ?? "", method, prefer_async) {
+                null => {}
+                msg => { add_error_at(s, msg ?? "", line, column) }
+            }
+        },
+    }
+    push_this_type(ctx, resolved)
+    // Bind generic parameters from the type definition to the receiver’s type arguments.
+    var pushed_bindings = false
+    var bind_name = ""
+    var bind_args: u32[] = []
+    match Arena.get(a, resolved) {
+        TAdt(_) => {
+            val p = adt_parts(a, resolved)
+            bind_name = p.a
+            bind_args = p.b
+        },
+        TArray(_) => {
+            bind_name = "array"
+            bind_args = [array_parts(a, resolved).a]
+        },
+        TNullable(_) => {
+            bind_name = "nullable"
+            bind_args = [nullable_inner(a, resolved)]
+        },
+        TThrow(_) => {
+            val p = thr_parts(a, resolved)
+            bind_name = "Throw"
+            bind_args = [p.a, p.b]
+        },
+        TChannel(_) => {
+            bind_name = "Channel"
+            bind_args = [channel_elem(a, resolved)]
+        },
+        TAsync(_) => {
+            bind_name = "Async"
+            bind_args = [async_value(a, resolved)]
+        },
+        TLazy(_) => {
+            bind_name = "Lazy"
+            bind_args = [lazy_value(a, resolved)]
+        },
+        TAtomic(_) => {
+            bind_name = "Atomic"
+            bind_args = [atomic_elem(a, resolved)]
+        },
+        TSender(_) => {
+            bind_name = "Sender"
+            bind_args = [sender_elem(a, resolved)]
+        },
+        TReceiver(_) => {
+            bind_name = "Receiver"
+            bind_args = [receiver_elem(a, resolved)]
+        },
+        TGeneric(_) => {
+            val p = generic_parts(a, resolved)
+            bind_name = p.a
+            bind_args = p.b
+        },
+        _ => {},
+    }
+    if bind_name.len() > 0 {
+        match get_type_def(s, bind_name) {
+            null => {}
+            def => {
+                val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+                if target.type_params.len() > 0 && target.type_params.len() == bind_args.len() {
+                    push_frame(ctx)
+                    var i: usize = 0
+                    while i < target.type_params.len() {
+                        insert_top(ctx, target.type_params[i], bind_args[i])
+                        i = i + 1
+                    }
+                    pushed_bindings = true
+                }
+            },
+        }
+    }
+    val result = lookup_method_type_inner(ctx, a, s, resolved, method, prefer_async)
+    if pushed_bindings {
+        pop_frame(ctx)
+    }
+    pop_this_type(ctx)
+    result
+}
+
+fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
+    method: str, prefer_async: bool): u32? {
+    match Arena.get(a, resolved) {
+        TTrait(_) | TTraitObject(_) => {
+            val name = match Arena.get(a, resolved) {
+                TTrait(_) => trait_parts(a, resolved).a
+                _ => trait_object_parts(a, resolved).a
+            }
+            val methods = trait_effective_methods(s, name)
+            var mi: usize = 0
+            var first: ET? = null
+            var selected: ET? = null
+            var count: usize = 0
+            while mi < methods.len() {
+                val entry = methods.get(mi)!
+                if entry.m.name == method {
+                    if first == null { first = if true { entry } else { null } }
+                    count = count + 1
+                    if entry.m.is_async == prefer_async { selected = if true { entry } else { null } }
+                }
+                mi = mi + 1
+            }
+            val chosen = if count <= 1 { first } else { selected }
+            if chosen != null {
+                val entry = chosen!
+                val decl = s.trait_methods.get(Semares.trait_method_key(entry.origin, method, entry.m.is_async))
+                if decl != null {
+                    return make_fn(a, [resolved] ++ decl.args, entry.m.return_type)
+                }
+            }
+        },
+        TTypeVar(idx) => {
+            // Inside a trait default method, resolve rigid Self against the current trait’s method surface.
+            if tvar_is_rigid(a, idx) {
+                match ctx.current_trait_name {
+                    null => {}
+                    trait_name0 => {
+                        val trait_name = trait_name0 ?? ""
+                        var sig: TMS? = null
+                        var first_sig: TMS? = null
+                        var selected_sig: TMS? = null
+                        var sig_count: usize = 0
+                        match get_trait_def(s, trait_name) {
+                            null => {}
+                            td => {
+                                var mi: usize = 0
+                                while mi < td.methods.len() {
+                                    if td.methods[mi].name == method {
+                                        if first_sig == null { first_sig = if true { td.methods[mi] } else { null } }
+                                        sig_count = sig_count + 1
+                                        if td.methods[mi].is_async == prefer_async {
+                                            selected_sig = if true { td.methods[mi] } else { null }
+                                        }
+                                    }
+                                    mi = mi + 1
+                                }
+                                sig = if sig_count <= 1 { first_sig } else { selected_sig }
+                            },
+                        }
+                        if sig == null {
+                            val eff = trait_effective_methods(s, trait_name)
+                            var ei: usize = 0
+                            first_sig = null
+                            selected_sig = null
+                            sig_count = 0
+                            while ei < eff.len() {
+                                val pair = eff.get(ei) ?? ET("", TMS("", 0, 0, false, false))
+                                if pair.m.name == method {
+                                    if first_sig == null { first_sig = if true { pair.m } else { null } }
+                                    sig_count = sig_count + 1
+                                    if pair.m.is_async == prefer_async { selected_sig = if true { pair.m } else { null } }
+                                }
+                                ei = ei + 1
+                            }
+                            sig = if sig_count <= 1 { first_sig } else { selected_sig }
+                        }
+                        match sig {
+                            null => {}
+                            sig0 => {
+                                val m = sig0 ?? TMS("", 0, 0, false, false)
+                                var params: u32[] = [resolved]
+                                var k: i64 = 1
+                                while k < m.param_count {
+                                    params = params ++ [fresh_type_var(a)]
+                                    k = k + 1
+                                }
+                                return make_fn(a, params, m.return_type)
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    // Map built-in type names such as Array, Str, Nullable, and Throw to their synthesized names.
+    var type_name: str? = null
+    match Arena.get(a, resolved) {
+        TArray(_) => { type_name = if true { "array" } else { null } }
+        TStr => { type_name = if true { "str" } else { null } }
+        TNullable(_) => { type_name = if true { "nullable" } else { null } }
+        TThrow(_) => { type_name = if true { "Throw" } else { null } }
+        _ => { type_name = Relate.type_name(a, resolved) }
+    }
+    // Look up trait methods through the concrete type’s witness table.
+    match type_name {
+        null => {}
+        name => {
+            match type_def_idx(s, name ?? "") {
+                null => {}
+                idx => {
+                    val tid = dynamic_type_id(idx ?? 0)
+                    var wi: usize = 0
+                    var done = false
+                    while wi < s.witness_entries.len() && !done {
+                        val ent = s.witness_entries.get(wi) ?? WEnt("", 0, Map.empty<str, i64>(), "")
+                        if ent.type_id == tid {
+                            // Prefer the type method table.
+                            match get_type_def(s, name ?? "") {
+                                null => {}
+                                def => {
+                                    val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+                                    var mi: usize = 0
+                                    while mi < target.methods.len() && !done {
+                                        if target.methods[mi].name == method &&
+                                            (target.methods[mi].is_async == prefer_async ||
+                                             no_other_method_mode(target.methods, mi, method)) {
+                                            return build_fn_type_from_sig(ctx, a, s,
+                                                target.methods[mi].param_type_reprs,
+                                                target.methods[mi].return_type_repr)
+                                        }
+                                        mi = mi + 1
+                                    }
+                                },
+                            }
+                            // Resolve a trait default-method signature.
+                            match get_trait_def(s, ent.trait_name) {
+                                null => {}
+                                td => {
+                                    var mi: usize = 0
+                                    while mi < td.methods.len() && !done {
+                                        val sig = td.methods[mi]
+                                        if sig.name == method &&
+                                            (sig.is_async == prefer_async || no_other_trait_method_mode(td.methods, mi, method)) {
+                                            var params: u32[] = [resolved]
+                                            var k: i64 = 1
+                                            while k < sig.param_count {
+                                                params = params ++ [fresh_type_var(a)]
+                                                k = k + 1
+                                            }
+                                            done = true
+                                            return make_fn(a, params, sig.return_type)
+                                        }
+                                        mi = mi + 1
+                                    }
+                                },
+                            }
+                        }
+                        wi = wi + 1
+                    }
+                },
+            }
+        },
+    }
+    // Finally, look for methods declared on the type itself or inherited from a parent type.
+    match type_name {
+        null => {}
+        name => {
+            match get_type_def(s, name ?? "") {
+                null => {}
+                def => {
+                    val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+                    var mi: usize = 0
+                    while mi < target.methods.len() {
+                        if target.methods[mi].name == method &&
+                            (target.methods[mi].is_async == prefer_async ||
+                             no_other_method_mode(target.methods, mi, method)) {
+                            return build_fn_type_from_sig(ctx, a, s,
+                                target.methods[mi].param_type_reprs,
+                                target.methods[mi].return_type_repr)
+                        }
+                        mi = mi + 1
+                    }
+                },
+            }
+        },
+    }
+    null
+}
+
+// Resolve an implicit this field reference from a bare field name in a method body.
+pub fun try_implicit_this_field(ctx: ICtx, a: TypeArena, s: SemaRes, this_ty: u32, name: str): u32? {
+    val resolved = resolve(a, this_ty)
+    var inner = resolved
+    match Arena.get(a, resolved) {
+        TRef(_) => { inner = ref_parts(a, resolved).a }
+        _ => {},
+    }
+    // Inside a trait default method, replace rigid Self with a permissive fresh type variable.
+    match Arena.get(a, inner) {
+        TTypeVar(_) => { return fresh_type_var(a) }
+        _ => {},
+    }
+    match Relate.type_name(a, inner) {
+        null => { null }
+        type_name0 => {
+            val type_name = type_name0 ?? ""
+            match lookup_field_id(s, type_name, name) {
+                null => { null }
+                field_id => {
+                    match get_type_def(s, type_name) {
+                        null => { null }
+                        def => {
+                            val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+                            var idx = field_id ?? 0
+                            if target.kind != Data.TRecord {
+                                if (field_id ?? 0) > 0 {
+                                    idx = (field_id ?? 0) - 1
+                                } else {
+                                    idx = 0
+                                }
+                            }
+                            var ci: usize = 0
+                            while ci < target.constructors.len() {
+                                val ctor = target.constructors[ci]
+                                var fi: usize = 0
+                                while fi < ctor.field_names.len() {
+                                    match ctor.field_names[fi] {
+                                        null => {}
+                                        fname => {
+                                            if fname == name {
+                                                if idx >= 0 && (idx as usize) < ctor.field_type_reprs.len() {
+                                                    return receiver_field_type(ctx, a, s, inner, target.type_params,
+                                                        ctor.field_type_reprs[idx as usize])
+                                                }
+                                                return null
+                                            }
+                                        },
+                                    }
+                                    fi = fi + 1
+                                }
+                                ci = ci + 1
+                            }
+                            null
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// Find a field type by dereferencing Ref, checking a ModuleRef environment, resolving named-type constructor
+// representations or record fields, checking Channel sender and receiver members, then falling back to diagnostics.
+// Indexed and nested receivers also carry their type arguments. Bind
+// them for the duration of a composite field type, keeping the outer scope.
+pub fun receiver_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
+    params: str[], field: TR): u32 {
+    if params.len() == 0 { return type_repr_to_handle_ctx(ctx, a, s, field) }
+    val args = match Arena.get(a, resolved) {
+        TAdt(_) => adt_parts(a, resolved).b,
+        TGeneric(_) => generic_parts(a, resolved).b,
+        _ => [],
+    }
+    if args.len() != params.len() { return type_repr_to_handle_ctx(ctx, a, s, field) }
+    match field {
+        TRNamed(_) => { return ctor_field_type_sub(ctx, a, s, field, params, args) },
+        _ => {}
+    }
+    push_frame(ctx)
+    var i: usize = 0
+    while i < params.len() {
+        insert_top(ctx, params[i], args[i])
+        i = i + 1
+    }
+    val actual = type_repr_to_handle_ctx(ctx, a, s, field)
+    pop_frame(ctx)
+    actual
+}
+
+pub fun lookup_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, field: str,
+    line: i64, column: i64): u32 {
+    val resolved = resolve(a, recv_ty)
+    match Arena.get(a, resolved) {
+        TRef(_) => {
+            return lookup_field_type(ctx, a, s, ref_parts(a, resolved).a, field, line, column)
+        },
+        TModuleRef(_) => {
+            val p = module_ref_parts(a, resolved)
+            if private_std_function(ctx, s, p.a, field) {
+                add_error_at(s, "'{field}' is @internal (a stdlib implementation primitive)", line, column)
+                return make(a, TUnknown)
+            }
+            match lookup_local(s.env, p.b, field) {
+                null => {}
+                sym_ty => { return sym_ty ?? 0 }
+            }
+            add_error_at(s, "no module or symbol '{p.a}.{field}'", line, column)
+            return make(a, TUnknown)
+        },
+        _ => {},
+    }
+    match Relate.type_name(a, resolved) {
+        null => {}
+        name0 => {
+            val name = name0 ?? ""
+            match lookup_field_id(s, name, field) {
+                null => {}
+                field_id0 => {
+                    val field_id = field_id0 ?? 0
+                    match field_privacy_error(ctx, s, name, field) {
+                        null => {}
+                        msg => { add_error_at(s, msg ?? "", line, column) }
+                    }
+                    match get_type_def(s, name) {
+                        null => {}
+                        def => {
+                            val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+                            var idx = field_id
+                            if target.kind != Data.TRecord {
+                                if field_id > 0 {
+                                    idx = field_id - 1
+                                } else {
+                                    idx = 0
+                                }
+                            }
+                            var ci: usize = 0
+                            while ci < target.constructors.len() {
+                                val ctor = target.constructors[ci]
+                                var fi: usize = 0
+                                while fi < ctor.field_names.len() {
+                                    match ctor.field_names[fi] {
+                                        null => {}
+                                        fname => {
+                                            if fname == field {
+                                                if idx >= 0 && (idx as usize) < ctor.field_type_reprs.len() {
+                                                    return receiver_field_type(ctx, a, s, resolved, target.type_params,
+                                                        ctor.field_type_reprs[idx as usize])
+                                                }
+                                                return fresh_type_var(a)
+                                            }
+                                        },
+                                    }
+                                    fi = fi + 1
+                                }
+                                ci = ci + 1
+                            }
+                            return fresh_type_var(a)
+                        },
+                    }
+                },
+            }
+        },
+    }
+    // Resolve a structural record field.
+    val ct = Arena.get(a, resolved)
+    match ct {
+        TRecord(_) => {
+            val fs = record_fields(a, resolved)
+            var i: usize = 0
+            while i < fs.len() {
+                match fs[i].name {
+                    null => {}
+                    n => {
+                        if n == field {
+                            return fs[i].ty
+                        }
+                    },
+                }
+                i = i + 1
+            }
+        },
+        TChannel(_) => {
+            val elem = channel_elem(a, resolved)
+            if field == "sender" {
+                return make_sender(a, elem)
+            }
+            if field == "receiver" {
+                return make_receiver(a, elem)
+            }
+        },
+        _ => {},
+    }
+    // On a miss, report a missing field for records and registered ADTs. Stay silent while the receiver is pending.
+    match ct {
+        TRecord(_) => {
+            add_error_at(s, "no such field '{field}' on this type", line, column)
+            fresh_type_var(a)
+        },
+        TAdt(_) => {
+            val name = adt_parts(a, resolved).a
+            if get_type_def(s, name) != null {
+                add_error_at(s, "no such field '{field}' on type '{name}'", line, column)
+            }
+            fresh_type_var(a)
+        },
+        TTypeVar(_) => { fresh_type_var(a) }
+        TUnknown => { fresh_type_var(a) }
+        TNever => { fresh_type_var(a) }
+        TVoid => { fresh_type_var(a) }
+        _ => {
+            var recv_name = ty_source_name(ct)
+            match Relate.type_name(a, resolved) {
+                null => {}
+                n => { recv_name = n }
+            }
+            add_error_at(s, "no such field '{field}' on type '{recv_name}'", line, column)
+            fresh_type_var(a)
+        },
+    }
+}

@@ -111,11 +111,13 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
 
         for sg in &graph.subgraphs {
             let loop_kind = loop_kind_to_u8(sg.loop_kind);
-            debug_assert!(loop_kind <= 0b1111);
+            debug_assert!(loop_kind <= 0b111);
             let mut flags: u8 = sg.has_suspend as u8;
             flags |= (sg.reset_plan.is_some() as u8) << 1;
             flags |= (sg.converter_generated as u8) << 2;
-            flags |= loop_kind << 4;
+            flags |= (sg.cancel_on_no_waiters as u8) << 3;
+            flags |= (loop_kind & 0b111) << 4;
+            flags |= (sg.arithmetic_error_return as u8) << 7;
 
             write_u32(&mut sg_buf, sg.node_range.0.0);
             write_u32(&mut sg_buf, sg.node_range.1.0);
@@ -468,6 +470,8 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                     let (co, cl) = string_pool.add(&ri.constructor);
                     write_u32(b, co); write_u32(b, cl);
                     write_u8(b, record_lit_kind_to_u8(ri.kind));
+                    write_u32(b, ri.field_tags.len() as u32);
+                    b.extend_from_slice(&ri.field_tags);
                 });
             }
         }
@@ -578,9 +582,9 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
     }
 
     // ---- String Pool ----
-    {
-        sections.push((SectionKind::StringPool, string_pool.data.clone()));
-    }
+    let string_pool_len = string_pool.len();
+    sections.push((SectionKind::StringPool, std::mem::take(&mut string_pool.data)));
+    drop(string_pool);
     // v2: no Downstreams section — derived at load (compute_downstream_csr).
 
     // ---- Compute runtime field counts ----
@@ -590,7 +594,7 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
     // ---- Assemble the final byte stream ----
     let section_count = sections.len() as u16;
     let header_size = SolidifyHeader::SIZE as u32;
-    let section_index_size = section_count as u32 * 9; // kind:u8 + offset:u32 + len:u32 = 9B
+    let section_index_size = section_count as u32 * SectionEntry::ENCODED_SIZE as u32;
 
     // Compute offsets (each section is aligned to 4 bytes to avoid unaligned access).
     // Alignment value 4 rationale: all section data is u32/u16/u8 arrays; u32 is the widest natural alignment.
@@ -598,13 +602,10 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
     // without changing the section's len.
     const SECTION_ALIGN: u32 = 4;
     let mut current_offset = header_size + section_index_size;
-    // Record the number of padding bytes to insert before each section.
-    let mut paddings: Vec<u8> = Vec::with_capacity(sections.len());
-    let mut section_entries: Vec<SectionEntry> = Vec::new();
+    let mut section_entries = Vec::with_capacity(sections.len());
     for (kind, data) in &sections {
         let pad = (SECTION_ALIGN - (current_offset % SECTION_ALIGN)) % SECTION_ALIGN;
         current_offset += pad;
-        paddings.push(pad as u8);
         section_entries.push(SectionEntry {
             kind: *kind as u8,
             offset: current_offset,
@@ -625,7 +626,7 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
         subgraph_count: graph.subgraphs.len() as u32,
         entry_subgraph: graph.entry_subgraph.map(|s| s.0).unwrap_or(u32::MAX),
         input_count: graph.inputs_pool.data.len() as u32,
-        string_pool_len: string_pool.len(),
+        string_pool_len,
         global_var_count,
         memo_table_count,
         compute_fn_count: COMPUTE_FN_COUNT,
@@ -635,28 +636,25 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
         _padding: [0u8; 12],
     };
 
-    // Write the body (everything after the header) for CRC computation.
-    let mut body = Vec::new();
+    // Assemble directly into the final allocation, then back-fill the CRC.
+    let mut output = Vec::with_capacity(current_offset as usize);
+    output.resize(header_size as usize, 0);
     // Section index
     for entry in &section_entries {
-        body.push(entry.kind);
-        body.extend_from_slice(&entry.offset.to_le_bytes());
-        body.extend_from_slice(&entry.len.to_le_bytes());
+        output.push(entry.kind);
+        output.extend_from_slice(&entry.offset.to_le_bytes());
+        output.extend_from_slice(&entry.len.to_le_bytes());
     }
     // Section data (insert alignment padding before each section)
-    for (i, (_, data)) in sections.iter().enumerate() {
-        let pad = paddings[i] as usize;
-        body.extend_from_slice(&vec![0u8; pad]);
-        body.extend_from_slice(data);
+    for (_, data) in sections {
+        output.resize(output.len().next_multiple_of(SECTION_ALIGN as usize), 0);
+        output.extend_from_slice(&data);
     }
 
     // CRC32 (body)
-    header.crc32 = crc32(&body);
-
-    // Final output
-    let mut output = Vec::with_capacity(header_size as usize + body.len());
-    header.write_to(&mut output).unwrap();
-    output.extend_from_slice(&body);
+    header.crc32 = crc32(&output[header_size as usize..]);
+    let mut header_bytes = &mut output[..header_size as usize];
+    header.write_to(&mut header_bytes).unwrap();
 
     output
 }
@@ -802,33 +800,36 @@ fn parse_vtable_fallback_section(mem: &GraphMemory) -> rustc_hash::FxHashMap<(u1
     out
 }
 
-/// Rebuilds an owned `DataFlowGraph` from a `GraphMemory` (shared parsing logic).
-fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
+/// Decode once so CSR construction and repeated dispatch can index native nodes.
+fn decode_nodes<T: From<PackedNode>>(mem: &GraphMemory) -> Vec<T> {
     let n = mem.header().node_count as usize;
     let offsets_elided = mem.header().flags & FLAG_NODE_INPUT_OFFSETS_ELIDED != 0;
     let node_stride = if offsets_elided { 4 } else { 8 };
 
-    // 1. Nodes (v2 packed)
-    let nodes = {
-        let nr = mem.section(SectionKind::Nodes);
-        let mut nodes = Vec::with_capacity(n);
-        let mut running_offset = 0u32;
-        for i in 0..n {
-            let base = i * node_stride;
-            let kind = u8_to_node_kind(nr[base]);
-            let input_count = nr[base + 1];
-            let compute_fn = ComputeFnId(u16::from_le_bytes([nr[base + 2], nr[base + 3]]) as u32);
-            let inputs_offset = if offsets_elided {
-                let off = running_offset;
-                running_offset += input_count as u32;
-                off
-            } else {
-                u32::from_le_bytes([nr[base + 4], nr[base + 5], nr[base + 6], nr[base + 7]])
-            };
-            nodes.push(Node { kind, input_count, inputs_offset, compute_fn });
-        }
-        nodes
-    };
+    let nr = mem.section(SectionKind::Nodes);
+    let mut nodes = Vec::with_capacity(n);
+    let mut running_offset = 0u32;
+    for i in 0..n {
+        let base = i * node_stride;
+        let kind = u8_to_node_kind(nr[base]);
+        let input_count = nr[base + 1];
+        let compute_fn = u16::from_le_bytes([nr[base + 2], nr[base + 3]]);
+        let inputs_offset = if offsets_elided {
+            let off = running_offset;
+            running_offset += input_count as u32;
+            off
+        } else {
+            u32::from_le_bytes([nr[base + 4], nr[base + 5], nr[base + 6], nr[base + 7]])
+        };
+        nodes.push(T::from(PackedNode { kind, input_count, inputs_offset, compute_fn }));
+    }
+    nodes
+}
+
+/// Rebuilds an owned `DataFlowGraph` from a `GraphMemory` (shared parsing logic).
+fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
+    let n = mem.header().node_count as usize;
+    let nodes = decode_nodes(mem);
 
     // 2. Inputs
     let inputs_pool = {
@@ -869,8 +870,10 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             let flags = read_u8(&mut sr_r);
             let has_suspend = flags & 1 != 0;
             let has_rp = flags & 0b10 != 0;
-            let loop_kind = u8_to_loop_kind(flags >> 4);
+            let loop_kind = u8_to_loop_kind((flags >> 4) & 0b111);
             let converter_generated = flags & 0b100 != 0;
+            let cancel_on_no_waiters = flags & 0b1000 != 0;
+            let arithmetic_error_return = flags & 0b1000_0000 != 0;
             let upvalue_count = read_u8(&mut sr_r);
             let loop_parent_sg = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(SubGraphId(v)) } };
             let cond_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
@@ -921,7 +924,8 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             subgraphs.push(SubGraph {
                 converter_generated,
                 id: SubGraphId(i as u32),
-                node_range, param_count, entry_node, return_node, has_suspend,
+                node_range, param_count, entry_node, return_node, has_suspend, cancel_on_no_waiters,
+                arithmetic_error_return,
                 event_source_decls, defer_table, loop_kind, loop_parent_sg, cond_node,
                 function_id, iter_next_node, upvalue_count, upvalue_outer_nodes,
                 nested_ranges: Vec::new(), // derived post-assembly (v3)
@@ -1168,7 +1172,9 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             }
             let constructor = { let o = read_u32(&mut r); let l = read_u32(&mut r); mem.read_str(o, l) };
             let kind = u8_to_record_lit_kind(read_u8(&mut r));
-            v[idx as usize] = Some(RecordLitInfo { type_name, field_names, constructor, kind });
+            let tags_len = read_u32(&mut r) as usize;
+            let field_tags = r[..tags_len].to_vec();
+            v[idx as usize] = Some(RecordLitInfo { type_name, field_names, constructor, kind, field_tags });
         }
         v
     };
@@ -1241,11 +1247,11 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         }
         v
     };
-    let dyn_ffi_infos: Vec<Option<DynFfiInfo>> = {
+    let dyn_ffi_infos = {
         let (pairs, blob) = split_sparse(SectionKind::DynFfiInfos);
-        let mut v: Vec<Option<DynFfiInfo>> = vec![None; n];
+        let mut v = vec![None; n];
         for (idx, off) in pairs {
-            v[idx as usize] = Some(parse_dyn_ffi_info(&blob[off as usize..], mem));
+            v[idx as usize] = Some(Box::new(parse_dyn_ffi_info(&blob[off as usize..], mem)));
         }
         v
     };
@@ -1267,12 +1273,21 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
 
     let mut graph = DataFlowGraph {
         const_cache: Vec::new(),
+        const_cache_indices: Vec::new(),
+        record_shapes: Vec::new(),
+        pattern_disc_sets: Vec::new(),
+        sg_names: Vec::new(),
         sg_initial_pending: Vec::new(),
         sg_initial_seed: Vec::new(),
-        downstream_counts: Vec::new(),
         linear_plans: Vec::new(),
+            sg_callee_same_frame: Vec::new(),
+            branch_control_free: Vec::new(),
+            scalar_progs: Vec::new(),
+            cond_progs: Vec::new(),
+            simd_maps: Vec::new(),
         converter_scope: false,
         nodes,
+        packed_nodes: Vec::new(),
         inputs_pool,
         subgraphs,
         entry_subgraph,
@@ -1316,16 +1331,15 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         memo_tables,
         vtable_fallback_dispatch: parse_vtable_fallback_section(&mem),
         inheritance_links: parse_inheritance_links_section(&mem),
-        sg_debug_names: Vec::new(),
         string_pool,
         mem: None,
+        thread_image: Default::default(),
         sg_uv_offsets: Vec::new(),
         gate_branch_offsets: Vec::new(),
         record_lit_info_offsets: Vec::new(),
         select_info_offsets: Vec::new(),
         trait_construct_info_offsets: Vec::new(),
         record_extend_info_offsets: Vec::new(),
-        node_input_offsets: Vec::new(),
         downstream_csr_offsets: Vec::new(),
         downstream_csr_flat: Vec::new(),
     };
@@ -1333,25 +1347,31 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
     // .fndo format; recomputed at load).
     // v3: nested_ranges are derived (no longer serialized) — must run BEFORE
     // precompute_reset_plans, whose condition-tree walk reads them.
+    // E2 fused carries (inside precompute_reset_plans) read downstream slices,
+    // so the downstream derivation must run BEFORE it too (order bug exposed
+    // by L3' — the first non-empty carries on a loaded graph panicked).
     graph.compute_nested_ranges();
-    graph.precompute_reset_plans();
     // E0 perf: materialize GateBranches once (no-op on the owned path, which
     // already owns them).
     graph.materialize_gate_branches();
     // v2: downstreams are derived from inputs + gate condition edges.
     graph.compute_downstreams();
+    graph.precompute_reset_plans();
     Ok(graph)
 }
 
 /// Loads a `DataFlowGraph` from a `GraphMemory` via zerocopy (production path).
 ///
-/// Only eager-loads the 5 complex variable-length tables + subgraphs + downstreams +
-/// string_pool + runtime fields. The 24 per-Node scalar tables plus `nodes` and `inputs`
-/// are read zerocopy from the mmap slices via accessor methods, without copying into owned
-/// `Vec`s.
+/// Nodes are decoded once. Inputs, strings in the constant pool, and
+/// variable-length metadata remain accessible through the mapped sections.
 pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
+    load_shared(Arc::new(mem))
+}
+
+/// Share only the immutable program, rebuilding all execution state locally.
+pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
     let n = mem.header().node_count as usize;
-    let offsets_elided = mem.header().flags & FLAG_NODE_INPUT_OFFSETS_ELIDED != 0;
+    let nodes = decode_nodes(&mem);
 
     // SubGraphs eager-load (v3 packed layout — same scheme as the eager
     // loader; upvalue_outer_nodes stay zerocopy CSR, nested_ranges are
@@ -1380,8 +1400,10 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
             let flags = read_u8(&mut sr_r);
             let has_suspend = flags & 1 != 0;
             let has_rp = flags & 0b10 != 0;
-            let loop_kind = u8_to_loop_kind(flags >> 4);
+            let loop_kind = u8_to_loop_kind((flags >> 4) & 0b111);
             let converter_generated = flags & 0b100 != 0;
+            let cancel_on_no_waiters = flags & 0b1000 != 0;
+            let arithmetic_error_return = flags & 0b1000_0000 != 0;
             let upvalue_count = read_u8(&mut sr_r);
             let loop_parent_sg = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(SubGraphId(v)) } };
             let cond_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
@@ -1428,7 +1450,8 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
             subgraphs.push(SubGraph {
                 converter_generated,
                 id: SubGraphId(i as u32),
-                node_range, param_count, entry_node, return_node, has_suspend,
+                node_range, param_count, entry_node, return_node, has_suspend, cancel_on_no_waiters,
+                arithmetic_error_return,
                 event_source_decls, defer_table, loop_kind, loop_parent_sg, cond_node,
                 function_id, iter_next_node, upvalue_count, upvalue_outer_nodes,
                 nested_ranges: Vec::new(), // derived post-assembly (v3)
@@ -1470,21 +1493,6 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
         (subgraphs, sg_uv_offsets)
     };
 
-    // v2: node inputs offsets — when elided (contiguous pool), materialize the
-    // prefix-sum table once so `node()` stays O(1) per access.
-    let node_input_offsets: Vec<u32> = if offsets_elided {
-        let r = mem.section(SectionKind::Nodes);
-        let mut offsets = Vec::with_capacity(n);
-        let mut acc = 0u32;
-        for i in 0..n {
-            offsets.push(acc);
-            acc += r[i * 4 + 1] as u32; // input_count byte
-        }
-        offsets
-    } else {
-        Vec::new()
-    };
-
     // ---- v2 sparse helpers (same layout as the eager path) ----
     let split_sparse = |kind: SectionKind| -> (Vec<(u32, u32)>, u32, &[u8]) {
         let r = mem.section(kind);
@@ -1499,11 +1507,17 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
         let blob_start = (4 + count * 8) as u32;
         (pairs, blob_start, &r[blob_start as usize..])
     };
+    // Absent suffixes (including wholly empty sections) have no node slots.
+    let table_len = |pairs: &[(u32, u32)]| {
+        let len = pairs.iter().map(|&(idx, _)| idx as usize + 1).max().unwrap_or(0);
+        assert!(len <= n, "metadata references an invalid node");
+        len
+    };
     // Offsets table for the on-demand E-class parsers: absolute byte offsets
     // into the section (blob_start + relative), u32::MAX = None.
     let build_offsets_table = |kind: SectionKind| -> Vec<u32> {
         let (pairs, blob_start, _) = split_sparse(kind);
-        let mut offsets = vec![u32::MAX; n];
+        let mut offsets = vec![u32::MAX; table_len(&pairs)];
         for (idx, off) in pairs {
             offsets[idx as usize] = blob_start + off;
         }
@@ -1515,7 +1529,7 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     // also removes the old fixed-stride mmap reads that no longer apply.)
     let scatter_a_u32 = |kind: SectionKind| -> Vec<Option<u32>> {
         let (pairs, _, blob) = split_sparse(kind);
-        let mut v: Vec<Option<u32>> = vec![None; n];
+        let mut v: Vec<Option<u32>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]));
@@ -1524,7 +1538,7 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     };
     let scatter_a_u16 = |kind: SectionKind| -> Vec<Option<u16>> {
         let (pairs, _, blob) = split_sparse(kind);
-        let mut v: Vec<Option<u16>> = vec![None; n];
+        let mut v: Vec<Option<u16>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(u16::from_le_bytes([blob[b], blob[b+1]]));
@@ -1542,29 +1556,21 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     let pattern_field_indices: Vec<Option<u16>> = scatter_a_u16(SectionKind::PatternFieldIndices);
     let closure_call_arg_counts: Vec<Option<u8>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::ClosureCallArgCounts);
-        let mut v: Vec<Option<u8>> = vec![None; n];
+        let mut v: Vec<Option<u8>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs { v[idx as usize] = Some(blob[off as usize]); }
         v
     };
     let lib_ret_kinds: Vec<Option<u8>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::LibRetKinds);
-        let mut v: Vec<Option<u8>> = vec![None; n];
+        let mut v: Vec<Option<u8>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs { v[idx as usize] = Some(blob[off as usize]); }
         v
     };
-    let embed_infos: Vec<Option<u32>> = {
-        let (pairs, _, blob) = split_sparse(SectionKind::EmbedInfos);
-        let mut v: Vec<Option<u32>> = vec![None; n];
-        for (idx, off) in pairs {
-            let b = off as usize;
-            v[idx as usize] = Some(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]));
-        }
-        v
-    };
+    let embed_infos = scatter_a_u32(SectionKind::EmbedInfos);
     let resources = parse_resources_section(&mem);
     let scatter_str = |kind: SectionKind| -> Vec<Option<String>> {
         let (pairs, _, blob) = split_sparse(kind);
-        let mut v: Vec<Option<String>> = vec![None; n];
+        let mut v: Vec<Option<String>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             let so = u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]);
@@ -1580,7 +1586,7 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     let cast_target_types = scatter_str(SectionKind::CastTargetTypes);
     let closure_infos: Vec<Option<ClosureInfo>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::ClosureInfos);
-        let mut v: Vec<Option<ClosureInfo>> = vec![None; n];
+        let mut v: Vec<Option<ClosureInfo>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(ClosureInfo {
@@ -1593,7 +1599,7 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     };
     let partial_infos: Vec<Option<PartialInfo>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::PartialInfos);
-        let mut v: Vec<Option<PartialInfo>> = vec![None; n];
+        let mut v: Vec<Option<PartialInfo>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(PartialInfo {
@@ -1605,7 +1611,7 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     };
     let lazy_construct_infos: Vec<Option<LazyConstructInfo>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::LazyConstructInfos);
-        let mut v: Vec<Option<LazyConstructInfo>> = vec![None; n];
+        let mut v: Vec<Option<LazyConstructInfo>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(LazyConstructInfo {
@@ -1616,7 +1622,7 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     };
     let memo_infos: Vec<Option<MemoInfo>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::MemoInfos);
-        let mut v: Vec<Option<MemoInfo>> = vec![None; n];
+        let mut v: Vec<Option<MemoInfo>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(MemoInfo {
@@ -1628,7 +1634,7 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     };
     let batch_infos: Vec<Option<BatchInfo>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::BatchInfos);
-        let mut v: Vec<Option<BatchInfo>> = vec![None; n];
+        let mut v: Vec<Option<BatchInfo>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
             let mut buf = [0u8; 4];
@@ -1637,11 +1643,11 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
         }
         v
     };
-    let dyn_ffi_infos: Vec<Option<DynFfiInfo>> = {
+    let dyn_ffi_infos = {
         let (pairs, _, blob) = split_sparse(SectionKind::DynFfiInfos);
-        let mut v: Vec<Option<DynFfiInfo>> = vec![None; n];
+        let mut v = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
-            v[idx as usize] = Some(parse_dyn_ffi_info(&blob[off as usize..], &mem));
+            v[idx as usize] = Some(Box::new(parse_dyn_ffi_info(&blob[off as usize..], &mem)));
         }
         v
     };
@@ -1672,12 +1678,21 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
 
     let mut graph = DataFlowGraph {
         const_cache: Vec::new(),
+        const_cache_indices: Vec::new(),
+        record_shapes: Vec::new(),
+        pattern_disc_sets: Vec::new(),
+        sg_names: Vec::new(),
         sg_initial_pending: Vec::new(),
         sg_initial_seed: Vec::new(),
-        downstream_counts: Vec::new(),
         linear_plans: Vec::new(),
+            sg_callee_same_frame: Vec::new(),
+            scalar_progs: Vec::new(),
+            branch_control_free: Vec::new(),
+            cond_progs: Vec::new(),
+            simd_maps: Vec::new(),
         converter_scope: false,
         nodes: Vec::new(),
+        packed_nodes: nodes,
         inputs_pool: InputsPool::new(),
         subgraphs,
         entry_subgraph,
@@ -1721,16 +1736,15 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
         memo_tables,
         vtable_fallback_dispatch: parse_vtable_fallback_section(&mem),
         inheritance_links: parse_inheritance_links_section(&mem),
-        sg_debug_names: Vec::new(),
         string_pool,
         mem: Some(mem),
+        thread_image: Default::default(),
         sg_uv_offsets,
         gate_branch_offsets,
         record_lit_info_offsets,
         select_info_offsets,
         trait_construct_info_offsets,
         record_extend_info_offsets,
-        node_input_offsets,
         downstream_csr_offsets: Vec::new(),
         downstream_csr_flat: Vec::new(),
     };
@@ -1739,19 +1753,21 @@ pub fn load_zerocopy(mem: GraphMemory) -> io::Result<DataFlowGraph> {
     // accessors on the zerocopy backing.
     // v3: nested_ranges are derived (no longer serialized) — must run BEFORE
     // precompute_reset_plans, whose condition-tree walk reads them.
+    // E2 fused carries (inside precompute_reset_plans) read downstream slices:
+    // derive the CSR first (order bug exposed by L3' — see the owned loader).
     graph.compute_nested_ranges();
-    graph.precompute_reset_plans();
     // E0 perf: materialize GateBranches once (borrowed access on every Gate execution).
     graph.materialize_gate_branches();
     // v2: Downstreams section dropped — derive the flat CSR table from inputs
     // + gate condition edges (gate branches must be materialized first).
     graph.compute_downstream_csr();
+    graph.precompute_reset_plans();
     Ok(graph)
 }
 
 /// Loads zerocopy from a byte stream (for the serialize->load->run path; no file needed).
 pub fn load_zerocopy_from_bytes(data: Vec<u8>) -> io::Result<DataFlowGraph> {
-    let mem = GraphMemory::from_bytes(&data)?;
+    let mem = GraphMemory::from_vec(data)?;
     load_zerocopy(mem)
 }
 
@@ -1772,16 +1788,12 @@ pub struct SolidifyInfo {
     pub crc32: u32,
     pub section_count: u16,
     pub file_size: usize,
-    /// Details of each section (kind_u8, offset, len); only populated when `inspect --verbose`.
+    /// Section details in kind order, including unknown kinds.
     pub sections: Vec<(u8, u32, u32)>,
 }
 
-/// Reads `.fndo` file metadata (header only, does not load the full graph); mmap path.
-pub fn inspect_solidify_from_file(path: &str) -> io::Result<SolidifyInfo> {
-    let mem = GraphMemory::from_file(path)?;
-    let h = mem.header();
-    let file_size = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-    Ok(SolidifyInfo {
+fn inspect_info(h: &SolidifyHeader, index: &[u8], file_size: usize) -> SolidifyInfo {
+    SolidifyInfo {
         schema_version: h.schema_version,
         abi_version: h.abi_version,
         node_count: h.node_count,
@@ -1795,31 +1807,82 @@ pub fn inspect_solidify_from_file(path: &str) -> io::Result<SolidifyInfo> {
         crc32: h.crc32,
         section_count: h.section_count,
         file_size,
-        sections: mem.sections_detail(),
-    })
+        sections: sorted_section_details(&parse_section_index(index, h.section_count)),
+    }
 }
 
-/// Reads `.fndo` byte-stream metadata (header only, does not load the full graph); owned path.
+/// Inspect a file with bounded working memory while validating its entire body.
+pub fn inspect_solidify_from_file(path: &str) -> io::Result<SolidifyInfo> {
+    let mut file = std::fs::File::open(path)?;
+    // Match the size limit of the mmap-backed graph loader on 32-bit hosts.
+    let size = isize::try_from(file.metadata()?.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "memory map length overflows isize")
+    })?;
+    inspect_reader(&mut file, size as usize)
+}
+
+fn inspect_reader(reader: &mut impl io::Read, size: usize) -> io::Result<SolidifyInfo> {
+    let mut header_bytes = [0; SolidifyHeader::SIZE];
+    let header_len = size.min(header_bytes.len());
+    reader.read_exact(&mut header_bytes[..header_len])?;
+    let h = SolidifyHeader::parse_checked(&header_bytes[..header_len])?;
+
+    // Preserve checksum-before-index validation, including for truncated indices.
+    let body_len = size - header_len;
+    let index_len = (usize::from(h.section_count) * SectionEntry::ENCODED_SIZE).min(body_len);
+    let mut index = vec![0; index_len];
+    reader.read_exact(&mut index)?;
+    let mut checksum = crc32fast::Hasher::new();
+    checksum.update(&index);
+    let mut remaining = body_len - index_len;
+    let mut buffer = vec![0; remaining.min(128 * 1024)];
+    while remaining > 0 {
+        let count = remaining.min(buffer.len());
+        reader.read_exact(&mut buffer[..count])?;
+        checksum.update(&buffer[..count]);
+        remaining -= count;
+    }
+    h.check_crc(checksum.finalize())?;
+    Ok(inspect_info(&h, &index, size))
+}
+
+/// Inspect bytes in place, including the checksum over the entire body.
 pub fn inspect_solidify(data: &[u8]) -> io::Result<SolidifyInfo> {
-    let mem = GraphMemory::from_bytes(data)?;
-    let h = mem.header();
-    Ok(SolidifyInfo {
-        schema_version: h.schema_version,
-        abi_version: h.abi_version,
-        node_count: h.node_count,
-        subgraph_count: h.subgraph_count,
-        entry_subgraph: if h.entry_subgraph == u32::MAX { None } else { Some(h.entry_subgraph) },
-        input_count: h.input_count,
-        string_pool_len: h.string_pool_len,
-        global_var_count: h.global_var_count,
-        memo_table_count: h.memo_table_count,
-        compute_fn_count: h.compute_fn_count,
-        crc32: h.crc32,
-        section_count: h.section_count,
-        file_size: data.len(),
-        sections: mem.sections_detail(),
-    })
+    let h = SolidifyHeader::parse_checked(data)?;
+    let body = &data[SolidifyHeader::SIZE..];
+    h.check_crc(crc32(body))?;
+    Ok(inspect_info(&h, body, data.len()))
 }
 
-// ==================== Roundtrip tests (v2) ====================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_inspection_checks_the_entire_body_and_preserves_the_index() {
+        let mut data = vec![0; SolidifyHeader::SIZE];
+        data.extend_from_slice(&[250, 73, 0, 0, 0, 1, 0, 0, 0]);
+        // Include a partial final read and more than one full buffer.
+        data.extend((0..300_001).map(|i| (i ^ (i >> 8)) as u8));
+        let header = SolidifyHeader {
+            magic: SOLIDIFY_MAGIC, schema_version: SOLIDIFY_SCHEMA_VERSION, flags: 0,
+            endianness: 1, pointer_width: 8, abi_version: SOLIDIFY_ABI_VERSION,
+            node_count: 0, subgraph_count: 0, entry_subgraph: u32::MAX, input_count: 0,
+            string_pool_len: 0, global_var_count: 0, memo_table_count: 0,
+            compute_fn_count: COMPUTE_FN_COUNT, crc32: crc32(&data[SolidifyHeader::SIZE..]),
+            section_count: 1, _reserved: [0; 2], _padding: [0; 12],
+        };
+        header.write_to(&mut &mut data[..SolidifyHeader::SIZE]).unwrap();
+        let expected = GraphMemory::from_bytes(&data).unwrap();
+        let info = inspect_reader(&mut &data[..], data.len()).unwrap();
+        assert_eq!(info.sections, expected.sections_detail());
+        assert_eq!(info.file_size, data.len());
+        assert_eq!(info.crc32, expected.header().crc32);
+
+        *data.last_mut().unwrap() ^= 1;
+        let err = inspect_reader(&mut &data[..], data.len()).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), inspect_solidify(&data).err().unwrap().to_string());
+    }
+}
 

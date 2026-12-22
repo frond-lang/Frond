@@ -4,6 +4,7 @@
 // digest (SHA-384), sig = r||s (96 bytes, both big-endian). DER
 // unpacking lives in std.tls.Cert.
 
+import std.io.IOError
 fun bad_input384(msg: str): IOError {
     IOError(InvalidInput, "ecdsa-p384: " + msg, 0, null)
 }

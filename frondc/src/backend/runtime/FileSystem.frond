@@ -1,0 +1,446 @@
+import backend.Llvm
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.Target.{current_module, target_aarch64, target_macos, target_windows}
+import backend.layout.Scalar.{llty_for, opaque_ptr}
+import backend.runtime.Alloc.{release_buffer}
+import backend.runtime.Externals.{external_fn, register_external}
+import std.ffi.FfiError
+
+// Materialize a terminated OS path for one syscall. The caller releases it after use.
+fun file_path_buffer(lib: Lib, ctx: u64, b: u64, fnh: u64, cache: Map<str, u64>,
+    path: u64, len: u64, failed: u64): Throw<u64, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    if target_windows() {
+        val allocate = Llvm.append_block(lib, ctx, fnh, "allocate_path")?
+        val limit = Llvm.const_int(lib, i64ty, 2147483647u64, false)?
+        Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, len, limit, 34u32, "too_long")?, failed, allocate)?
+        Llvm.position_builder_at_end(lib, b, allocate)?
+    }
+    val calloc_ft = Llvm.function_type(lib, ptrty, [i64ty, i64ty], false)?
+    val calloc_fn = external_fn(lib, current_module(), cache, "calloc", calloc_ft)?
+    val count = Llvm.build_add(lib, b, len, Llvm.const_int(lib, i64ty, 1u64, false)?, "path_capacity")?
+    val width: u64 = if target_windows() { 2u64 } else { 1u64 }
+    val buf = Llvm.build_call2(lib, b, calloc_ft, calloc_fn,
+        [count, Llvm.const_int(lib, i64ty, width, false)?], "path_buffer")?
+    val copy = Llvm.append_block(lib, ctx, fnh, "copy_path")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, buf, Llvm.const_null(lib, ptrty)?, 32u32, "oom")?, failed, copy)?
+    Llvm.position_builder_at_end(lib, b, copy)?
+    if target_windows() {
+        val decode_ft = Llvm.function_type(lib, i32ty, [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty], false)?
+        val decode = external_fn(lib, current_module(), cache, "MultiByteToWideChar", decode_ft)?
+        val n = Llvm.build_trunc(lib, b, len, i32ty, "path_bytes")?
+        val units = Llvm.build_call2(lib, b, decode_ft, decode,
+            [Llvm.const_int(lib, i32ty, 65001u64, false)?, Llvm.const_int(lib, i32ty, 8u64, false)?,
+             path, n, buf, n], "wide_units")?
+        val invalid = Llvm.append_block(lib, ctx, fnh, "invalid_path")?
+        val ready = Llvm.append_block(lib, ctx, fnh, "path_ready")?
+        Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, units, Llvm.const_int(lib, i32ty, 0u64, false)?, 32u32, "invalid")?, invalid, ready)?
+        Llvm.position_builder_at_end(lib, b, invalid)?
+        release_buffer(lib, ctx, b, cache, buf)?
+        Llvm.build_br(lib, b, failed)?
+        Llvm.position_builder_at_end(lib, b, ready)?
+    } else {
+        val copy_ft = Llvm.function_type(lib, ptrty, [ptrty, ptrty, i64ty], false)?
+        val copy_fn = external_fn(lib, current_module(), cache, "memcpy", copy_ft)?
+        Llvm.build_call2(lib, b, copy_ft, copy_fn, [buf, path, len], "copied")?
+    }
+    Ok(buf)
+}
+
+fun native_open_flags(lib: Lib, b: u64, i32ty: u64, flags: u64, platform: str): Throw<u64, FfiError> {
+    val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+    val one = Llvm.const_int(lib, i32ty, 1u64, false)?
+    val two = Llvm.const_int(lib, i32ty, 2u64, false)?
+    val three = Llvm.const_int(lib, i32ty, 3u64, false)?
+    val access = Llvm.build_and(lib, b, flags, three, "access")?
+    val rdwr = Llvm.build_icmp(lib, b, access, three, 32u32, "read_write")?
+    val wronly = Llvm.build_icmp(lib, b, access, two, 32u32, "write_only")?
+    var native = Llvm.build_select(lib, b, rdwr, two, Llvm.build_select(lib, b, wronly, one, zero, "write_flag")?, "access_flags")?
+    // O_CREAT, O_TRUNC and O_APPEND differ between the target C libraries.
+    val host_bits: u64[] = if target_windows() { [0x100u64, 0x200u64, 0x8u64] }
+        else if platform == "macos" { [0x200u64, 0x400u64, 0x8u64] }
+        else { [0x40u64, 0x200u64, 0x400u64] }
+    var i: usize = 0
+    while i < host_bits.len() {
+        val mask = Llvm.const_int(lib, i32ty, 4u64 << i as u64, false)?
+        val bit = Llvm.build_and(lib, b, flags, mask, "flag_bit")?
+        val enabled = Llvm.build_icmp(lib, b, bit, zero, 33u32, "enabled")?
+        val value = Llvm.const_int(lib, i32ty, host_bits[i], false)?
+        native = Llvm.build_or(lib, b, native, Llvm.build_select(lib, b, enabled, value, zero, "flag")?, "flags")?
+        i = i + 1
+    }
+    if target_windows() {
+        native = Llvm.build_or(lib, b, native, Llvm.const_int(lib, i32ty, 0x8000u64, false)?, "binary")?
+    }
+    Ok(native)
+}
+
+// These Raw primitives take a length-prefixed UTF-8 path and call a CRT function.
+pub fun emit_rt_file_path(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena, name: str, platform: str): Throw<void, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val str_h = Arena.from_scalar_name(a, "str")
+    val is_open = name == "__file_open_raw"
+    var params = [str_h]
+    var sig = [ptrty, i64ty]
+    if is_open {
+        val i32_h = Arena.from_scalar_name(a, "i32")
+        params = params ++ [i32_h, i32_h]
+        sig = sig ++ [i32ty, i32ty]
+    }
+    val ret_ty = if is_open { i64ty } else { i32ty }
+    val ft = Llvm.function_type(lib, ret_ty, sig, false)?
+    val fnref = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnref)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnref, "entry")?
+    val failed = Llvm.append_block(lib, ctx, fnref, "failed")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val path = file_path_buffer(lib, ctx, b, fnref, cache,
+        Llvm.get_param(lib, fnref, 0u32)?, Llvm.get_param(lib, fnref, 1u32)?, failed)?
+    val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+    val rc = if is_open {
+        val flags = native_open_flags(lib, b, i32ty, Llvm.get_param(lib, fnref, 2u32)?, platform)?
+        val mode = Llvm.get_param(lib, fnref, 3u32)?
+        val open_ft = Llvm.function_type(lib, i32ty, [ptrty, i32ty], true)?
+        val open_name = if target_windows() { "_wopen" } else { "open" }
+        val open_fn = external_fn(lib, module, cache, open_name, open_ft)?
+        val fd = Llvm.build_call2(lib, b, open_ft, open_fn, [path, flags, mode], "fd")?
+        Llvm.build_sext(lib, b, fd, i64ty, "result")?
+    } else if name == "__file_remove_raw" {
+        val unlink_ft = Llvm.function_type(lib, i32ty, [ptrty], false)?
+        val unlink_name = if target_windows() { "_wunlink" } else { "unlink" }
+        val unlink_fn = external_fn(lib, module, cache, unlink_name, unlink_ft)?
+        Llvm.build_call2(lib, b, unlink_ft, unlink_fn, [path], "removed")?
+    } else {
+        val found = if target_windows() {
+            val attr_ft = Llvm.function_type(lib, i32ty, [ptrty], false)?
+            val get_attr = external_fn(lib, module, cache, "GetFileAttributesW", attr_ft)?
+            val attr = Llvm.build_call2(lib, b, attr_ft, get_attr, [path], "attributes")?
+            Llvm.build_icmp(lib, b, attr, Llvm.const_int(lib, i32ty, 4294967295u64, false)?, 33u32, "found")?
+        } else {
+            val access_ft = Llvm.function_type(lib, i32ty, [ptrty, i32ty], false)?
+            val access_fn = external_fn(lib, module, cache, "access", access_ft)?
+            val status = Llvm.build_call2(lib, b, access_ft, access_fn, [path, zero], "status")?
+            Llvm.build_icmp(lib, b, status, zero, 32u32, "found")?
+        }
+        Llvm.build_zext(lib, b, found, i32ty, "exists")?
+    }
+    release_buffer(lib, ctx, b, cache, path)?
+    Llvm.build_ret(lib, b, rc)?
+    Llvm.position_builder_at_end(lib, b, failed)?
+    val failure = if name == "__file_exists_raw" { zero } else { Llvm.const_int_str(lib, ret_ty, "-1", 10u8)? }
+    Llvm.build_ret(lib, b, failure)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnref, ft, params, false)
+    Ok(void)
+}
+
+pub fun emit_rt_file_fd(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena, name: str, operation: str): Throw<void, FfiError> {
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val is_close = operation == "close"
+    val ret_ty = if is_close { i32ty } else { i64ty }
+    var sig = [i64ty]
+    var params = [Arena.from_scalar_name(a, "i64")]
+    if !is_close {
+        sig = sig ++ [ptrty, i64ty, i64ty]
+        params = params ++ [Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null), Arena.from_scalar_name(a, "usize")]
+    }
+    val ft = Llvm.function_type(lib, ret_ty, sig, false)?
+    val fnref = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnref)?
+    val b = Llvm.create_builder(lib, ctx)?
+    Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, fnref, "entry")?)?
+    val fd = Llvm.build_trunc(lib, b, Llvm.get_param(lib, fnref, 0u32)?, i32ty, "fd")?
+    val symbol = if target_windows() { "_" + operation } else { operation }
+    val rc = if is_close {
+        val close_ft = Llvm.function_type(lib, i32ty, [i32ty], false)?
+        val close_fn = external_fn(lib, module, cache, symbol, close_ft)?
+        Llvm.build_call2(lib, b, close_ft, close_fn, [fd], "status")?
+    } else {
+        val data = Llvm.get_param(lib, fnref, 1u32)?
+        val available = Llvm.get_param(lib, fnref, 2u32)?
+        val requested = Llvm.get_param(lib, fnref, 3u32)?
+        val shorter = Llvm.build_icmp(lib, b, requested, available, 36u32, "shorter")?
+        var count = Llvm.build_select(lib, b, shorter, requested, available, "count")?
+        val count_ty = if target_windows() { i32ty } else { i64ty }
+        if target_windows() {
+            val max_count = Llvm.const_int(lib, i64ty, 2147483647u64, false)?
+            val large = Llvm.build_icmp(lib, b, count, max_count, 34u32, "large")?
+            count = Llvm.build_trunc(lib, b, Llvm.build_select(lib, b, large, max_count, count, "crt_count")?, i32ty, "count32")?
+        }
+        val io_ft = Llvm.function_type(lib, count_ty, [i32ty, ptrty, count_ty], false)?
+        val io_fn = external_fn(lib, module, cache, symbol, io_ft)?
+        val n = Llvm.build_call2(lib, b, io_ft, io_fn, [fd, data, count], "transferred")?
+        if target_windows() { Llvm.build_sext(lib, b, n, i64ty, "result")? } else { n }
+    }
+    Llvm.build_ret(lib, b, rc)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnref, ft, params, false)
+    Ok(void)
+}
+
+pub fun emit_rt_dir_create(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val i16ty = llty_for(lib, ctx, cache, TI16)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val boolty = llty_for(lib, ctx, cache, TBool)?
+    val str_h = Arena.from_scalar_name(a, "str")
+    val bool_h = Arena.from_scalar_name(a, "bool")
+    val ft = Llvm.function_type(lib, i32ty, [ptrty, i64ty, boolty], false)?
+    val name = "__dir_create_raw"
+    val fnref = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnref)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnref, "entry")?
+    val failed = Llvm.append_block(lib, ctx, fnref, "failed")?
+    val final_create = Llvm.append_block(lib, ctx, fnref, "final_create")?
+    val scan = Llvm.append_block(lib, ctx, fnref, "scan")?
+    val scan_delimiter = Llvm.append_block(lib, ctx, fnref, "scan_delimiter")?
+    val scan_next = Llvm.append_block(lib, ctx, fnref, "scan_next")?
+    val make_parent = Llvm.append_block(lib, ctx, fnref, "make_parent")?
+    val path = Llvm.get_param(lib, fnref, 0u32)?
+    val path_len = Llvm.get_param(lib, fnref, 1u32)?
+    val recursive = Llvm.get_param(lib, fnref, 2u32)?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val idx = Llvm.build_alloca(lib, b, i64ty, "path_index")?
+    val saved = Llvm.build_alloca(lib, b, if target_windows() { i16ty } else { i8ty }, "separator")?
+    val full_path = file_path_buffer(lib, ctx, b, fnref, cache, path, path_len, failed)?
+    val has_path = Llvm.build_icmp(lib, b, path_len, Llvm.const_int(lib, i64ty, 0u64, false)?, 33u32, "has_path")?
+    val walk = Llvm.append_block(lib, ctx, fnref, "walk_parents")?
+    Llvm.build_cond_br(lib, b, Llvm.build_and(lib, b, recursive, has_path, "walk")?, walk, final_create)?
+
+    Llvm.position_builder_at_end(lib, b, walk)?
+    Llvm.build_store(lib, b, Llvm.const_int(lib, i64ty, 1u64, false)?, idx)?
+    Llvm.build_br(lib, b, scan)?
+
+    Llvm.position_builder_at_end(lib, b, scan)?
+    val at = Llvm.build_load(lib, b, i64ty, idx, "index")?
+    val char_ty = if target_windows() { i16ty } else { i8ty }
+    val char_ptr = Llvm.build_inbounds_gep2(lib, b, char_ty, full_path, [at], "path_char")?
+    val character = Llvm.build_load(lib, b, char_ty, char_ptr, "character")?
+    val is_end = Llvm.build_icmp(lib, b, character, Llvm.const_int(lib, char_ty, 0u64, false)?, 32u32, "end")?
+    Llvm.build_cond_br(lib, b, is_end, final_create, scan_delimiter)?
+
+    Llvm.position_builder_at_end(lib, b, scan_delimiter)?
+    val is_slash = Llvm.build_icmp(lib, b, character, Llvm.const_int(lib, char_ty, 47u64, false)?, 32u32, "slash")?
+    val is_backslash = if target_windows() {
+        Llvm.build_icmp(lib, b, character, Llvm.const_int(lib, char_ty, 92u64, false)?, 32u32, "backslash")?
+    } else {
+        Llvm.const_int(lib, boolty, 0u64, false)?
+    }
+    val separator = Llvm.build_or(lib, b, is_slash, is_backslash, "separator")?
+    Llvm.build_cond_br(lib, b, separator, make_parent, scan_next)?
+
+    Llvm.position_builder_at_end(lib, b, scan_next)?
+    Llvm.build_store(lib, b, Llvm.build_add(lib, b, at, Llvm.const_int(lib, i64ty, 1u64, false)?, "next_index")?, idx)?
+    Llvm.build_br(lib, b, scan)?
+
+    Llvm.position_builder_at_end(lib, b, make_parent)?
+    Llvm.build_store(lib, b, character, saved)?
+    Llvm.build_store(lib, b, Llvm.const_int(lib, char_ty, 0u64, false)?, char_ptr)?
+    val mkdir_type = if target_windows() {
+        Llvm.function_type(lib, i32ty, [ptrty], false)?
+    } else {
+        Llvm.function_type(lib, i32ty, [ptrty, i32ty], false)?
+    }
+    val mkdir_name = if target_windows() { "_wmkdir" } else { "mkdir" }
+    val mkdir_fn = external_fn(lib, module, cache, mkdir_name, mkdir_type)?
+    if target_windows() {
+        Llvm.build_call2(lib, b, mkdir_type, mkdir_fn, [full_path], "parent_created")?
+    } else {
+        Llvm.build_call2(lib, b, mkdir_type, mkdir_fn,
+            [full_path, Llvm.const_int(lib, i32ty, 493u64, false)?], "parent_created")?
+    }
+    Llvm.build_store(lib, b, Llvm.build_load(lib, b, char_ty, saved, "separator_value")?, char_ptr)?
+    Llvm.build_store(lib, b, Llvm.build_add(lib, b, at, Llvm.const_int(lib, i64ty, 1u64, false)?, "next_index")?, idx)?
+    Llvm.build_br(lib, b, scan)?
+
+    Llvm.position_builder_at_end(lib, b, final_create)?
+    val final_type = if target_windows() {
+        Llvm.function_type(lib, i32ty, [ptrty], false)?
+    } else {
+        Llvm.function_type(lib, i32ty, [ptrty, i32ty], false)?
+    }
+    val final_name = if target_windows() { "_wmkdir" } else { "mkdir" }
+    val final_fn = external_fn(lib, module, cache, final_name, final_type)?
+    val result = if target_windows() {
+        Llvm.build_call2(lib, b, final_type, final_fn, [full_path], "created")?
+    } else {
+        Llvm.build_call2(lib, b, final_type, final_fn,
+            [full_path, Llvm.const_int(lib, i32ty, 493u64, false)?], "created")?
+    }
+    release_buffer(lib, ctx, b, cache, full_path)?
+    Llvm.build_ret(lib, b, result)?
+    Llvm.position_builder_at_end(lib, b, failed)?
+    Llvm.build_ret(lib, b, Llvm.const_int_str(lib, i32ty, "-1", 10u8)?)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnref, ft, [str_h, bool_h], false)
+    Ok(void)
+}
+
+pub fun emit_rt_dir_remove(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val str_h = Arena.from_scalar_name(a, "str")
+    val bool_h = Arena.from_scalar_name(a, "bool")
+    val ft = Llvm.function_type(lib, i32ty,
+        [ptrty, i64ty, llty_for(lib, ctx, cache, TBool)?], false)?
+    val name = "__dir_remove_raw"
+    val fnref = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnref)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnref, "entry")?
+    val failed = Llvm.append_block(lib, ctx, fnref, "failed")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val path = file_path_buffer(lib, ctx, b, fnref, cache,
+        Llvm.get_param(lib, fnref, 0u32)?, Llvm.get_param(lib, fnref, 1u32)?, failed)?
+    val remove_type = Llvm.function_type(lib, i32ty, [opaque_ptr(lib, ctx, cache)?], false)?
+    val remove_name = if target_windows() { "_wrmdir" } else { "rmdir" }
+    val remove_fn = external_fn(lib, module, cache, remove_name, remove_type)?
+    val rc = Llvm.build_call2(lib, b, remove_type, remove_fn, [path], "removed")?
+    release_buffer(lib, ctx, b, cache, path)?
+    Llvm.build_ret(lib, b, rc)?
+    Llvm.position_builder_at_end(lib, b, failed)?
+    Llvm.build_ret(lib, b, Llvm.const_int(lib, i32ty, 18446744073709551615u64, false)?)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnref, ft, [str_h, bool_h], false)
+    Ok(void)
+}
+
+pub fun emit_rt_file_rename(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val str_h = Arena.from_scalar_name(a, "str")
+    val ft = Llvm.function_type(lib, i32ty, [ptrty, i64ty, ptrty, i64ty], false)?
+    val name = "__file_rename_raw"
+    val fnref = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnref)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnref, "entry")?
+    val first_failed = Llvm.append_block(lib, ctx, fnref, "first_failed")?
+    val second_failed = Llvm.append_block(lib, ctx, fnref, "second_failed")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val old_path = file_path_buffer(lib, ctx, b, fnref, cache,
+        Llvm.get_param(lib, fnref, 0u32)?, Llvm.get_param(lib, fnref, 1u32)?, first_failed)?
+    val new_path = file_path_buffer(lib, ctx, b, fnref, cache,
+        Llvm.get_param(lib, fnref, 2u32)?, Llvm.get_param(lib, fnref, 3u32)?, second_failed)?
+    val rename_type = Llvm.function_type(lib, i32ty, [ptrty, ptrty], false)?
+    val rename_name = if target_windows() { "_wrename" } else { "rename" }
+    val rename_fn = external_fn(lib, module, cache, rename_name, rename_type)?
+    val rc = Llvm.build_call2(lib, b, rename_type, rename_fn, [old_path, new_path], "renamed")?
+    release_buffer(lib, ctx, b, cache, new_path)?
+    release_buffer(lib, ctx, b, cache, old_path)?
+    Llvm.build_ret(lib, b, rc)?
+    Llvm.position_builder_at_end(lib, b, second_failed)?
+    release_buffer(lib, ctx, b, cache, old_path)?
+    Llvm.build_br(lib, b, first_failed)?
+    Llvm.position_builder_at_end(lib, b, first_failed)?
+    Llvm.build_ret(lib, b, Llvm.const_int_str(lib, i32ty, "-1", 10u8)?)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnref, ft, [str_h, str_h], false)
+    Ok(void)
+}
+
+pub fun emit_rt_file_stat(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val str_h = Arena.from_scalar_name(a, "str")
+    val arr_h = Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)
+    val ft = Llvm.function_type(lib, i32ty, [ptrty, i64ty, ptrty, i64ty], false)?
+    val name = "__file_stat_into"
+    val fnref = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnref)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnref, "entry")?
+    val failed = Llvm.append_block(lib, ctx, fnref, "failed")?
+    val stat_ok = Llvm.append_block(lib, ctx, fnref, "stat_ok")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val capacity = Llvm.get_param(lib, fnref, 3u32)?
+    val fits = Llvm.build_icmp(lib, b, capacity, Llvm.const_int(lib, i64ty, 28u64, false)?, 35u32, "fits")?
+    val read_path = Llvm.append_block(lib, ctx, fnref, "read_path")?
+    Llvm.build_cond_br(lib, b, fits, read_path, failed)?
+    Llvm.position_builder_at_end(lib, b, read_path)?
+    val path = file_path_buffer(lib, ctx, b, fnref, cache,
+        Llvm.get_param(lib, fnref, 0u32)?, Llvm.get_param(lib, fnref, 1u32)?, failed)?
+    val out = Llvm.get_param(lib, fnref, 2u32)?
+    // The cache compares these bytes across runs. Use the same CRT calls
+    // and timestamp precision as builtin/io/Raw on each supported 64-bit ABI.
+    val symbol = if target_windows() { "_wstat64" } else if target_macos() && !target_aarch64() {
+        "stat$INODE64"
+    } else { "stat" }
+    val stat_ft = Llvm.function_type(lib, i32ty, [ptrty, ptrty], false)?
+    val stat_fn = external_fn(lib, module, cache, symbol, stat_ft)?
+    val storage_ty = Llvm.array_type2(lib, i64ty, 32u64)?
+    val storage = Llvm.build_alloca(lib, b, storage_ty, "stat_storage")?
+    val rc = Llvm.build_call2(lib, b, stat_ft, stat_fn, [path, storage], "stat_status")?
+    release_buffer(lib, ctx, b, cache, path)?
+    val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, rc, zero, 32u32, "succeeded")?, stat_ok, failed)?
+    Llvm.position_builder_at_end(lib, b, stat_ok)?
+    val size_offset = if target_windows() { 24u64 } else if target_macos() { 96u64 } else { 48u64 }
+    val mode_offset = if target_windows() { 6u64 } else if target_macos() { 4u64 }
+        else if target_aarch64() { 16u64 } else { 24u64 }
+    val mtime_offset = if target_windows() { 40u64 } else if target_macos() { 48u64 } else { 88u64 }
+    val ctime_offset = if target_windows() { 48u64 } else if target_macos() { 64u64 } else { 104u64 }
+    val size_ptr = Llvm.build_inbounds_gep2(lib, b, i8ty, storage,
+        [Llvm.const_int(lib, i64ty, size_offset, false)?], "size_ptr")?
+    val size = Llvm.build_load(lib, b, i64ty, size_ptr, "size")?
+    Llvm.build_store(lib, b, size, out)?
+    val time_offsets = [mtime_offset, ctime_offset]
+    var i: usize = 0
+    while i < time_offsets.len() {
+        val seconds_ptr = Llvm.build_inbounds_gep2(lib, b, i8ty, storage,
+            [Llvm.const_int(lib, i64ty, time_offsets[i], false)?], "seconds_ptr")?
+        val seconds = Llvm.build_load(lib, b, i64ty, seconds_ptr, "seconds")?
+        var nanos = Llvm.build_mul(lib, b, seconds, Llvm.const_int(lib, i64ty, 1000000000u64, false)?, "seconds_ns")?
+        if !target_windows() {
+            val fraction_ptr = Llvm.build_inbounds_gep2(lib, b, i64ty, seconds_ptr,
+                [Llvm.const_int(lib, i64ty, 1u64, false)?], "fraction_ptr")?
+            nanos = Llvm.build_add(lib, b, nanos, Llvm.build_load(lib, b, i64ty, fraction_ptr, "fraction")?, "timestamp_ns")?
+        }
+        val field = Llvm.build_inbounds_gep2(lib, b, i64ty, out,
+            [Llvm.const_int(lib, i64ty, (i as u64) + 1u64, false)?], "out_time")?
+        Llvm.build_store(lib, b, nanos, field)?
+        i = i + 1
+    }
+    val mode_ptr = Llvm.build_inbounds_gep2(lib, b, i8ty, storage,
+        [Llvm.const_int(lib, i64ty, mode_offset, false)?], "mode_ptr")?
+    val mode = if target_windows() || target_macos() {
+        val short_mode = Llvm.build_load(lib, b, llty_for(lib, ctx, cache, TI16)?, mode_ptr, "mode16")?
+        Llvm.build_zext(lib, b, short_mode, i32ty, "mode")?
+    } else { Llvm.build_load(lib, b, i32ty, mode_ptr, "mode")? }
+    val bits = Llvm.build_and(lib, b, mode, Llvm.const_int(lib, i32ty, 61440u64, false)?, "mode_type")?
+    val regular = Llvm.build_icmp(lib, b, bits, Llvm.const_int(lib, i32ty, 32768u64, false)?, 32u32, "regular")?
+    val directory = Llvm.build_icmp(lib, b, bits, Llvm.const_int(lib, i32ty, 16384u64, false)?, 32u32, "directory")?
+    val kind = Llvm.build_select(lib, b, regular, zero, Llvm.build_select(lib, b, directory,
+        Llvm.const_int(lib, i32ty, 1u64, false)?, Llvm.const_int(lib, i32ty, 3u64, false)?, "dir_or_other")?, "kind")?
+    val kind_ptr = Llvm.build_inbounds_gep2(lib, b, i8ty, out,
+        [Llvm.const_int(lib, i64ty, 24u64, false)?], "out_kind")?
+    Llvm.build_store(lib, b, kind, kind_ptr)?
+    Llvm.build_ret(lib, b, zero)?
+    Llvm.position_builder_at_end(lib, b, failed)?
+    Llvm.build_ret(lib, b, Llvm.const_int_str(lib, i32ty, "-1", 10u8)?)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnref, ft, [str_h, arr_h], false)
+    Ok(void)
+}

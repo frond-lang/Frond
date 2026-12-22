@@ -36,41 +36,24 @@ pub fn lint_file(path: &str, config: &LintConfig) -> Vec<Diagnostic> {
         }
     };
 
+    lint_source(path, &source, config)
+}
+
+pub fn lint_source(path: &str, source: &str, config: &LintConfig) -> Vec<Diagnostic> {
     let arena = Bump::new();
-    let parse_result = Pipeline::parse_entry_module_lsp(&arena, &source, path);
+    let parse_result = Pipeline::parse_entry_module_lsp(&arena, source, path);
     let mut all_diag = parse_result.diagnostics;
 
-    let (loader, std_keys, dep_keys) = Pipeline::load_all_modules_or_exit(
-        &parse_result.module, path
-    );
-
-    match Pipeline::run_sema_pipeline_lsp(
-        &loader, &std_keys, &dep_keys, &parse_result.module, path
-    ) {
-        Pipeline::SemaOutcome::Ok { sema_result, diagnostics: sema_diag, .. } => {
-            all_diag.extend(sema_diag);
-
-            // Run Analyzer + lint rules
-            let analysis = Analyzer::analyze(
-                &parse_result.module,
-                &parse_result.module.arena,
-                &sema_result
-            );
-
-            let registry = RuleRegistry::new();
-            let lint_diag = registry.run_all(
-                &parse_result.module,
-                &parse_result.module.arena,
-                &sema_result,
-                Some(&analysis),
-                config
-            );
-            all_diag.extend(lint_diag);
-        }
-        Pipeline::SemaOutcome::Err(sema_diag) => {
-            all_diag.extend(sema_diag);
-        }
+    let (loader, std_keys, dep_keys) = Pipeline::load_all_modules(&parse_result.module, path, None);
+    if loader.has_load_errors() {
+        all_diag.extend(Pipeline::load_diagnostics(&loader, path));
+        return all_diag;
     }
 
+    let module = &parse_result.module;
+    let (_, sema, diagnostics) = Pipeline::check_modules(&loader, &std_keys, &dep_keys, module, path);
+    all_diag.extend(diagnostics);
+    let analysis = Analyzer::analyze(module, &module.arena, &sema);
+    all_diag.extend(RuleRegistry::new().run_all(module, &module.arena, &sema, Some(&analysis), config));
     all_diag
 }

@@ -1,0 +1,449 @@
+// Native managed heap ABI. All layout constants use byte offsets from the
+// generated target layout. A null descriptor always means pointer-free.
+import backend.Llvm
+import backend.Target.{current_module, set_managed_arrays, target_data}
+import backend.runtime.Externals.{runtime_fn}
+import backend.layout.Scalar.{llty_for, opaque_ptr}
+import types.Ty
+import std.collections.List
+import std.collections.Map
+import std.os.Env
+import std.ffi.FfiError
+
+var enabled: bool = false
+var concurrent: bool = false
+
+pub fun uses_concurrency(): bool { concurrent }
+
+var mode: u64 = 0
+var mode_slot: u64 = 0
+var foreign_refs: bool = false
+var box_fn: u64 = 0
+var alloc_ft: u64 = 0
+var alloc_fn: u64 = 0
+var push_ft: u64 = 0
+var push_fn: u64 = 0
+var pop_ft: u64 = 0
+var pop_fn: u64 = 0
+var poll_ft: u64 = 0
+var poll_fn: u64 = 0
+var write_ft: u64 = 0
+var write_fn: u64 = 0
+var stop_ft: u64 = 0
+var stop_fn: u64 = 0
+var roots: List<u64> = List.empty<u64>()
+var offsets: List<u64> = List.empty<u64>()
+// Local binding slots can be cleared when their lexical block or loop exits.
+// Persistent result slots and the defer stack remain ordinary roots.
+var scoped_roots: List<u64> = List.empty<u64>()
+var deferred_slots: Map<i64, bool> = Map.empty<i64, bool>()
+var values: List<u64> = List.empty<u64>()
+var value_slots: List<usize> = List.empty<usize>()
+var temporary_count: usize = 0
+var temporary_peak: usize = 0
+var no_safepoint_depth: usize = 0
+type Clear = Clear(pub block: u64, pub last: u64, pub start: usize, pub count: usize)
+var clears: List<Clear> = List.empty<Clear>()
+var seen: Map<i64, bool> = Map.empty<i64, bool>()
+var active_fn: u64 = 0
+type RootState = RootState(pub active_fn: u64, pub roots: List<u64>, pub offsets: List<u64>,
+    pub scoped_roots: List<u64>, pub deferred_slots: Map<i64, bool>, pub values: List<u64>,
+    pub value_slots: List<usize>, pub temporary_count: usize, pub temporary_peak: usize,
+    pub no_safepoint_depth: usize, pub clears: List<Clear>, pub seen: Map<i64, bool>)
+var root_states: List<RootState> = List.empty<RootState>()
+var ptr_ty: u64 = 0
+var size_ty: u64 = 0
+var array_map: u64 = 0
+
+pub fun tracing(): bool { enabled }
+
+pub fun prepare_gc(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>, region: bool, tasks: bool, layouts: bool): Throw<void, FfiError> {
+    // The compiler can emit several LLVM modules in one process. Root tracking
+    // collections belong to the current module's task region, so start with a
+    // fresh stack before any function begins registering roots.
+    root_states = List.empty<RootState>()
+    roots = List.empty<u64>()
+    offsets = List.empty<u64>()
+    scoped_roots = List.empty<u64>()
+    deferred_slots = Map.empty<i64, bool>()
+    values = List.empty<u64>()
+    value_slots = List.empty<usize>()
+    clears = List.empty<Clear>()
+    seen = Map.empty<i64, bool>()
+    temporary_count = 0
+    temporary_peak = 0
+    no_safepoint_depth = 0
+    active_fn = 0
+    val option = Env.get("FRONDC_GC")
+    if !region && option != "" && option != "lxr" && option != "stress" && option != "compact" &&
+        option != "sync" && option != "trace" && option != "off" {
+        throw FfiError(Other, "FRONDC_GC must be lxr, sync, trace, stress, compact, or off")
+    }
+    concurrent = tasks
+    enabled = !region && (option != "off" || concurrent || layouts)
+    set_managed_arrays(enabled)
+    mode = if option == "stress" { 1u64 } else if option == "compact" { 2u64 }
+        else if option == "sync" { 8u64 } else if option == "trace" { 4u64 } else { 0u64 }
+    if option == "off" { mode = 16u64 }
+    foreign_refs = false
+    if !enabled { return Ok(void) }
+    val p = opaque_ptr(lib, ctx, cache)?
+    val size = llty_for(lib, ctx, cache, TI64)?
+    val v = Llvm.void_type(lib, ctx)?
+    ptr_ty = p
+    size_ty = size
+    alloc_ft = Llvm.function_type(lib, p, [size, p], false)?
+    mode_slot = Llvm.add_global(lib, module, size, ".gc.mode")?
+    Llvm.set_linkage_private(lib, mode_slot)?
+    Llvm.set_global_constant(lib, mode_slot, true)?
+    box_fn = runtime_fn(lib, module, "__frond_gc_box", alloc_ft)?
+    alloc_fn = runtime_fn(lib, module, "__frond_gc_alloc", alloc_ft)?
+    push_ft = Llvm.function_type(lib, v, [p, size, size], false)?
+    push_fn = runtime_fn(lib, module, "__frond_gc_push", push_ft)?
+    pop_ft = Llvm.function_type(lib, v, [p], false)?
+    pop_fn = runtime_fn(lib, module, "__frond_gc_pop", pop_ft)?
+    poll_ft = Llvm.function_type(lib, v, [size], false)?
+    poll_fn = runtime_fn(lib, module, "__frond_gc_poll", poll_ft)?
+    write_ft = Llvm.function_type(lib, v, [p, p, p], false)?
+    write_fn = runtime_fn(lib, module, "__frond_gc_write", write_ft)?
+    stop_ft = Llvm.function_type0(lib, v, false)?
+    stop_fn = runtime_fn(lib, module, "__frond_gc_shutdown", stop_ft)?
+    array_map = descriptor(lib, ctx, [0xffffffffffffffffu64])?
+    Ok(void)
+}
+
+// FFI can change references behind the compiler's back. Select the safe
+// policy once after discovering all reachable calls, including later rows.
+pub fun foreign_reference(): void { foreign_refs = true }
+
+pub fun finish_gc(lib: Lib): Throw<void, FfiError> {
+    if enabled {
+        var flags = if foreign_refs { mode | 4u64 } else { mode }
+        Llvm.set_initializer(lib, mode_slot, Llvm.const_int(lib, size_ty, flags, false)?)?
+        // The private runtime owns raw storage. Its code must never recursively poll.
+        enabled = false
+    }
+    Ok(void)
+}
+
+fun descriptor(lib: Lib, ctx: u64, words: u64[]): Throw<u64, FfiError> {
+    val types = [size_ty, ..words.len()]
+    var constants: u64[] = []
+    var i: usize = 0
+    while i < words.len() {
+        constants = constants ++ [Llvm.const_int(lib, size_ty, words[i], false)?]
+        i = i + 1
+    }
+    val ty = Llvm.struct_type(lib, ctx, types)?
+    val g = Llvm.add_global(lib, current_module(), ty, ".gc.layout")?
+    Llvm.set_linkage_private(lib, g)?
+    Llvm.set_global_constant(lib, g, true)?
+    Llvm.set_initializer(lib, g, Llvm.const_struct(lib, ctx, constants)?)?
+    Ok(g)
+}
+
+fun pointer_fields(lib: Lib, lt: u64): Throw<u64[], FfiError> {
+    val count: ForeignFn<u32> = lib.lookup("LLVMCountStructElementTypes", "u64")?
+    val field: ForeignFn<u64> = lib.lookup("LLVMStructGetTypeAtIndex", "u64, u32")?
+    val n = count.call(lt)?
+    var result: u64[] = []
+    var i = 0u32
+    while i < n {
+        if field.call(lt, i)? == ptr_ty {
+            result = result ++ [Llvm.offset_of_element(lib, target_data(), lt, i)?]
+        }
+        i = i + 1
+    }
+    Ok(result)
+}
+
+pub fun gc_record(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, layout: u64,
+    size: u64, movable: bool): Throw<u64, FfiError> {
+    gc_tagged(lib, ctx, b, cache, layout, size, movable, 0u64)
+}
+
+// The final descriptor word identifies resources during graph transfer.
+// The collector still sees an ordinary count followed by byte offsets.
+pub fun gc_tagged(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, layout: u64,
+    size: u64, movable: bool, tag: u64): Throw<u64, FfiError> {
+    val key = "gc.layout:{layout}:{tag}"
+    val desc = match cache.get(key) {
+        null => {
+            val fields = pointer_fields(lib, layout)?
+            val d = if fields.len() == 0 && tag == 0 {
+                Llvm.const_null(lib, ptr_ty)?
+            } else {
+                descriptor(lib, ctx, [fields.len() as u64] ++ fields ++ [tag])?
+            }
+            cache.set(key, d)
+            d
+        },
+        found => found ?? 0u64,
+    }
+    val bytes = Llvm.const_int(lib, size_ty, size, false)?
+    val allocator = if movable { box_fn } else { alloc_fn }
+    val object = Llvm.build_call2(lib, b, alloc_ft, allocator, [bytes, desc], "gc.object")?
+    root_value(lib, object)?
+    Ok(object)
+}
+
+pub fun gc_array(lib: Lib, b: u64, bytes: u64, references: bool): Throw<u64, FfiError> {
+    val desc = if references { array_map } else { Llvm.const_null(lib, ptr_ty)? }
+    Llvm.build_call2(lib, b, alloc_ft, alloc_fn, [bytes, desc], "gc.array")
+}
+
+pub fun begin_roots(fref: u64): void {
+    if !enabled { return }
+    root_states.push(RootState(active_fn, roots, offsets, scoped_roots, deferred_slots,
+        values, value_slots, temporary_count, temporary_peak, no_safepoint_depth, clears, seen))
+    active_fn = fref
+    roots = List.empty<u64>()
+    offsets = List.empty<u64>()
+    scoped_roots = List.empty<u64>()
+    deferred_slots = Map.empty<i64, bool>()
+    values = List.empty<u64>()
+    value_slots = List.empty<usize>()
+    clears = List.empty<Clear>()
+    temporary_count = 0
+    temporary_peak = 0
+    no_safepoint_depth = 0
+    seen = Map.empty<i64, bool>()
+}
+
+fun restore_roots(): void {
+    match root_states.pop() {
+        null => { active_fn = 0u64 }
+        state => {
+            active_fn = state.active_fn
+            roots = state.roots
+            offsets = state.offsets
+            scoped_roots = state.scoped_roots
+            deferred_slots = state.deferred_slots
+            values = state.values
+            value_slots = state.value_slots
+            temporary_count = state.temporary_count
+            temporary_peak = state.temporary_peak
+            no_safepoint_depth = state.no_safepoint_depth
+            clears = state.clears
+            seen = state.seen
+        },
+    }
+}
+
+// Pointer-free loops proven by the lowerer cannot reach a collector call.
+// Their SSA temporaries do not need shadow-root slots while those expressions
+// are emitted. Function-local slots remain registered as usual.
+pub fun enter_no_safepoint_region(): void { no_safepoint_depth = no_safepoint_depth + 1 }
+pub fun leave_no_safepoint_region(): void {
+    if no_safepoint_depth > 0 { no_safepoint_depth = no_safepoint_depth - 1 }
+}
+
+pub fun root_slot(slot: u64, ty: u64): void {
+    if enabled && active_fn != 0 && ty == ptr_ty {
+        roots.push(slot)
+        offsets.push(0u64)
+    }
+}
+
+pub fun root_scoped_slot(slot: u64, ty: u64): void {
+    if enabled && active_fn != 0 && ty == ptr_ty {
+        root_slot(slot, ty)
+        scoped_roots.push(slot)
+    }
+}
+
+pub fun root_scope_mark(): usize { scoped_roots.len() }
+
+// A defer may read the latest assignment long after this lexical block.
+pub fun keep_deferred_slot(slot: u64): void {
+    if enabled { deferred_slots.set(slot as i64, true) }
+}
+
+pub fun leave_root_scope(start: usize): void {
+    while scoped_roots.len() > start { scoped_roots.pop() }
+}
+
+// Emit null stores on the current fallthrough path. The stack map keeps its
+// slots for the full function, while dead lexical bindings stop retaining
+// heap objects after their scope ends.
+pub fun clear_scoped_roots(lib: Lib, b: u64, start: usize): Throw<void, FfiError> {
+    if !enabled || start >= scoped_roots.len() { return Ok(void) }
+    val nil = Llvm.const_null(lib, ptr_ty)?
+    var i = start
+    while i < scoped_roots.len() {
+        val slot = scoped_roots.get(i)!
+        if !deferred_slots.has(slot as i64) { Llvm.build_store(lib, b, nil, slot)? }
+        i = i + 1
+    }
+    Ok(void)
+}
+
+pub fun root_stack_object(lib: Lib, slot: u64, layout: u64): Throw<void, FfiError> {
+    if enabled && active_fn != 0 {
+        val fields = pointer_fields(lib, layout)?
+        var i: usize = 0
+        while i < fields.len() {
+            roots.push(slot)
+            offsets.push(fields[i])
+            i = i + 1
+        }
+    }
+    Ok(void)
+}
+
+// Only language expression results are candidates. Native handles, address
+// arithmetic and compiler-internal pointers are never registered as roots.
+pub fun root_value(lib: Lib, v: u64): Throw<void, FfiError> {
+    if !enabled || active_fn == 0 || no_safepoint_depth != 0 || v == 0 || seen.has(v as i64) { return Ok(void) }
+    seen.set(v as i64, true)
+    val value_type: ForeignFn<u64> = lib.lookup("LLVMTypeOf", "u64")?
+    if value_type.call(v)? != ptr_ty { return Ok(void) }
+    val instruction: ForeignFn<u64> = lib.lookup("LLVMIsAInstruction", "u64")?
+    if instruction.call(v)? == 0 { return Ok(void) }
+    val opcode: ForeignFn<u32> = lib.lookup("LLVMGetInstructionOpcode", "u64")?
+    val op = opcode.call(v)?
+    // LLVMAlloca and LLVMGetElementPtr produce addresses, never new objects.
+    if op == 26u32 || op == 29u32 { return Ok(void) }
+    val block: ForeignFn<u64> = lib.lookup("LLVMGetInstructionParent", "u64")?
+    val parent: ForeignFn<u64> = lib.lookup("LLVMGetBasicBlockParent", "u64")?
+    if parent.call(block.call(v)?)? == active_fn {
+        values.push(v)
+        value_slots.push(temporary_count)
+        temporary_count = temporary_count + 1
+        if temporary_count > temporary_peak { temporary_peak = temporary_count }
+    }
+    Ok(void)
+}
+
+// A completed statement has published all its results into ordinary slots
+// or heap objects. Keep enclosing expression operands alive across nested
+// statements. A terminating branch has no fallthrough insertion point.
+pub fun temporary_mark(): usize { temporary_count }
+
+pub fun end_temporaries(lib: Lib, b: u64, start: usize): Throw<void, FfiError> {
+    if !enabled || start >= temporary_count { return Ok(void) }
+    clear_temporaries(lib, b, start)?
+    temporary_count = start
+    Ok(void)
+}
+
+// Clearing the jump edge must not reclaim compiler slots used by a sibling
+// branch. Its enclosing statement will reset the high-water mark later.
+pub fun clear_temporaries(lib: Lib, b: u64, start: usize): Throw<void, FfiError> {
+    if !enabled || start >= temporary_count { return Ok(void) }
+    val block = Llvm.insert_block(lib, b)?
+    val last: ForeignFn<u64> = lib.lookup("LLVMGetLastInstruction", "u64")?
+    clears.push(Clear(block, last.call(block)?, start, temporary_count - start))
+    Ok(void)
+}
+
+// All heap reference mutations go through this insertion barrier. The
+// base remains available even for a slot deep inside a large array.
+pub fun emit_write(lib: Lib, b: u64, base: u64, slot: u64, value: u64): Throw<void, FfiError> {
+    if enabled && base != 0 {
+        Llvm.build_call2(lib, b, write_ft, write_fn, [base, slot, value], "")?
+    } else {
+        Llvm.build_store(lib, b, value, slot)?
+    }
+    Ok(void)
+}
+
+pub fun emit_poll(lib: Lib, b: u64): Throw<void, FfiError> {
+    if !enabled { return Ok(void) }
+    val force = Llvm.build_load(lib, b, size_ty, mode_slot, "gc.mode")?
+    Llvm.build_call2(lib, b, poll_ft, poll_fn, [force], "")?
+    Ok(void)
+}
+
+// Mutable slots are indirect. SSA temporaries live directly in the frame.
+pub fun finish_roots(lib: Lib, ctx: u64, b: u64, fref: u64, main: bool): Throw<void, FfiError> {
+    if !enabled { return Ok(void) }
+    // Keep polls in scalar-only functions. An empty shadow frame would
+    // leave a pop after a tail call and prevent LLVM from forming a loop.
+    if !main && roots.len() == 0 && temporary_peak == 0 {
+        restore_roots()
+        return Ok(void)
+    }
+    val first_block: ForeignFn<u64> = lib.lookup("LLVMGetFirstBasicBlock", "u64")?
+    val next_block: ForeignFn<u64> = lib.lookup("LLVMGetNextBasicBlock", "u64")?
+    val first: ForeignFn<u64> = lib.lookup("LLVMGetFirstInstruction", "u64")?
+    val next: ForeignFn<u64> = lib.lookup("LLVMGetNextInstruction", "u64")?
+    val opcode: ForeignFn<u32> = lib.lookup("LLVMGetInstructionOpcode", "u64")?
+    val term: ForeignFn<u64> = lib.lookup("LLVMGetBasicBlockTerminator", "u64")?
+    val before: ForeignFn<void> = lib.lookup("LLVMPositionBuilderBefore", "u64, u64")?
+    val alloca_inst: ForeignFn<u64> = lib.lookup("LLVMIsAAllocaInst", "u64")?
+    val entry = first_block.call(fref)?
+    var start = first.call(entry)?
+    while alloca_inst.call(start)? != 0 { start = next.call(start)? }
+    val nil = Llvm.const_null(lib, ptr_ty)?
+    val byte = Llvm.int_type(lib, ctx, 8u32)?
+    val n = roots.len() + temporary_peak
+    val frame_ty = Llvm.array_type2(lib, ptr_ty, n as u64 + 4u64)?
+    before.call(b, start)?
+    val stack: ForeignFn<u64> = lib.lookup("LLVMBuildAlloca", "u64, u64, cstr")?
+    val frame = stack.call(b, frame_ty, "gc.frame")?
+    val direct = List.empty<u64>()
+    var i: usize = 0
+    while i < n {
+        before.call(b, start)?
+        val index = Llvm.const_int(lib, size_ty, i as u64 + 3u64, false)?
+        val dest = Llvm.build_inbounds_gep2(lib, b, ptr_ty, frame, [index], "gc.root")?
+        if i < roots.len() {
+            val p = roots.get(i) ?? 0u64
+            val off = offsets.get(i) ?? 0u64
+            val slot = if off == 0 { p } else {
+                Llvm.build_inbounds_gep2(lib, b, byte, p, [Llvm.const_int(lib, size_ty, off, false)?], "gc.field")?
+            }
+            if alloca_inst.call(p)? != 0 { Llvm.build_store(lib, b, nil, slot)? }
+            Llvm.build_store(lib, b, slot, dest)?
+        } else {
+            Llvm.build_store(lib, b, nil, dest)?
+            direct.push(dest)
+        }
+        i = i + 1
+    }
+    before.call(b, start)?
+    val indirect = Llvm.const_int(lib, size_ty, roots.len() as u64, false)?
+    Llvm.build_call2(lib, b, push_ft, push_fn, [frame, indirect, Llvm.const_int(lib, size_ty, n as u64, false)?], "")?
+    // Insert clears first so a definition immediately before a statement
+    // boundary is rooted before the clear, never after it.
+    i = 0
+    while i < clears.len() {
+        val c = clears.get(i)!
+        val after = if c.last == 0 { first.call(c.block)? } else { next.call(c.last)? }
+        before.call(b, after)?
+        val addr = direct.get(c.start)!
+        if c.count == 1 {
+            Llvm.build_store(lib, b, nil, addr)?
+        } else {
+            val bytes = Llvm.const_int(lib, size_ty, c.count as u64 * 8u64, false)?
+            Llvm.build_memset(lib, b, addr, Llvm.const_null(lib, byte)?, bytes)?
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < values.len() {
+        val v = values.get(i)!
+        var after = next.call(v)?
+        while opcode.call(after)? == 44u32 { after = next.call(after)? }
+        before.call(b, after)?
+        Llvm.build_store(lib, b, v, direct.get(value_slots.get(i)!)!)?
+        i = i + 1
+    }
+    var block = entry
+    while block != 0 {
+        val last = term.call(block)?
+        if last != 0 && opcode.call(last)? == 1u32 {
+            before.call(b, last)?
+            if main && concurrent {
+                val cleanup = runtime_fn(lib, current_module(), "__frond_task_shutdown", stop_ft)?
+                Llvm.build_call2_0(lib, b, stop_ft, cleanup, "")?
+            }
+            Llvm.build_call2(lib, b, pop_ft, pop_fn, [frame], "")?
+            if main { Llvm.build_call2_0(lib, b, stop_ft, stop_fn, "")? }
+        }
+        block = next_block.call(block)?
+    }
+    restore_roots()
+    Ok(void)
+}

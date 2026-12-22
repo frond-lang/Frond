@@ -4,15 +4,19 @@
 // system's structure, hence it lives in std.os rather than std.io.
 // Returns Path (io's path abstraction); use .to_str() for the raw string.
 import std.io.Path
+import std.os.OsError
 
 // Get the current working directory as an absolute Path.
 pub fun current_dir(): Throw<Path, OsError> {
     val buf: u8[] = [0, ..4096]
     val n = __os_cwd_into(buf)
+    if n == -2 {
+        throw OsError(BufferTooSmall, "current directory exceeds buffer", 0)
+    }
     if n < 0 {
         throw OsError(NotFound, "failed to get current directory", 0)
     }
-    if n == -2 || n as usize >= buf.len() {
+    if n as usize > buf.len() {
         throw OsError(BufferTooSmall, "current directory exceeds buffer", 0)
     }
     Ok(Path.from((buf[0..n as usize]) as str))

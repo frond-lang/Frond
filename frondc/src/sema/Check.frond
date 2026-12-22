@@ -1,0 +1,410 @@
+// Analyze a module in declaration order by registering imports, inferring types, and solving constraints.
+// Register constructors, function signatures, and trait witnesses before checking declaration bodies and collecting
+// monomorphized instances. Report only errors and warnings added by the current module.
+
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{TypeArena, bind_var, display, make, resolve, tvars_len}
+import types.Ty
+
+import sema.Data.{new_err}
+import sema.Envs
+import sema.Semares.{get_type_def, list_has_str, module_logical_path, put_type_def, type_def_has}
+import sema.Ictx.{reset_state}
+import sema.Populate.{populate_module}
+import sema.Modenv.{populate_witness_table, predeclare_declarations, process_import_decls}
+import sema.Relate.{check_type_node}
+import sema.Infer.{check_decl, infer_expr}
+import sema.inference.Solver.{solver_solve}
+import sema.inference.Unify.{resolve_concrete_return_requirements, validate_return_requirements}
+import sema.Mono.{collect_monomorph_instances, collect_trait_default_instances, validate_trait_inheritance, validate_trait_method_bindings}
+
+fun bound_type_var_count(a: TypeArena): usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < a.tvars.len() {
+        match a.tvars.get(i) {
+            null => {}
+            tv => { if tv.bound != null { count = count + 1 } }
+        }
+        i = i + 1
+    }
+    count
+}
+
+// ─── check_alias_cycles────────────────────────────────────
+
+pub fun check_alias_cycles(s: SemaRes): void {
+    // Deduplicate cycle diagnostics across the accumulated module table.
+    val reported = List.empty<str>()
+    var i: usize = 0
+    while i < s.errors.len() {
+        val e = s.errors.get(i) ?? SErr("", 0, 0, "")
+        if Str.starts_with(e.message, "cyclic type alias: ") {
+            reported.push(Str.substring(e.message, 19, e.message.len()))
+        }
+        i = i + 1
+    }
+    val to_report = List.empty<str>()
+    // Check only aliases added by this module. Once the last alias in a cycle is registered, it can reveal the entire cycle.
+    i = s.checks_scan_base
+    while i < s.type_defs.len() {
+        val td = s.type_defs.get(i) ?? TDef("", TAlias, [], [], null, null, [], [])
+        if td.kind == TAlias {
+            val chain = List.empty<str>()
+            val visiting = List.empty<str>()
+            chain.push(td.name)
+            visiting.push(td.name)
+            var current = td.target_type_name
+            var go = true
+            while go {
+                match current {
+                    null => { go = false }
+                    target_name => {
+                        if list_has_str(visiting, target_name) {
+                            chain.push(target_name)
+                            // The cycle begins at the first occurrence of this name in the chain.
+                            var start: usize = 0
+                            var k: usize = 0
+                            while k < chain.len() {
+                                if (chain.get(k) ?? "") == target_name {
+                                    start = k
+                                    k = chain.len()
+                                }
+                                k = k + 1
+                            }
+                            var segs: str[] = []
+                            var q: usize = start
+                            while q < chain.len() {
+                                segs = segs ++ [chain.get(q) ?? ""]
+                                q = q + 1
+                            }
+                            val cycle_path = Semares.str_join(segs, " -> ")
+                            if !list_has_str(reported, cycle_path) {
+                                reported.push(cycle_path)
+                                to_report.push(cycle_path)
+                            }
+                            go = false
+                        } else {
+                            match get_type_def(s, target_name) {
+                                null => { go = false }
+                                t => {
+                                    if t.kind == TAlias {
+                                        visiting.push(target_name)
+                                        chain.push(target_name)
+                                        current = t.target_type_name
+                                    } else {
+                                        // This declaration is not an alias, so the chain contains no cycle.
+                                        go = false
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < to_report.len() {
+        Semares.add_error(s, new_err("cyclic type alias: {to_report.get(i)}", 0, 0))
+        i = i + 1
+    }
+}
+
+// ─── check_duplicate_ctor_fields───────────────────────────
+
+pub fun check_duplicate_ctor_fields(s: SemaRes): void {
+    val reported = List.empty<str>()
+    val new_errors = List.empty<str>()
+    // For incremental checking, duplicate fields can only come from constructors of newly added types.
+    var i: usize = s.checks_scan_base
+    while i < s.type_defs.len() {
+        val td = s.type_defs.get(i) ?? TDef("", TAlias, [], [], null, null, [], [])
+        var ci: usize = 0
+        while ci < td.constructors.len() {
+            val ctor = td.constructors[ci]
+            val seen = List.empty<str>()
+            var fi: usize = 0
+            while fi < ctor.field_names.len() {
+                match ctor.field_names[fi] {
+                    null => {}
+                    fname => {
+                        if !list_has_str(seen, fname) {
+                            seen.push(fname)
+                        } else {
+                            val key = fname + "\u{0}" + ctor.name
+                            if !list_has_str(reported, key) {
+                                reported.push(key)
+                                new_errors.push("duplicate field '{fname}' in constructor {ctor.name}")
+                            }
+                        }
+                    },
+                }
+                fi = fi + 1
+            }
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < new_errors.len() {
+        Semares.add_error(s, new_err(new_errors.get(i) ?? "", 0, 0))
+        i = i + 1
+    }
+}
+
+// ── Register synthesized builtin types from define_builtin_types ─────────────
+
+// Helper for constructing signatures.
+fun bsig(name: str, param_reprs: TR[], return_repr: TR?, intrinsic: IK?): MSig {
+    var pir: bool[] = []
+    var i: usize = 0
+    while i < param_reprs.len() {
+        pir = pir ++ [false]
+        i = i + 1
+    }
+    MSig(name, pir, false, false, false, param_reprs, return_repr, intrinsic, true, null, true)
+}
+
+fun throw_result(value: TR): TR {
+    TRGeneric("Throw", [value, TRNamed("Error")])
+}
+
+fun reg_builtin_type(s: SemaRes, type_name: str, type_params: str[], methods: MSig[]): void {
+    if type_def_has(s, type_name) {
+        return
+    }
+    put_type_def(s, TDef(type_name, TAlias, [], type_params, null, null, methods, []), "")
+}
+
+pub fun register_builtin_method_sigs(s: SemaRes): void {
+    reg_builtin_type(s, "Throw", ["T", "E"], [
+        bsig("is_ok", [TRThis], TRNamed("bool"), null),
+    ])
+    reg_builtin_type(s, "Channel", ["T"], [
+        bsig("send", [TRThis, TRNamed("T")], throw_result(TRNamed("void")), IKBinOp(282)),
+        bsig("recv", [TRThis], TRNamed("T"), IKChannelAwait),
+        bsig("close", [TRThis], TRNamed("void"), IKUnOp(283)),
+    ])
+    reg_builtin_type(s, "Atomic", ["T"], [
+        bsig("swap", [TRThis, TRNamed("T")], throw_result(TRNamed("T")), IKBinOp(314)),
+        bsig("compare_exchange", [TRThis, TRNamed("T"), TRNamed("T")], throw_result(TRNamed("bool")), IKTriOp(315)),
+        bsig("load", [TRThis], TRNamed("T"), IKUnOp(312)),
+        bsig("store", [TRThis, TRNamed("T")], throw_result(TRNamed("void")), IKBinOp(313)),
+    ])
+    reg_builtin_type(s, "Async", ["T"], [
+        bsig("await", [TRThis], TRNamed("T"), IKAwait),
+        bsig("cancel", [TRThis], TRNamed("void"), IKUnOp(42)),
+    ])
+    reg_builtin_type(s, "Sender", ["T"], [
+        bsig("send", [TRThis, TRNamed("T")], throw_result(TRNamed("void")), IKBinOp(282)),
+        bsig("close", [TRThis], TRNamed("void"), IKUnOp(283)),
+    ])
+    reg_builtin_type(s, "Receiver", ["T"], [
+        bsig("recv", [TRThis], TRNamed("T"), IKChannelAwait),
+        bsig("close", [TRThis], TRNamed("void"), IKUnOp(283)),
+    ])
+    reg_builtin_type(s, "Lazy", ["T"], [])
+    reg_builtin_type(s, "ForeignFn", ["R"], [])
+    reg_builtin_type(s, "Lib", [], [])
+    reg_builtin_type(s, "array", ["T"], [
+        bsig("len", [TRThis], TRNamed("usize"), IKUnOp(35)),
+        bsig("is_empty", [TRThis], TRNamed("bool"), IKUnOp(340)),
+    ])
+    reg_builtin_type(s, "str", [], [
+        bsig("len", [TRThis], TRNamed("usize"), IKUnOp(35)),
+        bsig("is_empty", [TRThis], TRNamed("bool"), IKUnOp(340)),
+        bsig("bytes", [TRThis], TRArray(TRNamed("u8"), null), IKUnOp(285)),
+    ])
+    reg_builtin_type(s, "nullable", ["T"], [
+        bsig("is_null", [TRThis], TRNamed("bool"), IKUnOp(34)),
+    ])
+}
+
+// ── Kind checking ───────────────────────────────────────────────────────────
+
+pub fun run_kind_checks(s: SemaRes, m: ModuleAst): void {
+    val errors = List.empty<SErr>()
+    val no_params = List.empty<str>()
+    var di: usize = 0
+    while di < m.decls.len() {
+        match m.decls[di].decl {
+            FunDeclD(_, _, _, params, return_type, _, _, _, _, _) => {
+                var pi: usize = 0
+                while pi < params.len() {
+                    match params[pi].ta {
+                        null => {}
+                        ta => { check_type_node(s, m.arena, ta, no_params, errors) }
+                    }
+                    pi = pi + 1
+                }
+                match return_type {
+                    null => {}
+                    rt => { check_type_node(s, m.arena, rt, no_params, errors) }
+                }
+            },
+            TypeDeclD(_, _, _, _, _, AdtD(constructors), _) => {
+                var ci: usize = 0
+                while ci < constructors.len() {
+                    val ctor = constructors[ci]
+                    var fi: usize = 0
+                    while fi < ctor.fields.len() {
+                        check_type_node(s, m.arena, ctor.fields[fi].ty, no_params, errors)
+                        fi = fi + 1
+                    }
+                    match ctor.return_type {
+                        null => {}
+                        rt => { check_type_node(s, m.arena, rt, no_params, errors) }
+                    }
+                    ci = ci + 1
+                }
+            },
+            _ => {},
+        }
+        di = di + 1
+    }
+    var i: usize = 0
+    while i < errors.len() {
+        Semares.add_error(s, errors.get(i) ?? new_err("", 0, 0))
+        i = i + 1
+    }
+}
+
+// ── Module semantic-analysis entry point ────────────────────────────────────
+
+pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
+    m: ModuleAst, root_env: u32, all_modules: List<ModuleAst>, tables: Mono.FTabs): void {
+    // Register the types and method metadata in the current module.
+    populate_module(a, s, m, all_modules)
+    // Check alias cycles and duplicate constructor fields.
+    check_alias_cycles(s)
+    check_duplicate_ctor_fields(s)
+    s.checks_scan_base = s.type_defs.len()
+    // Initialize the inference context for this module and record the first type-variable index allocated this pass.
+    reset_state(ctx)
+    ctx.current_module_env = null
+    ctx.current_module_logical_path = module_logical_path(m.name)
+    ctx.current_module_name = m.name
+    s.current_module_name = m.name
+    val type_vars_baseline = tvars_len(a)
+    process_import_decls(ctx, a, s, m, root_env)
+    // Predeclare symbols so declaration bodies can use forward references.
+    predeclare_declarations(ctx, a, s, m, root_env)
+    // Build the trait witness table.
+    populate_witness_table(ctx, s, m)
+    // Register synthesized builtin types for type checking and monomorphization collection.
+    register_builtin_method_sigs(s)
+    // Infer declaration bodies in the module environment.
+    val check_env = ctx.current_module_env ?? root_env
+    var di: usize = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        check_decl(ctx, a, s, sd.decl, sd.span, m.arena, check_env, -1)
+        di = di + 1
+    }
+    // Check kind constraints on type constructors.
+    run_kind_checks(s, m)
+    // Collect generic call sites and infer the types of their instances.
+    collect_monomorph_instances(a, s, m, tables)
+    // Solve constraints and report ambiguous results.
+    solver_solve(ctx, a)
+    {
+        var ei: usize = 0
+        while ei < ctx.solver.errors.len() {
+            val ce = ctx.solver.errors.get(ei) ?? CErr(0, 0, "")
+            if Str.contains(ce.reason, "ambiguous") {
+                val r1 = resolve(a, ce.t1)
+                val r2 = resolve(a, ce.t2)
+                Semares.add_error(s, new_err(
+                    "type mismatch: {display(a, r1)} does not unify with {display(a, r2)} ({ce.reason})",
+                    0, 0))
+            }
+            ei = ei + 1
+        }
+    }
+    // After solving constraints, retry method calls whose receiver types were unresolved.
+    {
+        var rounds: i64 = 0
+        var go = true
+        // A dependency chain can span the whole expression tree. Stop when
+        // a pass leaves both the queue and type-variable bindings unchanged.
+        val round_limit = (m.arena.exprs.len() as i64) + 1
+        while go {
+            if ctx.deferred_calls.len() == 0 || rounds >= round_limit {
+                go = false
+            } else {
+                rounds = rounds + 1
+                val deferred = ctx.deferred_calls
+                val bound_before = bound_type_var_count(a)
+                ctx.deferred_calls = List.empty<DCall>()
+                var i: usize = 0
+                while i < deferred.len() {
+                    val d = deferred.get(i) ?? DCall(0, 0)
+                    val _t = infer_expr(ctx, a, s, d.expr, m.arena, d.env, null)
+                    i = i + 1
+                }
+                var same_queue = deferred.len() == ctx.deferred_calls.len()
+                i = 0
+                while i < deferred.len() && same_queue {
+                    val before = deferred.get(i) ?? DCall(0, 0)
+                    val after = ctx.deferred_calls.get(i) ?? DCall(-1, 0)
+                    if before.expr != after.expr || before.env != after.env {
+                        same_queue = false
+                    }
+                    i = i + 1
+                }
+                if same_queue && bound_type_var_count(a) == bound_before {
+                    go = false
+                }
+            }
+        }
+        ctx.deferred_calls = List.empty<DCall>()
+    }
+    // First constrain error types from resolved return types so defaulting cannot bind E to void prematurely.
+    resolve_concrete_return_requirements(ctx, a, s)
+    // Default unconstrained, non-rigid type variables to void.
+    {
+        val void_ty = make(a, TVoid)
+        var i: usize = type_vars_baseline
+        while i < tvars_len(a) {
+            match a.tvars.get(i) {
+                null => {}
+                tv => {
+                    if !tv.is_rigid && tv.bound == null {
+                        bind_var(a, i as u32, void_ty)
+                    }
+                },
+            }
+            i = i + 1
+        }
+    }
+    // Validate the constraints on ? and throw that depend on final return types.
+    validate_return_requirements(ctx, a, s)
+    // Report type variables that remain unresolved after defaulting.
+    {
+        var count: i64 = 0
+        var i: usize = type_vars_baseline
+        while i < tvars_len(a) {
+            match a.tvars.get(i) {
+                null => {}
+                tv => {
+                    if !tv.is_rigid && tv.bound == null {
+                        count = count + 1
+                    }
+                },
+            }
+            i = i + 1
+        }
+        if count > 0 {
+            Semares.add_error(s, new_err("{count} unresolved type variable(s) after constraint solving", 0, 0))
+        }
+    }
+    // Validate trait method bindings and inheritance, then collect default-method instances.
+    validate_trait_method_bindings(a, s, m)
+    validate_trait_inheritance(a, s, m)
+    collect_trait_default_instances(a, s, m)
+}

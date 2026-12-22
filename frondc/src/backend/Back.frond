@@ -1,0 +1,310 @@
+// Lower semantically checked modules to LLVM IR and emit object files.
+// Scalars use SSA values or stack slots. Records, strings, arrays, and other aggregates use opaque pointers.
+// Lay out record fields in constructor declaration order. String literals refer to private constant globals.
+// User objects use LXR. The bootstrap compiler uses task regions. Foreign calls allocate temporary buffers separately.
+//
+// LLVM handles use u64. Record fields passed across FFI calls lose their handle types, so do not store handles in these records.
+// Report unsupported AST nodes and type conversions through FfiError, including the relevant node and module.
+// AST node and module metadata.
+//
+// Integer operations omit nsw and nuw flags, so overflow wraps. Division by zero and out-of-range shifts
+// return ArithmeticError from Throw-returning functions after running registered defer blocks.
+// Functions without an error channel trap on these errors with llvm.trap.
+// Pass floating-point literal text directly to LLVM.
+
+import std.io.Console.{eprintln, println}
+import backend.Llvm
+import backend.Toolchain
+import syntax.Ast
+import sema.Semares
+import types.Arena
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import std.os.Env
+import backend.Declarations.{collect_declarations}
+import backend.Functions.{emit_reachable}
+import backend.lower.Library.{set_library_sources}
+import backend.Target.{init_target, target_data, target_windows}
+import backend.instance.Registry.{register_declarations}
+import backend.lower.ExprTypes.{reset_type_overlays}
+import backend.lower.Strings.{reset_string_constants}
+import backend.runtime.Regions.{select_regions, uses_regions}
+import backend.runtime.Tracing.{finish_gc, prepare_gc, tracing}
+import backend.runtime.System.{emit_rt_instant_now_ns}
+import std.time.Instant.{now}
+import backend.runtime.Emit.{emit_runtime}
+import backend.runtime.Sources.{load_runtime, lower_runtime, package_runtime}
+import backend.runtime.Externals.{begin_module, has_pending_runtime}
+import backend.runtime.System.{reset_process_runtime, uses_process_runtime}
+import std.ffi.FfiError
+
+pub type NativeOptions = NativeOptions(pub triple: str, pub cpu: str, pub opt: str,
+    pub object_only: bool, pub linkview: str)
+
+fun backend_stage_start(label: str): i128 {
+    println("  backend: {label}")
+    now().ns()
+}
+
+fun backend_stage_finish(label: str, started: i128): void {
+    val elapsed_ns = now().ns() - started
+    val elapsed = if elapsed_ns < (1_000_000 as i128) {
+        "{(elapsed_ns / (1_000 as i128)) as i64} us"
+    } else {
+        "{(elapsed_ns / (1_000_000 as i128)) as i64} ms"
+    }
+    println("  backend: {label} done in {elapsed}")
+}
+
+pub fun default_target(): str {
+    // The Windows link view provides MinGW startup code and runtime helpers.
+    val host = Llvm.host_triple()
+    if host == "x86_64-pc-windows-msvc" { "x86_64-w64-windows-gnu" } else { host }
+}
+
+pub fun target_os(triple: str): str {
+    if Str.contains(triple, "windows") { "windows" }
+    else if Str.contains(triple, "apple") { "macos" }
+    else { "linux" }
+}
+
+pub fun target_arch(triple: str): str {
+    if Str.starts_with(triple, "aarch64-") { "aarch64" } else { "x86_64" }
+}
+
+pub fun validate_options(options: NativeOptions): str? {
+    val t = options.triple
+    if t != "x86_64-w64-windows-gnu" && t != "x86_64-pc-windows-msvc" &&
+        t != "aarch64-w64-windows-gnu" &&
+        t != "x86_64-unknown-linux-gnu" && t != "aarch64-unknown-linux-gnu" &&
+        t != "x86_64-apple-darwin" && t != "aarch64-apple-darwin" {
+        return "unsupported native target '" + t + "'"
+    }
+    if t != default_target() && !options.object_only && options.linkview == "" {
+        return "cross-target linking requires --linkview <target runtime directory> or --emit-obj"
+    }
+    if options.cpu == "native" && t != default_target() {
+        return "--cpu native requires the host target"
+    }
+    if options.opt != "0" && options.opt != "1" && options.opt != "2" && options.opt != "3" {
+        return "optimization level must be 0, 1, 2, or 3"
+    }
+    null
+}
+
+// Success writes an object file. An invalid entry-point shape returns FfiError.
+pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
+    dep_mods: List<ModuleAst>, obj_path: str,
+    root_env: u32, std_root: str, entry_path: str, options: NativeOptions): Async<Throw<void, FfiError>> {
+    var stage = backend_stage_start("collect declarations")
+    val declarations = collect_declarations(entry, dep_mods, false)?
+    backend_stage_finish("collect declarations", stage)
+    // Declare every function prototype before emitting bodies to support mutual recursion.
+    stage = backend_stage_start("initialize LLVM target")
+    val lib = Toolchain.open_llvm()?
+    defer lib.close()
+    val triple = options.triple
+    Llvm.init_arch(lib, triple)?
+    val ctx = Llvm.create_context(lib)?
+    defer Llvm.dispose_context(lib, ctx)
+    val module = Llvm.create_module(lib, "frondc_out", ctx)?
+    defer Llvm.dispose_module(lib, module)
+    // Use the same target layout for TargetData queries and code generation.
+    // Use PIC relocations for x86-64 ELF PIE linking and cross-platform compatibility.
+    val target = Llvm.get_target(lib, triple)?
+    val cpu = if options.cpu == "native" { Llvm.host_cpu(lib, false)? } else { options.cpu }
+    val features = if options.cpu == "native" { Llvm.host_cpu(lib, true)? } else { "" }
+    val level = match options.opt { "0" => 0u32, "1" => 1u32, "3" => 3u32, _ => 2u32 }
+    val tm = Llvm.create_target_machine(lib, target, triple, cpu, features, level, 2u32, 0u32)?
+    defer Llvm.dispose_target_machine(lib, tm)
+    init_target(lib, ctx, module, tm, triple)?
+    defer Llvm.dispose_target_data(lib, target_data())
+    Llvm.set_module_target(lib, module, triple, target_data())?
+    backend_stage_finish("initialize LLVM target", stage)
+
+    stage = backend_stage_start("register declarations and runtime support")
+    begin_module()
+    reset_process_runtime()
+    reset_type_overlays()
+    reset_string_constants()
+    set_library_sources(entry.name, entry_path, std_root)
+    val cache = Map.empty<str, u64>()
+    val ftab = register_declarations(lib, ctx, module, a, s, cache, entry, dep_mods, root_env, declarations, false)?
+    select_regions(a, entry.name)
+    if uses_regions() { package_runtime(entry_path, std_root, triple, target_windows()).await()? }
+    val concurrent = !uses_regions() && (has_concurrency(entry) || concurrent_dependency(dep_mods, entry))
+    val layouts = !uses_regions() && Env.get("FRONDC_GC") == "off" && needs_clone_layouts(entry, dep_mods)
+    prepare_gc(lib, ctx, module, cache, uses_regions(), concurrent, layouts)?
+    emit_runtime(lib, ctx, module, cache, a, triple)?
+    if concurrent { emit_rt_instant_now_ns(lib, ctx, cache)? }
+    backend_stage_finish("register declarations and runtime support", stage)
+
+    stage = backend_stage_start("lower reachable program functions")
+    emit_reachable(lib, ctx, module, a, s, cache, entry, dep_mods, ftab, false)?
+    backend_stage_finish("lower reachable program functions", stage)
+
+    val managed = tracing()
+    if managed { finish_gc(lib)? }
+    if managed || uses_regions() || has_pending_runtime() {
+        stage = backend_stage_start("check and lower target runtime")
+        val source = load_runtime(std_root, triple, uses_regions(), managed, uses_process_runtime(), target_windows(), default_target()).await()?
+        lower_runtime(lib, ctx, module, source)?
+        backend_stage_finish("check and lower target runtime", stage)
+    }
+
+    // Verify the generated LLVM module, run the selected optimization pipeline, and emit the object file.
+    stage = backend_stage_start("verify LLVM module")
+    if !(Llvm.verify_module(lib, module)?) {
+        match Llvm.print_module_ir(lib, module) {
+            Ok(text) => { eprintln(text) }
+            Error(_) => {}
+        }
+        throw FfiError(Other, "slice 0: emitted module failed LLVM verification")
+    }
+    backend_stage_finish("verify LLVM module", stage)
+    // FROND_NATIVE_DUMP_IR selects pre-pass (1) or optimized (2) IR.
+    val dump_ir = Env.get("FROND_NATIVE_DUMP_IR")
+    if dump_ir == "1" {
+        match Llvm.print_module_ir(lib, module) {
+            Ok(text) => { eprintln(text) }
+            Error(_) => {}
+        }
+    }
+    val optimization = "default<O" + options.opt + ">"
+    stage = backend_stage_start("optimize LLVM module at " + optimization)
+    Llvm.run_passes(lib, module, optimization, tm)?
+    backend_stage_finish("optimize LLVM module", stage)
+    if dump_ir == "2" {
+        match Llvm.print_module_ir(lib, module) {
+            Ok(text) => { eprintln(text) }
+            Error(_) => {}
+        }
+    }
+    stage = backend_stage_start("emit object file")
+    Llvm.emit_to_file(lib, tm, module, obj_path, true)?
+    backend_stage_finish("emit object file", stage)
+    Ok(void)
+}
+
+// Even when collection is disabled, deep clone needs field descriptors.
+fun needs_clone_layouts(entry: ModuleAst, mods: List<ModuleAst>): bool {
+    var i: usize = 0
+    while i <= mods.len() {
+        val m = mods.get(i) ?? entry
+        if !Str.starts_with(m.name, "std/") && !Str.starts_with(m.name, "builtin/") {
+            var j: usize = 0
+            while j < m.arena.exprs.len() {
+                match m.arena.expr(j as i64).node {
+                    MethodCallE(_, n, _, _) | SafeMethodCallE(_, n, _, _) | Ident(n) => {
+                        if n == "clone" { return true }
+                    },
+                    _ => {}
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fun concurrent_dependency(mods: List<ModuleAst>, entry: ModuleAst): bool {
+    var i: usize = 0
+    while i < mods.len() {
+        val m = mods.get(i) ?? entry
+        if !Str.starts_with(m.name, "std/") && !Str.starts_with(m.name, "builtin/") && has_concurrency(m) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fun has_concurrency(m: ModuleAst): bool {
+    var i: usize = 0
+    while i < m.decls.len() {
+        match m.decls[i].decl {
+            FunDeclD(_, _, _, _, _, _, asynchronous, _, _, _) => { if asynchronous { return true } }
+            _ => {}
+        }
+        i = i + 1
+    }
+    val thread_imported = imports_thread_module(m)
+    i = 0
+    while i < m.arena.exprs.len() {
+        match m.arena.expr(i as i64).node {
+            CallE(callee, _, _) => { if imports_thread_function(m, callee) { return true } }
+            MethodCallE(recv, name, _, _) | SafeMethodCallE(recv, name, _, _) => {
+                if name == "await" || name == "cancel" ||
+                    (thread_imported && name == "join") ||
+                    ((name == "spawn" || name == "current_id" || name == "yield_now") &&
+                        is_thread_namespace(m, recv)) {
+                    return true
+                }
+            }
+            Ident(name) => { if name == "channel" { return true } }
+            InlineTraitE(methods) => {
+                var j: usize = 0
+                while j < methods.len() {
+                    if methods[j].is_async { return true }
+                    j = j + 1
+                }
+            }
+            LambdaE(_, _, _, _) | SelectE(_) | AtomicE(_) => { return true }
+            _ => {}
+        }
+        i = i + 1
+    }
+    false
+}
+
+fun imports_thread_module(m: ModuleAst): bool {
+    var i: usize = 0
+    while i < m.decls.len() {
+        match m.decls[i].decl {
+            ImportDeclD(path, _, _) => {
+                if path.len() == 3 && path[0] == "std" && path[1] == "os" && path[2] == "Thread" {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+    false
+}
+
+fun imports_thread_function(m: ModuleAst, expr: i64): bool {
+    val name = match m.arena.expr(expr).node {
+        Ident(id) => id,
+        _ => return false
+    }
+    var i: usize = 0
+    while i < m.decls.len() {
+        match m.decls[i].decl {
+            ImportDeclD(path, Items(items), _) => {
+                if path.len() == 3 && path[0] == "std" && path[1] == "os" && path[2] == "Thread" {
+                    var j: usize = 0
+                    while j < items.len() {
+                        val item = items[j]
+                        val local = item.alias ?? item.name
+                        if local == name && (item.name == "spawn" || item.name == "current_id" ||
+                            item.name == "yield_now") {
+                            return true
+                        }
+                        j = j + 1
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+    false
+}
+
+fun is_thread_namespace(m: ModuleAst, expr: i64): bool {
+    match m.arena.expr(expr).node {
+        Ident(name) => name == "Thread",
+        _ => false
+    }
+}

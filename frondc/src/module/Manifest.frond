@@ -1,0 +1,135 @@
+// Find the Root.toml that owns an entry file and resolve the configured standard-library root.
+// Discover a project by searching upward from the entry file’s parent directory to the filesystem root.
+
+import std.os.Env
+import std.os.Os
+import std.io.Fs
+import std.io.Path
+import std.core.types.Str
+import std.os.Proc
+import module.Loader.{join_path, read_text}
+import module.Toml.{manifest_from}
+
+fun norm_path(p: str): str { Str.replace(p, "\\", "/") }
+
+fun parent_dir_of(p: str): str {
+    val idx = Path.last_index_of(p, '/')
+    if idx <= 0 {
+        ""
+    } else {
+        Str.substring(p, 0 as usize, idx as usize)
+    }
+}
+
+// Search upward from the entry file’s parent directory for Root.toml.
+async fun find_root_toml(entry: str): Async<str?> {
+    var dir = parent_dir_of(entry)
+    while dir != "" {
+        match read_text(join_path(dir, "Root.toml")).await() {
+            null => {}
+            content => { return content }
+        }
+        val next = parent_dir_of(dir)
+        if next == dir {
+            return null
+        }
+        dir = next
+    }
+    null
+}
+
+// Manifest status section: root=no, root=bad, or root=yes followed by four fields.
+async fun render_manifest(entry: str): Async<str> {
+    val header = "! manifest\n"
+    match find_root_toml(entry).await() {
+        null => { header + "root=no\n" }
+        content => {
+            match Toml.parse(content) {
+                Error(_) => { header + "root=bad\n" },
+                Ok(kvs) => {
+                    match manifest_from(kvs) {
+                        null => { header + "root=bad\n" },
+                        m => {
+                            header + "root=yes name={m.name} entry={m.entry}"
+                                + " output_dir={m.output_dir} opt_level={m.opt_level}\n"
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// Look beside a packaged native compiler. Standalone releases contain
+// `bin/fronc` and `std/` at the package root, so the compiler can be invoked
+// from any working directory without an environment variable.
+fun is_standalone_compiler(exe: Path): bool {
+    match exe.filename() {
+        "fronc" => true,
+        "fronc.exe" => true,
+        "fronc.bin" => true,
+        _ => false,
+    }
+}
+
+async fun bundled_std_root(): Async<str?> {
+    match Proc.executable() {
+        Error(_) => null,
+        Ok(exe) => {
+            if !is_standalone_compiler(exe) {
+                return null
+            }
+            match exe.parent() {
+                null => null,
+                bin => match bin.parent() {
+                    null => null,
+                    root => {
+                        val candidate = root.join_str("std")
+                        val probe = candidate.join_str("builtin/io/Raw.frond")
+                        match Fs.exists(probe).await() {
+                            Ok(true) => candidate.to_str(),
+                            _ => null,
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+// Resolve the standard-library root in this order: --std, FRONDC_STD_ROOT,
+// the package beside the running compiler, then an upward search from CWD for
+// <dir>/std/builtin/io/Raw.frond. An empty string means the value was not
+// provided. This follows the convention used by Env.get.
+async fun resolve_std_root(flag: str): Async<str?> {
+    if flag != "" {
+        return norm_path(flag)
+    }
+    val env = Env.get("FRONDC_STD_ROOT")
+    if env != "" {
+        return norm_path(env)
+    }
+    match bundled_std_root().await() {
+        null => {}
+        root => { return root }
+    }
+    match Os.current_dir() {
+        Error(_) => { null }
+        Ok(cwd) => {
+            var dir = norm_path(cwd.to_str())
+            while dir != "" {
+                val probe = join_path(dir, "std/builtin/io/Raw.frond")
+                match Fs.exists(Path.from(probe)).await() {
+                    Ok(true) => { return join_path(dir, "std") }
+                    _ => {}
+                }
+                val next = parent_dir_of(dir)
+                if next == dir {
+                    return null
+                }
+                dir = next
+            }
+            null
+        },
+    }
+}

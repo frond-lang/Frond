@@ -176,6 +176,16 @@ pub fn build_cache_key(
     arena: &TypeArena,
     type_args: &[TypeHandle],
 ) -> u64 {
+    build_cache_key_mode(module_name, func_name, arena, type_args, false)
+}
+
+pub fn build_cache_key_mode(
+    module_name: &str,
+    func_name: &str,
+    arena: &TypeArena,
+    type_args: &[TypeHandle],
+    is_async: bool,
+) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in module_name.as_bytes() {
         h ^= b as u64;
@@ -188,6 +198,8 @@ pub fn build_cache_key(
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
+    h ^= if is_async { 0xA5 } else { 0x5A };
+    h = h.wrapping_mul(0x100000001b3);
     h ^= hash_type_args(arena, type_args);
     h.wrapping_mul(0x100000001b3)
 }
@@ -235,11 +247,13 @@ pub struct FuncTables<'a> {
 }
 
 impl<'a> FuncTables<'a> {
-    fn key(module: &str, name: &str) -> String {
+    fn key(module: &str, name: &str, is_async: bool) -> String {
         let mut k = String::with_capacity(module.len() + name.len() + 1);
         k.push_str(module);
         k.push('\x00');
         k.push_str(name);
+        k.push('\x00');
+        k.push_str(if is_async { "async" } else { "sync" });
         k
     }
 
@@ -247,10 +261,13 @@ impl<'a> FuncTables<'a> {
     fn register(&mut self, m: &'a Module<'a>) {
         self.modules.push(m.name);
         for decl in &m.declarations {
-            if let Decl::FunDecl { name, .. } = &decl.node {
-                self.decls.insert(Self::key(m.name, name), decl);
-                self.arenas.insert(Self::key(m.name, name), &m.arena);
-                self.owners.entry(*name).or_default().push(m.name);
+            if let Decl::FunDecl { name, is_async, .. } = &decl.node {
+                self.decls.insert(Self::key(m.name, name, *is_async), decl);
+                self.arenas.insert(Self::key(m.name, name, *is_async), &m.arena);
+                let owners = self.owners.entry(*name).or_default();
+                if !owners.contains(&m.name) {
+                    owners.push(m.name);
+                }
             }
         }
     }
@@ -292,11 +309,19 @@ impl<'a> FuncTables<'a> {
     }
 
     fn decl(&self, module: &str, name: &str) -> Option<&'a Spanned<Decl<'a>>> {
-        self.decls.get(&Self::key(module, name)).copied()
+        self.decl_mode(module, name, false).or_else(|| self.decl_mode(module, name, true))
     }
 
     fn arena(&self, module: &str, name: &str) -> Option<&'a AstArena<'a>> {
-        self.arenas.get(&Self::key(module, name)).copied()
+        self.arena_mode(module, name, false).or_else(|| self.arena_mode(module, name, true))
+    }
+
+    fn decl_mode(&self, module: &str, name: &str, is_async: bool) -> Option<&'a Spanned<Decl<'a>>> {
+        self.decls.get(&Self::key(module, name, is_async)).copied()
+    }
+
+    fn arena_mode(&self, module: &str, name: &str, is_async: bool) -> Option<&'a AstArena<'a>> {
+        self.arenas.get(&Self::key(module, name, is_async)).copied()
     }
 }
 
@@ -325,9 +350,8 @@ fn recv_path_segments<'a>(ast: &'a AstArena<'a>, mut recv: ExprId) -> Option<Vec
 /// AST traversal context: carries the module-qualified function tables and
 /// the cycle-detection table.
 ///
-/// Deliberately does not hold `sema_result`: all functions needing
-/// `&mut SemaResult` take it as a separate parameter, so `&mut ctx.in_progress`
-/// and `&mut sema_result` can coexist (split borrow).
+/// Stores instance-local nested call targets as well as the temporary state
+/// used to discover them. The caller owns SemaResult during the walk.
 struct WalkCtx<'a> {
     ast: &'a AstArena<'a>,
     /// Module-qualified function tables (see `FuncTables`).
@@ -338,6 +362,16 @@ struct WalkCtx<'a> {
     /// Current module name (used for argument `expr_types` lookup; arguments
     /// belong to the call-site module).
     module_name: &'a str,
+    nested_calls: Option<FxHashMap<u64, u32>>,
+}
+
+impl WalkCtx<'_> {
+    fn record_call(&mut self, sema: &mut SemaResult, key: u64, target: u32) {
+        sema.call_instantiations.insert(key, target);
+        if let Some(calls) = &mut self.nested_calls {
+            calls.insert(key, target);
+        }
+    }
 }
 
 /// Infer the type_args of a generic call.
@@ -368,11 +402,16 @@ fn infer_type_args<'a>(
     arena: &mut TypeArena,
 ) -> Vec<TypeHandle> {
     // 1. Explicit type arguments: resolve each TypeNode directly.
+    // The hint TypeNodes are parsed at the CALL SITE — their TypeIds belong to
+    // the caller's arena (`ast`), never the callee's (`fd_ast`). Resolving
+    // them against fd_ast was a cross-module arena OOB panic (caller id ≥
+    // callee arena len) and, when the id happened to fit, a silent
+    // resolve-the-wrong-node correctness hole (BOOTSTRAP 1C).
     if let Some(hints) = type_args_hint {
         if !hints.is_empty() {
             let mut args = Vec::with_capacity(hints.len());
             for &tn in hints {
-                let h = resolve_type_node_resolved(arena, Some(tn), &[], fd_ast, sema_result)
+                let h = resolve_type_node_resolved(arena, Some(tn), &[], ast, sema_result)
                     .unwrap_or_else(|| {
                         sema_result.add_error(SemaError::new(
                             &format!("failed to resolve type argument in {}", func_name),
@@ -426,7 +465,13 @@ fn infer_type_args<'a>(
         }
         let arg_key = module_expr_key(module_name, arg.0 as u64);
         if let Some(info) = sema_result.get_expr(arg_key) {
-            name_to_handle.insert(pname, info.ty);
+            // A generic caller can pass an unresolved parameter. Leave the
+            // binding open for later arguments or the named placeholder.
+            use crate::types::Type;
+            let ty = arena.resolve(info.ty);
+            if !matches!(arena.get(ty), Type::Unknown | Type::TypeVar(_) | Type::Void) {
+                name_to_handle.insert(pname, ty);
+            }
         }
     }
 
@@ -601,9 +646,13 @@ fn get_or_create_instance<'a>(
     module_name: &'a str,
     arena: &mut TypeArena,
 ) -> u32 {
+    let selected_async = matches!(
+        &fd_decl.node,
+        Decl::FunDecl { is_async: true, .. }
+    );
     // The cache key includes the callee's module: same-named generics in
     // different modules are distinct instances.
-    let cache_key = build_cache_key(module_name, func_name, arena, type_args);
+    let cache_key = build_cache_key_mode(module_name, func_name, arena, type_args, selected_async);
 
     // 1. Check the cache.
     if let Some(&idx) = sema_result.monomorph_index.get(&cache_key) {
@@ -659,6 +708,7 @@ fn get_or_create_instance<'a>(
         return_type: return_handle,
         is_async: fd.is_async,
         expr_types: FxHashMap::default(),
+        call_targets: FxHashMap::default(),
         field_accesses: FxHashMap::default(),
     };
 
@@ -678,6 +728,7 @@ fn get_or_create_instance<'a>(
         return_type: return_handle,
         is_async: fd.is_async,
         expr_types: FxHashMap::default(),
+        call_targets: FxHashMap::default(),
         field_accesses: FxHashMap::default(),
     };
     debug_assert_eq!(sema_result.monomorph_instances.len() as u32, instance_id);
@@ -736,13 +787,11 @@ fn process_call<'a>(
     arguments: &[ExprId],
     type_args_hint: Option<&[AstTypeRef]>,
     call_expr: ExprId,
-    ast: &'a AstArena<'a>,
-    tables: &FuncTables<'a>,
-    in_progress: &mut FxHashMap<u64, u32>,
+    ctx: &mut WalkCtx<'a>,
     sema_result: &mut SemaResult,
-    module_name: &'a str,
     arena: &mut TypeArena,
 ) {
+    let (ast, tables, module_name) = (ctx.ast, &ctx.tables, ctx.module_name);
     // Only handle direct identifier calls: `foo(args)` or `foo<T>(args)`.
     let func_name = match &ast.expr(callee).node {
         Expr::Ident(name) => *name,
@@ -755,8 +804,14 @@ fn process_call<'a>(
         Some(m) => m,
         None => return,
     };
+    let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
+    let selected_mode = sema_result.paired_call_targets.get(&call_key)
+        .map(|target| target.ends_with("$async"));
     // Look up the function AST (for parameter type annotations and return type).
-    let fd_decl = match tables.decl(owner, func_name) {
+    let fd_decl = match selected_mode
+        .and_then(|mode| tables.decl_mode(owner, func_name, mode))
+        .or_else(|| tables.decl(owner, func_name))
+    {
         Some(d) => d,
         None => return,
     };
@@ -772,7 +827,10 @@ fn process_call<'a>(
         _ => return,
     };
     // The callee's owning module arena: the decl's TypeIds belong to it.
-    let fd_ast = tables.arena(owner, func_name).unwrap_or(ast);
+    let fd_ast = selected_mode
+        .and_then(|mode| tables.arena_mode(owner, func_name, mode))
+        .or_else(|| tables.arena(owner, func_name))
+        .unwrap_or(ast);
 
     // Infer type_args (explicit or implicit).
     // `module_name` must be the call-site module: argument expression type info
@@ -804,7 +862,7 @@ fn process_call<'a>(
         fd_decl,
         callee_ast,
         tables,
-        in_progress,
+        &mut ctx.in_progress,
         sema_result,
         callee_module_name,
         arena,
@@ -812,10 +870,7 @@ fn process_call<'a>(
 
     // Record the call-site → instance mapping (uses `module_expr_key` to avoid
     // cross-module ExprId collisions).
-    let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
-    sema_result
-        .call_instantiations
-        .insert(call_key, instance_id);
+    ctx.record_call(sema_result, call_key, instance_id);
 }
 
 /// Process a method-call expression.
@@ -834,13 +889,11 @@ fn process_method_call<'a>(
     arguments: &[ExprId],
     type_args_hint: Option<&[AstTypeRef]>,
     call_expr: ExprId,
-    ast: &'a AstArena<'a>,
-    tables: &FuncTables<'a>,
-    in_progress: &mut FxHashMap<u64, u32>,
+    ctx: &mut WalkCtx<'a>,
     sema_result: &mut SemaResult,
-    module_name: &'a str,
     arena: &mut TypeArena,
 ) {
+    let (ast, tables, module_name) = (ctx.ast, &ctx.tables, ctx.module_name);
     // Resolve the callee's module. A pure-path receiver (`Hash`,
     // `std.core.hash.Hash`) qualifies the module by path-suffix match —
     // accepted only when that module actually defines the method (the
@@ -856,7 +909,13 @@ fn process_method_call<'a>(
         None => return,
     };
 
-    let fd_decl = match tables.decl(owner, method) {
+    let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
+    let selected_mode = sema_result.paired_call_targets.get(&call_key)
+        .map(|target| target.ends_with("$async"));
+    let fd_decl = match selected_mode
+        .and_then(|mode| tables.decl_mode(owner, method, mode))
+        .or_else(|| tables.decl(owner, method))
+    {
         Some(d) => d,
         None => return,
     };
@@ -870,7 +929,10 @@ fn process_method_call<'a>(
         }
         _ => return,
     };
-    let fd_ast = tables.arena(owner, method).unwrap_or(ast);
+    let fd_ast = selected_mode
+        .and_then(|mode| tables.arena_mode(owner, method, mode))
+        .or_else(|| tables.arena(owner, method))
+        .unwrap_or(ast);
 
     // Method-sugar form (`recv.method(args)` desugars to `method(recv, args)`):
     // when the receiver is a VALUE (not a module-namespace recv flagged by
@@ -917,15 +979,12 @@ fn process_method_call<'a>(
         fd_decl,
         callee_ast,
         tables,
-        in_progress,
+        &mut ctx.in_progress,
         sema_result,
         callee_module_name,
         arena,
     );
-    let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
-    sema_result
-        .call_instantiations
-        .insert(call_key, instance_id);
+    ctx.record_call(sema_result, call_key, instance_id);
 
     // v3 phase 1: record method-dispatch metadata (best-effort match; full
     // trait resolution is deferred to a later phase).
@@ -1007,10 +1066,7 @@ fn walk_expr<'a>(
     sema_result: &mut SemaResult,
     arena: &mut TypeArena,
 ) {
-    // Copy the immutable-reference fields first, then use
-    // `&mut ctx.in_progress` (split borrow).
     let ast = ctx.ast;
-    let tables = &ctx.tables;
     let node = &ast.expr(expr).node;
     match node {
         // ── Call expressions: primary collection target ──
@@ -1025,11 +1081,8 @@ fn walk_expr<'a>(
                 args.as_slice(),
                 hint,
                 expr,
-                ast,
-                tables,
-                &mut ctx.in_progress,
+                ctx,
                 sema_result,
-                ctx.module_name,
                 arena,
             );
             walk_expr(*callee, ctx, sema_result, arena);
@@ -1050,11 +1103,8 @@ fn walk_expr<'a>(
                 args.as_slice(),
                 hint,
                 expr,
-                ast,
-                tables,
-                &mut ctx.in_progress,
+                ctx,
                 sema_result,
-                ctx.module_name,
                 arena,
             );
             walk_expr(*recv, ctx, sema_result, arena);
@@ -1075,11 +1125,8 @@ fn walk_expr<'a>(
                 args.as_slice(),
                 hint,
                 expr,
-                ast,
-                tables,
-                &mut ctx.in_progress,
+                ctx,
                 sema_result,
-                ctx.module_name,
                 arena,
             );
             walk_expr(*recv, ctx, sema_result, arena);
@@ -1270,6 +1317,7 @@ pub fn collect_monomorph_instances<'a>(
         },
         in_progress: FxHashMap::default(),
         module_name: module.name,
+        nested_calls: None,
     };
 
     // 1. Build the module-qualified function tables: top-level fun_decls of
@@ -1325,6 +1373,7 @@ pub fn collect_monomorph_instances<'a>(
                         return_type: return_handle,
                         is_async: *is_async,
                         expr_types: FxHashMap::default(),
+                        call_targets: FxHashMap::default(),
                         field_accesses: FxHashMap::default(),
                     };
                     let mono_idx = instance.instance_id;
@@ -1460,7 +1509,8 @@ fn resolve_instance_body_types<'a>(
         } else {
             infer_ctx.arena.fresh_type_var()
         };
-        infer_ctx.expected_return = Some(ret_ty);
+        let body_return_ty = infer_ctx.return_body_type(ret_ty, fd.is_async);
+        infer_ctx.expected_return = Some(body_return_ty);
 
         // Infer the function body (in instantiation mode `unify_or_constrain`
         // is skipped; `store_expr_info` writes to `local_expr_types`).
@@ -1504,8 +1554,10 @@ fn resolve_instance_body_types<'a>(
         tables: tables.clone(),
         in_progress: in_progress.clone(),
         module_name,
+        nested_calls: Some(FxHashMap::default()),
     };
     walk_expr(fd.body, &mut walk_ctx, sema_result, arena);
+    instance.call_targets = walk_ctx.nested_calls.unwrap_or_default();
     *in_progress = walk_ctx.in_progress;
 }
 
@@ -1568,13 +1620,13 @@ pub fn validate_trait_method_bindings<'a>(
         }
         // Union of method names across the implemented traits (owned, to release
         // the sema_result borrow before reporting).
-        let method_names: Vec<String> = {
-            let mut ns: Vec<String> = Vec::new();
+        let method_names: Vec<(String, bool)> = {
+            let mut ns: Vec<(String, bool)> = Vec::new();
             for t in &traits {
                 if let Some(td) = sema_result.get_trait_def(t) {
                     for m in td.methods.iter() {
-                        if !ns.iter().any(|x| x == m.name.as_ref()) {
-                            ns.push(m.name.to_string());
+                        if !ns.iter().any(|(n, mode)| n == m.name.as_ref() && *mode == m.is_async) {
+                            ns.push((m.name.to_string(), m.is_async));
                         }
                     }
                 }
@@ -1582,8 +1634,9 @@ pub fn validate_trait_method_bindings<'a>(
             ns
         };
 
-        for m_name in &method_names {
-            let declared = methods.iter().find(|m| m.name == m_name.as_str());
+        for (m_name, is_async) in &method_names {
+            let shown_name = if *is_async { format!("async {m_name}") } else { m_name.clone() };
+            let declared = methods.iter().find(|m| m.name == m_name.as_str() && m.is_async == *is_async);
             // Implemented traits providing a default (bodied) method of this name.
             let providers: Vec<String> = traits
                 .iter()
@@ -1593,7 +1646,7 @@ pub fn validate_trait_method_bindings<'a>(
                         .map(|td| {
                             td.methods
                                 .iter()
-                                .any(|m| m.name.as_ref() == m_name.as_str() && m.has_body)
+                                .any(|m| m.name.as_ref() == m_name.as_str() && m.is_async == *is_async && m.has_body)
                         })
                         .unwrap_or(false)
                 })
@@ -1632,14 +1685,14 @@ pub fn validate_trait_method_bindings<'a>(
                             .map(|td| {
                                 td.methods
                                     .iter()
-                                    .any(|m| m.name.as_ref() == m_name.as_str() && m.has_body)
+                                    .any(|m| m.name.as_ref() == m_name.as_str() && m.is_async == *is_async && m.has_body)
                             })
                             .unwrap_or(false);
                         if !has_default {
                             findings.push(Finding(
                                 format!(
                                     "trait '{}' has no default implementation of '{}'; a delegate must target a trait default",
-                                    d.trait_name, m_name
+                                    d.trait_name, shown_name
                                 )
                                 .into(),
                                 line,
@@ -1651,7 +1704,7 @@ pub fn validate_trait_method_bindings<'a>(
                         findings.push(Finding(
                             format!(
                                 "pure delegation of '{}.{}' inherits the default; remove 'override'",
-                                name, m_name
+                                name, shown_name
                             )
                             .into(),
                             line,
@@ -1665,7 +1718,7 @@ pub fn validate_trait_method_bindings<'a>(
                     findings.push(Finding(
                         format!(
                             "'override' on '{}.{}' but no implemented trait provides a default '{}'",
-                            name, m_name, m_name
+                            name, shown_name, shown_name
                         )
                         .into(),
                         line,
@@ -1679,7 +1732,7 @@ pub fn validate_trait_method_bindings<'a>(
                         format!(
                             "'{}.{}' overrides a trait default (from [{}]); mark it 'override'",
                             name,
-                            m_name,
+                            shown_name,
                             providers.join(", ")
                         )
                         .into(),
@@ -1706,10 +1759,10 @@ pub fn validate_trait_method_bindings<'a>(
                 findings.push(Finding(
                     format!(
                         "ambiguous trait default '{}': type '{}' inherits conflicting defaults from [{}]; resolve with an explicit override or a delegate ('fun {}(...): ... = {}.{}')",
-                        m_name,
+                        shown_name,
                         name,
                         providers.join(", "),
-                        m_name,
+                        shown_name,
                         providers[0],
                         m_name
                     )
@@ -1765,21 +1818,22 @@ pub fn validate_trait_inheritance<'a>(
         if parents.is_empty() {
             continue;
         }
-        // Parents' defaults grouped by method name.
+        // Parents' defaults grouped by method name and execution mode.
         use std::collections::BTreeMap;
-        let mut defaults: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut defaults: BTreeMap<(String, bool), Vec<String>> = BTreeMap::new();
         for p in parents {
             for (_origin, m) in sema_result.trait_effective_methods(p.trait_name) {
                 if m.has_body {
-                    defaults.entry(m.name.to_string()).or_default().push(p.trait_name.to_string());
+                    defaults.entry((m.name.to_string(), m.is_async)).or_default().push(p.trait_name.to_string());
                 }
             }
         }
-        let own_names: Vec<String> = sema_result
+        let own_methods: Vec<(String, bool)> = sema_result
             .get_trait_def(name)
-            .map(|td| td.methods.iter().map(|m| m.name.to_string()).collect())
+            .map(|td| td.methods.iter().map(|m| (m.name.to_string(), m.is_async)).collect())
             .unwrap_or_default();
-        for (m_name, providers) in defaults {
+        for ((m_name, is_async), providers) in defaults {
+            let shown_name = if is_async { format!("async {m_name}") } else { m_name.clone() };
             if providers.len() <= 1 {
                 continue;
             }
@@ -1792,17 +1846,17 @@ pub fn validate_trait_inheritance<'a>(
             if providers_dedup.len() <= 1 {
                 continue;
             }
-            if own_names.iter().any(|n| n == &m_name) {
+            if own_methods.iter().any(|(n, mode)| n == &m_name && *mode == is_async) {
                 let has_body = sema_result
                     .get_trait_def(name)
-                    .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == m_name))
+                    .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == m_name && m.is_async == is_async))
                     .map(|m| m.has_body)
                     .unwrap_or(false);
                 if !has_body {
                     sema_result.add_error(crate::sema::Sema::SemaError::new_with_path(
                         &format!(
                             "trait '{}' re-declares '{}' abstract while parents [{}] provide conflicting defaults; give '{}' a default body in '{}'",
-                            name, m_name, providers_dedup.join(", "), m_name, name
+                            name, shown_name, providers_dedup.join(", "), shown_name, name
                         ), module.name, decl.span.line, decl.span.column));
                 }
                 continue;
@@ -1810,7 +1864,7 @@ pub fn validate_trait_inheritance<'a>(
             sema_result.add_error(crate::sema::Sema::SemaError::new_with_path(
                 &format!(
                     "trait '{}' inherits conflicting defaults for '{}' from [{}]; declare its own '{}' (with a body) in the trait to resolve",
-                    name, m_name, providers_dedup.join(", "), m_name
+                    name, shown_name, providers_dedup.join(", "), shown_name
                 ), module.name, decl.span.line, decl.span.column));
         }
     }
@@ -1836,22 +1890,22 @@ pub fn validate_trait_inheritance<'a>(
                 }
             }
         }
-        let own: Vec<String> = methods.iter().map(|m| m.name.to_string()).collect();
+        let own: Vec<(String, bool)> = methods.iter().map(|m| (m.name.to_string(), m.is_async)).collect();
         for t in &closure {
             // Owned snapshot of this trait's abstract method names (borrow
             // hygiene: the default-scan below re-borrows sema_result).
-            let abstracts: Vec<String> = sema_result
+        let abstracts: Vec<(String, bool)> = sema_result
                 .get_trait_def(t)
                 .map(|td| {
                     td.methods
                         .iter()
                         .filter(|m| !m.has_body)
-                        .map(|m| m.name.to_string())
+                        .map(|m| (m.name.to_string(), m.is_async))
                         .collect()
                 })
                 .unwrap_or_default();
-            for m_name in abstracts {
-                if own.iter().any(|n| n == &m_name) {
+            for (m_name, is_async) in abstracts {
+                if own.iter().any(|(n, mode)| n == &m_name && *mode == is_async) {
                     continue;
                 }
                 // A default elsewhere in the closure satisfies the requirement.
@@ -1861,7 +1915,7 @@ pub fn validate_trait_inheritance<'a>(
                         .map(|ctd| {
                             ctd.methods
                                 .iter()
-                                .any(|cm| cm.name.as_ref() == m_name && cm.has_body)
+                                .any(|cm| cm.name.as_ref() == m_name && cm.is_async == is_async && cm.has_body)
                         })
                         .unwrap_or(false)
                 });
@@ -1869,7 +1923,7 @@ pub fn validate_trait_inheritance<'a>(
                     sema_result.add_error(crate::sema::Sema::SemaError::new_with_path(
                         &format!(
                             "type '{}' does not implement trait method '{}.{}' (required directly or through trait inheritance)",
-                            name, t, m_name
+                            name, t, if is_async { format!("async {m_name}") } else { m_name }
                         ), module.name, decl.span.line, decl.span.column));
                 }
             }
@@ -1886,7 +1940,7 @@ pub fn collect_trait_default_instances<'a>(
             // Module-scoped canonical key — matches registration and the
             // witness entries' trait names.
             let canonical: Box<str> = sema_result.resolve_trait_key(name).into();
-            let trait_idx = match sema_result.trait_def_index.get(canonical.as_ref()).copied() {
+            let trait_idx = match sema_result.trait_def_idx(canonical.as_ref()) {
                 Some(idx) => idx,
                 None => continue,
             };
@@ -1912,32 +1966,32 @@ pub fn collect_trait_default_instances<'a>(
             for pt in sema_result.trait_parent_closure(name) {
                 // Owned snapshot of the parent's (idx, name, has_body) triples
                 // (borrow hygiene: the instance push below re-borrows).
-                let parent_methods: Vec<(usize, String, bool)> = sema_result
+                let parent_methods: Vec<(usize, String, bool, bool)> = sema_result
                     .get_trait_def(pt.as_ref())
                     .map(|ptd| {
                         ptd.methods
                             .iter()
                             .enumerate()
-                            .map(|(i, m)| (i, m.name.to_string(), m.has_body))
+                            .map(|(i, m)| (i, m.name.to_string(), m.has_body, m.is_async))
                             .collect()
                     })
                     .unwrap_or_default();
-                let parent_idx = match sema_result.trait_def_index.get(pt.as_ref()) {
-                    Some(&i) => i,
+                let parent_idx = match sema_result.trait_def_idx(pt.as_ref()) {
+                    Some(i) => i,
                     None => continue,
                 };
-                for (pm_idx, pm_name_owned, pm_has_body) in parent_methods {
+                for (pm_idx, pm_name_owned, pm_has_body, pm_is_async) in parent_methods {
                     if !pm_has_body {
                         continue;
                     }
                     let pm_name: &str = pm_name_owned.as_str();
                     let child_overrides = methods
                         .iter()
-                        .any(|m| &*m.name == pm_name && m.body.is_some());
+                        .any(|m| &*m.name == pm_name && m.is_async == pm_is_async && m.body.is_some());
                     for (type_id, type_name) in &impl_entries {
                         let type_overrides = sema_result
                             .get_type_def(type_name.as_str())
-                            .map(|td| td.methods.iter().any(|m| &*m.name == pm_name))
+                            .map(|td| td.methods.iter().any(|m| &*m.name == pm_name && m.is_async == pm_is_async))
                             .unwrap_or(false);
                         if !child_overrides && !type_overrides {
                             continue; // parent default dispatches directly; normal collection covers it
@@ -1974,7 +2028,7 @@ pub fn collect_trait_default_instances<'a>(
                         .filter(|e| e.type_id == *type_id)
                         .map(|e| e.trait_name.clone())
                         .collect();
-                    match sema_result.resolve_method_binding(&traits, type_name, method_name) {
+                    match sema_result.resolve_method_binding(&traits, type_name, method_name, method.is_async) {
                         crate::sema::Sema::MethodBinding::Bound { trait_name, overridden }
                             if trait_name.as_ref() == canonical.as_ref() =>
                         {
@@ -1983,6 +2037,7 @@ pub fn collect_trait_default_instances<'a>(
                                     type_name.as_str().into(),
                                     trait_name.clone(),
                                     method_name.into(),
+                                    method.is_async,
                                 ))
                             {
                                 // The type overrides the default and never calls

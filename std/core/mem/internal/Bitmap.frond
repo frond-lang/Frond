@@ -1,0 +1,20 @@
+import std.core.atomics.internal.Word.{load_acquire}
+
+// Scan aligned words with acquire loads. The end bit is the miss sentinel.
+fun next_set_bit(base: u64, words: u64, start: u64): u64 {
+    var offset = start
+    var word = offset >> 6
+    while word < words {
+        val bits = load_acquire(base + word * 8)
+        if bits != 0 {
+            var i = offset & 63
+            while i < 64 {
+                if (bits & (1u64 << i)) != 0 { return word * 64 + i }
+                i = i + 1
+            }
+        }
+        word = word + 1
+        offset = word * 64
+    }
+    words * 64
+}

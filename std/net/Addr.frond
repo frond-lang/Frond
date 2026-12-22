@@ -6,13 +6,10 @@
 // Value.makeRecordWithNames(type_name="Ipv4Addr"/"Ipv6Addr"/"IpAddr", ...)
 // can be recognized on the Frond side.
 //
-// Method dispatch is not yet supported; use module function call syntax (see std_instant/Main.frond):
-//   std.net.Addr.v4_loopback()
-//   std.net.Addr.v4_octet(addr, 0)
-
 // ─── Type definitions ──────────────────────────────────────────────────────
 
 // Ipv4Addr: newtype, fields = [__tag=0, bits=u32] (network byte order, big-endian)
+import std.io.IOError
 pub type Ipv4Addr = Ipv4Addr(pub bits: u32) {
     // ─── Ipv4Addr accessors ──────────────────────────────────────────────
 
@@ -159,4 +156,55 @@ pub fun is_v6(ip: IpAddr): bool {
 
 pub fun socket_from(ip: IpAddr, port: u16): SocketAddr {
     SocketAddr(ip, port)
+}
+
+// DNS records and socket endpoints share the same 17-byte IP prefix.
+// Endpoints append the port as two bytes in network order.
+fun read_u32_be(buf: u8[], offset: usize): u32 {
+    ((buf[offset] as u32) << 24)
+        | ((buf[offset + 1] as u32) << 16)
+        | ((buf[offset + 2] as u32) << 8)
+        | (buf[offset + 3] as u32)
+}
+
+fun read_u64_be(buf: u8[], offset: usize): u64 {
+    ((buf[offset] as u64) << 56)
+        | ((buf[offset + 1] as u64) << 48)
+        | ((buf[offset + 2] as u64) << 40)
+        | ((buf[offset + 3] as u64) << 32)
+        | ((buf[offset + 4] as u64) << 24)
+        | ((buf[offset + 5] as u64) << 16)
+        | ((buf[offset + 6] as u64) << 8)
+        | (buf[offset + 7] as u64)
+}
+
+@export
+fun __net_decode_ip(buf: u8[], offset: usize): IpAddr {
+    if buf[offset + 16] == 4u8 { return V4(Ipv4Addr(read_u32_be(buf, offset))) }
+    V6(Ipv6Addr(read_u64_be(buf, offset), read_u64_be(buf, offset + 8)))
+}
+
+@export
+fun __net_decode_endpoint(buf: u8[]): SocketAddr {
+    val port = ((buf[17] as u16) << 8) | (buf[18] as u16)
+    SocketAddr(__net_decode_ip(buf, 0), port)
+}
+
+@export
+fun __net_socket_addr(fd: i64): Throw<SocketAddr, IOError> {
+    val buf: u8[] = [0u8, ..19]
+    if __net_local_addr(fd, buf) < 0 { throw IOError(Other, "getsockname failed", 0, null) }
+    Ok(__net_decode_endpoint(buf))
+}
+
+@export
+fun __net_bound_addr(fd: i64, requested: SocketAddr): Throw<SocketAddr, IOError> {
+    if requested.port != 0 { return Ok(requested) }
+    match __net_socket_addr(fd) {
+        Ok(addr) => Ok(addr),
+        Error(e) => {
+            __net_tcp_close_raw(fd)
+            throw e
+        },
+    }
 }

@@ -1,0 +1,800 @@
+import backend.Llvm
+import syntax.Ast
+import sema.Semares
+import sema.Data
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.Target.{current_function, current_module}
+import backend.runtime.Externals.{external_fn}
+import backend.instance.Generics.{subst_ty}
+import backend.instance.Dispatch.{record_address}
+import backend.layout.Aggregate.{adt_ctor_layout, ctor_fields, load_at, record_layout_h, record_fields_h}
+import backend.layout.Scalar.{indirect_quad, is_agg_kind, llty_for, opaque_ptr, scalar_float_bits, tmp, to_quad, ty_bits, ty_signed, void_ir_value}
+import backend.layout.Types.{agg_kind, arr_elem_of, deep_resolve, has_open_elem, is_open_var, llty_for_h, record_name_of, sanitize_arg, ty_key, ty_same}
+import backend.lower.Strings.{copy_byte_payload, str_concat, str_lit_global}
+import backend.lower.Variants.{adt_positional_fields, adt_tag_index, nullable_box_val, nullable_tag, nullable_unbox_val, throw_box_val, throw_unbox_val}
+import backend.runtime.Alloc.{agg_size, alloc_array, call_alloc_dyn, check_count}
+import backend.runtime.IntegerText.{integer_string_ir}
+import backend.runtime.FloatText.{float_string_ir}
+import backend.lower.Closures.{force_lazy}
+import backend.lower.Concurrent.{closure_entry, managed_pack}
+import backend.instance.Registry.{record_upcast, mark_reachable, receiver_method_row_mode, row_params, row_result, row_async}
+import backend.runtime.Tracing.{begin_roots, emit_write, finish_roots, root_stack_object, root_value}
+import std.ffi.FfiError
+
+// Input and output elements can have different representations, for example when concatenating str[] into str?[].
+pub fun copy_elements(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, fref: u64,
+    a: TypeArena, s: SemaRes, src: u64, dst_base: u64, dst: u64, len: u64, src_h: u32, dst_h: u32): Throw<void, FfiError> {
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    if src_h == dst_h {
+        val stride = Llvm.const_int(lib, i64ty, agg_size(lib, ctx, cache, a, s, dst_h)?, false)?
+        val bytes = Llvm.build_mul(lib, builder, len, stride, "concat.bytes")?
+        Llvm.build_memcpy(lib, builder, dst, src, bytes)?
+        return Ok(void)
+    }
+    val src_ty = llty_for_h(lib, ctx, cache, a, s, src_h)?
+    val dst_ty = llty_for_h(lib, ctx, cache, a, s, dst_h)?
+    val index = Llvm.build_alloca(lib, builder, i64ty, "concat.index")?
+    Llvm.build_store(lib, builder, Llvm.const_int(lib, i64ty, 0u64, false)?, index)?
+    val test = Llvm.append_block(lib, ctx, fref, "concat.test")?
+    val copy = Llvm.append_block(lib, ctx, fref, "concat.copy")?
+    val done = Llvm.append_block(lib, ctx, fref, "concat.done")?
+    Llvm.build_br(lib, builder, test)?
+    Llvm.position_builder_at_end(lib, builder, test)?
+    val i = Llvm.build_load(lib, builder, i64ty, index, "i")?
+    val more = Llvm.build_icmp(lib, builder, i, len, 36u32, "more")?
+    Llvm.build_cond_br(lib, builder, more, copy, done)?
+    Llvm.position_builder_at_end(lib, builder, copy)?
+    val from = Llvm.build_inbounds_gep2(lib, builder, src_ty, src, [i], "src.elem")?
+    val value = Llvm.build_load(lib, builder, src_ty, from, "elem")?
+    val converted = conv_value(lib, ctx, builder, cache, a, s, value, src_h, dst_h, tmp())?
+    val to = Llvm.build_inbounds_gep2(lib, builder, dst_ty, dst, [i], "dst.elem")?
+    if is_agg_kind(agg_kind(a, s, dst_h)) { emit_write(lib, builder, dst_base, to, converted)? }
+    else { Llvm.build_store(lib, builder, converted, to)? }
+    val next = Llvm.build_add(lib, builder, i, Llvm.const_int(lib, i64ty, 1u64, false)?, "next")?
+    Llvm.build_store(lib, builder, next, index)?
+    Llvm.build_br(lib, builder, test)?
+    Llvm.position_builder_at_end(lib, builder, done)?
+    Ok(void)
+}
+
+// Convert each element when array casts change their scalar representation.
+fun convert_array(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    value: u64, from_h: u32, to_h: u32): Throw<u64, FfiError> {
+    val source = arr_elem_of(a, from_h)
+    val target = arr_elem_of(a, to_h)
+    if ty_same(a, s, source, target) { return Ok(value) }
+    // The empty literal has no elements requiring a conversion.
+    if Arena.get(a, Arena.resolve(a, source)) == TVoid { return Ok(value) }
+    root_value(lib, value)?
+    val size = llty_for(lib, ctx, cache, TI64)?
+    val byte = llty_for(lib, ctx, cache, TI8)?
+    val len = Llvm.build_load(lib, b, size, value, "cast.len")?
+    val width = agg_size(lib, ctx, cache, a, s, target)?
+    check_count(lib, ctx, cache, b, current_function(), len, width, 16u64)?
+    val bytes = Llvm.build_mul(lib, b, len, Llvm.const_int(lib, size, width, false)?, "cast.bytes")?
+    val total = Llvm.build_add(lib, b, bytes, Llvm.const_int(lib, size, 16u64, false)?, "cast.size")?
+    val out = alloc_array(lib, b, cache, total, is_agg_kind(agg_kind(a, s, target)))?
+    Llvm.build_store(lib, b, len, out)?
+    root_value(lib, out)?
+    val header = Llvm.const_int(lib, size, 16u64, false)?
+    val src = Llvm.build_inbounds_gep2(lib, b, byte, value, [header], "cast.src")?
+    val dst = Llvm.build_inbounds_gep2(lib, b, byte, out, [header], "cast.dst")?
+    copy_elements(lib, ctx, b, cache, current_function(), a, s, src, out, dst, len, source, target)?
+    Ok(out)
+}
+
+// UTF-8 encode one Unicode scalar value into the native string layout.
+fun char_to_string(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, value: u64): Throw<u64, FfiError> {
+    val size = llty_for(lib, ctx, cache, TI64)?
+    val word = llty_for(lib, ctx, cache, TI32)?
+    val byte = llty_for(lib, ctx, cache, TU8)?
+    val in_range = Llvm.build_icmp(lib, b, value, Llvm.const_int(lib, word, 0x10ffffu64, false)?, 37u32, "unicode.range")?
+    val offset = Llvm.build_sub(lib, b, value, Llvm.const_int(lib, word, 0xd800u64, false)?, "unicode.offset")?
+    val scalar = Llvm.build_icmp(lib, b, offset, Llvm.const_int(lib, word, 0x800u64, false)?, 35u32, "unicode.scalar")?
+    val valid = Llvm.build_and(lib, b, in_range, scalar, "unicode.valid")?
+    val cp = Llvm.build_select(lib, b, valid, value, Llvm.const_int(lib, word, 0xfffdu64, false)?, "codepoint")?
+    val ascii = Llvm.build_icmp(lib, b, cp, Llvm.const_int(lib, word, 128u64, false)?, 36u32, "utf8.one")?
+    val two = Llvm.build_icmp(lib, b, cp, Llvm.const_int(lib, word, 2048u64, false)?, 36u32, "utf8.two")?
+    val three = Llvm.build_icmp(lib, b, cp, Llvm.const_int(lib, word, 65536u64, false)?, 36u32, "utf8.three")?
+    val len = Llvm.build_select(lib, b, ascii, Llvm.const_int(lib, size, 1u64, false)?,
+        Llvm.build_select(lib, b, two, Llvm.const_int(lib, size, 2u64, false)?,
+            Llvm.build_select(lib, b, three, Llvm.const_int(lib, size, 3u64, false)?,
+                Llvm.const_int(lib, size, 4u64, false)?, "len34")?, "len234")?, "utf8.len")?
+    val out = call_alloc_dyn(lib, b, cache, Llvm.const_int(lib, size, 12u64, false)?)?
+    Llvm.build_store(lib, b, len, out)?
+    val mask = Llvm.const_int(lib, word, 63u64, false)?
+    val prefix = Llvm.const_int(lib, word, 128u64, false)?
+    var shifted = cp
+    var tails: u64[] = []
+    var leads: u64[] = [cp]
+    val prefixes = [192u64, 224u64, 240u64]
+    var i: usize = 0
+    while i < 3 {
+        val bits = Llvm.build_and(lib, b, shifted, mask, "utf8.bits")?
+        tails = tails ++ [Llvm.build_or(lib, b, bits, prefix, "utf8.tail")?]
+        shifted = Llvm.build_lshr(lib, b, shifted, Llvm.const_int(lib, word, 6u64, false)?, "utf8.shift")?
+        leads = leads ++ [Llvm.build_or(lib, b, shifted, Llvm.const_int(lib, word, prefixes[i], false)?, "utf8.lead")?]
+        i = i + 1
+    }
+    val first = Llvm.build_select(lib, b, ascii, cp, Llvm.build_select(lib, b, two, leads[1],
+        Llvm.build_select(lib, b, three, leads[2], leads[3], "lead34")?, "lead234")?, "utf8.first")?
+    val second = Llvm.build_select(lib, b, two, tails[0],
+        Llvm.build_select(lib, b, three, tails[1], tails[2], "second34")?, "utf8.second")?
+    val third = Llvm.build_select(lib, b, three, tails[0], tails[1], "utf8.third")?
+    val bytes = [first, second, third, tails[0]]
+    i = 0
+    while i < bytes.len() {
+        val pos = Llvm.const_int(lib, size, 8u64 + i as u64, false)?
+        val slot = Llvm.build_inbounds_gep2(lib, b, byte, out, [pos], "utf8.slot")?
+        Llvm.build_store(lib, b, Llvm.build_trunc(lib, b, bytes[i], byte, "utf8.byte")?, slot)?
+        i = i + 1
+    }
+    Ok(out)
+}
+
+// ── Value conversion ───────────────────────────────────────────────────────
+
+// Convert v from one type handle to another. Supported cases include integer width and signedness changes, int-to-float,
+// and bool-to-value conversions. Equal-width conversions are identities, including char to i32, avoiding invalid same-size truncation.
+pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, v: u64, from_h: u32, to_h: u32, name: str): Throw<u64, FfiError> {
+    if from_h == to_h {
+        return Ok(v)
+    }
+    // Normalize both sides first. Nested generic aggregates in local declarations and arguments may still use
+    // arena TGeneric handles; consumers use the normalized TAdt form.
+    val from_h1 = sanitize_arg(a, s, from_h)
+    val to_h1 = sanitize_arg(a, s, to_h)
+    if from_h1 == to_h1 {
+        return Ok(v)
+    }
+    // Deep-resolve both sides because type variables inside wrappers may already be bound, while shallow resolve does not inspect details.
+    val from_h2 = deep_resolve(a, from_h1)
+    val to_h2 = deep_resolve(a, to_h1)
+    if from_h2 != from_h || to_h2 != to_h {
+        if from_h2 == to_h2 {
+            return Ok(v)
+        }
+    }
+    // A same-shape aggregate conversion with one open side passes the value through. The open side is an instance-replay
+    // record type whose unification was skipped and whose layout is unavailable. The value already has its concrete derived form,
+    // from the literal element type or call-site materialization.
+    {
+        val ofk = agg_kind(a, s, from_h2)
+        val otk = agg_kind(a, s, to_h2)
+        if ofk == otk && is_agg_kind(ofk) {
+            val fo = has_open_elem(a, from_h2)
+            val to2 = has_open_elem(a, to_h2)
+            if fo != to2 {
+                return Ok(v)
+            }
+        }
+    }
+    val from = Arena.get(a, Arena.resolve(a, from_h2))
+    val to = Arena.get(a, Arena.resolve(a, to_h2))
+    val fk = agg_kind(a, s, from_h2)
+    val tk = agg_kind(a, s, to_h2)
+    if (fk == 7 || fk == 8) && tk == 16 {
+        val trait_id = Types.trait_name(a, to_h2)
+        val order = Semares.trait_effective_methods(s, trait_id)
+        val p = opaque_ptr(lib, ctx, cache)?
+        root_value(lib, v)?
+        var methods: u64[] = []
+        var i: usize = 0
+        while i < order.len() {
+            val entry = order.get(i)!
+            val sig = entry.m
+            val row = receiver_method_row_mode(lib, ctx, a, s, cache, from_h2, sig.name, -1, sig.is_async)? as usize
+            val ph = row_params(row)
+            val decl = s.trait_methods.get(Semares.trait_method_key(entry.origin, sig.name, sig.is_async))
+            if decl == null || ph.len() as i64 != sig.param_count || row_async(row) != sig.is_async {
+                throw FfiError(Other, "invalid implementation of {trait_id}.{sig.name}")
+            }
+            var pi: usize = 1
+            while pi < ph.len() {
+                if !ty_same(a, s, ph[pi], decl!.args[pi - 1]) {
+                    throw FfiError(Other, "parameter {pi} does not match {trait_id}.{sig.name}")
+                }
+                pi = pi + 1
+            }
+            if !ty_same(a, s, row_result(row) ?? 0u32, sig.return_type) {
+                throw FfiError(Other, "return type does not match {trait_id}.{sig.name}")
+            }
+            mark_reachable(row)
+            val closure = closure_entry(lib, ctx, builder, cache, a, s, row, v, false, true)?
+            root_value(lib, closure)?
+            methods = methods ++ [closure]
+            i = i + 1
+        }
+        if methods.len() == 0 { methods = [v] }
+        return managed_pack(lib, ctx, builder, cache, [p, ..methods.len()], methods, 0u64)
+    }
+    if fk == 15 && tk != 15 {
+        val inner = Arena.lazy_value(a, from_h2)
+        val forced = force_lazy(lib, ctx, builder, current_function(), cache, a, s, v, inner)?
+        return conv_value(lib, ctx, builder, cache, a, s, forced, inner, to_h2, name)
+    }
+// Aggregate values are opaque pointers. Identical aggregate types pass through directly. Arrays, records, ADTs, and
+// nullable types also require their respective structural compatibility. T to T? constructs Some; T? to T reads the payload
+// only after semantic analysis proves it non-null. Other aggregate conversions are errors.
+    if is_agg_kind(fk) || is_agg_kind(tk) {
+        // T to T? boxes Some. Scalars and aggregates share the same path because aggregates are already pointers.
+        // Storing the payload is sufficient. T? to T loads the payload only on a flow-narrowed path where sema proved it non-null.
+        if fk != 9 && tk == 9 {
+            // For T to T?, box directly when the inner type matches.
+            // Otherwise convert a scalar to the inner type before boxing, as with an i32 literal in an i64? arm or initializer.
+            // Aggregates require identical inner types, such as str and str?.
+            val inner = Arena.nullable_inner(a, Arena.resolve(a, to_h2))
+            if ty_same(a, s, from_h, inner) {
+                return nullable_box_val(lib, ctx, builder, cache, a, s, v, inner)
+            }
+            if fk >= 0 && fk < 5 {
+                val wv = conv_value(lib, ctx, builder, cache, a, s, v, from_h, inner, name + "w")?
+                return nullable_box_val(lib, ctx, builder, cache, a, s, wv, inner)
+            }
+        }
+        if fk == 9 && tk != 9 {
+            // For T? to T, load the payload and convert it to the target type. On a flow-narrowed path sema proved it non-null;
+            // the inner value then follows the usual conversion path, such as narrowing i64? to i32.
+            val inner = Arena.nullable_inner(a, Arena.resolve(a, from_h2))
+            val uv = nullable_unbox_val(lib, ctx, builder, cache, a, s, v, inner)?
+            return conv_value(lib, ctx, builder, cache, a, s, uv, inner, to_h, name)
+        }
+        if fk == 0 && tk == 5 {
+            return integer_string_ir(lib, ctx, builder, cache, v, from)
+        }
+        if fk == 1 && tk == 5 {
+            return float_string_ir(lib, ctx, builder, cache, v, from)
+        }
+        if fk == 2 && tk == 5 {
+            return repr_value_ir(lib, ctx, builder, current_function(), cache, a, s, v, from_h2, 0)
+        }
+        if fk == 3 && tk == 5 {
+            return char_to_string(lib, ctx, builder, cache, v)
+        }
+        if fk != 10 && tk == 10 {
+            // Convert a value to Throw with an open V slot by boxing it as Ok. Replay has left V unresolved in the
+            // join type, so write tag 0 and the payload.
+            return throw_box_val(lib, ctx, builder, cache, a, s, v, from_h2, false)
+        }
+        if fk == 10 && tk == 4 {
+            // Convert Throw to void when discarding a value in statement position, such as the final conversion in a propagation chain.
+            // PropagateE has already short-circuited the Err path.
+            return Ok(void_ir_value(lib, ctx, cache)?)
+        }
+        if fk == 4 && tk == 10 {
+            // Represent void as an Ok value with an i64 placeholder payload that is never read.
+            val vp = Arena.thr_parts(a, to_h2)
+            val vc0 = throw_box_val(lib, ctx, builder, cache, a, s,
+                Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, 0u64, false)?,
+                Arena.from_scalar_name(a, "i64"), false)?
+            return Ok(vc0)
+        }
+        if (fk < 5 || tk < 5) && fk != tk {
+            throw FfiError(Other, "slice 3: aggregate/scalar conversion '{name}' ({fk}->{tk}, {ty_key(a, s, from_h2)}~{ty_key(a, s, to_h2)}) is not supported")
+        }
+        if fk == 5 && tk == 5 {
+            return Ok(v)
+        }
+        if fk == 6 && tk == 6 {
+            if ty_same(a, s, from_h2, to_h2) {
+                return Ok(v)
+            }
+        }
+        if fk == 7 && tk == 7 {
+            match from {
+                TAdt(_) => {
+                    match to {
+                        TAdt(_) => {
+                            // Nominal identity uses the type name because inference allocates a new detail ID each time;
+                            // for non-generic types, equal names denote the same type.
+                            val fname = record_name_of(a, from_h2) ?? ""
+                            val tname = record_name_of(a, to_h2) ?? ""
+                            if fname.len() > 0 && (fname == tname || record_upcast(a, s, from_h2, to_h2)) {
+                                return Ok(v)
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                TRecord(fid) => {
+                    match to {
+                        TRecord(tid) => {
+                            if fid == tid || ty_same(a, s, from_h2, to_h2) {
+                                return Ok(v)
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                _ => {}
+            }
+        }
+        if fk == 8 && tk == 8 {
+            // For a multi-constructor ADT, equal names denote the same type when it is non-generic.
+            val fname = record_name_of(a, from_h2) ?? ""
+            val tname = record_name_of(a, to_h2) ?? ""
+            if fname.len() > 0 && (fname == tname || record_upcast(a, s, from_h2, to_h2)) {
+                return Ok(v)
+            }
+        }
+        if fk == 10 && tk == 10 {
+            // When converting Throw<T, E> to Throw<T?, E>, wrap the Ok payload in Some.
+            // Pass the Err block through directly; it must not be read using the Ok layout.
+            val src = Arena.thr_parts(a, from_h2).a
+            val dst = Arena.thr_parts(a, to_h2).a
+            if agg_kind(a, s, src) != 9 && agg_kind(a, s, dst) == 9
+                && ty_same(a, s, src, Arena.nullable_inner(a, Arena.resolve(a, dst))) {
+                val slot = Llvm.build_alloca(lib, builder, opaque_ptr(lib, ctx, cache)?, "throw.result")?
+                Llvm.build_store(lib, builder, v, slot)?
+                val tag = nullable_tag(lib, ctx, builder, cache, v)?
+                val zero = Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, 0u64, false)?
+                val ok = Llvm.build_icmp(lib, builder, tag, zero, 32u32, "throw.is_ok")?
+                val wrap = Llvm.append_block(lib, ctx, current_function(), "throw.wrap_ok")?
+                val done = Llvm.append_block(lib, ctx, current_function(), "throw.ready")?
+                Llvm.build_cond_br(lib, builder, ok, wrap, done)?
+                Llvm.position_builder_at_end(lib, builder, wrap)?
+                val payload = throw_unbox_val(lib, ctx, builder, cache, a, s, v, src, false)?
+                val some = nullable_box_val(lib, ctx, builder, cache, a, s, payload, src)?
+                val wrapped = throw_box_val(lib, ctx, builder, cache, a, s, some, dst, false)?
+                Llvm.build_store(lib, builder, wrapped, slot)?
+                Llvm.build_br(lib, builder, done)?
+                Llvm.position_builder_at_end(lib, builder, done)?
+                return load_at(lib, ctx, builder, cache, a, s, slot, to_h2)
+            }
+            return Ok(v)
+        }
+        if fk >= 11 && fk == tk {
+            if ty_same(a, s, from_h2, to_h2) {
+                return Ok(v)
+            }
+        }
+        if fk == 9 && tk == 9 {
+            // For nullable values, recursively identical inner types make the conversion an identity.
+            // Pass a bare null through directly. NullLit has type TNullable(fresh var) in sema,
+            // so an open type variable on either side is treated as a null block. Its payload is never read
+            // because null checks short-circuit, making any block-layout difference unobservable.
+            val ifr = Arena.resolve(a, from_h2)
+            val itr = Arena.resolve(a, to_h2)
+            val fi = Arena.nullable_inner(a, ifr)
+            val ti = Arena.nullable_inner(a, itr)
+            // Sema may default the unbound inner of a null literal to void.
+            // Its canonical constant has tag zero for every destination type.
+            if (cache.get("literal:null") ?? 0u64) == v || is_open_var(a, fi) || is_open_var(a, ti) {
+                return Ok(v)
+            }
+            if ty_same(a, s, from_h2, to_h2) || Arena.get(a, Arena.resolve(a, fi)) == TVoid {
+                return Ok(v)
+            }
+            // Only Some has a payload. Converting it may introduce more blocks.
+            val tag = nullable_tag(lib, ctx, builder, cache, v)?
+            val zero = Llvm.const_null(lib, llty_for(lib, ctx, cache, TI64)?)?
+            val present = Llvm.build_icmp(lib, builder, tag, zero, 33u32, "cast.present")?
+            val entry = Llvm.insert_block(lib, builder)?
+            val convert = Llvm.append_block(lib, ctx, current_function(), "cast.some")?
+            val done = Llvm.append_block(lib, ctx, current_function(), "cast.done")?
+            Llvm.build_cond_br(lib, builder, present, convert, done)?
+            Llvm.position_builder_at_end(lib, builder, convert)?
+            val inner = nullable_unbox_val(lib, ctx, builder, cache, a, s, v, fi)?
+            val converted = conv_value(lib, ctx, builder, cache, a, s, inner, fi, ti, name)?
+            if is_agg_kind(agg_kind(a, s, ti)) { root_value(lib, converted)? }
+            val some = nullable_box_val(lib, ctx, builder, cache, a, s, converted, ti)?
+            val exit = Llvm.insert_block(lib, builder)?
+            Llvm.build_br(lib, builder, done)?
+            Llvm.position_builder_at_end(lib, builder, done)?
+            return Llvm.phi_pair(lib, builder, opaque_ptr(lib, ctx, cache)?, "cast.option", v, entry, some, exit)
+        }
+        if fk == 6 && tk == 6 {
+            return convert_array(lib, ctx, builder, cache, a, s, v, from_h2, to_h2)
+        }
+        if fk == 6 && tk == 5 {
+            return copy_byte_payload(lib, ctx, builder, cache, v, false)
+        }
+        if fk == 5 && tk == 6 {
+            return copy_byte_payload(lib, ctx, builder, cache, v, true)
+        }
+        throw FfiError(Other, "slice 2: mismatched aggregate conversion '{name}' ({fk}->{tk}, {ty_key(a, s, from_h2)}~{ty_key(a, s, to_h2)})")
+    }
+    if tk == 1 && indirect_quad(to) && (fk == 0 || fk == 1 || fk == 2) {
+        if indirect_quad(from) { return Ok(v) }
+        return to_quad(lib, ctx, builder, cache, v, from)
+    }
+    if (fk == 0 || fk == 3) && (tk == 0 || tk == 3) {
+        val fb = ty_bits(from)
+        val tb = ty_bits(to)
+        if fb == tb {
+            return Ok(v)
+        }
+        val to_ty = llty_for(lib, ctx, cache, to)?
+        if fb < tb {
+            if ty_signed(from) {
+                Llvm.build_sext(lib, builder, v, to_ty, name)
+            } else {
+                Llvm.build_zext(lib, builder, v, to_ty, name)
+            }
+        } else {
+            Llvm.build_trunc(lib, builder, v, to_ty, name)
+        }
+    } else if fk == 1 && tk == 1 {
+        val to_ty = llty_for(lib, ctx, cache, to)?
+        if scalar_float_bits(from) < scalar_float_bits(to) {
+            Llvm.build_fpext(lib, builder, v, to_ty, name)
+        } else {
+            Llvm.build_fptrunc(lib, builder, v, to_ty, name)
+        }
+    } else if fk == 2 && tk == 0 {
+        val to_ty = llty_for(lib, ctx, cache, to)?
+        Llvm.build_zext(lib, builder, v, to_ty, name)
+    } else if fk == 0 && tk == 2 {
+        val zero = Llvm.const_int_str(lib, llty_for(lib, ctx, cache, from)?, "0", 10u8)?
+        Llvm.build_icmp(lib, builder, v, zero, 33u32, name)
+    } else if fk == 0 && tk == 1 {
+        val to_ty = llty_for(lib, ctx, cache, to)?
+        if ty_signed(from) {
+            Llvm.build_sitofp(lib, builder, v, to_ty, name)
+        } else {
+            Llvm.build_uitofp(lib, builder, v, to_ty, name)
+        }
+    } else if fk == 1 && tk == 0 {
+        // Plain fptosi/fptoui produce poison on NaN or overflow. Frond
+        // truncates toward zero, clamps to the destination and maps NaN to 0.
+        val to_ty = llty_for(lib, ctx, cache, to)?
+        val src_ty = llty_for(lib, ctx, cache, from)?
+        val kind = if ty_signed(to) { "fptosi" } else { "fptoui" }
+        val symbol = "llvm.{kind}.sat.i{ty_bits(to)}.f{scalar_float_bits(from)}"
+        val ft = Llvm.function_type(lib, to_ty, [src_ty], false)?
+        val callee = external_fn(lib, current_module(), cache, symbol, ft)?
+        Llvm.build_call2(lib, builder, ft, callee, [v], name)
+    } else if fk == 2 && tk == 1 {
+        // Convert through i32 using zero extension followed by signed int-to-float conversion.
+        val i32ty = llty_for(lib, ctx, cache, TI32)?
+        val w = Llvm.build_zext(lib, builder, v, i32ty, name + "w")?
+        val to_ty = llty_for(lib, ctx, cache, to)?
+        Llvm.build_sitofp(lib, builder, w, to_ty, name)
+    } else if fk == 1 && tk == 2 {
+        val zero = Llvm.const_real_str(lib, llty_for(lib, ctx, cache, from)?, "0")?
+        Llvm.build_fcmp(lib, builder, v, zero, 14u32, name)
+    } else if fk == 2 && tk == 2 {
+        Ok(v)
+    } else if fk == 4 && tk == 4 {
+        // A void-to-void identity conversion, used to finish extern or void calls in statement position.
+        Ok(v)
+    } else {
+        throw FfiError(Other,
+            "unsupported conversion from '{Arena.display(a, from_h2)}' to '{Arena.display(a, to_h2)}'")
+    }
+}
+
+// ── Expression lowering ─────────────────────────────────────────────────────
+
+// ── Build a debug string recursively from a value ─────────────────────────
+// Format records as Name(f: v, ...) and ADTs as Ctor(f: v, ...), with bare names for zero-argument constructors;
+// format arrays as [v, ...], nullable values as null or their inner value, and Throw values as Ok(v) or Err(e).
+// Booleans use true or false, void uses "void", integers use itoa, and strings pass through unchanged.
+// Aggregate helpers are cached by type. Their runtime parent chain stops
+// cycles while allowing arbitrarily deep acyclic values to format fully.
+pub fun repr_value_ir(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, v: u64, ty_h: u32, depth: i64): Throw<u64, FfiError> {
+    val parent = Llvm.const_null(lib, Llvm.ptr_type(lib, ctx)?)?
+    repr_value_nested(lib, ctx, builder, fref, cache, a, s, v, ty_h, parent, depth)
+}
+
+fun repr_value_nested(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, v: u64, ty_h: u32, parent: u64, depth: i64): Throw<u64, FfiError> {
+    val rh = Arena.resolve(a, ty_h)
+    val k = agg_kind(a, s, rh)
+    if k == 6 || k == 7 || k == 8 {
+        return repr_aggregate_helper(lib, ctx, builder, fref, cache, a, s, v, rh, parent, depth)
+    }
+    repr_value_body(lib, ctx, builder, fref, cache, a, s, v, rh, parent, depth)
+}
+
+fun repr_aggregate_helper(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, v: u64, ty_h: u32, parent: u64, depth: i64): Throw<u64, FfiError> {
+    val key = "repr:" + ty_key(a, s, ty_h)
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val ft = Llvm.function_type(lib, ptr, [ptr, ptr], false)?
+    var helper = cache.get(key) ?? 0u64
+    if helper == 0 {
+        helper = Llvm.add_function(lib, current_module(), "frond.repr", ft)?
+        Llvm.set_linkage_private(lib, helper)?
+        cache.set(key, helper)
+        emit_repr_aggregate_helper(lib, ctx, cache, a, s, helper, ty_h)?
+    }
+    Llvm.build_call2(lib, builder, ft, helper, [v, parent], "repr")
+}
+
+fun emit_repr_aggregate_helper(lib: Lib, ctx: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, helper: u64, ty_h: u32): Throw<void, FfiError> {
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val frame_ty = Llvm.struct_type(lib, ctx, [ptr, ptr])?
+    val builder = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, builder)
+    val entry = Llvm.append_block(lib, ctx, helper, "entry")?
+    Llvm.position_builder_at_end(lib, builder, entry)?
+    val value = Llvm.get_param(lib, helper, 0u32)?
+    val parent = Llvm.get_param(lib, helper, 1u32)?
+    val frame = Llvm.build_alloca(lib, builder, frame_ty, "repr.frame")?
+    val value_slot = Llvm.build_struct_gep(lib, builder, frame_ty, frame, 0u32, "repr.value")?
+    val parent_slot = Llvm.build_struct_gep(lib, builder, frame_ty, frame, 1u32, "repr.parent")?
+    Llvm.build_store(lib, builder, value, value_slot)?
+    Llvm.build_store(lib, builder, parent, parent_slot)?
+    begin_roots(helper)
+    root_stack_object(lib, frame, frame_ty)?
+
+    val cursor_slot = Llvm.build_alloca(lib, builder, ptr, "repr.cursor")?
+    Llvm.build_store(lib, builder, parent, cursor_slot)?
+    val scan = Llvm.append_block(lib, ctx, helper, "repr.scan")?
+    val compare = Llvm.append_block(lib, ctx, helper, "repr.compare")?
+    val advance = Llvm.append_block(lib, ctx, helper, "repr.advance")?
+    val cycle = Llvm.append_block(lib, ctx, helper, "repr.cycle")?
+    val render = Llvm.append_block(lib, ctx, helper, "repr.render")?
+    Llvm.build_br(lib, builder, scan)?
+
+    Llvm.position_builder_at_end(lib, builder, scan)?
+    val cursor = Llvm.build_load(lib, builder, ptr, cursor_slot, "repr.current")?
+    val at_end = Llvm.build_icmp(lib, builder, cursor, Llvm.const_null(lib, ptr)?, 32u32, "repr.end")?
+    Llvm.build_cond_br(lib, builder, at_end, render, compare)?
+
+    Llvm.position_builder_at_end(lib, builder, compare)?
+    val prior_value_slot = Llvm.build_struct_gep(lib, builder, frame_ty, cursor, 0u32, "repr.prior")?
+    val prior_value = Llvm.build_load(lib, builder, ptr, prior_value_slot, "repr.seen")?
+    val repeated = Llvm.build_icmp(lib, builder, value, prior_value, 32u32, "repr.repeated")?
+    Llvm.build_cond_br(lib, builder, repeated, cycle, advance)?
+
+    Llvm.position_builder_at_end(lib, builder, advance)?
+    val prior_parent_slot = Llvm.build_struct_gep(lib, builder, frame_ty, cursor, 1u32, "repr.prior.parent")?
+    val prior_parent = Llvm.build_load(lib, builder, ptr, prior_parent_slot, "repr.next")?
+    Llvm.build_store(lib, builder, prior_parent, cursor_slot)?
+    Llvm.build_br(lib, builder, scan)?
+
+    Llvm.position_builder_at_end(lib, builder, cycle)?
+    Llvm.build_ret(lib, builder, str_lit_global(lib, ctx, cache, "...")?)?
+
+    Llvm.position_builder_at_end(lib, builder, render)?
+    val text = repr_value_body(lib, ctx, builder, helper, cache, a, s, value, ty_h, frame, 0)?
+    Llvm.build_ret(lib, builder, text)?
+    finish_roots(lib, ctx, builder, helper, false)?
+    Ok(void)
+}
+
+fun repr_value_body(lib: Lib, ctx: u64, builder: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, v: u64, ty_h: u32, parent: u64, depth: i64): Throw<u64, FfiError> {
+    val rh = Arena.resolve(a, ty_h)
+    val k = agg_kind(a, s, rh)
+    if k == 15 {
+        val inner = Arena.lazy_value(a, rh)
+        val forced = force_lazy(lib, ctx, builder, fref, cache, a, s, v, inner)?
+        return repr_value_nested(lib, ctx, builder, fref, cache, a, s, forced, inner, parent, depth + 1)
+    }
+    if k == 5 {
+        return Ok(v)
+    }
+    if k == 4 {
+        return str_lit_global(lib, ctx, cache, "void")
+    }
+    if k == 3 { return char_to_string(lib, ctx, builder, cache, v) }
+    if k == 0 {
+        return integer_string_ir(lib, ctx, builder, cache, v, Arena.get(a, rh))
+    }
+    if k == 1 {
+        return float_string_ir(lib, ctx, builder, cache, v, Arena.get(a, rh))
+    }
+    if ty_same(a, s, ty_h, Arena.from_scalar_name(a, "bool")) {
+        val i8ty = llty_for(lib, ctx, cache, TI8)?
+        val i1ty = Llvm.int_type(lib, ctx, 1u32)?
+        val zero8 = Llvm.const_int(lib, i8ty, 0u64, false)?
+        val bv = Llvm.build_trunc(lib, builder, v, i1ty, tmp())?
+        val z1 = Llvm.const_int(lib, i1ty, 0u64, false)?
+        val isz = Llvm.build_icmp(lib, builder, bv, z1, 32u32, "isz")?
+        return Llvm.build_select(lib, builder, isz,
+            str_lit_global(lib, ctx, cache, "false")?,
+            str_lit_global(lib, ctx, cache, "true")?, "bs")
+    }
+    if k == 9 {
+        // Nullable layout: tag at offset 0 is 0 for null and 1 for Some. Unbox and recurse into the inner value for Some.
+        val i64ty2 = llty_for(lib, ctx, cache, TI64)?
+        val inner = Arena.nullable_inner(a, rh)
+        val pt = llty_for_h(lib, ctx, cache, a, s, rh)?
+        val slot = Llvm.build_alloca(lib, builder, pt, "nv.r")?
+        val t = nullable_tag(lib, ctx, builder, cache, v)?
+        val z = Llvm.const_int(lib, i64ty2, 0u64, false)?
+        val isnull = Llvm.build_icmp(lib, builder, t, z, 32u32, "nv.n")?
+        val null_blk = Llvm.append_block(lib, ctx, fref, "nv.null")?
+        val some_blk = Llvm.append_block(lib, ctx, fref, "nv.some")?
+        val end_blk = Llvm.append_block(lib, ctx, fref, "nv.end")?
+        Llvm.build_cond_br(lib, builder, isnull, null_blk, some_blk)?
+        Llvm.position_builder_at_end(lib, builder, null_blk)?
+        Llvm.build_store(lib, builder, str_lit_global(lib, ctx, cache, "null")?, slot)?
+        Llvm.build_br(lib, builder, end_blk)?
+        Llvm.position_builder_at_end(lib, builder, some_blk)?
+        val uv = nullable_unbox_val(lib, ctx, builder, cache, a, s, v, inner)?
+        val rv = repr_value_nested(lib, ctx, builder, fref, cache, a, s, uv, inner, parent, depth + 1)?
+        Llvm.build_store(lib, builder, rv, slot)?
+        Llvm.build_br(lib, builder, end_blk)?
+        Llvm.position_builder_at_end(lib, builder, end_blk)?
+        return Llvm.build_load(lib, builder, pt, slot, "nv.v")
+    }
+    if k == 10 {
+        // Throw layout: tag at offset 0 is 0 for Ok(V at offset 1) and 1 for Err(E at offset 1). Each arm stores its payload at offset 1.
+        val i64ty3 = llty_for(lib, ctx, cache, TI64)?
+        val parts = Arena.thr_parts(a, rh)
+        val pt3 = llty_for_h(lib, ctx, cache, a, s, rh)?
+        val slot3 = Llvm.build_alloca(lib, builder, pt3, "tw.r")?
+        val t3 = nullable_tag(lib, ctx, builder, cache, v)?
+        val z3 = Llvm.const_int(lib, i64ty3, 0u64, false)?
+        val isok = Llvm.build_icmp(lib, builder, t3, z3, 32u32, "tw.o")?
+        val ok_blk = Llvm.append_block(lib, ctx, fref, "tw.ok")?
+        val er_blk = Llvm.append_block(lib, ctx, fref, "tw.err")?
+        val end3 = Llvm.append_block(lib, ctx, fref, "tw.end")?
+        Llvm.build_cond_br(lib, builder, isok, ok_blk, er_blk)?
+        Llvm.position_builder_at_end(lib, builder, ok_blk)?
+        val ov = throw_unbox_val(lib, ctx, builder, cache, a, s, v, parts.a, false)?
+        val orv = repr_value_nested(lib, ctx, builder, fref, cache, a, s, ov, parts.a, parent, depth + 1)?
+        val ol = str_lit_global(lib, ctx, cache, "Ok(")?
+        val oc = str_concat(lib, ctx, builder, cache, ol, orv)?
+        val oc2 = str_concat(lib, ctx, builder, cache, oc, str_lit_global(lib, ctx, cache, ")")?)?
+        Llvm.build_store(lib, builder, oc2, slot3)?
+        Llvm.build_br(lib, builder, end3)?
+        Llvm.position_builder_at_end(lib, builder, er_blk)?
+        val ev = throw_unbox_val(lib, ctx, builder, cache, a, s, v, parts.b, true)?
+        val erv = repr_value_nested(lib, ctx, builder, fref, cache, a, s, ev, parts.b, parent, depth + 1)?
+        val el = str_lit_global(lib, ctx, cache, "Err(")?
+        val ec = str_concat(lib, ctx, builder, cache, el, erv)?
+        val ec2 = str_concat(lib, ctx, builder, cache, ec, str_lit_global(lib, ctx, cache, ")")?)?
+        Llvm.build_store(lib, builder, ec2, slot3)?
+        Llvm.build_br(lib, builder, end3)?
+        Llvm.position_builder_at_end(lib, builder, end3)?
+        return Llvm.build_load(lib, builder, pt3, slot3, "tw.v")
+    }
+    if k == 7 {
+        // Record layout: Name(f: v, ...). Field names are known at compile time, so append each formatted part directly.
+        val nominal = record_name_of(a, rh)
+        val name = Semares.tail_seg(nominal ?? "")
+        val def = Semares.declared_type(s, nominal ?? "")
+        val newtype = def != null && def!.kind == Data.TNewtype
+        val lt = record_layout_h(lib, ctx, cache, a, s, rh)?
+        val fields = record_fields_h(a, s, rh)
+        var acc = str_lit_global(lib, ctx, cache, if nominal == null { "\{" } else { "{name}(" })?
+        var i: usize = 0
+        while i < fields.len() {
+            if i > 0 {
+                acc = str_concat(lib, ctx, builder, cache, acc, str_lit_global(lib, ctx, cache, ", ")?)?
+            }
+            if !newtype && fields[i].name != null {
+                val key = fields[i].name!
+                acc = str_concat(lib, ctx, builder, cache, acc,
+                    str_lit_global(lib, ctx, cache, "{key}: ")?)?
+            }
+            val addr = record_address(lib, ctx, builder, cache, a, s, rh, lt, v, i as u32)?
+            val fv = load_at(lib, ctx, builder, cache, a, s, addr, fields[i].ty)?
+            val text = repr_value_nested(lib, ctx, builder, fref, cache, a, s, fv, fields[i].ty, parent, depth + 1)?
+            acc = str_concat(lib, ctx, builder, cache, acc, text)?
+            i = i + 1
+        }
+        str_concat(lib, ctx, builder, cache, acc,
+            str_lit_global(lib, ctx, cache, if nominal == null { "\}" } else { ")" })?)
+    } else if k == 8 {
+        // For a multi-constructor ADT, dispatch on the runtime tag and format the matching Ctor(f: v, ...) value.
+        val tn = record_name_of(a, rh) ?? "?"
+        val nctor = Semares.adt_ctor_count(s, tn)
+        if nctor <= 0 {
+            throw FfiError(Other, "slice 6g: repr on unknown ADT '{tn}'")
+        }
+        val i64ty4 = llty_for(lib, ctx, cache, TI64)?
+        val pt4 = llty_for_h(lib, ctx, cache, a, s, rh)?
+        val slot4 = Llvm.build_alloca(lib, builder, pt4, "ad.r")?
+        val tag = adt_tag_index(lib, ctx, builder, cache, v)?
+        val positional = adt_positional_fields(lib, ctx, builder, cache, v)?
+        val merge = Llvm.append_block(lib, ctx, fref, "ad.end")?
+        var chk = Llvm.append_block(lib, ctx, fref, "ad.chk0")?
+        Llvm.build_br(lib, builder, chk)?
+        var ci: i64 = 0
+        while ci < nctor {
+            val body = Llvm.append_block(lib, ctx, fref, "ad.b{ci}")?
+            val next = if ci + 1 < nctor {
+                if true { Llvm.append_block(lib, ctx, fref, "ad.chk{ci + 1}")? } else { 0u64 }
+            } else {
+                if true { merge } else { 0u64 }
+            }
+            Llvm.position_builder_at_end(lib, builder, chk)?
+            val tv = Llvm.const_int(lib, i64ty4, ci as u64, false)?
+            val hit = Llvm.build_icmp(lib, builder, tag, tv, 32u32, "ad.h")?
+            Llvm.build_cond_br(lib, builder, hit, body, next)?
+            Llvm.position_builder_at_end(lib, builder, body)?
+            val cdefs = (Semares.get_type_def(s, tn) ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])).constructors
+            if (ci as usize) >= cdefs.len() {
+                Llvm.build_store(lib, builder, str_lit_global(lib, ctx, cache, "?")?, slot4)?
+            } else {
+                {
+                    val c = cdefs[ci as usize]
+                    val lt = adt_ctor_layout(lib, ctx, cache, a, s, rh, ci)?
+                    if c.field_names.len() == 0 {
+                        // A zero-argument constructor prints only its name, without parentheses.
+                        Llvm.build_store(lib, builder, str_lit_global(lib, ctx, cache, "{c.name}")?, slot4)?
+                    } else {
+                    var acc4 = str_lit_global(lib, ctx, cache, "{c.name}(")?
+                    val fts4 = ctor_fields(a, s, rh, ci)
+                    var fi: usize = 0
+                    while fi < fts4.len() {
+                        if fi > 0 {
+                            acc4 = str_concat(lib, ctx, builder, cache, acc4, str_lit_global(lib, ctx, cache, ", ")?)?
+                        }
+                        match c.field_names[fi] {
+                            null => {
+                                val label = Llvm.build_select(lib, builder, positional,
+                                    str_lit_global(lib, ctx, cache, "")?,
+                                    str_lit_global(lib, ctx, cache, "_: ")?, "adt.label")?
+                                acc4 = str_concat(lib, ctx, builder, cache, acc4, label)?
+                            }
+                            fn4 => {
+                                acc4 = str_concat(lib, ctx, builder, cache, acc4,
+                                    str_lit_global(lib, ctx, cache, "{fn4 ?? ""}: ")?)?
+                            },
+                        }
+                        val fth4 = sanitize_arg(a, s, fts4[fi])
+                        val faddr4 = Llvm.build_struct_gep(lib, builder, lt, v, (fi + 1) as u32, tmp())?
+                        val fv4 = load_at(lib, ctx, builder, cache, a, s, faddr4, fth4)?
+                        val frv4 = repr_value_nested(lib, ctx, builder, fref, cache, a, s, fv4, fth4, parent, depth + 1)?
+                        acc4 = str_concat(lib, ctx, builder, cache, acc4, frv4)?
+                        fi = fi + 1
+                    }
+                    val done = str_concat(lib, ctx, builder, cache, acc4, str_lit_global(lib, ctx, cache, ")")?)?
+                    Llvm.build_store(lib, builder, done, slot4)?
+                    }
+                }
+            }
+            Llvm.build_br(lib, builder, merge)?
+            chk = next
+            ci = ci + 1
+        }
+        Llvm.position_builder_at_end(lib, builder, merge)?
+        return Llvm.build_load(lib, builder, pt4, slot4, "ad.v")
+    } else if k == 6 {
+        // Array format: [v, ...]. Append each element in a runtime loop.
+        val elem = sanitize_arg(a, s, arr_elem_of(a, rh))
+        val i64ty5 = llty_for(lib, ctx, cache, TI64)?
+        val i8ty5 = llty_for(lib, ctx, cache, TI8)?
+        val one5 = Llvm.const_int(lib, i64ty5, 1u64, false)?
+        val zero5 = Llvm.const_int(lib, i64ty5, 0u64, false)?
+        val c16x = Llvm.const_int(lib, i64ty5, 16u64, false)?
+        val esz = agg_size(lib, ctx, cache, a, s, elem)?
+        val esz_c = Llvm.const_int(lib, i64ty5, esz, false)?
+        val n5 = Llvm.build_load(lib, builder, i64ty5, v, "ar.n")?
+        val accslot = Llvm.build_alloca(lib, builder, Llvm.ptr_type(lib, ctx)?, "ar.acc")?
+        Llvm.build_store(lib, builder, str_lit_global(lib, ctx, cache, "[")?, accslot)?
+        val islot5 = Llvm.build_alloca(lib, builder, i64ty5, "ar.i")?
+        Llvm.build_store(lib, builder, zero5, islot5)?
+        val head5 = Llvm.append_block(lib, ctx, fref, "ar.head")?
+        val body5 = Llvm.append_block(lib, ctx, fref, "ar.body")?
+        val tail5 = Llvm.append_block(lib, ctx, fref, "ar.tail")?
+        Llvm.build_br(lib, builder, head5)?
+        Llvm.position_builder_at_end(lib, builder, head5)?
+        val i5 = Llvm.build_load(lib, builder, i64ty5, islot5, "ar.iv")?
+        val more5 = Llvm.build_icmp(lib, builder, i5, n5, 36u32, "ar.m")?
+        Llvm.build_cond_br(lib, builder, more5, body5, tail5)?
+        Llvm.position_builder_at_end(lib, builder, body5)?
+        val notfirst = Llvm.build_icmp(lib, builder, i5, zero5, 33u32, "ar.f")?
+        val cur5 = Llvm.build_load(lib, builder, Llvm.ptr_type(lib, ctx)?, accslot, "ar.cur")?
+        val sepstr = Llvm.build_select(lib, builder, notfirst,
+            str_lit_global(lib, ctx, cache, ", ")?,
+            str_lit_global(lib, ctx, cache, "")?, "ar.sep")?
+        val withsep = str_concat(lib, ctx, builder, cache, cur5, sepstr)?
+        val off5 = Llvm.build_add(lib, builder, c16x,
+            Llvm.build_mul(lib, builder, i5, esz_c, "ar.x")?, "ar.o")?
+        val eaddr5 = Llvm.build_inbounds_gep2(lib, builder, i8ty5, v, [off5], "ar.e")?
+        val ev5 = load_at(lib, ctx, builder, cache, a, s, eaddr5, elem)?
+        val erv5 = repr_value_nested(lib, ctx, builder, fref, cache, a, s, ev5, elem, parent, depth + 1)?
+        val c1 = str_concat(lib, ctx, builder, cache, withsep, erv5)?
+        Llvm.build_store(lib, builder, c1, accslot)?
+        Llvm.build_store(lib, builder, Llvm.build_add(lib, builder, i5, one5, "ar.nx")?, islot5)?
+        Llvm.build_br(lib, builder, head5)?
+        Llvm.position_builder_at_end(lib, builder, tail5)?
+        val fin5 = Llvm.build_load(lib, builder, Llvm.ptr_type(lib, ctx)?, accslot, "ar.fin")?
+        str_concat(lib, ctx, builder, cache, fin5, str_lit_global(lib, ctx, cache, "]")?)
+    } else {
+        throw FfiError(Other, "slice 6g: repr of unsupported kind {k}")
+    }
+}

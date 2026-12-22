@@ -1,0 +1,87 @@
+import syntax.Ast
+import std.collections.List
+import std.collections.Map
+import std.ffi.FfiError
+
+// Collect only functions that must be registered immediately. Register generic instances and methods after their signatures are known.
+pub type Declarations = Declarations(
+    pub main_body: i64, pub main_params: Prm[], pub bodies: List<i64>,
+    pub ast_params: List<Prm[]>, pub names: List<str>, pub mods: List<str>,
+    pub masts: List<ModuleAst>, pub asynchronous: List<bool>)
+
+pub fun collect_declarations(entry: ModuleAst, dep_mods: List<ModuleAst>, runtime: bool): Throw<Declarations, FfiError> {
+    // Collect declarations from the entry module and its dependencies, preserving each function’s module and AST arena.
+    var main_body: i64? = null
+    var main_params: Prm[] = []
+    val asynchronous = List.empty<bool>()
+    val bodies = List.empty<i64>()
+    val ast_params = List.empty<Prm[]>()
+    val names = List.empty<str>()
+    val mods = List.empty<str>()
+    val masts = List.empty<ModuleAst>()
+    val seen_mods = Map.empty<str, bool>()
+    seen_mods.set(entry.name, true)
+    var i: usize = 0
+    while i < entry.decls.len() {
+        match entry.decls[i].decl {
+            FunDeclD(_, nm, tps, params, _, body, is_async, is_throwing, _, extern_c) => {
+                if nm == "main" {
+                    if runtime { throw FfiError(Other, "native runtime cannot define main") }
+                    if tps.len() > 0 {
+                        throw FfiError(Other, "slice 1: generic main is not supported")
+                    }
+                    if params.len() > 0 {
+                        throw FfiError(Other, "slice 1: main with parameters is not supported")
+                    }
+                    if extern_c != null {
+                        throw FfiError(Other, "slice 1: extern-C main is not supported")
+                    }
+                    // Assignment does not implicitly widen T to T?. Use an if expression to combine both result types explicitly.
+                    main_body = if true { body } else { null }
+                    main_params = params
+                } else {
+                    if tps.len() == 0 && extern_c == null {
+                        asynchronous.push(is_async)
+                        names.push(nm)
+                        ast_params.push(params)
+                        bodies.push(body)
+                        mods.push(entry.name)
+                        masts.push(entry)
+                    }
+                }
+            },
+            _ => {}
+        }
+        i = i + 1
+    }
+    if !runtime && main_body == null {
+        throw FfiError(Other, "slice 1: entry module has no 'main' function")
+    }
+    // Collect dependency user modules without duplicates. The caller filters std and builtin modules.
+    var di: usize = 0
+    while di < dep_mods.len() {
+        val dm = dep_mods.get(di) ?? entry
+        if !seen_mods.has(dm.name) {
+            seen_mods.set(dm.name, true)
+            var k: usize = 0
+            while k < dm.decls.len() {
+                match dm.decls[k].decl {
+                    FunDeclD(_, nm, tps, params, _, body, is_async, _, _, extern_c) => {
+                        if nm != "main" && tps.len() == 0 && extern_c == null {
+                            asynchronous.push(is_async)
+                            names.push(nm)
+                            ast_params.push(params)
+                            bodies.push(body)
+                            mods.push(dm.name)
+                            masts.push(dm)
+                        }
+                    },
+                    _ => {}
+                }
+                k = k + 1
+            }
+        }
+        di = di + 1
+    }
+    Ok(Declarations(main_body ?? 0, main_params, bodies, ast_params, names, mods, masts, asynchronous))
+}

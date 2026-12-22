@@ -1,0 +1,623 @@
+// Load modules and their transitive dependencies in postorder so dependencies precede their dependents.
+// An import may refer to a file, a directory containing pack.frond, or an exported symbol from a sibling module.
+//
+// Multiple entry points in a batch share the standard-library parse cache. Cached ModuleAst values are immutable,
+// while user modules and load diagnostics remain local to each entry point.
+
+import memory.Region.{persistent_begin, persistent_end}
+import module.Strings.{sort_strings}
+import std.collections.List
+import std.collections.Map
+import std.io.Fs
+import std.io.Path
+import std.core.types.Str
+import syntax.Ast
+import syntax.Parse.{parse_module_text}
+import module.StdPaths.{default_paths, std_paths}
+
+pub type LErr =
+    | NotFound(str)
+    | ParseFail(str, i64, i64, str)
+    | Circular(str)
+
+pub type Loaded = Loaded(pub module: ModuleAst, pub exports: List<str>)
+
+pub type Loader = Loader(
+    pub modules: Map<str, Loaded>,
+    pub search: List<str>,
+    pub errors: List<LErr>,
+    pub failed: List<str>,
+    pub denied: str,
+    pub std_root: str?,
+    pub std_files: Map<str, bool>,
+    // Cache immutable syntax trees by standard-library manifest path for reuse across entry points.
+    pub std_cache: Map<str, ModuleAst>,
+)
+
+// ── Helpers ──
+
+fun list_has(items: List<str>, key: str): bool {
+    var i: usize = 0
+    while i < items.len() {
+        if (items.get(i) ?? "") == key {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Return a relative path unchanged when the base directory is empty; do not resolve it from the filesystem root.
+pub fun join_path(base: str, rel: str): str {
+    if base == "" {
+        rel
+    } else {
+        base + "/" + rel
+    }
+}
+
+pub fun module_path_to_file(segs: str[]): str {
+    val joined = Str.join(segs, "/")
+    if Str.ends_with(joined, ".frond") {
+        joined
+    } else {
+        joined + ".frond"
+    }
+}
+
+fun strip_frond(path: str): str {
+    if Str.ends_with(path, ".frond") {
+        Str.substring(path, 0 as usize, path.len() - (6 as usize))
+    } else {
+        path
+    }
+}
+
+// Convert `std/time/TimeComponents.frond` to `TimeComponents`, or return null when it does not match.
+fun extract_last_segment(path: str): str? {
+    val idx = Path.last_index_of(path, '/')
+    val last = if idx >= 0 {
+        Str.substring(path, (idx + 1) as usize, path.len())
+    } else {
+        path
+    }
+    if Str.ends_with(last, ".frond") {
+        Str.substring(last, 0 as usize, last.len() - (6 as usize))
+    } else {
+        null
+    }
+}
+
+// "std/time/TimeComponents.frond" → "std/time/"。
+fun parent_directory(path: str): str {
+    val idx = Path.last_index_of(path, '/')
+    if idx >= 0 {
+        Str.substring(path, 0 as usize, (idx + 1) as usize)
+    } else {
+        ""
+    }
+}
+
+// Map standard-library keys to disk paths: `builtin/x` maps to <root>/builtin/x; `std/x` maps to <root>/x.
+// The on-disk layout is Frond/std/{builtin/**, remaining top-level entries}.
+fun std_disk_path(std_root: str, key: str): str {
+    if Str.starts_with(key, "builtin/") {
+        std_root + "/" + key
+    } else {
+        std_root + "/" + Str.substring(key, 4 as usize, key.len())
+    }
+}
+
+pub async fun read_text(path_str: str): Async<str?> {
+    match Fs.read_file(Path.from(path_str)).await() {
+        Ok(t) => t
+        Error(_) => null
+    }
+}
+
+// ── Module declaration traversal ──
+
+pub fun collect_exports(m: ModuleAst): List<str> {
+    val out = List.empty<str>()
+    var i: usize = 0
+    while i < m.decls.len() {
+        val d = m.decls[i]
+        match d.decl {
+            FunDeclD(vis, name, _, _, _, _, _, _, _, _) => {
+                if vis == Pub {
+                    out.push(name)
+                }
+            },
+            TypeDeclD(vis, name, _, _, _, _, _) => {
+                if vis == Pub {
+                    out.push(name)
+                }
+            },
+            _ => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fun collect_pack_submodules(m: ModuleAst): List<str> {
+    val out = List.empty<str>()
+    var i: usize = 0
+    while i < m.decls.len() {
+        val d = m.decls[i]
+        match d.decl {
+            PackDeclD(vis, name) => {
+                if vis == Pub {
+                    out.push(name)
+                }
+            },
+            _ => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fun collect_imports(m: ModuleAst): List<str[]> {
+    val out = List.empty<str[]>()
+    var i: usize = 0
+    while i < m.decls.len() {
+        val d = m.decls[i]
+        match d.decl {
+            ImportDeclD(path, _, _) => {
+                out.push(path)
+            },
+            _ => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+fun parse_and_collect(path_key: str, source: str): Throw<Loaded, PErr> {
+    match parse_module_text(source, path_key) {
+        Ok(m) => Ok(Loaded(m, collect_exports(m)))
+        Error(e) => throw e
+    }
+}
+
+// ── Standard-library module cache ──
+
+// Insert parsed standard-library modules into this loader under caller-provided keys.
+fun install_std_module(loader: Loader, modules_key: str, m: ModuleAst): Loaded {
+    val loaded = Loaded(m, collect_exports(m))
+    loader.modules.set(modules_key, loaded)
+    loaded
+}
+
+// Cache keys and source text may point into the current task. The AST,
+// all text it borrows and the map storage must survive the next reset.
+fun parse_cached(loader: Loader, key: str, source: str): Throw<ModuleAst, PErr> {
+    persistent_begin()
+    defer persistent_end()
+    val name = "" + key
+    val text = "" + source
+    val m = parse_module_text(text, name)?
+    loader.std_cache.set(name, m)
+    Ok(m)
+}
+
+// Parse a standard-library module on demand and update the shared cache. User modules are not cached here.
+// Record the source path and diagnostic, then return null, if parsing fails.
+fun std_or_parse(loader: Loader, use_cache: bool, cache_key: str, err_path: str,
+    src: str): ModuleAst? {
+    if use_cache {
+        match loader.std_cache.get(cache_key) {
+            null => {}
+            hit => { return hit }
+        }
+    }
+    val parsed = if use_cache { parse_cached(loader, cache_key, src) } else { parse_module_text(src, cache_key) }
+    match parsed {
+        Ok(m) => m,
+        Error(e) => {
+            loader.failed.push(err_path)
+            loader.errors.push(ParseFail(err_path, e.line, e.column, e.message))
+            null
+        },
+    }
+}
+
+// ── Loader ──
+
+pub fun new_loader(std_root: str?, std_cache: Map<str, ModuleAst>): Loader {
+    val allowed = Map.empty<str, bool>()
+    val files = default_paths() ++ std_paths()
+    var i: usize = 0
+    while i < files.len() {
+        allowed.set(files[i], true)
+        i = i + 1
+    }
+    Loader(Map.empty(), List.empty(), List.empty(), List.empty(), "", std_root, allowed, std_cache)
+}
+
+// Preload built-in modules and reuse the process-wide standard-library parse cache.
+pub async fun preload_defaults(loader: Loader): Async<void> {
+    match loader.std_root {
+        null => {}
+        root => {
+            val paths = default_paths()
+            var i: usize = 0
+            while i < paths.len() {
+                val path = paths[i]
+                match loader.std_cache.get(path) {
+                    null => {}
+                    hit => { install_std_module(loader, path, hit) }
+                }
+                if !loader.modules.has(path) {
+                    match read_text(std_disk_path(root, path)).await() {
+                        null => {
+                            // A missing file listed in the manifest indicates an invalid standard-library root.
+                            loader.failed.push(path)
+                            loader.errors.push(NotFound(path))
+                        },
+                        src => {
+                            match std_or_parse(loader, true, path, path, src) {
+                                null => {}
+                                m => { install_std_module(loader, path, m) }
+                            }
+                        },
+                    }
+                }
+                i = i + 1
+            }
+        },
+    }
+}
+
+// Parse a module and cache the result. Record the path and diagnostic on failure.
+fun cache_parsed(loader: Loader, path_str: str, source: str): Loaded? {
+    match parse_and_collect(path_str, source) {
+        Ok(loaded) => {
+            loader.modules.set(path_str, loaded)
+            loaded
+        },
+        Error(e) => {
+            loader.failed.push(path_str)
+            loader.errors.push(ParseFail(path_str, e.line, e.column, e.message))
+            null
+        },
+    }
+}
+
+// The target compiler reads these modules from a separate trusted manifest.
+// Check before every cache / filesystem / pack / sibling fallback.
+fun restricted_path(path: str): bool {
+    val key = Str.to_lower_ascii(path)
+    Str.starts_with(key, "memory/target/") || key == "memory/target.frond" ||
+        Str.starts_with(key, "builtin/") || key == "builtin.frond" ||
+        Str.starts_with(key, "std/prelude/") || key == "std/prelude.frond" ||
+        Str.starts_with(key, "std/builtin/") || key == "std/builtin.frond" ||
+        (Str.starts_with(key, "std/") && (!Str.starts_with(path, "std/") ||
+            Str.contains(key, "/internal/") || Str.ends_with(key, "/internal.frond")))
+}
+
+pub async fun resolve_and_load(loader: Loader, segs: str[]): Async<Loaded?> {
+    val path_str = module_path_to_file(segs)
+
+    if Str.starts_with(path_str, "builtin/") || (!loader.std_files.has(path_str) && restricted_path(path_str)) {
+        loader.denied = path_str
+        if !list_has(loader.failed, path_str) {
+            loader.failed.push(path_str)
+            loader.errors.push(NotFound(path_str))
+        }
+        return null
+    }
+    // Return the modules loaded by this loader.
+    match loader.modules.get(path_str) {
+        null => {}
+        hit => { return hit }
+    }
+
+    // Record each failed path once to avoid duplicate loads.
+    if list_has(loader.failed, path_str) {
+        return null
+    }
+
+    if Str.starts_with(path_str, "std/") && loader.std_files.has(path_str) {
+        // Resolve a standard-library module from the shared cache or standard-library directory.
+        match loader.std_root {
+            null => {}
+            root => {
+                match loader.std_cache.get(path_str) {
+                    null => {
+                        match read_text(std_disk_path(root, path_str)).await() {
+                            null => {}
+                            src => {
+                                match std_or_parse(loader, true, path_str, path_str, src) {
+                                    null => { return null }
+                                    m => { return install_std_module(loader, path_str, m) }
+                                }
+                            },
+                        }
+                    },
+                    hit => { return install_std_module(loader, path_str, hit) },
+                }
+            },
+        }
+    }
+
+    // Search configured paths for a user module.
+    var b: usize = 0
+    while b < loader.search.len() && !Str.starts_with(path_str, "std/") {
+        val base = loader.search.get(b) ?? ""
+        match read_text(join_path(base, path_str)).await() {
+            null => {}
+            src => { return cache_parsed(loader, path_str, src) }
+        }
+        b = b + 1
+    }
+
+    // A directory module is described by pack.frond and has no matching single-file module.
+    val dir_name = strip_frond(path_str)
+
+    if Str.starts_with(path_str, "std/") && loader.std_files.has(dir_name + "/pack.frond") {
+        // Use the shared parse cache for standard-library directory modules.
+        match loader.std_root {
+            null => {}
+            root => {
+                val pack_key = dir_name + "/pack.frond"
+                match read_text(std_disk_path(root, pack_key)).await() {
+                    null => {}
+                    pack_src => {
+                        return load_dir_module(loader, path_str, dir_name, pack_key, pack_src, true).await()
+                    }
+                }
+            },
+        }
+    }
+
+    // Do not add directory modules from user search paths to the standard-library cache.
+    var b2: usize = 0
+    while b2 < loader.search.len() && !Str.starts_with(path_str, "std/") {
+        val base = loader.search.get(b2) ?? ""
+        match read_text(join_path(join_path(base, dir_name), "pack.frond")).await() {
+            null => {}
+            pack_src => {
+                return load_dir_module(loader, path_str, dir_name,
+                    dir_name + "/pack.frond", pack_src, false).await()
+            }
+        }
+        b2 = b2 + 1
+    }
+
+    // If the module path is not found, try treating its final segment as an exported symbol.
+    // For example, `import std.time.TimeComponents` refers to the type in SystemTime.frond.
+    match extract_last_segment(path_str) {
+        null => {}
+        sym => {
+            val parent_prefix = parent_directory(path_str)
+
+            // If a loaded module exports the symbol, record the original path to avoid another lookup. No error is needed.
+            val keys = loader.modules.keys()
+            var k: usize = 0
+            while k < keys.len() {
+                val mk = keys[k]
+                if Str.starts_with(mk, parent_prefix) {
+                    match loader.modules.get(mk) {
+                        null => {}
+                        lm => {
+                            if list_has(lm.exports, sym) {
+                                loader.failed.push(path_str)
+                                return null
+                            }
+                        },
+                    }
+                }
+                k = k + 1
+            }
+
+            // Check matching path prefixes in manifest order and stop at the first module that exports the symbol.
+            // Continue after a parse failure. Successfully parsed syntax trees remain available in the cache.
+            val manifest_paths = default_paths() ++ std_paths()
+            var s: usize = 0
+            while s < manifest_paths.len() {
+                val sib = manifest_paths[s]
+                if !Str.starts_with(sib, parent_prefix) || sib == path_str {
+                    s = s + 1
+                    continue
+                }
+                if loader.modules.has(sib) {
+                    match loader.modules.get(sib) {
+                        null => {}
+                        lm => {
+                            if list_has(lm.exports, sym) {
+                                loader.failed.push(path_str)
+                                return null
+                            }
+                        },
+                    }
+                    s = s + 1
+                    continue
+                }
+                match loader.std_root {
+                    null => {}
+                    root => {
+                        match loader.std_cache.get(sib) {
+                            null => {
+                                match read_text(std_disk_path(root, sib)).await() {
+                                    null => {}
+                                    src => {
+                                        match parse_cached(loader, sib, src) {
+                                            Ok(m) => {
+                                                val exports = collect_exports(m)
+                                                if list_has(exports, sym) {
+                                                    loader.modules.set(sib, Loaded(m, exports))
+                                                    loader.failed.push(path_str)
+                                                    return null
+                                                }
+                                            },
+                                            Error(_) => {},
+                                        }
+                                    },
+                                }
+                            },
+                            hit => {
+                                val exports = collect_exports(hit)
+                                if list_has(exports, sym) {
+                                    install_std_module(loader, sib, hit)
+                                    loader.failed.push(path_str)
+                                    return null
+                                }
+                            },
+                        }
+                    },
+                }
+                s = s + 1
+            }
+        },
+    }
+
+    // Report an import error only when neither the module nor the exported symbol can be found.
+    if Str.starts_with(path_str, "std/") { loader.denied = path_str }
+    loader.failed.push(path_str)
+    loader.errors.push(NotFound(path_str))
+    null
+}
+
+// Read a directory module’s pack.frond, recursively load its submodules, and cache the directory module by path_str.
+// Standard-library directory modules can reuse the parse cache. User directories are not stored in it.
+async fun load_dir_module(loader: Loader, path_str: str, dir_name: str,
+    pack_key: str, pack_src: str, cache_pack: bool): Async<Loaded?> {
+    match std_or_parse(loader, cache_pack, pack_key, path_str, pack_src) {
+        null => null
+        pack_module => {
+            val subs = collect_pack_submodules(pack_module)
+            var i: usize = 0
+            while i < subs.len() {
+                val sub_name = subs.get(i) ?? ""
+                val sub_cache_key = dir_name + "/" + sub_name + ".frond"
+                if !loader.modules.has(sub_cache_key) {
+                    val segs = Str.split(dir_name + "/" + sub_name, "/")
+                    val _r = resolve_and_load(loader, segs).await()
+                }
+                i = i + 1
+            }
+            val loaded = Loaded(pack_module, collect_exports(pack_module))
+            loader.modules.set(path_str, loaded)
+            loaded
+        },
+    }
+}
+
+// ── Postorder traversal of transitive dependencies ──
+
+type Frame = Frame(segs: str[], expanded: bool)
+
+// Check completed modules before visiting modules, so completed entries do not need to be removed from visiting.
+pub async fun load_transitive_imports(loader: Loader, entry: ModuleAst): Async<List<str>> {
+    val order = List.empty<str>()
+    val visited = Map.empty<str, bool>()
+    val visiting = Map.empty<str, bool>()
+    val stack = List.empty<Frame>()
+
+    // Push declarations in source order so later dependencies are expanded first.
+    val imports = collect_imports(entry)
+    var i: usize = 0
+    while i < imports.len() {
+        stack.push(Frame(imports.get(i) ?? [], false))
+        i = i + 1
+    }
+
+    while !stack.is_empty() {
+        val f = stack.pop() ?? Frame([], false)
+        val key = module_path_to_file(f.segs)
+        if visited.has(key) {
+            continue
+        }
+        if !f.expanded {
+            if visiting.has(key) {
+                loader.errors.push(Circular(key))
+                continue
+            }
+            visiting.set(key, true)
+            val children = List.empty<str[]>()
+            match resolve_and_load(loader, f.segs).await() {
+                null => {}
+                dep => {
+                    val imps = collect_imports(dep.module)
+                    var j: usize = 0
+                    while j < imps.len() {
+                        children.push(imps.get(j) ?? [])
+                        j = j + 1
+                    }
+                    val subs = collect_pack_submodules(dep.module)
+                    var q: usize = 0
+                    while q < subs.len() {
+                        children.push(f.segs ++ [subs.get(q) ?? ""])
+                        q = q + 1
+                    }
+                },
+            }
+            // Push the current module back onto the stack and record it after all child modules have been processed.
+            stack.push(Frame(f.segs, true))
+            var w: usize = 0
+            while w < children.len() {
+                stack.push(Frame(children.get(w) ?? [], false))
+                w = w + 1
+            }
+        } else {
+            visited.set(key, true)
+            order.push(key)
+        }
+    }
+    order
+}
+
+// Load every standard-library module listed in the manifest.
+pub async fun force_load_std(loader: Loader): Async<void> {
+    val keys = std_paths()
+    var i: usize = 0
+    while i < keys.len() {
+        val key = keys[i]
+        val segs = Str.split(strip_frond(key), "/")
+        val _r = resolve_and_load(loader, segs).await()
+        i = i + 1
+    }
+}
+
+// ── Canonical load-dump v1 output ──
+
+// deps are in postorder, modules are a byte-sorted set of logical paths, and errors retain occurrence order.
+pub fun render_graph(loader: Loader, dep_keys: List<str>): str {
+    val lines = List.empty<str>()
+    lines.push("! deps {dep_keys.len()}")
+    var i: usize = 0
+    while i < dep_keys.len() {
+        lines.push(dep_keys.get(i) ?? "")
+        i = i + 1
+    }
+
+    val keys = loader.modules.keys()
+    var k: usize = 0
+    while k < keys.len() {
+        keys[k] = Str.replace(strip_frond(keys[k]), "/", ".")
+        k = k + 1
+    }
+    sort_strings(keys)
+    lines.push("! modules {keys.len()}")
+    k = 0
+    while k < keys.len() {
+        lines.push(keys[k])
+        k = k + 1
+    }
+
+    lines.push("! errors {loader.errors.len()}")
+    var e: usize = 0
+    while e < loader.errors.len() {
+        match loader.errors.get(e) {
+            null => {}
+            NotFound(p) => { lines.push("not_found " + p) },
+            ParseFail(p, l, c, msg) => { lines.push("parsefail {p} {l}:{c}: {msg}") },
+            Circular(p) => { lines.push("circular " + p) },
+        }
+        e = e + 1
+    }
+    lines.push("")
+    Str.join(lines.as_array(), "\n")
+}

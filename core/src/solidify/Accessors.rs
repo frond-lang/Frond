@@ -1,10 +1,8 @@
 //! DataFlowGraph zerocopy accessor layer.
 //!
 //! When `DataFlowGraph.mem = Some(GraphMemory)` (the `.fndo` loading path):
-//! - `nodes` and `inputs` are read directly from the mmap'd byte slices via
-//!   accessor methods (v2 packed 4B/8B node records; the inputs-offset column
-//!   is either in-record or a load-time prefix table), with no copy into
-//!   owned `Vec`s;
+//! - nodes are decoded at load, including their input offsets; input edges
+//!   are borrowed from the mapped Inputs section;
 //! - the sparse per-Node scalar/composite/string tables (categories A/C/D)
 //!   are scatter-materialized at load into owned `Vec<Option<T>>`s (v2 sparse
 //!   sections hold only present entries — tiny), so their accessors read
@@ -31,9 +29,11 @@ fn rd_u32(r: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([r[off], r[off + 1], r[off + 2], r[off + 3]])
 }
 
-#[inline]
-fn rd_u16(r: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([r[off], r[off + 1]])
+fn const_entry(blob: &[u8], offset: usize) -> Option<ConstValue> {
+    let tag = blob[offset];
+    if tag == 0 { return None; }
+    let width = const_payload_len(tag);
+    Some(super::Format::parse_const_value(tag, &blob[offset + 1..][..width]))
 }
 
 // ==================== Accessor methods ====================
@@ -41,51 +41,20 @@ fn rd_u16(r: &[u8], off: usize) -> u16 {
 impl DataFlowGraph {
     // ---- Counts ----
 
-    /// Total node count (build path = `nodes.len()`; load path = `header.node_count`).
+    /// Total number of decoded nodes.
     #[inline]
     pub fn node_count(&self) -> usize {
-        if let Some(ref mem) = self.mem {
-            mem.header().node_count as usize
+        if self.mem.is_some() {
+            self.packed_nodes.len()
         } else {
             self.nodes.len()
         }
     }
 
-    /// Whether the v2 Nodes section elides the per-node inputs_offset column
-    /// (contiguous inputs pool; offsets come from the load-time prefix table).
-    #[inline]
-    fn node_inputs_elided(&self) -> bool {
-        debug_assert!(self.mem.is_some() || self.node_input_offsets.is_empty());
-        !self.node_input_offsets.is_empty()
-    }
-
-    // ---- Node ----
-
-    /// Reads a node by index (load path: v2 packed record — 4B when offsets
-    /// are elided, 8B otherwise — read from the mmap slice).
-    #[inline]
+    #[inline(always)]
     pub fn node(&self, idx: usize) -> Node {
-        // Materialized fast path: .fndo graphs copy the packed Nodes
-        // section into `nodes` once at EngineRef::new (per-call mmap
-        // unpacking was the artifact 2-3x hot-loop regression);
-        // build-path graphs live here natively.
-        if !self.nodes.is_empty() {
-            return self.nodes[idx];
-        }
-        if let Some(ref mem) = self.mem {
-            let r = mem.section(SectionKind::Nodes);
-            let elided = self.node_inputs_elided();
-            let off = if elided { idx * 4 } else { idx * 8 };
-            Node {
-                kind: u8_to_node_kind(r[off]),
-                input_count: r[off + 1],
-                inputs_offset: if elided {
-                    self.node_input_offsets[idx]
-                } else {
-                    rd_u32(r, off + 4)
-                },
-                compute_fn: ComputeFnId(rd_u16(r, off + 2) as u32),
-            }
+        if self.mem.is_some() {
+            self.packed_nodes[idx].into()
         } else {
             self.nodes[idx]
         }
@@ -94,7 +63,7 @@ impl DataFlowGraph {
     // ---- Inputs ----
 
     /// Reads the input slice for a node (zerocopy: transmuted from the mmap Inputs section into `&[NodeId]`).
-    #[inline]
+    #[inline(always)]
     pub fn inputs(&self, offset: u32, count: u8) -> &[NodeId] {
         // Materialized fast path (see node()); build-path graphs live
         // in the pool natively.
@@ -105,9 +74,19 @@ impl DataFlowGraph {
             let r = mem.section(SectionKind::Inputs);
             let start = offset as usize * 4;
             let n = count as usize;
+            // Bounds check BEFORE the raw slice: offset/count come from the
+            // file, and a crafted or truncated .fndo must not turn them into
+            // an out-of-bounds read (checked panic = crash-level, not UB).
+            if start.checked_add(n * 4).map_or(true, |end| end > r.len()) {
+                panic!(
+                    "corrupt .fndo: node inputs [{start}..{}) exceed Inputs section len {}",
+                    start + n * 4,
+                    r.len()
+                );
+            }
             // SAFETY: NodeId is #[repr(transparent)] over u32 (4 bytes, 4-byte aligned).
             // The Inputs section starts 4-byte aligned (section align = 4), and start = offset*4 is a multiple of 4.
-            // The slice [start..start+n*4] is within the section bounds (the IR guarantees offset+count <= total).
+            // The slice [start..start+n*4] is within the section bounds (checked above).
             unsafe {
                 std::slice::from_raw_parts(r.as_ptr().add(start) as *const NodeId, n)
             }
@@ -122,21 +101,21 @@ impl DataFlowGraph {
     // these accessors need no `mem` branching.
 
     #[inline]
-    pub fn call_target(&self, idx: usize) -> Option<SubGraphId> { self.call_targets[idx] }
+    pub fn call_target(&self, idx: usize) -> Option<SubGraphId> { self.call_targets.get(idx).copied().flatten() }
     #[inline]
-    pub fn field_access_info(&self, idx: usize) -> Option<u16> { self.field_access_infos[idx] }
+    pub fn field_access_info(&self, idx: usize) -> Option<u16> { self.field_access_infos.get(idx).copied().flatten() }
     #[inline]
-    pub fn vtable_call_method(&self, idx: usize) -> Option<u16> { self.vtable_call_methods[idx] }
+    pub fn vtable_call_method(&self, idx: usize) -> Option<u16> { self.vtable_call_methods.get(idx).copied().flatten() }
     #[inline]
-    pub fn await_event_source(&self, idx: usize) -> Option<NodeId> { self.await_event_sources[idx] }
+    pub fn await_event_source(&self, idx: usize) -> Option<NodeId> { self.await_event_sources.get(idx).copied().flatten() }
     #[inline]
-    pub fn global_load_slot(&self, idx: usize) -> Option<u32> { self.global_load_slots[idx] }
+    pub fn global_load_slot(&self, idx: usize) -> Option<u32> { self.global_load_slots.get(idx).copied().flatten() }
     #[inline]
-    pub fn global_store_slot(&self, idx: usize) -> Option<u32> { self.global_store_slots[idx] }
+    pub fn global_store_slot(&self, idx: usize) -> Option<u32> { self.global_store_slots.get(idx).copied().flatten() }
     #[inline]
-    pub fn pattern_field_index(&self, idx: usize) -> Option<u16> { self.pattern_field_indices[idx] }
+    pub fn pattern_field_index(&self, idx: usize) -> Option<u16> { self.pattern_field_indices.get(idx).copied().flatten() }
     #[inline]
-    pub fn closure_call_arg_count(&self, idx: usize) -> Option<u8> { self.closure_call_arg_counts[idx] }
+    pub fn closure_call_arg_count(&self, idx: usize) -> Option<u8> { self.closure_call_arg_counts.get(idx).copied().flatten() }
     #[inline]
     pub fn lib_ret_kind(&self, idx: usize) -> Option<u8> { self.lib_ret_kinds.get(idx).copied().flatten() }
     #[inline]
@@ -209,21 +188,21 @@ impl DataFlowGraph {
     // ---- Category C: tables with strings (materialized at load; owned read) ----
 
     #[inline]
-    pub fn ffi_call_name(&self, idx: usize) -> Option<&str> { self.ffi_call_names[idx].as_deref() }
+    pub fn ffi_call_name(&self, idx: usize) -> Option<&str> { self.ffi_call_names.get(idx)?.as_deref() }
     #[inline]
-    pub fn field_set_name(&self, idx: usize) -> Option<&str> { self.field_set_names[idx].as_deref() }
+    pub fn field_set_name(&self, idx: usize) -> Option<&str> { self.field_set_names.get(idx)?.as_deref() }
     #[inline]
-    pub fn pattern_ctor_name(&self, idx: usize) -> Option<&str> { self.pattern_ctor_names[idx].as_deref() }
+    pub fn pattern_ctor_name(&self, idx: usize) -> Option<&str> { self.pattern_ctor_names.get(idx)?.as_deref() }
     #[inline]
-    pub fn pattern_type_name(&self, idx: usize) -> Option<&str> { self.pattern_type_names[idx].as_deref() }
+    pub fn pattern_type_name(&self, idx: usize) -> Option<&str> { self.pattern_type_names.get(idx)?.as_deref() }
     #[inline]
-    pub fn cast_target_type(&self, idx: usize) -> Option<&str> { self.cast_target_types[idx].as_deref() }
+    pub fn cast_target_type(&self, idx: usize) -> Option<&str> { self.cast_target_types.get(idx)?.as_deref() }
 
     // ---- Category D: fixed-width composite tables (materialized at load) ----
 
     #[inline]
     pub fn closure_info(&self, idx: usize) -> Option<ClosureInfo> {
-        self.closure_infos[idx].clone()
+        self.closure_infos.get(idx)?.clone()
     }
 
     /// stdlib @extern("C") #{ }# inline FFI call info (materialized at load;
@@ -231,35 +210,35 @@ impl DataFlowGraph {
     /// closed).
     #[inline]
     pub fn dyn_ffi_info(&self, idx: usize) -> Option<DynFfiInfo> {
-        self.dyn_ffi_infos[idx].clone()
+        self.dyn_ffi_info_ref(idx).cloned()
+    }
+
+    #[inline]
+    pub(crate) fn dyn_ffi_info_ref(&self, idx: usize) -> Option<&DynFfiInfo> {
+        self.dyn_ffi_infos.get(idx)?.as_deref()
     }
 
     #[inline]
     pub fn partial_info(&self, idx: usize) -> Option<PartialInfo> {
-        self.partial_infos[idx].clone()
+        self.partial_infos.get(idx)?.clone()
     }
 
     #[inline]
     pub fn lazy_construct_info(&self, idx: usize) -> Option<LazyConstructInfo> {
-        self.lazy_construct_infos[idx].clone()
+        self.lazy_construct_infos.get(idx)?.clone()
     }
 
     #[inline]
     pub fn memo_info(&self, idx: usize) -> Option<MemoInfo> {
-        self.memo_infos[idx].clone()
+        self.memo_infos.get(idx)?.clone()
     }
 
     #[inline]
     pub fn batch_info(&self, idx: usize) -> Option<BatchInfo> {
-        self.batch_infos[idx].clone()
+        self.batch_infos.get(idx)?.clone()
     }
 
-    // ---- const_values (sparse fixed-stride blob; on-demand binary search) ----
-
-    /// Parses a ConstValue on demand. Load path: the v2 section is
-    /// `[count][ (idx u32, off u32) *count ][blob]` with a fixed 17B blob
-    /// stride (tag + 16B payload), binary-searchable by node idx. Hot reads
-    /// are covered by the engine's `const_cache` (populated once at start).
+    /// Reads one constant by node index before the runtime cache is populated.
     #[inline]
     pub fn const_value(&self, idx: usize) -> Option<ConstValue> {
         if let Some(ref mem) = self.mem {
@@ -282,15 +261,48 @@ impl DataFlowGraph {
             }
             let off = found? as usize;
             let blob_start = 4 + count * 8;
-            let b = blob_start + off;
-            let tag = r[b];
-            if tag == 0 { return None; }
-            // v3: variable-width payload.
-            let w = super::Spec::const_payload_len(tag);
-            Some(super::Format::parse_const_value(tag, &r[b + 1..b + 1 + w]))
+            const_entry(&r[blob_start..], off)
         } else {
             self.const_values[idx].clone()
         }
+    }
+
+    pub(crate) fn const_value_count(&self) -> usize {
+        if let Some(mem) = &self.mem {
+            rd_u32(mem.section(SectionKind::ConstValues), 0) as usize
+        } else {
+            self.const_values.iter().filter(|value| value.is_some()).count()
+        }
+    }
+
+    /// Visit the sparse file index in order when preparing the whole graph.
+    pub(crate) fn for_each_const(&self, mut visit: impl FnMut(usize, ConstValue)) {
+        if let Some(mem) = &self.mem {
+            let section = mem.section(SectionKind::ConstValues);
+            let count = rd_u32(section, 0) as usize;
+            let (index, blob) = section[4..].split_at(count * 8);
+            for entry in index.chunks_exact(8) {
+                if let Some(value) = const_entry(blob, rd_u32(entry, 4) as usize) {
+                    visit(rd_u32(entry, 0) as usize, value);
+                }
+            }
+        } else {
+            for (idx, value) in self.const_values.iter().enumerate() {
+                if let Some(value) = value { visit(idx, *value); }
+            }
+        }
+    }
+
+    /// Returns an already materialized constant for a node. The cache is
+    /// sparse, so nodes without constants have no `Value` allocation or slot.
+    /// An empty index table means the engine has not materialized the cache yet.
+    #[inline]
+    pub fn cached_const(&self, idx: usize) -> Option<&crate::value::Value> {
+        let cache_idx = *self.const_cache_indices.get(idx)?;
+        if cache_idx == u32::MAX {
+            return None;
+        }
+        self.const_cache.get(cache_idx as usize)
     }
 
     // ---- Downstreams (load path: flat CSR derived at load) ----
@@ -313,15 +325,10 @@ impl DataFlowGraph {
         }
     }
 
-    /// E4 perf: flat per-node downstream consumer count (materialized once at engine start).
-    /// Replaces the `downstream_slice(idx).len()` CSR arithmetic on every set_value.
-    #[inline]
+    /// Number of downstream edges of a node.
+    #[inline(always)]
     pub fn downstream_count(&self, idx: usize) -> u16 {
-        if !self.downstream_counts.is_empty() {
-            self.downstream_counts[idx]
-        } else {
-            self.downstream_slice(idx).len() as u16
-        }
+        self.downstream_slice(idx).len() as u16
     }
 
     // ---- String Pool (zerocopy: load path references mmap directly, avoiding .to_vec() copies) ----
@@ -357,9 +364,18 @@ impl DataFlowGraph {
             let r = mem.section(SectionKind::SgUpvalueNodes);
             let byte_start = off as usize;
             let count = len as usize;
+            // Bounds check BEFORE the raw slice (file-controlled offsets;
+            // checked panic on a corrupt .fndo instead of an OOB read).
+            if byte_start.checked_add(count * 4).map_or(true, |end| end > r.len()) {
+                panic!(
+                    "corrupt .fndo: sg[{sg_idx}] upvalue nodes [{byte_start}..{} exceed SgUpvalueNodes section len {}",
+                    byte_start + count * 4,
+                    r.len()
+                );
+            }
             // SAFETY: NodeId is #[repr(transparent)] over u32 (4 bytes, 4-byte aligned).
             // The SgUpvalueNodes section is 4-byte aligned, and offset was written during serialization (a multiple of 4).
-            // The slice range is within the section bounds (serialization guarantees offset + count*4 <= section len).
+            // The slice range is within the section bounds (checked above).
             unsafe {
                 std::slice::from_raw_parts(r.as_ptr().add(byte_start) as *const NodeId, count)
             }
@@ -411,7 +427,6 @@ impl DataFlowGraph {
         for i in 0..offsets.len() {
             table.push(self.parse_gate_branches_entry(i, &offsets));
         }
-        self.gate_branch_offsets = offsets;
         self.gate_branches = table;
     }
 
@@ -468,7 +483,9 @@ impl DataFlowGraph {
             }
             let constructor = { let o = super::Spec::read_u32(&mut r); let l = super::Spec::read_u32(&mut r); mem.read_str(o, l) };
             let kind = super::Spec::u8_to_record_lit_kind(super::Spec::read_u8(&mut r));
-            Some(RecordLitInfo { type_name, field_names, constructor, kind })
+            let tags_len = super::Spec::read_u32(&mut r) as usize;
+            let field_tags = r[..tags_len].to_vec();
+            Some(RecordLitInfo { type_name, field_names, constructor, kind, field_tags })
         } else {
             self.record_lit_infos[idx].clone()
         }

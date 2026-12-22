@@ -1,0 +1,24 @@
+// The Rust seed sees the empty body and reads the checkout. When compiling
+// frondc itself, the native backend fills this one hook with source data for
+// the target platform. Ordinary programs contain only reachable machine code.
+import backend.Llvm
+import backend.instance.Registry.{row_module, row_name, row_params, row_type}
+import backend.lower.Strings.{str_lit_global}
+import std.collections.Map
+import std.ffi.FfiError
+
+var payload: str = ""
+
+pub fun bundled_sources(): str { "" }
+
+pub fun set_bundle(source: str): void { payload = source }
+
+pub fun emit_bundle(lib: Lib, ctx: u64, b: u64, r: usize, cache: Map<str, u64>): Throw<bool, FfiError> {
+    if row_module(r) != "backend/runtime/Bundle.frond" || row_name(r) != "bundled_sources" ||
+        row_params(r).len() != 0 || payload == "" { return Ok(false) }
+    if row_type(r) != Llvm.function_type0(lib, Llvm.ptr_type(lib, ctx)?, false)? {
+        throw FfiError(Other, "invalid runtime bundle signature")
+    }
+    Llvm.build_ret(lib, b, str_lit_global(lib, ctx, cache, payload)?)?
+    Ok(true)
+}

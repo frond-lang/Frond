@@ -1,0 +1,337 @@
+import syntax.Ast
+import sema.Semares
+import sema.Data
+import sema.Mono
+import types.Arena
+import types.Ty
+import std.collections.Map
+import std.core.types.Str
+import backend.instance.Generics.{inst_param_ty}
+import backend.layout.Types.{sanitize_arg, ty_generic_poisoned}
+import std.ffi.FfiError
+
+// The upper 32 bits identify the instance-emission batch; the lower 32 bits store a type handle. Batches start at 1, so zero always means a miss.
+var type_overlays: Map<str, u64[]> = Map.empty<str, u64[]>()
+var overlay_module: str = ""
+var overlay_slots: u64[] = []
+var overlay_epoch: u32 = 1
+var cur_this_h: u32 = 0
+
+// Keep function declarations needed to resolve nested calls during generic-instance replay.
+// lower_entry initializes this table, and type queries use it to read concrete instance types.
+var cur_ftab: Mono.FTabs? = null
+
+pub fun reset_type_overlays(): void {
+    type_overlays = Map.empty<str, u64[]>()
+    overlay_module = ""
+    overlay_slots = []
+    overlay_epoch = 1
+}
+
+pub fun next_overlay_epoch(): void {
+    if overlay_epoch == 4294967295u32 {
+        reset_type_overlays()
+    } else {
+        overlay_epoch = overlay_epoch + 1
+    }
+}
+
+fun module_overlay(name: str): u64[] {
+    if overlay_module != name {
+        overlay_slots = type_overlays.get(name) ?? []
+        overlay_module = name
+    }
+    overlay_slots
+}
+
+pub fun set_type_overlay(name: str, ast: AstArena, eid: i64, ty: u32): void {
+    val index = eid as usize
+    var slots = module_overlay(name)
+    if index >= slots.len() {
+        val size = ast.exprs.len()
+        if index >= size { return }
+        if slots.len() == 0 {
+            slots = [0u64, ..size]
+        } else {
+            slots = slots ++ [0u64, ..(size - slots.len())]
+        }
+        type_overlays.set(name, slots)
+        overlay_slots = slots
+    }
+    slots[index] = ((overlay_epoch as u64) << 32u64) | (ty as u64)
+}
+
+// ── Semantic type lookup ─────────────────────────────────────────────────────
+
+// Resolved semantic type handle for an expression, obtained through Arena.resolve. An unresolved TypeVar is an error because
+// only programs with complete types reach this stage.
+// Materialize a generic call site’s return type. When call_instantiations routes it to
+// a generic instance, rebuild the type from the declaration return AST and instance type_args through inst_param_ty.
+// Return null for non-generic or unrouted calls so callers can use the recorded type.
+fun instance_call_ret(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
+    mname: str, eid: i64): u32? {
+    match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
+        null => null
+        iid0 => {
+            val iid = iid0 ?? 0
+            if iid < 0 || iid >= s.monomorph_instances.len() as i64 {
+                return null
+            }
+            val inst = s.monomorph_instances.get(iid as usize) ?? Data.Mono(0, "", "", [], 0, false, 0)
+            if inst.type_args.len() == 0 {
+                return null
+            }
+            match Mono.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
+                null => null
+                sd0 => {
+                    match Mono.ftabs_arena_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
+                        null => null
+                        ast0 => {
+                            val astv = ast0 ?? Arena.new_arena()
+                            match (sd0 ?? Mono.m_decls_dummy()).decl {
+                                FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
+                                    var itps: str[] = []
+                                    var k: usize = 0
+                                    while k < tps.len() {
+                                        itps = itps ++ [tps[k].name]
+                                        k = k + 1
+                                    }
+                                    match rt {
+                                        null => null
+                                        r0 => {
+                                            val h = inst_param_ty(a, s, astv, r0, itps, inst.type_args)
+                                            match Arena.get(a, Arena.resolve(a, h)) {
+                                                TTypeVar(_) | TUnknown => null
+                                                _ => h
+                                            }
+                                        },
+                                    }
+                                },
+                                _ => null,
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub fun expr_ty(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiError> {
+    val raw = expr_ty_raw(a, s, mname, eid)?
+    // Normalize the result. Nested generic aggregates in semantic-analysis tables for local declarations or method-sugar calls
+    // may use TGeneric handles; consumers such as conversion, layout, and substitution use TAdt.
+    Ok(sanitize_arg(a, s, raw))
+}
+
+fun expr_ty_raw(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiError> {
+    val slots = module_overlay(mname)
+    val index = eid as usize
+    if index < slots.len() {
+        val value = slots[index]
+        if (value >> 32u64) as u32 == overlay_epoch { return Ok(value as u32) }
+    }
+    match Semares.get_expr(s, mname, eid) {
+        null => throw FfiError(Other, "slice 0: no sema type for expr {eid} in module '{mname}'")
+        h => {
+            val rh = Arena.resolve(a, h ?? 0)
+            // At a nested generic call site, an open recorded type with an unresolved variable or open inner element
+            // is materialized from the routed generic instance.
+            var open_ty = false
+            match Arena.get(a, rh) {
+                TTypeVar(_) | TUnknown => { open_ty = true }
+                TArray(_) => {
+                    val eh = Arena.resolve(a, (Arena.array_parts(a, rh)).a)
+                    match Arena.get(a, eh) {
+                        TTypeVar(_) | TUnknown => { open_ty = true }
+                        _ => {}
+                    }
+                },
+                _ => {}
+            }
+            // In a method body, sema records the this expression with the placeholder Adt("This");
+            // during emission, replace it with the row’s this type in cur_this_h.
+            match Arena.get(a, rh) {
+                TAdt(_) => {
+                    if Arena.adt_parts(a, rh).a == "This" && cur_this_h != 0 {
+                        return Ok(cur_this_h)
+                    }
+                },
+                _ => {},
+            }
+            if open_ty {
+                match cur_ftab {
+                    null => {}
+                    ftab0 => {
+                        match instance_call_ret(a, s, ftab0 ?? Mono.ftabs_new(), mname, eid) {
+                            null => {}
+                            mat => { return Ok(mat ?? 0) }
+                        }
+                    },
+                }
+            }
+            match Arena.get(a, rh) {
+                TTypeVar(_) | TUnknown => throw FfiError(Other, "slice 0: unresolved type for expr {eid} in module '{mname}'")
+                _ => Ok(rh)
+            }
+        },
+    }
+}
+
+// When a generic expression contains unresolved type arguments, local identifiers use the concrete slot type that replay stored in tyslots.
+pub fun expr_ty_sl(a: TypeArena, s: SemaRes, mname: str, eid: i64, ast: AstArena,
+    tyslots: Map<str, u32>): Throw<u32, FfiError> {
+    // A callback in a generic body can be queried by its enclosing
+    // constructor before it is emitted. Its specialized slot is authoritative.
+    match ast.expr(eid).node {
+        CallE(callee, _, _) => {
+            match ast.expr(callee).node {
+                Ident(name) => {
+                    val bound = tyslots.get(name)
+                    if bound != null {
+                        val h = Arena.resolve(a, bound!)
+                        match Arena.get(a, h) {
+                            TFn(_) => {
+                                val result = Arena.fn_parts(a, h).ret
+                                if !ty_generic_poisoned(a, s, result) {
+                                    return Ok(sanitize_arg(a, s, result))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    // A trait default body is checked against a rigid Self. Its actual
+    // receiver is supplied by the emitted method or inline closure.
+    if cur_this_h != 0 {
+        match ast.expr(eid).node {
+            Ident("this") => { return Ok(cur_this_h) }
+            _ => {}
+        }
+    }
+    val h0 = expr_ty(a, s, mname, eid)?
+    if ty_generic_poisoned(a, s, h0) {
+        match ast.expr(eid).node {
+            Ident(iname) => {
+                match tyslots.get(iname) {
+                    null => {}
+                    st => { return Ok(st ?? h0) }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(h0)
+}
+
+// ── Expression components ─────────────────────────────────────────────
+
+pub fun source_type_name(a: TypeArena, h: u32): str {
+    val ty = Arena.resolve(a, h)
+    match Arena.get(a, ty) {
+        TAdt(_) => Semares.tail_seg(Arena.adt_parts(a, ty).a)
+        TGeneric(_) => Semares.tail_seg(Arena.generic_parts(a, ty).a)
+        TArray(_) => source_type_name(a, Arena.array_parts(a, ty).a) + "[]"
+        TNullable(_) => source_type_name(a, Arena.nullable_inner(a, ty)) + "?"
+        _ => Arena.display(a, ty)
+    }
+}
+
+// Fold type_name() only on local identifiers with a concrete type.
+// Calls, qualified module names and unresolved generics use normal dispatch.
+pub fun known_type_name(a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
+    tyslots: Map<str, u32>, eid: i64): Throw<str?, FfiError> {
+    match ast.expr(eid).node {
+        MethodCallE(recv, method, args, _) => {
+            if method != "type_name" || args.len() != 0 { return Ok(null) }
+            match ast.expr(recv).node {
+                Ident(name) => {
+                    if !tyslots.has(name) || s.module_func_recv_exprs.has(Semares.module_expr_key(mname, recv)) {
+                        return Ok(null)
+                    }
+                    val h = expr_ty_sl(a, s, mname, recv, ast, tyslots)?
+                    if !ty_generic_poisoned(a, s, h) {
+                        val text: str? = source_type_name(a, h)
+                        return Ok(text)
+                    }
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    Ok(null)
+}
+
+// Index immutable type_name() results by binding, including shadowed locals.
+var type_names: Map<i64, str> = Map.empty<i64, str>()
+
+pub fun reset_type_names(): void {
+    if !type_names.is_empty() { type_names = Map.empty<i64, str>() }
+}
+
+pub fun remember_type_name(slot: u64, name: str): void {
+    type_names.set(slot as i64, name)
+}
+
+pub fun static_type_guard(a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
+    slots: Map<str, u64>, tyslots: Map<str, u32>, cond: i64): Throw<bool?, FfiError> {
+    match ast.expr(cond).node {
+        BinaryE(op, lhs, rhs) => {
+            if op != Ast.Eq && op != Ast.Neq { return Ok(null) }
+            match ast.expr(rhs).node {
+                StrLit(text) => {
+                    val known = match ast.expr(lhs).node {
+                        Ident(name) => type_names.get((slots.get(name) ?? 0u64) as i64)
+                        _ => known_type_name(a, s, mname, ast, tyslots, lhs)?
+                    }
+                    if known != null {
+                        val same = known! == text
+                        // Empty arrays report "array" at run time. Other
+                        // incompatible type tests can still be eliminated.
+                        if Str.ends_with(known!, "[]") && (same || text == "array") { return Ok(null) }
+                        return Ok(if op == Ast.Eq { same } else { !same })
+                    }
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    Ok(null)
+}
+
+// A guard may have effects and a binding must remain in scope. Stop
+// as soon as either is encountered before a known matching arm.
+pub fun static_type_arm(ast: AstArena, arms: Marm[], name: str): i64 {
+    var i: usize = 0
+    while i < arms.len() {
+        val arm = arms[i]
+        if arm.guard != null { return -1 }
+        match ast.pat(arm.pattern).node {
+            PWild => { return arm.body },
+            PLit(lit) => {
+                match lit {
+                    PLStr(text) => { if name == text { return arm.body } },
+                    _ => { return -1 }
+                }
+            },
+            _ => { return -1 }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fun set_inference_tables(tables: Mono.FTabs): void {
+    cur_ftab = if true { tables } else { null }
+}
+
+pub fun inference_tables(): Mono.FTabs? { cur_ftab }
+pub fun set_receiver_type(h: u32): void { cur_this_h = h }
+pub fun receiver_type(): u32 { cur_this_h }

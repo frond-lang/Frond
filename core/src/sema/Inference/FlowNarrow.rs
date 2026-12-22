@@ -213,7 +213,8 @@ impl<'a> InferContext<'a> {
                 .find(|c| c.field_names.iter().any(|fname| fname.as_deref() == Some(field)))
                 .and_then(|ctor| ctor.field_type_reprs.get(idx).cloned())
             {
-                return Some(self.type_repr_to_handle(&repr));
+                let params = def.type_params.clone();
+                return Some(self.receiver_field_type(resolved, &repr, &params));
             }
             return None;
         }
@@ -259,53 +260,31 @@ impl<'a> InferContext<'a> {
         }
     }
 
-    /// Extracts flow facts from the condition expression of `if cond { ... }`.
-    ///
-    /// Returns (then_facts, else_facts):
-    /// - then_facts: narrowings that hold in the then branch.
-    /// - else_facts: narrowings that hold in the else branch (condition negated).
-    ///
-    /// Supports:
-    /// - `x != null` → then: NonNull(x), else: none.
-    /// - `x == null` → then: none, else: NonNull(x).
-    /// - `x is Type` → then: IsCheck(x, Type), else: none.
-    ///
-    /// (ConstructorMatch is handled by the match expression, not in this function.)
-    pub(super) fn analyze_null_check_facts(
+    /// Add the non-null facts guaranteed by this outcome to the active scope.
+    pub(super) fn apply_condition_facts(
         &mut self,
         ast: &AstArena<'_>,
         cond: ExprId,
         env: EnvId,
-    ) -> (Vec<FlowFact>, Vec<FlowFact>) {
-        let mut then_facts = Vec::new();
-        let mut else_facts = Vec::new();
-        let mut push_nonnull = |ctx: &mut Self,
-                                path_expr: ExprId,
-                                null_expr: ExprId,
-                                facts: &mut Vec<FlowFact>| {
-            if let Some(fact) = ctx.nonnull_fact(ast, env, path_expr, null_expr) {
-                facts.push(fact);
-            }
+        truth: bool,
+    ) {
+        let Expr::Binary { op, lhs, rhs } = &ast.expr(cond).node else {
+            return;
         };
-
-        let cond_node = &ast.expr(cond).node;
-        if let Expr::Binary { op, lhs, rhs } = cond_node {
-            match op {
-                crate::ast::Ast::BinaryOp::NotEq => {
-                    // `x != null` / `null != x` → then: NonNull(x).
-                    push_nonnull(self, *lhs, *rhs, &mut then_facts);
-                    push_nonnull(self, *rhs, *lhs, &mut then_facts);
-                }
-                crate::ast::Ast::BinaryOp::Eq => {
-                    // `x == null` / `null == x` → else: NonNull(x).
-                    push_nonnull(self, *lhs, *rhs, &mut else_facts);
-                    push_nonnull(self, *rhs, *lhs, &mut else_facts);
-                }
-                _ => {}
+        match (op, truth) {
+            (BinaryOp::And, true) | (BinaryOp::Or, false) => {
+                self.apply_condition_facts(ast, *lhs, env, truth);
+                self.apply_condition_facts(ast, *rhs, env, truth);
             }
+            (BinaryOp::NotEq, true) | (BinaryOp::Eq, false) => {
+                if let Some(fact) = self.nonnull_fact(ast, env, *lhs, *rhs)
+                    .or_else(|| self.nonnull_fact(ast, env, *rhs, *lhs))
+                {
+                    self.flow_ctx.add_fact(fact);
+                }
+            }
+            _ => {}
         }
-
-        (then_facts, else_facts)
     }
 }
 

@@ -1,0 +1,456 @@
+import syntax.Ast
+import sema.Semares
+import sema.Data
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.layout.Scalar.{is_agg_kind, llty_for, llty_key, opaque_ptr, ty_kind, ty_variant_name}
+import std.ffi.FfiError
+
+// Classify nominal types by their aggregate backend representation. Single-constructor records and ADTs use record layout,
+// multi-constructor ADTs use tagged constructor layouts, and nullable types use a tag plus payload.
+// A newtype uses a single-field layout while retaining its nominal identity. Anonymous records are handled by ty_kind.
+pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
+    val rh = Arena.resolve(a, h)
+    val raw = Arena.get(a, rh)
+    val k = ty_kind(raw)
+    if k >= 0 {
+        return k
+    }
+    match raw {
+        TRef(_) => 14
+        TLazy(_) => 15
+        TTrait(_) | TTraitObject(_) => 16
+        TNullable(_) => 9
+        TThrow(_) => 10
+        // Dynamic-library and foreign-function handles are passed and stored as opaque pointers.
+        TLib => 11
+        TForeignFn(_) => 12
+        TAsync(_) | TFn(_) | TAtomic(_) | TChannel(_) | TSender(_) | TReceiver(_) | TTimer(_) => 13
+        // TGeneric for a user generic aggregate is equivalent to TAdt. A declaration-side List<Se> can be
+        // stored as TGeneric when Typeast falls back because a canonical lookup uses the module name where the type name is expected.
+        // In that case, has_params may be incorrect. Both forms have pointer representation; resolve names through the global or dual-key table
+        // and classify TGeneric the same way as TAdt.
+        TGeneric(_) => {
+            val gparts = Arena.generic_parts(a, rh)
+            match Semares.declared_type(s, gparts.a) {
+                null => -1
+                gd0 => {
+                    val gd = gd0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])
+                    if gd.constructors.len() != 1 {
+                        if gd.kind == Data.TAdt && gd.constructors.len() > 1 {
+                            8
+                        } else {
+                            -1
+                        }
+                    } else {
+                        if gd.kind == Data.TRecord || gd.kind == Data.TAdt || gd.kind == Data.TNewtype {
+                            7
+                        } else {
+                            -1
+                        }
+                    }
+                },
+            }
+        },
+        TAdt(_) => {
+            val parts = Arena.adt_parts(a, rh)
+            // The flat parser may represent an array as Adt("array") in Mono.resolve_tn_flat.
+            // This is the signature representation; array values use pointers.
+            if parts.a == "array" && parts.b.len() == 0 {
+                return 6
+            }
+            match Semares.declared_type(s, parts.a) {
+                null => {
+                    if Semares.type_def_is_multi_ctor_adt(s, parts.a) {
+                        8
+                    } else {
+                        -1
+                    }
+                }
+                d0 => {
+                    val d = d0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])
+                    if d.constructors.len() != 1 {
+                        if d.kind == Data.TAdt && d.constructors.len() > 1 {
+                            8
+                        } else {
+                            -1
+                        }
+                    } else {
+                        if d.kind == Data.TRecord || d.kind == Data.TAdt || d.kind == Data.TNewtype {
+                            7
+                        } else {
+                            -1
+                        }
+                    }
+                },
+            }
+        },
+        _ => -1
+    }
+}
+
+// Map a type handle to its LLVM value type. Aggregates use opaque pointers; llty_for handles scalars.
+// Array value representation does not depend on length. Validate layout information separately when accessing elements.
+pub fun llty_for_h(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes, h: u32): Throw<u64, FfiError> {
+    if is_agg_kind(agg_kind(a, s, h)) {
+        return opaque_ptr(lib, ctx, cache)
+    }
+    // Neither void nor an uninhabited variant payload can be read.
+    if ty_kind(Arena.get(a, Arena.resolve(a, h))) == 4 || Arena.get(a, Arena.resolve(a, h)) == TNever {
+        return llty_for(lib, ctx, cache, TI8)
+    }
+    val t = Arena.get(a, Arena.resolve(a, h))
+    if ty_kind(t) < 0 {
+        throw FfiError(Other, "unsupported LLVM value type '{Arena.display(a, h)}' ({ty_variant_name(t)})")
+    }
+    llty_for(lib, ctx, cache, t)
+}
+
+// Extract the ADT name for a nominal record handle, shared by record layout and field access.
+// Nominal ADT and generic types have names. Anonymous records have no nominal name and return null.
+pub fun record_name_of(a: TypeArena, h: u32): str? {
+    val rh = Arena.resolve(a, h)
+    match Arena.get(a, rh) {
+        TAdt(_) => {
+            Arena.adt_parts(a, rh).a
+        },
+        TGeneric(_) => {
+            Arena.generic_parts(a, rh).a
+        },
+        _ => null,
+    }
+}
+
+// ── Dynamic aggregate components ──
+
+// Resolve the array element type fully. The semantic type of `++` may be a bound TypeVar, while array_parts.a
+// still returns the variable handle.
+pub fun arr_elem_of(a: TypeArena, h: u32): u32 {
+    Arena.resolve(a, (Arena.array_parts(a, Arena.resolve(a, h))).a)
+}
+
+// Open type variables (unbound TypeVar or Unknown), as used by the inner type of NullLit.
+pub fun is_open_var(a: TypeArena, h: u32): bool {
+    match Arena.get(a, Arena.resolve(a, h)) {
+        TTypeVar(_) | TUnknown => true
+        _ => false
+    }
+}
+
+// Normalize instance arguments. Nested generic aggregates in semantic type_args or receiver TAdt arguments
+// may be arena TGeneric handles from the Typeast fallback path; the primary inference path uses TAdt arguments.
+// Signature substitution, layout keys, and field substitution all consume TAdt, so normalize first.
+// Convert user generics to TAdt(canonical, normalized arguments) and built-in generics to structural variants.
+// Leave all other types unchanged.
+pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
+    val r = Arena.resolve(a, h)
+    match Arena.get(a, r) {
+        TGeneric(_) => {
+            val p = Arena.generic_parts(a, r)
+            var ghs: u32[] = []
+            var i: usize = 0
+            while i < p.b.len() {
+                ghs = ghs ++ [sanitize_arg(a, s, p.b[i])]
+                i = i + 1
+            }
+            if p.a == "Throw" && ghs.len() == 2 {
+                return Arena.make_throw(a, ghs[0], ghs[1])
+            }
+            if p.a == "Async" && ghs.len() == 1 {
+                return Arena.make_async(a, ghs[0])
+            }
+            if p.a == "Lazy" && ghs.len() == 1 {
+                return Arena.make_lazy(a, ghs[0])
+            }
+            val gcanon = Semares.resolve_type_key(s, p.a)
+            match Semares.declared_type(s, gcanon) {
+                null => {}
+                d0 => {
+                    if (d0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])).type_params.len() > 0 {
+                        return Arena.make_adt(a, gcanon, ghs)
+                    }
+                },
+            }
+            r
+        },
+        TAdt(_) => {
+            // Normalize nested generic arguments, such as List<TGeneric> to List<TAdt>.
+            val p2 = Arena.adt_parts(a, r)
+            if p2.b.len() == 0 {
+                return r
+            }
+            var na: u32[] = []
+            var j: usize = 0
+            while j < p2.b.len() {
+                na = na ++ [sanitize_arg(a, s, p2.b[j])]
+                j = j + 1
+            }
+            Arena.make_adt(a, p2.a, na)
+        },
+        TArray(_) => {
+            Arena.make_array(a, sanitize_arg(a, s, (Arena.array_parts(a, r)).a), null)
+        },
+        TNullable(_) => {
+            Arena.make_nullable(a, sanitize_arg(a, s, Arena.nullable_inner(a, r)))
+        },
+        _ => r,
+    }
+}
+
+// Check whether a generic ADT contains void, unknown, or unresolved type arguments that prevent static layout.
+pub fun ty_generic_poisoned(a: TypeArena, s: SemaRes, h: u32): bool {
+    ty_gp_depth(a, s, h, (a.types.len() as i64) + 1)
+}
+
+// Arena handles are finite. The arena size bounds malformed recursive graphs
+// while allowing valid generic arguments to nest to their full depth.
+fun ty_gp_depth(a: TypeArena, s: SemaRes, h: u32, depth: i64): bool {
+    if depth <= 0 {
+        return false
+    }
+    val r = Arena.resolve(a, h)
+    match Arena.get(a, r) {
+        TVoid | TUnknown | TTypeVar(_) => true
+        TArray(_) => {
+            ty_gp_depth(a, s, (Arena.array_parts(a, r)).a, depth - 1)
+        },
+        TNullable(_) => {
+            ty_gp_depth(a, s, Arena.nullable_inner(a, r), depth - 1)
+        },
+        TThrow(_) => {
+            val tp2 = Arena.thr_parts(a, r)
+            ty_gp_depth(a, s, tp2.a, depth - 1) || ty_gp_depth(a, s, tp2.b, depth - 1)
+        },
+        TAdt(_) | TGeneric(_) => {
+            val p = match Arena.get(a, r) {
+                TGeneric(_) => Arena.generic_parts(a, r)
+                _ => Arena.adt_parts(a, r)
+            }
+            var i: usize = 0
+            while i < p.b.len() {
+                if ty_gp_depth(a, s, p.b[i], depth - 1) { return true }
+                i = i + 1
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// Build a structural key for nullable layouts and null constants. Handle IDs are unstable because inference may allocate
+// multiple handles for equivalent TAdt or TNullable types.
+pub fun ty_key(a: TypeArena, s: SemaRes, h: u32): str {
+    ty_key_d(a, s, h, (a.types.len() as i64) + 1)
+}
+
+fun ty_args_key(a: TypeArena, s: SemaRes, args: u32[], depth: i64): str {
+    var out = "{args.len()}["
+    var i: usize = 0
+    while i < args.len() {
+        val key = ty_key_d(a, s, args[i], depth - 1)
+        out = out + "{key.len()}:{key}"
+        i = i + 1
+    }
+    out + "]"
+}
+
+// Structural keys distinguish semantic types even when LLVM stores both as
+// opaque pointers. The depth guard only handles malformed cyclic arena graphs.
+fun ty_key_d(a: TypeArena, s: SemaRes, h: u32, depth: i64): str {
+    val rh = Arena.resolve(a, h)
+    if depth <= 0 {
+        return "cycle:{rh}"
+    }
+    match Arena.get(a, rh) {
+        TStr => "str"
+        TArray(_) => {
+            val p = Arena.array_parts(a, rh)
+            val size = match p.b { null => "dyn", n => "{n}" }
+            "array[{size}]" + ty_key_d(a, s, p.a, depth - 1)
+        },
+        TRecord(d) => "record:{d}"
+        TAdt(_) => {
+            val p = Arena.adt_parts(a, rh)
+            if p.a == "array" && p.b.len() == 0 { return "builtin-array" }
+            val kind = agg_kind(a, s, rh)
+            (if kind == 8 { "adt:" } else { "record:" }) + p.a + ty_args_key(a, s, p.b, depth)
+        },
+        TGeneric(_) => {
+            val p = Arena.generic_parts(a, rh)
+            "generic:" + p.a + ty_args_key(a, s, p.b, depth)
+        },
+        TNullable(_) => "nullable(" + ty_key_d(a, s, Arena.nullable_inner(a, rh), depth - 1) + ")"
+        TThrow(_) => {
+            val p = Arena.thr_parts(a, rh)
+            "throw(" + ty_key_d(a, s, p.a, depth - 1) + "," +
+                ty_key_d(a, s, p.b, depth - 1) + ")"
+        },
+        TRef(_) => {
+            val p = Arena.ref_parts(a, rh)
+            (if p.b { "rawref(" } else { "ref(" }) + ty_key_d(a, s, p.a, depth - 1) + ")"
+        },
+        TLazy(_) => "lazy(" + ty_key_d(a, s, Arena.lazy_value(a, rh), depth - 1) + ")"
+        TChannel(_) => "channel(" + ty_key_d(a, s, Arena.channel_elem(a, rh), depth - 1) + ")"
+        TAtomic(_) => "atomic(" + ty_key_d(a, s, Arena.atomic_elem(a, rh), depth - 1) + ")"
+        TSender(_) => "sender(" + ty_key_d(a, s, Arena.sender_elem(a, rh), depth - 1) + ")"
+        TReceiver(_) => "receiver(" + ty_key_d(a, s, Arena.receiver_elem(a, rh), depth - 1) + ")"
+        TAsync(_) => "async(" + ty_key_d(a, s, Arena.async_value(a, rh), depth - 1) + ")"
+        TForeignFn(_) => "foreignfn(" + ty_key_d(a, s, Arena.foreign_fn_ret(a, rh), depth - 1) + ")"
+        TFn(_) => {
+            val p = Arena.fn_parts(a, rh)
+            "fn" + ty_args_key(a, s, p.ps, depth) + "->" + ty_key_d(a, s, p.ret, depth - 1)
+        },
+        TTrait(_) => {
+            val p = Arena.trait_parts(a, rh)
+            "trait:" + p.a + ty_args_key(a, s, p.b, depth)
+        },
+        TTraitObject(_) => "traitobj:" + Arena.trait_object_parts(a, rh).a
+        TModuleRef(_) => {
+            val p = Arena.module_ref_parts(a, rh)
+            "module:{p.a}:{p.b}"
+        },
+        TTimer(id) => "timer:{id}"
+        TTypeVar(id) => "var:{id}"
+        _ => ty_name(Arena.get(a, rh))
+    }
+}
+
+// ── Structural type equivalence ──
+// Shared structural comparison for aggregate identity conversion. Inference allocates fresh detail IDs, so raw handle
+// comparison is insufficient: equivalent TAdt and TArray values may have different IDs. Strings are always equivalent.
+// Arrays require equal lengths and recursively equivalent elements. Records match by nominal TAdt name or TRecord detail.
+// Scalars match by LLVM representation key; the remaining -1 variants are not equivalent.
+// Resolve nested arrays and nullable wrappers fully because unification may bind variables inside them.
+// Rebuild each type recursively after resolving its children. Throw and ADT arguments follow the same rule.
+pub fun deep_resolve(a: TypeArena, h: u32): u32 {
+    val rh = Arena.resolve(a, h)
+    match Arena.get(a, rh) {
+        TArray(_) => {
+            val eh = Arena.resolve(a, (Arena.array_parts(a, rh)).a)
+            match Arena.get(a, eh) {
+                TTypeVar(_) | TUnknown => rh
+                _ => Arena.make_array(a, deep_resolve(a, eh), null)
+            }
+        },
+        TNullable(_) => {
+            val ih = Arena.resolve(a, Arena.nullable_inner(a, rh))
+            match Arena.get(a, ih) {
+                TTypeVar(_) | TUnknown => rh
+                _ => Arena.make_nullable(a, deep_resolve(a, ih))
+            }
+        },
+        _ => rh,
+    }
+}
+
+// Check whether the element type inside an array wrapper is open (contains an unbound variable).
+pub fun has_open_elem(a: TypeArena, h: u32): bool {
+    val rh = Arena.resolve(a, h)
+    match Arena.get(a, rh) {
+        TArray(_) => {
+            match Arena.get(a, Arena.resolve(a, (Arena.array_parts(a, rh)).a)) {
+                TTypeVar(_) | TUnknown => true
+                _ => false
+            }
+        },
+        _ => false,
+    }
+}
+
+pub fun trait_name(a: TypeArena, h: u32): str {
+    val r = Arena.resolve(a, h)
+    match Arena.get(a, r) {
+        TTrait(_) => Arena.trait_parts(a, r).a
+        TTraitObject(_) => Arena.trait_object_parts(a, r).a
+        _ => ""
+    }
+}
+
+pub fun ty_same(a: TypeArena, s: SemaRes, h1: u32, h2: u32): bool {
+    if h1 == h2 {
+        return true
+    }
+    val r1 = Arena.resolve(a, h1)
+    val r2 = Arena.resolve(a, h2)
+    if r1 == r2 {
+        return true
+    }
+    val k1 = agg_kind(a, s, r1)
+    val k2 = agg_kind(a, s, r2)
+    if k1 != k2 {
+        return false
+    }
+    if k1 == 5 {
+        return true
+    }
+    if k1 == 6 {
+        // Array length is stored at runtime, so compatibility depends on the element type.
+        val q1 = Arena.array_parts(a, r1)
+        val q2 = Arena.array_parts(a, r2)
+        return ty_same(a, s, q1.a, q2.a)
+    }
+    if k1 == 7 {
+        val n1 = record_name_of(a, r1)
+        val n2 = record_name_of(a, r2)
+        if n1 != null || n2 != null {
+            return n1 != null && n2 != null && (n1 ?? "") == (n2 ?? "")
+        }
+        match Arena.get(a, r1) {
+            TRecord(d1) => {
+                match Arena.get(a, r2) {
+                    TRecord(d2) => {
+                        if d1 == d2 { return true }
+                        val left = Arena.record_fields(a, r1)
+                        val right = Arena.record_fields(a, r2)
+                        if left.len() != right.len() { return false }
+                        var i: usize = 0
+                        while i < left.len() {
+                            if left[i].name != right[i].name || !ty_same(a, s, left[i].ty, right[i].ty) {
+                                return false
+                            }
+                            i = i + 1
+                        }
+                        true
+                    }
+                    _ => false
+                }
+            },
+            _ => false
+        }
+    }
+    if k1 == 8 {
+        // Non-generic multi-constructor ADTs with the same name are equivalent; TDef determines their tag and field layout.
+        val n1 = record_name_of(a, r1)
+        val n2 = record_name_of(a, r2)
+        return n1 != null && n2 != null && (n1 ?? "") == (n2 ?? "")
+    }
+    if k1 == 9 {
+        // Compare nullable inner types recursively. T?[] retains the element shape of T, and nested wrappers share a key.
+        return ty_same(a, s, Arena.nullable_inner(a, r1), Arena.nullable_inner(a, r2))
+    }
+    if k1 == 10 {
+        // Throw types are equivalent when their value and error types are recursively equivalent. Each Ok and Err branch
+        // uses a payload-type key, so equivalent payloads produce matching layouts.
+        val q1 = Arena.thr_parts(a, r1)
+        val q2 = Arena.thr_parts(a, r2)
+        return ty_same(a, s, q1.a, q2.a) && ty_same(a, s, q1.b, q2.b)
+    }
+    if k1 == 11 {
+        return true
+    }
+    if k1 == 12 {
+        return ty_same(a, s, Arena.foreign_fn_ret(a, r1), Arena.foreign_fn_ret(a, r2))
+    }
+    if k1 == 14 {
+        val left = Arena.ref_parts(a, r1)
+        val right = Arena.ref_parts(a, r2)
+        return left.b == right.b && ty_same(a, s, left.a, right.a)
+    }
+    if k1 == 15 { return ty_same(a, s, Arena.lazy_value(a, r1), Arena.lazy_value(a, r2)) }
+    if k1 == 16 { return trait_name(a, r1) == trait_name(a, r2) }
+    if k1 < 0 {
+        return false
+    }
+    llty_key(Arena.get(a, r1)) == llty_key(Arena.get(a, r2))
+}

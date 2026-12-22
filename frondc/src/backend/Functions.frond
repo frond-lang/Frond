@@ -1,0 +1,126 @@
+import backend.Llvm
+import backend.runtime.Tracing.{begin_roots, emit_poll, finish_roots}
+import backend.runtime.Regions.{emit_region_hook, uses_regions}
+import backend.runtime.Bundle.{emit_bundle}
+import backend.runtime.Primitives.{bind_exports, emit_primitive}
+import syntax.Ast
+import sema.Semares
+import sema.Data
+import sema.Mono
+import types.Arena
+import types.Ty
+import std.collections.List
+import std.collections.Map
+import backend.instance.Dispatch.{emit_dispatch, reset_dispatch, resolve_dispatch}
+import backend.instance.Derive.{replay_row}
+import backend.instance.Registry.{reachable_count, reachable_row, registered_count, row_args, row_ast, row_body, row_handle, row_instance, row_module, row_name, row_params, row_receiver, row_result, row_type, start_reachable}
+import backend.layout.Types.{agg_kind, arr_elem_of, llty_for_h}
+import backend.lower.Closures.{begin_closure_row, bind_captures, bind_value, replay_closure, reset_closures}
+import backend.lower.ExprTypes.{next_overlay_epoch, set_inference_tables}
+import backend.lower.Intrinsics.{emit_power_sqrt, emit_read_fresh}
+import backend.lower.Lower.{begin_body, emit_body, reset_namespace_cache}
+import backend.lower.Returns.{set_return_target}
+import std.ffi.FfiError
+
+// Emit each reachable function. Handle standard-library functions with specialized implementations before ordinary bodies.
+pub fun emit_reachable(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    entry: ModuleAst, dep_mods: List<ModuleAst>, ftab: Mono.FTabs, runtime: bool): Throw<void, FfiError> {
+    // Traverse reachable functions starting at the entry point. Calls and method dispatch add discovered functions to the worklist,
+    // and emit builtin bodies only when they are reachable.
+    reset_dispatch()
+    start_reachable(runtime)
+    if runtime { bind_exports(lib, ctx)? }
+    set_inference_tables(ftab)
+    reset_namespace_cache()
+    reset_closures()
+    val mono_inprog = Map.empty<str, i64>()
+    var wcur: usize = 0
+    while wcur < reachable_count() {
+        val r = reachable_row(wcur)
+        wcur = wcur + 1
+        if r >= registered_count() {
+            continue
+        }
+        // Short type names must resolve in the declaring module, even when
+        // the entry module imports a user type with the same name.
+        val saved = s.current_module_name
+        s.current_module_name = row_module(r)
+        val result = emit_row(lib, ctx, module, a, s, cache, entry, dep_mods, ftab, mono_inprog, r, runtime)
+        s.current_module_name = saved
+        result?
+        if wcur == reachable_count() { resolve_dispatch(lib, ctx, a, s, cache)? }
+    }
+    emit_dispatch(lib, ctx, a, s, cache)
+}
+
+fun emit_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    entry: ModuleAst, dep_mods: List<ModuleAst>, ftab: Mono.FTabs, mono_inprog: Map<str, i64>, r: usize, runtime: bool): Throw<void, FfiError> {
+    val fref = row_handle(r)
+    val builder = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, builder)
+    val blk = Llvm.append_block(lib, ctx, fref, "entry")?
+    Llvm.position_builder_at_end(lib, builder, blk)?
+    if runtime {
+        Llvm.set_linkage_private(lib, fref)?
+        if emit_primitive(lib, ctx, module, builder, r)? { return Ok(void) }
+    }
+    if !runtime && uses_regions() && emit_bundle(lib, ctx, builder, r, cache)? { return Ok(void) }
+    val slots = Map.empty<str, u64>()
+    val tyslots = Map.empty<str, u32>()
+    val ph = row_params(r)
+    val apron = row_args(r)
+    // Only the current module can name a generated specialization.
+    if (row_instance(r)) != -1 { Llvm.set_linkage_private(lib, fref)? }
+    if emit_region_hook(lib, module, builder, r)? {
+        return Ok(void)
+    }
+    if (row_module(r)) == "std/io/File.frond" && (row_name(r)) == "read_fresh" &&
+        ph.len() == 2 && Arena.get(a, Arena.resolve(a, ph[0])) == TI64 && Arena.get(a, Arena.resolve(a, ph[1])) == TUsize {
+        val ret = Arena.resolve(a, row_result(r) ?? 0)
+        if agg_kind(a, s, ret) == 9 {
+            val inner = Arena.resolve(a, Arena.nullable_inner(a, ret))
+            if agg_kind(a, s, inner) == 6 && Arena.get(a, arr_elem_of(a, inner)) == TU8 {
+                emit_read_fresh(lib, ctx, builder, fref, cache, a, s, inner)?
+                return Ok(void)
+            }
+        }
+    }
+    if (row_module(r)) == "std/math/Power.frond" && ph.len() == 1 {
+        val name = row_name(r)
+        val arg = Arena.get(a, Arena.resolve(a, ph[0]))
+        val ret = Arena.get(a, Arena.resolve(a, row_result(r) ?? 0))
+        if (name == "sqrt_f64_impl" && arg == TF64 && ret == TF64)
+            || (name == "sqrt_f32_impl" && arg == TF32 && ret == TF32) {
+            emit_power_sqrt(lib, ctx, builder, cache, fref, row_type(r), arg == TF64)?
+            return Ok(void)
+        }
+    }
+    begin_roots(fref)
+    val owner = begin_closure_row(r)
+    var pi: usize = 0
+    while pi < ph.len() {
+        val pname = apron[pi].name
+        val pv = Llvm.get_param(lib, fref, pi as u32)?
+        val plt = llty_for_h(lib, ctx, cache, a, s, ph[pi])?
+        val shared = !s.captured_vars.is_empty() && s.captured_vars.has(Semares.address_key(row_module(r), pname))
+        val pslot = bind_value(lib, ctx, builder, cache, plt, pv, pname, shared)?
+        slots.set(pname, pslot)
+        tyslots.set(pname, ph[pi])
+        pi = pi + 1
+    }
+    bind_captures(lib, ctx, builder, a, s, cache, slots, tyslots, r)?
+    emit_poll(lib, builder)?
+    val receiver = row_receiver(r)
+    set_return_target(lib, fref, a, row_result(r) ?? 0u32, row_name(r) == "main", ph.len())?
+    val fmod = row_module(r)
+    val fmast = row_ast(r, entry)
+    begin_body(fref, receiver, slots, row_body(r), fmast.arena)
+    replay_row(lib, ctx, module, a, s, cache, ftab, entry, dep_mods, mono_inprog, owner)
+    if replay_closure(a, s, r, ftab, mono_inprog) {
+        next_overlay_epoch()
+        Registry.register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)?
+    }
+    emit_body(lib, ctx, builder, fref, a, s, slots, tyslots, cache, r, entry, fmod, fmast)?
+    finish_roots(lib, ctx, builder, fref, r == 0)?
+    Ok(void)
+}

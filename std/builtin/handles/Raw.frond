@@ -1,0 +1,4 @@
+// Target-only declarations. The native backend verifies the ABI before lowering.
+fun raw_dispose(close: u64, handle: u64): void {}
+fun raw_os_WaitForSingleObject(handle: u64, ms: i32): i32 { 0 }
+fun raw_os_CloseHandle(handle: u64): i32 { 0 }

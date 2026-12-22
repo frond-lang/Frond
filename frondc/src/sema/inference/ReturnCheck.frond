@@ -1,0 +1,191 @@
+import syntax.Ast
+import types.Arena.{TypeArena, async_value, display, resolve}
+import sema.Semares.{SemaRes}
+import sema.Ictx.{ICtx}
+import sema.inference.Diagnostics.{add_error_at}
+
+// ── Check that non-void functions return a value ─────────────────────────────
+
+fun body_stmt_has_exit(ast: AstArena, stmt: i64): bool {
+    match ast.stmt(stmt).node {
+        ReturnS(value) => { value != null }
+        ThrowS(_) => { true }
+        LocalDeclS(_) => { false }
+        DeferS(_) => { false }
+        LoopS(body) => { body_expr_has_exit(ast, body) || !stmt_tree_has_break(ast, body) }
+        ForS(_, _, body) => { body_expr_has_exit(ast, body) }
+        WhileS(_, body) => { body_expr_has_exit(ast, body) }
+        ExprS(expr) => { body_expr_has_exit(ast, expr) }
+        _ => { false }
+    }
+}
+
+fun body_expr_has_exit(ast: AstArena, expr: i64): bool {
+    match ast.expr(expr).node {
+        LambdaE(_, _, _, _) => { false }
+        BlockE(stmts, trailing) => {
+            var found = false
+            var i: usize = 0
+            while i < stmts.len() && !found {
+                if body_stmt_has_exit(ast, stmts[i]) {
+                    found = true
+                }
+                i = i + 1
+            }
+            if found {
+                return true
+            }
+            match trailing {
+                null => { false }
+                t => { body_expr_has_exit(ast, t) }
+            }
+        },
+        IfE(_, then_branch, else_branch) => {
+            if body_expr_has_exit(ast, then_branch) {
+                return true
+            }
+            match else_branch {
+                null => { false }
+                e => { body_expr_has_exit(ast, e) }
+            }
+        },
+        MatchE(_, arms) => {
+            var found = false
+            var i: usize = 0
+            while i < arms.len() && !found {
+                if body_expr_has_exit(ast, arms[i].body) {
+                    found = true
+                }
+                i = i + 1
+            }
+            found
+        },
+        _ => { false }
+    }
+}
+
+fun stmt_tree_has_break(ast: AstArena, expr: i64): bool {
+    match ast.expr(expr).node {
+        LambdaE(_, _, _, _) => { false }
+        BlockE(stmts, trailing) => {
+            var found = false
+            var i: usize = 0
+            while i < stmts.len() && !found {
+                match ast.stmt(stmts[i]).node {
+                    BreakS => { found = true }
+                    ExprS(e) => {
+                        if stmt_tree_has_break(ast, e) {
+                            found = true
+                        }
+                    },
+                    ForS(_, _, b) => {
+                        if stmt_tree_has_break(ast, b) {
+                            found = true
+                        }
+                    },
+                    WhileS(_, b) => {
+                        if stmt_tree_has_break(ast, b) {
+                            found = true
+                        }
+                    },
+                    LoopS(b) => {
+                        if stmt_tree_has_break(ast, b) {
+                            found = true
+                        }
+                    },
+                    _ => {},
+                }
+                i = i + 1
+            }
+            if found {
+                return true
+            }
+            match trailing {
+                null => { false }
+                t => { stmt_tree_has_break(ast, t) }
+            }
+        },
+        IfE(_, then_branch, else_branch) => {
+            if stmt_tree_has_break(ast, then_branch) {
+                return true
+            }
+            match else_branch {
+                null => { false }
+                e => { stmt_tree_has_break(ast, e) }
+            }
+        },
+        MatchE(_, arms) => {
+            var found = false
+            var i: usize = 0
+            while i < arms.len() && !found {
+                if stmt_tree_has_break(ast, arms[i].body) {
+                    found = true
+                }
+                i = i + 1
+            }
+            found
+        },
+        _ => { false }
+    }
+}
+
+// Report an error when a non-declaration, non-void block has no tail expression and no return or throw.
+pub fun check_missing_return_value(ctx: ICtx, a: TypeArena, s: SemaRes, what: str, ret_ty0: u32,
+    body: i64, ast: AstArena, line: i64, column: i64): void {
+    var ret_ty = ret_ty0
+    var go = true
+    while go {
+        val resolved = resolve(a, ret_ty)
+        match Arena.get(a, resolved) {
+            TVoid => { return }
+            TAsync(_) => { ret_ty = async_value(a, resolved) }
+            _ => { go = false }
+        }
+    }
+    var stmts: i64[] = []
+    var trailing: i64? = null
+    match ast.expr(body).node {
+        BlockE(sts, trail) => {
+            stmts = sts
+            trailing = trail
+        },
+        _ => { return },
+    }
+    if trailing != null {
+        return
+    }
+    var i: usize = 0
+    while i < stmts.len() {
+        if body_stmt_has_exit(ast, stmts[i]) {
+            return
+        }
+        i = i + 1
+    }
+    add_error_at(s,
+        "missing return value: {what} declares return type '{display(a, ret_ty)}' but its body has no trailing expression and no 'return'/'throw' statement",
+        line, column)
+}
+
+// A synchronous function declares Throw but returns a bare tail value, as in a payload-leak case such as from_datetime_utc or scanln.
+pub fun check_throw_tail_wrapped(ctx: ICtx, a: TypeArena, s: SemaRes, what: str, ret_ty: u32,
+    body: i64, body_ty: u32, ast: AstArena, line: i64, column: i64): void {
+    match Arena.get(a, resolve(a, ret_ty)) {
+        TThrow(_) => {}
+        _ => { return }
+    }
+    match Arena.get(a, resolve(a, body_ty)) {
+        TThrow(_) => { return }
+        TTypeVar(_) => { return }
+        TUnknown => { return }
+        TNever => { return }
+        TVoid => { return }
+        _ => {},
+    }
+    match ast.expr(body).node {
+        BlockE(_, null) => { return }
+        _ => {},
+    }
+    add_error_at(s,
+        "{what} declares return type '{display(a, ret_ty)}' but its tail evaluates to '{display(a, body_ty)}': wrap it in Ok(..) — sync functions do not auto-wrap (a trailing '?' unwraps)",
+        line, column)
+}

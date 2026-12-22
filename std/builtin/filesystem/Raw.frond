@@ -1,0 +1,32 @@
+// Filesystem calls share the process path encoders.
+fun raw_os_GetDiskFreeSpaceExW(path: u64, available: u64, total: u64, free: u64): i32 { 0 }
+fun raw_os_statvfs(path: u64, stats: u64): i32 { 0 }
+fun raw_os_SetCurrentDirectoryW(path: u64): i32 { 0 }
+fun raw_os_CopyFileW(src: u64, dst: u64, exclusive: i32): i32 { 0 }
+fun raw_os__wchmod(path: u64, mode: i32): i32 { 0 }
+fun raw_os_GetFileAttributesW(path: u64): i32 { 0 }
+fun raw_os_GetFullPathNameW(path: u64, size: i32, buf: u64, part: u64): i32 { 0 }
+fun raw_os_GetFinalPathNameByHandleW(handle: u64, buf: u64, size: i32, flags: i32): i32 { 0 }
+fun raw_os_FindFirstFileW(pattern: u64, data: u64): u64 { 0u64 }
+fun raw_os_FindNextFileW(handle: u64, data: u64): i32 { 0 }
+fun raw_os_FindClose(handle: u64): i32 { 0 }
+fun raw_os_GetLastError(): i32 { 0 }
+fun raw_os_chdir(path: u64): i32 { 0 }
+fun raw_os_chmod(path: u64, mode: i32): i32 { 0 }
+fun raw_os_realpath(path: u64, buf: u64): u64 { 0u64 }
+fun raw_os_opendir(path: u64): u64 { 0u64 }
+fun raw_os_readdir(dir: u64): u64 { 0u64 }
+fun raw_os_closedir(dir: u64): i32 { 0 }
+fun raw_os_open(path: u64, flags: i32, mode: i32): i32 { 0 }
+fun raw_os_write(fd: i32, buf: u64, len: u64): i64 { 0i64 }
+fun raw_os_fstat(fd: i32, buf: u64): i32 { 0 }
+fun raw_os_ftruncate(fd: i32, len: i64): i32 { 0 }
+fun raw_os_WriteFile(file: u64, buf: u64, n: i32, written: u64, overlapped: u64): i32 { 0 }
+fun raw_os_DeleteFileW(path: u64): i32 { 0 }
+fun raw_os_LoadLibraryExW(path: u64, file: u64, flags: i32): u64 { 0u64 }
+fun raw_os_FreeLibrary(handle: u64): i32 { 0 }
+fun raw_os_QueryPerformanceCounter(value: u64): i32 { 0 }
+fun raw_os_mkstemp(path: u64): i32 { 0 }
+fun raw_os_unlink(path: u64): i32 { 0 }
+fun raw_os_dlopen(path: u64, mode: i32): u64 { 0u64 }
+fun raw_os_dlclose(handle: u64): i32 { 0 }

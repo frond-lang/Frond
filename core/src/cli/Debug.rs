@@ -1,4 +1,4 @@
-//! debug subcommand — diagnostic mode (tokens/ast/check/emit-c/full).
+//! debug subcommand — diagnostic mode (tokens/ast/check/sema/load/ty-ops/emit-c/full).
 
 use std::process;
 
@@ -18,6 +18,9 @@ pub fn cmd_debug(file: Option<String>, stage: Option<DebugStage>) {
     match stage {
         DebugStage::Tokens => debug_tokens(&source),
         DebugStage::Ast => debug_ast(&source),
+        DebugStage::Sema => super::Dump::dump_sema(&entry_path),
+        DebugStage::Load => super::Dump::dump_load(&entry_path),
+        DebugStage::TyOps => super::Dump::dump_tyops(),
         DebugStage::EmitC => debug_emit_c(&source),
         DebugStage::Check => debug_check(&source, &entry_path),
         DebugStage::Full => run_from_project(crate::pass::Optimizer::OptLevel::default(), true),
@@ -48,8 +51,7 @@ fn debug_ast(source: &str) {
     let mut sink = TokenCollector::new();
     lexer.tokenize_into(&mut sink);
     let tokens: Vec<Token<'_>> = sink.into_tokens();
-    let tokens_ref = arena.alloc_slice_copy(&tokens);
-    let mut parser = Parser::new(tokens_ref, &arena, ErrorCollector::new());
+    let mut parser = Parser::new(tokens, &arena, ErrorCollector::new());
 
     match parser.parse_module("stdin") {
         Ok(module) => {
@@ -74,8 +76,7 @@ fn debug_emit_c(source: &str) {
     let mut sink = TokenCollector::new();
     lexer.tokenize_into(&mut sink);
     let tokens: Vec<Token<'_>> = sink.into_tokens();
-    let tokens_ref = arena.alloc_slice_copy(&tokens);
-    let mut parser = Parser::new(tokens_ref, &arena, ErrorCollector::new());
+    let mut parser = Parser::new(tokens, &arena, ErrorCollector::new());
 
     match parser.parse_module("stdin") {
         Ok(module) => {

@@ -1,0 +1,237 @@
+// Each target component has its own AST, source coordinates and namespace.
+// Only the destination LLVM module is shared with application lowering.
+import std.os.Env
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import std.core.hash.Hash
+import module.Loader.{read_text}
+import module.Manifest.{parent_dir_of}
+import backend.runtime.Bundle.{bundled_sources, set_bundle}
+import backend.runtime.Alloc.{end_language_allocations}
+import syntax.Ast
+import syntax.Parse.{parse_module_text}
+import types.Arena
+import sema.Data.{SErr}
+import sema.Envs.{root}
+import sema.Semares.{new_semares}
+import sema.Ictx.{new_ictx}
+import sema.Modenv.{register_builtins}
+import sema.Check.{check_module_with_env}
+import sema.Mono.{ftabs_new, ftabs_register}
+import backend.Declarations.{collect_declarations}
+import backend.Functions.{emit_reachable}
+import backend.instance.Registry.{register_declarations}
+import backend.lower.ExprTypes.{reset_type_overlays}
+import backend.runtime.Externals.{needs_runtime, reset_externals}
+import backend.runtime.TargetModules.{bind_modules}
+import backend.runtime.System.{uses_network_runtime}
+import std.ffi.FfiError
+
+pub type RuntimeSources = RuntimeSources(pub files: str[], pub parts: str[])
+
+var build_sources: str = ""
+var build_files: str[] = []
+var build_parts: str[] = []
+var build_triple: str = ""
+
+fun components(region: bool, managed: bool, process: bool, windows: bool, bundle_all: bool): str[] {
+    val net = bundle_all || uses_network_runtime()
+    val io = bundle_all || needs_runtime("__embed_open") || needs_runtime("__os_set_cwd") || needs_runtime("__file_copy_raw") || needs_runtime("__file_chmod_raw") ||
+        needs_runtime("__fs_realpath_into") || needs_runtime("__dir_list_into") || needs_runtime("__os_disk_space_into")
+    var files = ["builtin/address/Raw", "std/core/mem/internal/Storage"]
+    if bundle_all || needs_runtime("__ffi_signature") { files = files ++ ["std/ffi/internal/Signature"] }
+    if bundle_all || needs_runtime("__sha256_into") || needs_runtime("__sha512_into") {
+        files = files ++ ["std/core/hash/internal/Sha2"]
+    }
+    if bundle_all || needs_runtime("__x25519") { files = files ++ ["std/crypto/internal/Curve25519"] }
+    if bundle_all || needs_runtime("__aes_gcm_seal") || needs_runtime("__aes_gcm_open") {
+        files = files ++ ["std/crypto/internal/Gcm"]
+    }
+    if bundle_all || needs_runtime("__ecdsa_p256_verify") || needs_runtime("__ecdsa_p384_verify") {
+        files = files ++ ["std/crypto/internal/Ecdsa"]
+    }
+    if bundle_all || needs_runtime("__frond_float_text") { files = files ++ ["std/core/str/internal/Decimal"] }
+    if bundle_all || needs_runtime("__rand_step") { files = files ++ ["std/rand/internal/Step"] }
+    if bundle_all || needs_runtime("__hex_encode") || needs_runtime("__hex_decode") ||
+        needs_runtime("__b64_encode") || needs_runtime("__b64_decode") {
+        files = files ++ ["std/encoding/internal/Codecs"]
+    }
+    if region || managed { files = files ++ ["std/core/mem/Layout", "std/core/mem/internal/Bump"] }
+    if region { files = files ++ ["std/core/mem/internal/Arena", "memory/target/Regions"] }
+    if managed || ((process || io) && windows) { files = files ++ ["builtin/handles/Raw"] }
+    if (managed || process || io) && windows { files = files ++ ["std/os/internal/handles/Windows"] }
+    if managed {
+        files = files ++ ["builtin/atomics/Raw", "builtin/thread/Raw", "std/core/atomics/internal/Word",
+            "std/core/mem/internal/Bitmap", "std/core/mem/internal/WordBuffer",
+            "std/os/internal/thread/Platform", "memory/target/heap/Immix", "memory/target/Resources",
+            "memory/target/lxr/Work", "memory/target/lxr/Worker", "memory/target/lxr/Trace",
+            "memory/target/lxr/Parallel", "memory/target/lxr/Lxr", "memory/target/concurrent/Events", "memory/target/concurrent/Tasks",
+            "memory/target/concurrent/Shared", "memory/target/concurrent/Transfer", "memory/target/concurrent/Threads"]
+    }
+    if !managed && (net || ((process || io) && !windows)) { files = files ++ ["builtin/thread/Raw"] }
+    if process || io || (net && !windows) { files = files ++ ["builtin/process/Raw"] }
+    if process || io {
+        files = files ++ ["std/os/internal/process/Process", "std/os/internal/process/Platform"]
+    }
+    if io || (process && !windows) { files = files ++ ["builtin/filesystem/Raw"] }
+    if io { files = files ++ ["std/io/internal/Platform"] }
+    if net { files = files ++ ["builtin/socket/Raw", "std/net/internal/Platform", "std/net/internal/Poll", "std/net/internal/Sockets"] }
+    files
+}
+
+fun relative_path(id: str, windows: bool): str {
+    val name = Str.replace(id, "/Platform", if windows { "/Windows" } else { "/Posix" })
+    if Str.starts_with(name, "builtin/") { return "std/" + name + ".frond" }
+    if Str.starts_with(name, "std/") { return name + ".frond" }
+    "frondc/src/" + name + ".frond"
+}
+
+async fun read_parts(src: str, std_root: str, files: str[], windows: bool): Async<Throw<str[], FfiError>> {
+    val chunks = List.empty<str>()
+    val override_dir = Env.get("FRONDC_RUNTIME")
+    var i: usize = 0
+    while i < files.len() {
+        val rel = relative_path(files[i], windows)
+        val path = if override_dir != "" { override_dir + "/" + rel }
+            else if Str.starts_with(rel, "std/") { std_root + Str.substring(rel, 3, rel.len()) }
+            else { src + "/" + files[i] + ".frond" }
+        match read_text(path).await() {
+            null => throw FfiError(Other, "cannot read " + path + " (FRONDC_RUNTIME expects a Frond source root)")
+            text => {
+                if Str.contains(text, "\u{1f}") || Str.contains(text, "\u{0}") {
+                    throw FfiError(Other, "unexpected control character in " + rel)
+                }
+                chunks.push(text)
+            }
+        }
+        i = i + 1
+    }
+    Ok(chunks.as_array())
+}
+
+// The source itself carries the dependency list. No AST or codegen cache
+// crosses this boundary. The fingerprint detects stale or truncated records.
+fun version(triple: str): str { "frond-target-10:restricted:" + triple }
+
+fun fingerprint(id: str, body: str): str {
+    val hash = Hash.fnv1a_bytes(body.bytes())
+    "{id}:{hash}"
+}
+
+pub async fun package_runtime(entry_path: str, std_root: str, triple: str, windows: bool): Async<Throw<void, FfiError>> {
+    val files = components(true, true, true, windows, true)
+    val src = parent_dir_of(entry_path)
+    val parts = read_parts(if src == "" { "." } else { src }, std_root, files, windows).await()?
+    // Keep the freshly read sources for this compile. The self-hosted path
+    // needs a subset again for lowering, so it can avoid splitting and
+    // hashing the serialized bundle it just created.
+    build_files = files
+    build_parts = parts
+    build_triple = triple
+    val records = List.empty<str>()
+    records.push(version(triple))
+    var i: usize = 0
+    while i < parts.len() {
+        records.push(fingerprint(files[i], parts[i]))
+        records.push(parts[i])
+        i = i + 1
+    }
+    build_sources = Str.join(records.as_array(), "\u{1f}")
+    set_bundle(build_sources)
+    Ok(void)
+}
+
+pub async fun load_runtime(std_root: str, triple: str, region: bool, managed: bool, process: bool, windows: bool, host_target: str): Async<Throw<RuntimeSources, FfiError>> {
+    val files = components(region, managed, process, windows, false)
+    if region && build_triple == triple && build_parts.len() == build_files.len() && build_parts.len() > 0 {
+        val selected = List.empty<str>()
+        var i: usize = 0
+        while i < files.len() {
+            var j: usize = 0
+            while j < build_files.len() && build_files[j] != files[i] {
+                j = j + 1
+            }
+            if j >= build_parts.len() {
+                throw FfiError(Other, "incomplete in-memory target bundle for " + files[i])
+            }
+            selected.push(build_parts[j])
+            i = i + 1
+        }
+        build_files = []
+        build_parts = []
+        return Ok(RuntimeSources(files, selected.as_array()))
+    }
+    val bundled = if region { build_sources } else { bundled_sources() }
+    // An embedded host bundle includes the host platform modules. Read the
+    // matching target sources for cross-compilation, keeping ABI checks on
+    // all embedded bundles that are actually consumed.
+    val cross = !region && triple != host_target
+    if cross || bundled == "" || (!region && Env.get("FRONDC_RUNTIME") != "") {
+        val parts = read_parts(std_root + "/../frondc/src", std_root, files, windows).await()?
+        return Ok(RuntimeSources(files, parts))
+    }
+    val names = components(true, true, true, windows, true)
+    val records = Str.split(bundled, "\u{1f}")
+    if records.len() != names.len() * 2 + 1 || records[0] != version(triple) {
+        throw FfiError(Other, "target bundle ABI or platform mismatch")
+    }
+    val parts = List.empty<str>()
+    var j: usize = 0
+    while j < names.len() {
+        val body = records[j * 2 + 2]
+        if records[j * 2 + 1] != fingerprint(names[j], body) {
+            throw FfiError(Other, "target bundle mismatch for " + names[j])
+        }
+        if parts.len() < files.len() && names[j] == files[parts.len()] { parts.push(body) }
+        j = j + 1
+    }
+    if parts.len() != files.len() { throw FfiError(Other, "incomplete target bundle") }
+    Ok(RuntimeSources(files, parts.as_array()))
+}
+
+pub fun lower_runtime(lib: Lib, ctx: u64, module: u64, source: RuntimeSources): Throw<void, FfiError> {
+    val a = types.Arena.new_interned_arena()
+    val s = new_semares()
+    s.restricted = true
+    val infer = new_ictx()
+    val env = root(s.env)
+    register_builtins(infer, a, s, env)
+    val modules = List.empty<ModuleAst>()
+    val tables = ftabs_new()
+    var i: usize = 0
+    while i < source.files.len() {
+        val name = source.files[i] + ".frond"
+        val m = match parse_module_text(source.parts[i], name) {
+            Error(e) => throw FfiError(Other, "{name}:{e.line}:{e.column}: {e.message}")
+            Ok(ast) => ast
+        }
+        modules.push(m)
+        ftabs_register(tables, m)
+        i = i + 1
+    }
+    val entry = match modules.get(0) {
+        null => throw FfiError(Other, "empty target manifest")
+        m => m
+    }
+    bind_modules(infer, a, s, env, modules, entry)?
+    val deps = List.empty<ModuleAst>()
+    i = 0
+    while i < modules.len() {
+        val m = modules.get(i) ?? entry
+        check_module_with_env(infer, a, s, m, env, modules, tables)
+        if s.errors.len() > 0 {
+            val e = s.errors.get(0) ?? SErr("", 0, 0, null)
+            throw FfiError(Other, "{m.name}:{e.line}:{e.column}: {e.message} ({s.errors.len()} errors)")
+        }
+        if i != 0 { deps.push(m) }
+        i = i + 1
+    }
+    reset_type_overlays()
+    reset_externals()
+    end_language_allocations()
+    val cache = Map.empty<str, u64>()
+    val decls = collect_declarations(entry, deps, true)?
+    val ft = register_declarations(lib, ctx, module, a, s, cache, entry, deps, env, decls, true)?
+    emit_reachable(lib, ctx, module, a, s, cache, entry, deps, ft, true)
+}

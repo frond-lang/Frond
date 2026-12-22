@@ -1,53 +1,179 @@
 // Math standard library — Trigonometric and hyperbolic functions
 //
-// Pure Frond implementation, algorithm: Taylor series + argument reduction.
-// Depends on Round.frond for fmod implementation, Power.frond for exp/log/sqrt implementation.
-// Generic functions use match x.type_name() to dispatch to the corresponding precision implementation.
+// Pure Frond implementation. f32 uses the f64 kernels followed by one
+// narrowing. f16 and f128 keep their precision-specific series.
 
-// ─── sin (sine, argument reduction + Taylor) ───
-// r = fmod(x, 2π), reduced to [-π,π]; sin(r) = r - r³/3! + r⁵/5! - ...
+// sin, cos and tan share a reduction to [-pi/4, pi/4]. The polynomials
+// approximate (sin(r)/r - 1)/z and (cos(r) - 1 + z/2)/z^2 for z = r^2.
+// Six Chebyshev coefficients each, grouped by even and odd powers of z.
+import std.core.reflect.Reflect
+fun sin_small(r: f64, tail: f64): f64 {
+    val z = r * r
+    val w = z * z
+    val a = z * 0x1.1111111110bb2p-7 - 0x1.5555555555555p-3
+    val b = z * 0x1.71de37968a100p-19 - 0x1.a01a019e83aaep-13
+    val c = z * 0x1.5e0b19f8b1451p-33 - 0x1.ae600b02b6262p-26
+    r + ((r * z) * (a + w * (b + w * c)) + tail * (1.0 - 0.5 * z))
+}
 
-@internal
-fun sin_f64_impl(x: f64): f64 {
-    val two_pi = 0x1.921fb54442d18p+2
-    val pi = 0x1.921fb54442d18p+1
-    var r = fmod_f64_impl(x, two_pi)
-    if r > pi { r = r - two_pi }
-    if r < 0.0 - pi { r = r + two_pi }
-    val r2 = r * r
-    var term = r
-    var sum = term
-    var f1 = 2
-    var f2 = 3
-    while f2 <= 29 {
-        term = (0.0 - term * r2) / f1 as f64 / f2 as f64
-        sum = sum + term
-        f1 = f1 + 2
-        f2 = f2 + 2
-    }
-    sum
+fun cos_small(r: f64, tail: f64): f64 {
+    val z = r * r
+    val w = z * z
+    val a = 0x1.5555555555555p-5 - z * 0x1.6c16c16c16967p-10
+    val b = 0x1.a01a019f4eb01p-16 - z * 0x1.27e4fa17da09ep-22
+    val c = 0x1.1eeb68e93b64cp-29 - z * 0x1.907da367a37cbp-37
+    1.0 - (0.5 * z - (w * (a + w * (b + w * c)) - r * tail))
 }
-@internal
-fun sin_f32_impl(x: f32): f32 {
-    val two_pi: f32 = 0x1.921fb6p+2
-    val pi: f32 = 0x1.921fb6p+1
-    var r = fmod_f32_impl(x, two_pi)
-    if r > pi { r = r - two_pi }
-    if r < 0.0 - pi { r = r + two_pi }
-    val r2 = r * r
-    var term = r
-    var sum = term
-    var f1 = 2
-    var f2 = 3
-    while f2 <= 19 {
-        term = (0.0 - term * r2) / f1 as f32 / f2 as f32
-        sum = sum + term
-        f1 = f1 + 2
-        f2 = f2 + 2
+
+// The quadrant is the nearest multiple of pi/2. For cosine add one
+// quadrant to the reconstruction only, so the input never loses low bits.
+fun trig_result(r: f64, tail: f64, quadrant: i32, op: i32): f64 {
+    if op == 2 {
+        // [4/4] Pade approximation to (tan(r) - r) / r^3.
+        val z = r * r
+        val w = z * z
+        val p0 = 0x1.5555555555555p-2 - z * 0x1.8c06c96818c07p-6
+        val p1 = 0x1.b2e8eed5f1046p-12 - z * 0x1.d508b0b0ce014p-20
+        val p = p0 + w * (p1 + w * 0x1.2a8c8d9673c52p-35)
+        val q0 = 1.0 - z * 0x1.e3dadf5d1e3dbp-2
+        val q1 = 0x1.d0691cc2efd96p-6 - z * 0x1.d752fb8dab02cp-12
+        val den = q0 + w * (q1 + w * 0x1.e2905353717c6p-20)
+        val correction = (r * z) * (p / den)
+        val estimate = r + correction
+        val t = r + (correction + tail * (1.0 + estimate * estimate))
+        if (quadrant & 1) == 0 { return t }
+        return -1.0 / t
     }
-    sum
+    val q = quadrant + op
+    val v = if (q & 1) == 0 { sin_small(r, tail) } else { cos_small(r, tail) }
+    if (q & 2) == 0 { v } else { 0.0 - v }
 }
-@internal
+
+// Fractional digits of 2/pi in base 2^24, starting at position 1.
+// A match avoids allocating a table for each large argument.
+fun two_over_pi_digit(i: i32): i64 {
+    match i {
+        1 => 0xa2f983i64,
+        2 => 0x6e4e44i64,
+        3 => 0x1529fci64,
+        4 => 0x2757d1i64,
+        5 => 0xf534ddi64,
+        6 => 0xc0db62i64,
+        7 => 0x95993ci64,
+        8 => 0x439041i64,
+        9 => 0xfe5163i64,
+        10 => 0xabdebbi64,
+        11 => 0xc561b7i64,
+        12 => 0x246e3ai64,
+        13 => 0x424dd2i64,
+        14 => 0xe00649i64,
+        15 => 0x2eea09i64,
+        16 => 0xd1921ci64,
+        17 => 0xfe1debi64,
+        18 => 0x1cb129i64,
+        19 => 0xa73ee8i64,
+        20 => 0x8235f5i64,
+        21 => 0x2ebb44i64,
+        22 => 0x84e99ci64,
+        23 => 0x7026b4i64,
+        24 => 0x5f7e41i64,
+        25 => 0x3991d6i64,
+        26 => 0x398353i64,
+        27 => 0x39f49ci64,
+        28 => 0x845f8bi64,
+        29 => 0xbdf928i64,
+        30 => 0x3b1ff8i64,
+        31 => 0x97ffdei64,
+        32 => 0x05980fi64,
+        33 => 0xef2f11i64,
+        34 => 0x8b5a0ai64,
+        35 => 0x6d1f6di64,
+        36 => 0x367ecfi64,
+        37 => 0x27cb09i64,
+        38 => 0xb74f46i64,
+        39 => 0x3f669ei64,
+        40 => 0x5fea2di64,
+        41 => 0x7527bai64,
+        42 => 0xc7ebe5i64,
+        43 => 0xf17b3di64,
+        44 => 0x0739f7i64,
+        45 => 0x8a5292i64,
+        46 => 0xea6bfbi64,
+        47 => 0x5fb11fi64,
+        48 => 0x8d5d08i64,
+        49 => 0x560330i64,
+        50 => 0x46fc7bi64,
+        _ => 0i64
+    }
+}
+
+// Payne-Hanek reduction. Scale |x| by exact powers of two and split
+// its 53 significant bits into at most four base-2^24 digits. Only
+// product digits 0..8 matter, since higher integer digits vanish mod 4.
+// Centering each digit before summing avoids cancellation near k*pi/2.
+fun trig_large(x: f64, op: i32): f64 {
+    var a = if x < 0.0 { 0.0 - x } else { x }
+    if !(a <= 0x1.fffffffffffffp+1023) { return x - x }
+    var e = 0
+    while a >= 0x1p+24 {
+        a = a * 0x1p-24
+        e = e + 1
+    }
+    val m0 = a as i64
+    a = (a - (m0 as f64)) * 0x1p+24
+    val m1 = a as i64
+    a = (a - (m1 as f64)) * 0x1p+24
+    val m2 = a as i64
+    val m3 = ((a - (m2 as f64)) * 0x1p+24) as i64
+    var carry = 0i64
+    var fraction = 0.0
+    var residual = 0.0
+    var i = 8
+    loop {
+        val k = e + i
+        val total = carry + m0 * two_over_pi_digit(k) + m1 * two_over_pi_digit(k - 1)
+            + m2 * two_over_pi_digit(k - 2) + m3 * two_over_pi_digit(k - 3)
+        if i == 0 {
+            val q = (total & 3i64) as i32
+            // Split the leading fraction so the high product is exact.
+            val lead = fraction * 0x1.0000002p+27
+            val hi = lead - (lead - fraction)
+            val lo = (fraction - hi) + residual
+            val top = hi * 0x1.921fb54000000p+0
+            val rest = lo * 0x1.921fb54442d18p+0 + hi * 0x1.10b4611a62633p-30
+            val r = top + rest
+            val tail = (top - r) + rest
+            if x < 0.0 { return trig_result(0.0 - r, 0.0 - tail, 0 - q, op) }
+            return trig_result(r, tail, q, op)
+        }
+        carry = (total + 8388608i64) >> 24
+        val digit = total - (carry << 24)
+        val sum = (digit as f64) + fraction
+        residual = (fraction - (sum - (digit as f64)) + residual) * 0x1p-24
+        fraction = sum * 0x1p-24
+        i = i - 1
+    }
+}
+
+fun trig_f64(x: f64, op: i32): f64 {
+    if !(x >= -0x1p+19 && x <= 0x1p+19) { return trig_large(x, op) }
+    if x == 0.0 { return if op == 1 { 1.0 } else { x } }
+    // Cody-Waite reduction. The first two pi/2 pieces have at most 33 bits.
+    // Their products with this bounded integer are exact in binary64.
+    // Spacing at 1.5 * 2^52 is exactly one. Adding and subtracting
+    // that bias rounds to the nearest quadrant for either sign.
+    val n = (x * 0x1.45f306dc9c883p-1 + 0x1.8p+52) - 0x1.8p+52
+    val q = n as i32
+    val a = x - n * 0x1.921fb54400000p+0
+    val mid = n * 0x1.0b4611a600000p-34
+    val b = a - mid
+    val rest = ((a - b) - mid) - n * 0x1.3198a2e037073p-69
+    val r = b + rest
+    trig_result(r, (b - r) + rest, q, op)
+}
+
+fun sin_f64_impl(x: f64): f64 { trig_f64(x, 0) }
+fun sin_f32_impl(x: f32): f32 { trig_f64(x as f64, 0) as f32 }
 fun sin_f16_impl(x: f16): f16 {
     val two_pi: f16 = 0x1.92p+2f16
     val pi: f16 = 0x1.92p+1f16
@@ -67,7 +193,6 @@ fun sin_f16_impl(x: f16): f16 {
     }
     sum
 }
-@internal
 fun sin_f128_impl(x: f128): f128 {
     val two_pi = 0x1.921fb54442d18469898cc51701b8p+2f128
     val pi = 0x1.921fb54442d18469898cc51701b8p+1f128
@@ -98,24 +223,14 @@ pub fun sin<T>(x: T): T {
     }
 }
 
-// ─── cos (cosine, cos(x) = sin(x + π/2)) ───
+// ─── cos (cosine) ───
 
-@internal
-fun cos_f64_impl(x: f64): f64 {
-    val pi_half = 0x1.921fb54442d18p+0
-    sin_f64_impl(x + pi_half)
-}
-@internal
-fun cos_f32_impl(x: f32): f32 {
-    val pi_half: f32 = 0x1.921fb6p+0
-    sin_f32_impl(x + pi_half)
-}
-@internal
+fun cos_f64_impl(x: f64): f64 { trig_f64(x, 1) }
+fun cos_f32_impl(x: f32): f32 { trig_f64(x as f64, 1) as f32 }
 fun cos_f16_impl(x: f16): f16 {
     val pi_half: f16 = 0x1.92p+0f16
     sin_f16_impl(x + pi_half)
 }
-@internal
 fun cos_f128_impl(x: f128): f128 {
     val pi_half = 0x1.921fb54442d18469898cc51701b8p+0f128
     sin_f128_impl(x + pi_half)
@@ -131,30 +246,16 @@ pub fun cos<T>(x: T): T {
     }
 }
 
-// ─── tan (tangent, sin(x)/cos(x), returns Inf when cos==0) ───
+// ─── tan (tangent) ───
 
-@internal
-fun tan_f64_impl(x: f64): f64 {
-    val s = sin_f64_impl(x)
-    val c = cos_f64_impl(x)
-    if c == 0.0 { return 1.0 / 0.0 }
-    s / c
-}
-@internal
-fun tan_f32_impl(x: f32): f32 {
-    val s = sin_f32_impl(x)
-    val c = cos_f32_impl(x)
-    if c == 0.0 { return Math.inf_f32() }
-    s / c
-}
-@internal
+fun tan_f64_impl(x: f64): f64 { trig_f64(x, 2) }
+fun tan_f32_impl(x: f32): f32 { trig_f64(x as f64, 2) as f32 }
 fun tan_f16_impl(x: f16): f16 {
     val s = sin_f16_impl(x)
     val c = cos_f16_impl(x)
     if c == 0.0 { return 1.0f16 / 0.0f16 }
     s / c
 }
-@internal
 fun tan_f128_impl(x: f128): f128 {
     val s = sin_f128_impl(x)
     val c = cos_f128_impl(x)
@@ -174,28 +275,24 @@ pub fun tan<T>(x: T): T {
 
 // ─── sinh (hyperbolic sine, (exp(x) - exp(-x)) / 2) ───
 
-@internal
 fun sinh_f64_impl(x: f64): f64 {
     val ex = exp_f64_impl(x)
     val enx = exp_f64_impl(0.0 - x)
     val diff = ex - enx
     diff / 2.0
 }
-@internal
 fun sinh_f32_impl(x: f32): f32 {
     val ex = exp_f32_impl(x)
     val enx = exp_f32_impl(0.0 - x)
     val diff = ex - enx
     diff / 2.0
 }
-@internal
 fun sinh_f16_impl(x: f16): f16 {
     val ex = exp_f16_impl(x)
     val enx = exp_f16_impl(0.0 - x)
     val diff = ex - enx
     diff / 2.0
 }
-@internal
 fun sinh_f128_impl(x: f128): f128 {
     val ex = exp_f128_impl(x)
     val enx = exp_f128_impl(0.0 - x)
@@ -215,28 +312,24 @@ pub fun sinh<T>(x: T): T {
 
 // ─── cosh (hyperbolic cosine, (exp(x) + exp(-x)) / 2) ───
 
-@internal
 fun cosh_f64_impl(x: f64): f64 {
     val ex = exp_f64_impl(x)
     val enx = exp_f64_impl(0.0 - x)
     val sum = ex + enx
     sum / 2.0
 }
-@internal
 fun cosh_f32_impl(x: f32): f32 {
     val ex = exp_f32_impl(x)
     val enx = exp_f32_impl(0.0 - x)
     val sum = ex + enx
     sum / 2.0
 }
-@internal
 fun cosh_f16_impl(x: f16): f16 {
     val ex = exp_f16_impl(x)
     val enx = exp_f16_impl(0.0 - x)
     val sum = ex + enx
     sum / 2.0
 }
-@internal
 fun cosh_f128_impl(x: f128): f128 {
     val ex = exp_f128_impl(x)
     val enx = exp_f128_impl(0.0 - x)
@@ -256,7 +349,6 @@ pub fun cosh<T>(x: T): T {
 
 // ─── tanh (hyperbolic tangent, (exp(x) - exp(-x)) / (exp(x) + exp(-x))) ───
 
-@internal
 fun tanh_f64_impl(x: f64): f64 {
     val ex = exp_f64_impl(x)
     val enx = exp_f64_impl(0.0 - x)
@@ -264,7 +356,6 @@ fun tanh_f64_impl(x: f64): f64 {
     val sum = ex + enx
     diff / sum
 }
-@internal
 fun tanh_f32_impl(x: f32): f32 {
     val ex = exp_f32_impl(x)
     val enx = exp_f32_impl(0.0 - x)
@@ -272,7 +363,6 @@ fun tanh_f32_impl(x: f32): f32 {
     val sum = ex + enx
     diff / sum
 }
-@internal
 fun tanh_f16_impl(x: f16): f16 {
     val ex = exp_f16_impl(x)
     val enx = exp_f16_impl(0.0 - x)
@@ -280,7 +370,6 @@ fun tanh_f16_impl(x: f16): f16 {
     val sum = ex + enx
     diff / sum
 }
-@internal
 fun tanh_f128_impl(x: f128): f128 {
     val ex = exp_f128_impl(x)
     val enx = exp_f128_impl(0.0 - x)
@@ -303,7 +392,6 @@ pub fun tanh<T>(x: T): T {
 // |x|<=1: atan(x) = x - x³/3 + x⁵/5 - ...
 // |x|>1:  atan(x) = ±(π/2 - atan(1/|x|))
 
-@internal
 fun atan_f64_impl(x: f64): f64 {
     val pi_half = 0x1.921fb54442d18p+0
     if x == 0.0 { return 0.0 }
@@ -328,7 +416,6 @@ fun atan_f64_impl(x: f64): f64 {
     if x < 0.0 { result = 0.0 - result }
     result
 }
-@internal
 fun atan_f32_impl(x: f32): f32 {
     val pi_half: f32 = 0x1.921fb6p+0
     if x == 0.0 { return 0.0 }
@@ -353,7 +440,6 @@ fun atan_f32_impl(x: f32): f32 {
     if x < 0.0 { result = 0.0 - result }
     result
 }
-@internal
 fun atan_f16_impl(x: f16): f16 {
     val pi_half: f16 = 0x1.92p+0f16
     if x == 0.0 { return 0.0 }
@@ -378,7 +464,6 @@ fun atan_f16_impl(x: f16): f16 {
     if x < 0.0 { result = 0.0 - result }
     result
 }
-@internal
 fun atan_f128_impl(x: f128): f128 {
     val pi_half = 0x1.921fb54442d18469898cc51701b8p+0f128
     if x == 0.0 { return 0.0 }
@@ -417,7 +502,6 @@ pub fun atan<T>(x: T): T {
 // ─── asin (arcsine, atan(x / sqrt(1-x²))) ───
 // |x|>1 returns NaN, x==±1 returns ±π/2
 
-@internal
 fun asin_f64_impl(x: f64): f64 {
     val pi_half = 0x1.921fb54442d18p+0
     if x > 1.0 || x < 0.0 - 1.0 { return 0.0 / 0.0 }
@@ -425,7 +509,6 @@ fun asin_f64_impl(x: f64): f64 {
     if x == 0.0 - 1.0 { return 0.0 - pi_half }
     atan_f64_impl(x / sqrt_f64_impl(1.0 - x * x))
 }
-@internal
 fun asin_f32_impl(x: f32): f32 {
     val pi_half: f32 = 0x1.921fb6p+0
     if x > 1.0 || x < 0.0 - 1.0 { return Math.nan_f32() }
@@ -433,7 +516,6 @@ fun asin_f32_impl(x: f32): f32 {
     if x == 0.0 - 1.0 { return 0.0 - pi_half }
     atan_f32_impl(x / sqrt_f32_impl(1.0 - x * x))
 }
-@internal
 fun asin_f16_impl(x: f16): f16 {
     val pi_half: f16 = 0x1.92p+0f16
     if x > 1.0 || x < 0.0 - 1.0 { return 0.0f16 / 0.0f16 }
@@ -441,7 +523,6 @@ fun asin_f16_impl(x: f16): f16 {
     if x == 0.0 - 1.0 { return 0.0 - pi_half }
     atan_f16_impl(x / sqrt_f16_impl(1.0 - x * x))
 }
-@internal
 fun asin_f128_impl(x: f128): f128 {
     val pi_half = 0x1.921fb54442d18469898cc51701b8p+0f128
     if x > 1.0 || x < 0.0 - 1.0 { return 0.0f128 / 0.0f128 }
@@ -462,22 +543,18 @@ pub fun asin<T>(x: T): T {
 
 // ─── acos (arccosine, π/2 - asin(x)) ───
 
-@internal
 fun acos_f64_impl(x: f64): f64 {
     val pi_half = 0x1.921fb54442d18p+0
     pi_half - asin_f64_impl(x)
 }
-@internal
 fun acos_f32_impl(x: f32): f32 {
     val pi_half: f32 = 0x1.921fb6p+0
     pi_half - asin_f32_impl(x)
 }
-@internal
 fun acos_f16_impl(x: f16): f16 {
     val pi_half: f16 = 0x1.92p+0f16
     pi_half - asin_f16_impl(x)
 }
-@internal
 fun acos_f128_impl(x: f128): f128 {
     val pi_half = 0x1.921fb54442d18469898cc51701b8p+0f128
     pi_half - asin_f128_impl(x)
@@ -496,7 +573,6 @@ pub fun acos<T>(x: T): T {
 // ─── atan2 (four-quadrant arctangent) ───
 // x>0: atan(y/x); x<0: y>=0 → atan(y/x)+π, y<0 → atan(y/x)-π; x==0: y>0 → π/2, y<0 → -π/2, y==0 → 0
 
-@internal
 fun atan2_f64_impl(y: f64, x: f64): f64 {
     val pi = 0x1.921fb54442d18p+1
     val pi_half = 0x1.921fb54442d18p+0
@@ -509,7 +585,6 @@ fun atan2_f64_impl(y: f64, x: f64): f64 {
     if y < 0.0 { return 0.0 - pi_half }
     0.0
 }
-@internal
 fun atan2_f32_impl(y: f32, x: f32): f32 {
     val pi: f32 = 0x1.921fb6p+1
     val pi_half: f32 = 0x1.921fb6p+0
@@ -522,7 +597,6 @@ fun atan2_f32_impl(y: f32, x: f32): f32 {
     if y < 0.0 { return 0.0 - pi_half }
     0.0
 }
-@internal
 fun atan2_f16_impl(y: f16, x: f16): f16 {
     val pi: f16 = 0x1.92p+1f16
     val pi_half: f16 = 0x1.92p+0f16
@@ -535,7 +609,6 @@ fun atan2_f16_impl(y: f16, x: f16): f16 {
     if y < 0.0 { return 0.0 - pi_half }
     0.0
 }
-@internal
 fun atan2_f128_impl(y: f128, x: f128): f128 {
     val pi = 0x1.921fb54442d18469898cc51701b8p+1f128
     val pi_half = 0x1.921fb54442d18469898cc51701b8p+0f128
@@ -561,19 +634,15 @@ pub fun atan2<T>(y: T, x: T): T {
 
 // ─── asinh (inverse hyperbolic sine, log(x + sqrt(x² + 1))) ───
 
-@internal
 fun asinh_f64_impl(x: f64): f64 {
     log_f64_impl(x + sqrt_f64_impl(x * x + 1.0))
 }
-@internal
 fun asinh_f32_impl(x: f32): f32 {
     log_f32_impl(x + sqrt_f32_impl(x * x + 1.0))
 }
-@internal
 fun asinh_f16_impl(x: f16): f16 {
     log_f16_impl(x + sqrt_f16_impl(x * x + 1.0))
 }
-@internal
 fun asinh_f128_impl(x: f128): f128 {
     log_f128_impl(x + sqrt_f128_impl(x * x + 1.0))
 }
@@ -591,22 +660,18 @@ pub fun asinh<T>(x: T): T {
 // ─── acosh (inverse hyperbolic cosine, log(x + sqrt(x² - 1))) ───
 // x<1 returns NaN
 
-@internal
 fun acosh_f64_impl(x: f64): f64 {
     if x < 1.0 { return 0.0 / 0.0 }
     log_f64_impl(x + sqrt_f64_impl(x * x - 1.0))
 }
-@internal
 fun acosh_f32_impl(x: f32): f32 {
     if x < 1.0 { return Math.nan_f32() }
     log_f32_impl(x + sqrt_f32_impl(x * x - 1.0))
 }
-@internal
 fun acosh_f16_impl(x: f16): f16 {
     if x < 1.0 { return 0.0f16 / 0.0f16 }
     log_f16_impl(x + sqrt_f16_impl(x * x - 1.0))
 }
-@internal
 fun acosh_f128_impl(x: f128): f128 {
     if x < 1.0 { return 0.0f128 / 0.0f128 }
     log_f128_impl(x + sqrt_f128_impl(x * x - 1.0))
@@ -625,22 +690,18 @@ pub fun acosh<T>(x: T): T {
 // ─── atanh (inverse hyperbolic tangent, 0.5 * log((1+x)/(1-x))) ───
 // |x|>=1 returns NaN
 
-@internal
 fun atanh_f64_impl(x: f64): f64 {
     if x >= 1.0 || x <= 0.0 - 1.0 { return 0.0 / 0.0 }
     0.5 * log_f64_impl((1.0 + x) / (1.0 - x))
 }
-@internal
 fun atanh_f32_impl(x: f32): f32 {
     if x >= 1.0 || x <= 0.0 - 1.0 { return Math.nan_f32() }
     0.5 * log_f32_impl((1.0 + x) / (1.0 - x))
 }
-@internal
 fun atanh_f16_impl(x: f16): f16 {
     if x >= 1.0 || x <= 0.0 - 1.0 { return 0.0f16 / 0.0f16 }
     0.5 * log_f16_impl((1.0 + x) / (1.0 - x))
 }
-@internal
 fun atanh_f128_impl(x: f128): f128 {
     if x >= 1.0 || x <= 0.0 - 1.0 { return 0.0f128 / 0.0f128 }
     0.5 * log_f128_impl((1.0 + x) / (1.0 - x))

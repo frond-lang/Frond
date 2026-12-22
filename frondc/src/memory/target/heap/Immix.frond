@@ -1,0 +1,311 @@
+import builtin.address.Raw.{raw_fill, raw_load, raw_load32, raw_load8, raw_os_free, raw_os_malloc, raw_store, raw_store32, raw_store8, raw_trap}
+import memory.target.lxr.Lxr.{initialize_heap}
+import std.core.atomics.internal.Word.{load_acquire, store_release}
+import std.core.mem.Layout.{aligned_size}
+import std.core.mem.internal.Bump.{try_bump}
+
+// A normal block contains 128 lines of 256 bytes. Metadata is outside the
+// payload. Offsets 0..88 are list/index links and accounting. At +96 there
+// are 32 words of mature object starts, +352 holds 128 line occupancy counts,
+// +480 holds a generation per line. Large blocks have exactly one start.
+// Object prefix: descriptor, then aligned extent | two RC bits | mark | pin.
+// A forwarding stub has zero count, with the destination in the descriptor.
+var blocks: u64 = 0
+var index_table: u64 = 0
+var pending_blocks: u64 = 0
+var empty_blocks: u64 = 0
+var empty_count: u64 = 0
+var partial_blocks: u64 = 0
+var touched_blocks: u64 = 0
+var changed_blocks: u64 = 0
+var committed: u64 = 0
+var occupied: u64 = 0
+var allocated: u64 = 0
+var promoted: u64 = 0
+var stamp: u64 = 0
+var allocators: u64 = 0
+var copy_limit: u64 = 0
+var copied_young: u64 = 0
+var copied_mature: u64 = 0
+var cancel_evacuation: bool = false
+var previous_roots: u64 = 0
+
+fun data_of(block: u64): u64 { block + 992 }
+fun large(block: u64): bool { raw_load(block + 16) != 32768 }
+fun bucket(addr: u64): u64 { index_table + ((addr >> 15) & 4095) * 8 }
+fun start_word(block: u64, obj: u64): u64 { block + 96 + ((obj - data_of(block) - 16) >> 10) * 8 }
+fun start_bit(block: u64, obj: u64): u64 { 1u64 << (((obj - data_of(block) - 16) >> 4) & 63) }
+
+fun owner(obj: u64): u64 {
+    if obj == 0 || (obj & 15) != 0 || index_table == 0 { return 0u64 }
+    var key = obj - 16
+    var i = 0u64
+    while i < 2 {
+        var block = raw_load(bucket(key))
+        while block != 0 {
+            val delta = obj - data_of(block) - 16
+            if delta == 0 || (delta < 32768 && !large(block)) { return block }
+            block = raw_load(block + 8)
+        }
+        key = key - 32768
+        i = i + 1
+    }
+    0u64
+}
+
+fun mature(block: u64, obj: u64): bool {
+    block != 0 && (load_acquire(start_word(block, obj)) & start_bit(block, obj)) != 0
+}
+
+fun index_block(block: u64): void {
+    val slot = bucket(data_of(block))
+    raw_store(block + 8, raw_load(slot))
+    raw_store(slot, block)
+    raw_store(block, blocks)
+    if blocks != 0 { raw_store(blocks + 88, block) }
+    blocks = block
+}
+
+fun publish_blocks(): void {
+    while pending_blocks != 0 {
+        val block = pending_blocks
+        pending_blocks = raw_load(block)
+        index_block(block)
+    }
+}
+
+fun forget_block(block: u64): void {
+    val prev = raw_load(block + 88)
+    val next = raw_load(block)
+    if prev == 0 { blocks = next } else { raw_store(prev, next) }
+    if next != 0 { raw_store(next + 88, prev) }
+    var slot = bucket(data_of(block))
+    while raw_load(slot) != block { slot = raw_load(slot) + 8 }
+    raw_store(slot, raw_load(block + 8))
+    if !large(block) && empty_count < 32 {
+        raw_store(block, empty_blocks)
+        empty_blocks = block
+        empty_count = empty_count + 1
+    } else {
+        committed = committed - raw_load(block + 16) - 992
+        raw_os_free(block)
+    }
+}
+
+fun new_block(size: u64, copying: bool): u64 {
+    var block = 0u64
+    if size == 32768 && empty_blocks != 0 {
+        block = empty_blocks
+        empty_blocks = raw_load(block)
+        empty_count = empty_count - 1
+    } else {
+        block = raw_os_malloc(size + 992)
+        if block == 0 {
+            if copying { return 0u64 }
+            raw_trap()
+        }
+        committed = committed + size + 992
+    }
+    raw_fill(block, 0u8, 992)
+    raw_store(block + 16, size)
+    raw_store(block + 64, 1)
+    if copying { index_block(block) } else {
+        raw_store(block, pending_blocks)
+        pending_blocks = block
+    }
+    touch(block)
+    block
+}
+
+// Newly allocated blocks and changed mature blocks have separate lists.
+// Only the collector mutates line counts. The mutator uses a snapshot of
+// available runs made at the last rendezvous, so it never races a decrement.
+fun touch(block: u64): void {
+    if raw_load(block + 40) == 0 {
+        raw_store(block + 40, 1)
+        raw_store(block + 32, touched_blocks)
+        touched_blocks = block
+    }
+}
+
+fun changed(block: u64): void {
+    if raw_load(block + 80) == 0 {
+        raw_store(block + 80, 1)
+        raw_store(block + 72, changed_blocks)
+        changed_blocks = block
+    }
+}
+
+// After a full collection with no live objects keep two spare blocks.
+fun trim_empty_blocks(): void {
+    while empty_count > 2 {
+        val block = empty_blocks
+        empty_blocks = raw_load(block)
+        empty_count = empty_count - 1
+        committed = committed - 33760
+        raw_os_free(block)
+    }
+}
+
+// Free run descriptors live in the first five words of the free line itself.
+// The head is doubly linked to remove it in constant time before rebuilding.
+fun remove_runs(block: u64): void {
+    var run = raw_load(block + 56)
+    while run != 0 {
+        val prev = raw_load(run + 8)
+        val next = raw_load(run)
+        if prev == 0 { partial_blocks = next } else { raw_store(prev, next) }
+        if next != 0 { raw_store(next + 8, prev) }
+        run = raw_load(run + 32)
+    }
+    raw_store(block + 56, 0)
+}
+
+fun rebuild_runs(block: u64): void {
+    remove_runs(block)
+    if raw_load(block + 24) == 0 && raw_load(block + 48) == 0 {
+        forget_block(block)
+        return
+    }
+    raw_store(block + 64, 0)
+    if large(block) || raw_load(block + 48) != 0 { return }
+    var line = 0u64
+    while line < 128 {
+        if raw_load8(block + 352 + line) != 0 {
+            line = line + 1
+            continue
+        }
+        val first = line
+        while line < 128 && raw_load8(block + 352 + line) == 0 { line = line + 1 }
+        val run = data_of(block) + first * 256
+        raw_store(run, partial_blocks)
+        raw_store(run + 8, 0)
+        raw_store(run + 16, block)
+        raw_store(run + 24, data_of(block) + line * 256)
+        raw_store(run + 32, raw_load(block + 56))
+        if partial_blocks != 0 { raw_store(partial_blocks + 8, run) }
+        partial_blocks = run
+        raw_store(block + 56, run)
+    }
+}
+
+fun merge_changes(): void {
+    while changed_blocks != 0 {
+        val block = changed_blocks
+        changed_blocks = raw_load(block + 72)
+        raw_store(block + 80, 0)
+        touch(block)
+    }
+}
+
+fun sweep_touched(): void {
+    raw_fill(allocators, 0u8, 96)
+    merge_changes()
+    while touched_blocks != 0 {
+        val block = touched_blocks
+        touched_blocks = raw_load(block + 32)
+        raw_store(block + 40, 0)
+        rebuild_runs(block)
+    }
+}
+
+fun refill(cursor: u64, stride: u64, copying: bool): u64 {
+    var run = partial_blocks
+    var tries = 0u64
+    while run != 0 && tries < 8 {
+        val end = raw_load(run + 24)
+        if end - run >= stride {
+            val block = raw_load(run + 16)
+            // A block's newest available run is first in the global list.
+            if raw_load(block + 56) == run {
+                val prev = raw_load(run + 8)
+                val next = raw_load(run)
+                if prev == 0 { partial_blocks = next } else { raw_store(prev, next) }
+                if next != 0 { raw_store(next + 8, prev) }
+                raw_store(block + 56, raw_load(run + 32))
+                raw_store(cursor + 8, end)
+                raw_store(cursor + 16, block)
+                touch(block)
+                return run
+            }
+        }
+        run = raw_load(run)
+        tries = tries + 1
+    }
+    val block = new_block(32768, copying)
+    if block == 0 { return 0u64 }
+    raw_store(cursor + 8, data_of(block) + 32768)
+    raw_store(cursor + 16, block)
+    data_of(block)
+}
+
+fun bump(stride: u64, copying: bool): u64 {
+    if stride > 16384 {
+        // Reserve a distinct size sentinel even for an exactly 32 KiB object.
+        val size = if stride == 32768 { 32784u64 } else { stride }
+        return data_of(new_block(size, false)) + 16
+    }
+    var cursor = allocators
+    if copying { cursor = cursor + 48 }
+    if stride > 256 && raw_load(cursor + 8) - raw_load(cursor) < stride { cursor = cursor + 24 }
+    var p = raw_load(cursor)
+    if raw_load(cursor + 8) - p < stride {
+        p = refill(cursor, stride, copying)
+        if p == 0 { return 0u64 }
+    }
+    raw_store(cursor, p + stride)
+    p + 16
+}
+
+fun rt_frond_gc_alloc(size: u64, layout: u64): u64 {
+    if size > 0x7ffffffffffff000u64 { raw_trap() }
+    if allocators == 0 { initialize_heap() }
+    val stride = aligned_size(size, 16) + 16
+    val start = if stride <= 256 { try_bump(allocators, stride) } else { 0u64 }
+    val obj = if start != 0 { start + 16 } else { bump(stride, false) }
+    raw_store(obj - 16, layout)
+    raw_store(obj - 8, stride)
+    if layout != 0 { raw_fill(obj, 0u8, size) }
+    allocated = allocated + stride
+    obj
+}
+
+fun rt_frond_gc_box(size: u64, layout: u64): u64 { rt_frond_gc_alloc(size, layout) }
+fun rt_frond_gc_bytes(size: u64): u64 { rt_frond_gc_alloc(size, 0) }
+
+fun extent(obj: u64): u64 { raw_load(obj - 8) & 0xfffffffffffffff0u64 }
+fun first_line(block: u64, obj: u64): u64 { (obj - data_of(block) - 16) >> 8 }
+fun generation(block: u64, obj: u64): u64 {
+    raw_load32(block + 480 + first_line(block, obj) * 4) as u64
+}
+
+fun account(block: u64, obj: u64, add: bool): void {
+    val slot = start_word(block, obj)
+    val bit = start_bit(block, obj)
+    val size = extent(obj)
+    if add {
+        store_release(slot, load_acquire(slot) | bit)
+        raw_store(block + 24, raw_load(block + 24) + size)
+        occupied = occupied + size
+    } else {
+        store_release(slot, load_acquire(slot) ^ bit)
+        raw_store(block + 24, raw_load(block + 24) - size)
+        occupied = occupied - size
+        changed(block)
+    }
+    var line = first_line(block, obj)
+    val last = if large(block) { 0u64 } else { (obj - data_of(block) - 17 + size) >> 8 }
+    while line <= last {
+        val ptr = block + 352 + line
+        val n = raw_load8(ptr)
+        if add {
+            if n == 0 {
+                stamp = stamp + 1
+                if (stamp & 0xffffffffu64) == 0 { cancel_evacuation = true }
+                raw_store32(block + 480 + line * 4, stamp as u32)
+            }
+            raw_store8(ptr, n + 1)
+        } else { raw_store8(ptr, n - 1) }
+        line = line + 1
+    }
+}

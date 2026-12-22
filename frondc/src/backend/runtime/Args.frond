@@ -1,0 +1,181 @@
+import backend.Llvm
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.layout.Scalar.{llty_for, opaque_ptr}
+import backend.runtime.Externals.{external_fn, has_external, register_external}
+import backend.Target.{current_module, target_windows}
+import std.ffi.FfiError
+
+// Store the CRT argument vector once, before any worker can read it.
+// Windows uses wide arguments to preserve characters outside the active
+// code page. Proc.args() exposes UTF-8 bytes and omits the program name.
+var rt_argc_g: u64 = 0
+var rt_argv_g: u64 = 0
+
+pub fun emit_rt_args(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    if has_external("__os_arg_count") {
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    rt_argc_g = Llvm.add_global(lib, module, i32ty, "frond_rt_argc")?
+    Llvm.set_linkage_private(lib, rt_argc_g)?
+    Llvm.set_initializer(lib, rt_argc_g, Llvm.const_int(lib, i32ty, 0u64, false)?)?
+    rt_argv_g = Llvm.add_global(lib, module, ptrty, "frond_rt_argv")?
+    Llvm.set_linkage_private(lib, rt_argv_g)?
+    Llvm.set_initializer(lib, rt_argv_g, Llvm.const_null(lib, ptrty)?)?
+    // Clamp the argument count to zero if the CRT supplies no program name.
+    val cnt_ft = Llvm.function_type0(lib, i32ty, false)?
+    val cnt_fn = Llvm.add_function(lib, module, "__os_arg_count", cnt_ft)?
+    Llvm.set_linkage_private(lib, cnt_fn)?
+    {
+        val builder = Llvm.create_builder(lib, ctx)?
+        val blk = Llvm.append_block(lib, ctx, cnt_fn, "entry")?
+        Llvm.position_builder_at_end(lib, builder, blk)?
+        val ac = Llvm.build_load(lib, builder, i32ty, rt_argc_g, "ac")?
+        val one = Llvm.const_int(lib, i32ty, 1u64, false)?
+        val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+        val dec = Llvm.build_sub(lib, builder, ac, one, "dec")?
+        val neg = Llvm.build_icmp(lib, builder, dec, zero, 40u32, "neg")?
+        val clamped = Llvm.build_select(lib, builder, neg, zero, dec, "n")?
+        Llvm.build_ret(lib, builder, clamped)?
+        Llvm.dispose_builder(lib, builder)
+    }
+    register_external("__os_arg_count", cnt_fn, cnt_ft, [], false)
+    // The C ABI passes the byte slice as a pointer and a length.
+    val get_ft = Llvm.function_type(lib, i64ty, [i32ty, ptrty, i64ty], false)?
+    val get_fn = Llvm.add_function(lib, module, "__os_arg_get_into", get_ft)?
+    Llvm.set_linkage_private(lib, get_fn)?
+    {
+        val builder = Llvm.create_builder(lib, ctx)?
+        val fref = get_fn
+        val entry_blk = Llvm.append_block(lib, ctx, fref, "entry")?
+        Llvm.position_builder_at_end(lib, builder, entry_blk)?
+        val iv = Llvm.get_param(lib, fref, 0u32)?
+        val buf = Llvm.get_param(lib, fref, 1u32)?
+        val zero32 = Llvm.const_int(lib, i32ty, 0u64, false)?
+        val one32 = Llvm.const_int(lib, i32ty, 1u64, false)?
+        val one64 = Llvm.const_int(lib, i64ty, 1u64, false)?
+        val m1 = Llvm.const_int(lib, i64ty, 18446744073709551615u64, true)?
+        val m2 = Llvm.const_int(lib, i64ty, 18446744073709551614u64, true)?
+        // Return -1 when i < 0 or i >= argc - 1.
+        val ac32 = Llvm.build_load(lib, builder, i32ty, rt_argc_g, "ac")?
+        val fwd = Llvm.build_sub(lib, builder, ac32, one32, "fwd")?
+        val iv64 = Llvm.build_sext(lib, builder, iv, i64ty, "iv64")?
+        val fwd64 = Llvm.build_sext(lib, builder, fwd, i64ty, "fwd64")?
+        val zero64 = Llvm.const_int(lib, i64ty, 0u64, false)?
+        val lt0 = Llvm.build_icmp(lib, builder, iv64, zero64, 40u32, "lt0")?
+        val geN = Llvm.build_icmp(lib, builder, iv64, fwd64, 39u32, "geN")?
+        val oob = Llvm.build_or(lib, builder, lt0, geN, "oob")?
+        val oob_blk = Llvm.append_block(lib, ctx, fref, "oob")?
+        val ok_blk = Llvm.append_block(lib, ctx, fref, "ok")?
+        Llvm.build_cond_br(lib, builder, oob, oob_blk, ok_blk)?
+        Llvm.position_builder_at_end(lib, builder, oob_blk)?
+        Llvm.build_ret(lib, builder, m1)?
+        Llvm.position_builder_at_end(lib, builder, ok_blk)?
+        // Skip argv[0], which holds the program name.
+        val argvp = Llvm.build_load(lib, builder, ptrty, rt_argv_g, "argvp")?
+        val idx64 = Llvm.build_add(lib, builder, iv64, one64, "idx")?
+        // Each char* entry occupies 8 bytes. GEP on the i8 base type therefore uses a byte offset of index times 8.
+        val c8i = Llvm.const_int(lib, i64ty, 8u64, false)?
+        val byteoff = Llvm.build_mul(lib, builder, idx64, c8i, "bo")?
+        val argvp8 = Llvm.build_inbounds_gep2(lib, builder, i8ty, argvp, [byteoff], "av8")?
+        val argp = Llvm.build_load(lib, builder, ptrty, argvp8, "argp")?
+        // Reserve room for a terminator, but only write the argument bytes.
+        // Leave the destination untouched for empty arguments and errors.
+        val buflen = Llvm.get_param(lib, fref, 2u32)?
+        if target_windows() {
+            // An explicit UTF-16 length keeps WideCharToMultiByte from
+            // writing the trailing NUL. It rejects zero-length input.
+            val len_ft = Llvm.function_type(lib, i64ty, [ptrty], false)?
+            val wcslen = external_fn(lib, module, cache, "wcslen", len_ft)?
+            val units = Llvm.build_call2(lib, builder, len_ft, wcslen, [argp], "units")?
+            val empty = Llvm.append_block(lib, ctx, fref, "empty")?
+            val measure = Llvm.append_block(lib, ctx, fref, "measure")?
+            val is_empty = Llvm.build_icmp(lib, builder, units, zero64, 32u32, "")?
+            Llvm.build_cond_br(lib, builder, is_empty, empty, measure)?
+            Llvm.position_builder_at_end(lib, builder, empty)?
+            val no_space = Llvm.build_icmp(lib, builder, buflen, zero64, 32u32, "")?
+            Llvm.build_ret(lib, builder, Llvm.build_select(lib, builder, no_space, m2, zero64, "")?)?
+            Llvm.position_builder_at_end(lib, builder, measure)?
+            val ft = Llvm.function_type(lib, i32ty, [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty, ptrty, ptrty], false)?
+            val encode = external_fn(lib, module, cache, "WideCharToMultiByte", ft)?
+            val cp = Llvm.const_int(lib, i32ty, 65001u64, false)?
+            val nil = Llvm.const_null(lib, ptrty)?
+            val len = Llvm.build_trunc(lib, builder, units, i32ty, "len")?
+            val size = Llvm.build_call2(lib, builder, ft, encode, [cp, zero32, argp, len, nil, zero32, nil, nil], "size")?
+            val bytes = Llvm.build_zext(lib, builder, size, i64ty, "")?
+            val fits = Llvm.build_icmp(lib, builder, bytes, buflen, 36u32, "fits")?
+            val copy = Llvm.append_block(lib, ctx, fref, "copy")?
+            val overflow = Llvm.append_block(lib, ctx, fref, "overflow")?
+            Llvm.build_cond_br(lib, builder, fits, copy, overflow)?
+            Llvm.position_builder_at_end(lib, builder, overflow)?
+            Llvm.build_ret(lib, builder, m2)?
+            Llvm.position_builder_at_end(lib, builder, copy)?
+            val n = Llvm.build_call2(lib, builder, ft, encode, [cp, zero32, argp, len, buf, size, nil, nil], "written")?
+            val failed = Llvm.build_icmp(lib, builder, n, zero32, 32u32, "")?
+            Llvm.build_ret(lib, builder, Llvm.build_select(lib, builder, failed, m1, bytes, "")?)?
+        } else {
+            val islot = Llvm.build_alloca(lib, builder, i64ty, "k")?
+            Llvm.build_store(lib, builder, zero64, islot)?
+            val scan = Llvm.append_block(lib, ctx, fref, "scan")?
+            val read = Llvm.append_block(lib, ctx, fref, "read")?
+            val step = Llvm.append_block(lib, ctx, fref, "step")?
+            val copy = Llvm.append_block(lib, ctx, fref, "copy")?
+            val overflow = Llvm.append_block(lib, ctx, fref, "overflow")?
+            Llvm.build_br(lib, builder, scan)?
+            Llvm.position_builder_at_end(lib, builder, scan)?
+            val n = Llvm.build_load(lib, builder, i64ty, islot, "n")?
+            val fits = Llvm.build_icmp(lib, builder, n, buflen, 36u32, "fits")?
+            Llvm.build_cond_br(lib, builder, fits, read, overflow)?
+            Llvm.position_builder_at_end(lib, builder, overflow)?
+            Llvm.build_ret(lib, builder, m2)?
+            Llvm.position_builder_at_end(lib, builder, read)?
+            val ap = Llvm.build_inbounds_gep2(lib, builder, i8ty, argp, [n], "ap")?
+            val ch = Llvm.build_load(lib, builder, i8ty, ap, "ch")?
+            val done = Llvm.build_icmp(lib, builder, ch, Llvm.const_null(lib, i8ty)?, 32u32, "done")?
+            Llvm.build_cond_br(lib, builder, done, copy, step)?
+            Llvm.position_builder_at_end(lib, builder, step)?
+            Llvm.build_store(lib, builder, Llvm.build_add(lib, builder, n, one64, "next")?, islot)?
+            Llvm.build_br(lib, builder, scan)?
+            Llvm.position_builder_at_end(lib, builder, copy)?
+            Llvm.build_memcpy(lib, builder, buf, argp, n)?
+            Llvm.build_ret(lib, builder, n)?
+        }
+        Llvm.dispose_builder(lib, builder)
+    }
+    val i32_h = Arena.from_scalar_name(a, "i32")
+    val u8arr_h = Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)
+    register_external("__os_arg_get_into", get_fn, get_ft, [i32_h, u8arr_h], false)
+    Ok(void)
+}
+
+// Store argc and argv in globals at the start of the main function body.
+pub fun emit_main_prologue(lib: Lib, ctx: u64, builder: u64, fref: u64,
+    cache: Map<str, u64>): Throw<void, FfiError> {
+    if rt_argc_g == 0 {
+        return Ok(void)
+    }
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    if target_windows() {
+        // Initialize once, before any Frond thread can read the arguments.
+        val ft = Llvm.function_type(lib, i32ty, [ptrty, ptrty, ptrty, i32ty, ptrty], false)?
+        val wide_args = external_fn(lib, current_module(), cache, "__wgetmainargs", ft)?
+        val env = Llvm.build_alloca(lib, builder, ptrty, "wide.env")?
+        val startup = Llvm.build_alloca(lib, builder, i32ty, "startup")?
+        val zero = Llvm.const_null(lib, i32ty)?
+        Llvm.build_store(lib, builder, zero, startup)?
+        Llvm.build_call2(lib, builder, ft, wide_args, [rt_argc_g, rt_argv_g, env, zero, startup], "")?
+        return Ok(void)
+    }
+    val ac = Llvm.get_param(lib, fref, 0u32)?
+    val av = Llvm.get_param(lib, fref, 1u32)?
+    Llvm.build_store(lib, builder, ac, rt_argc_g)?
+    Llvm.build_store(lib, builder, av, rt_argv_g)?
+    Ok(void)
+}

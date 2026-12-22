@@ -1,0 +1,44 @@
+import std.core.types.Str
+
+// Stable bytewise merge sort. Each pass writes into the other buffer.
+pub fun sort_strings(items: str[]): void {
+    val count = items.len()
+    if count < 2 { return }
+    var src = items
+    var dst = ["", ..count]
+    var width: usize = 1
+    var in_items = true
+    while width < count {
+        var start: usize = 0
+        while start < count {
+            val mid = if count - start < width { count } else { start + width }
+            val end = if count - mid < width { count } else { mid + width }
+            var left = start
+            var right = mid
+            var i = start
+            while i < end {
+                if left < mid && (right == end || Str.bytes_cmp(src[left], src[right]) <= 0) {
+                    dst[i] = src[left]
+                    left = left + 1
+                } else {
+                    dst[i] = src[right]
+                    right = right + 1
+                }
+                i = i + 1
+            }
+            start = end
+        }
+        val previous = src
+        src = dst
+        dst = previous
+        in_items = !in_items
+        width = if width < count - width { width * 2 } else { count }
+    }
+    if !in_items {
+        var i: usize = 0
+        while i < count {
+            items[i] = src[i]
+            i = i + 1
+        }
+    }
+}

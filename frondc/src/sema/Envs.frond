@@ -1,0 +1,148 @@
+// Type environments use monotonically allocated handles. Each node stores local bindings and an optional parent environment.
+// For duplicate names in one environment, accept only the first definition.
+
+import std.collections.List
+import std.collections.Map
+
+// An empty scope stores only its parent. Allocate a binding table when the first name is defined.
+pub type ENode = ENode(pub bindings: Map<str, u32>?, pub parent: u32?)
+
+pub type EnvA = EnvA(pub envs: List<ENode>, pub root_id: u32?)
+
+pub fun new_enva(): EnvA {
+    EnvA(List.empty<ENode>(), null)
+}
+
+// Get or create the top-level environment. All passes share the same root.
+pub fun root(e: EnvA): u32 {
+    match e.root_id {
+        null => {
+            val id = e.envs.len() as u32
+            e.envs.push(ENode(null, null))
+            e.root_id = id
+            id
+        },
+        id => { id },
+    }
+}
+
+// Create a child environment of parent.
+pub fun child(e: EnvA, parent: u32): u32 {
+    val id = e.envs.len() as u32
+    e.envs.push(ENode(null, parent))
+    id
+}
+
+pub fun node_of(e: EnvA, env: u32): ENode {
+    e.envs.get(env as usize) ?? ENode(null, null)
+}
+
+fun writable_bindings(node: ENode): Map<str, u32> {
+    match node.bindings {
+        null => {
+            val bindings = Map.empty<str, u32>()
+            node.bindings = bindings
+            bindings
+        }
+        bindings => { bindings }
+    }
+}
+
+pub fun node_binding(node: ENode, name: str): u32? {
+    match node.bindings {
+        null => { null }
+        bindings => { bindings.get(name) }
+    }
+}
+
+// Define a local binding and return false if the name already exists.
+pub fun define(e: EnvA, env: u32, name: str, ty: u32): bool {
+    val bindings = writable_bindings(node_of(e, env))
+    if bindings.has(name) {
+        return false
+    }
+    bindings.set(name, ty)
+    true
+}
+
+// Define unconditionally, replacing a same-named entry. Constructor registration uses this to suppress module aliases.
+pub fun redefine(e: EnvA, env: u32, name: str, ty: u32): void {
+    writable_bindings(node_of(e, env)).set(name, ty)
+}
+
+// Look up a name by walking the parent chain.
+pub fun lookup(e: EnvA, env: u32, name: str): u32? {
+    var cur = env
+    var guard: i64 = 0
+    while guard <= e.envs.len() as i64 {
+        val node = node_of(e, cur)
+        match node_binding(node, name) {
+            null => {}
+            ty => { return ty }
+        }
+        match node.parent {
+            null => { return null }
+            p => { cur = p }
+        }
+        guard = guard + 1
+    }
+    null
+}
+
+// Return the first scope containing the name so inference can distinguish local values from polymorphic type schemes.
+pub fun binding_scope(e: EnvA, env: u32, name: str): u32? {
+    var cur = env
+    loop {
+        val node = node_of(e, cur)
+        if node_binding(node, name) != null { return cur }
+        match node.parent {
+            null => { return null }
+            parent => { cur = parent }
+        }
+    }
+}
+
+// Look up only in this environment. Qualified access must not resolve std.io.File.println to a global println.
+pub fun lookup_local(e: EnvA, env: u32, name: str): u32? {
+    node_binding(node_of(e, env), name)
+}
+
+// Look up a binding in the root environment through the parent chain. Ignore inner local definitions and explicit imports.
+pub fun lookup_at_root(e: EnvA, env: u32, name: str): u32? {
+    var cur = env
+    var guard: i64 = 0
+    while guard <= e.envs.len() as i64 {
+        val node = node_of(e, cur)
+        match node_binding(node, name) {
+            null => {}
+            ty => {
+                match node.parent {
+                    null => { return ty }
+                    _ => { return null }
+                }
+            },
+        }
+        match node.parent {
+            null => { return null }
+            p => { cur = p }
+        }
+        guard = guard + 1
+    }
+    null
+}
+
+// Snapshot the names defined in this scope, used to record the predeclared origin set.
+pub fun snapshot_names(e: EnvA, env: u32): List<str> {
+    val out = List.empty<str>()
+    val node = node_of(e, env)
+    val keys = match node.bindings {
+        null => { return out }
+        bindings => { bindings.keys() }
+    }
+    var i: usize = 0
+    while i < keys.len() {
+        out.push(keys[i])
+        i = i + 1
+    }
+    out
+}

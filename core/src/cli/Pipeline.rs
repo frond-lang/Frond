@@ -36,11 +36,8 @@ pub fn read_source(path: &str) -> String {
 /// Returns the compiled `DataFlowGraph` (optimized). When `debug` is true, prints per-stage summaries.
 /// Any stage failure (type errors, IR errors, no entry point) is printed and exits with exit(1).
 pub fn compile_graph(entry_path: &str, opt_level: crate::pass::Optimizer::OptLevel, debug: bool) -> crate::ir::Ir::DataFlowGraph {
-    // Stability policy: the optimizer already contains its own per-round
-    // snapshot rollback (see Optimizer::optimize_with_analysis); this net
-    // catches panics from ANY other compile stage (parser/sema/analyzer/builder
-    // internals) and converts them into a clean internal-error exit instead of
-    // crashing the host process (CLI, LSP, embedded compiler).
+    // This catches panics from compile stages (including optimizer invariants)
+    // and converts them into a clean internal-error exit for CLI callers.
     let args = (entry_path, opt_level, debug);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let (entry_path, opt_level, debug) = args;
@@ -77,6 +74,15 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
 
     // 2. Module loading
     let (loader, std_keys, dep_keys) = Pipeline::load_all_modules_or_exit(&entry_module, entry_path);
+    // Closure scoping (frondc loaddeps parity): the full std preload keeps
+    // the resolution env complete, but SEMA CHECK + IR BUILD only see the
+    // entry's transitive import closure — the mirror compiler loads deps
+    // only, and the optimizer's reachability pre-pass had been killing these
+    // functions post-hoc at 3× the cost (compile + prune-rebuild).
+    // (Closure scoping was tried and reverted — see MEM_OPT_PLAN_60: std
+    // module CHECKS populate method/resolution tables that user code and
+    // sibling std modules consume, and std modules reference each other
+    // without imports, so neither sema nor ir-build can be import-scoped.)
 
     if debug {
         let builtin_count = loader.builtin_modules().count();
@@ -125,6 +131,12 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
             (seen_module_ptrs.insert(m as *const _ as usize)).then_some(m)
         })
         .collect();
+    // NOTE: IR build keeps the FULL std preload — std modules reference
+    // each other WITHOUT imports (legacy cross-module bare-call compat,
+    // e.g. Instant.frond bare-calls Duration()), so import-closure scoping
+    // here breaks call binding. Sema stays closure-scoped: the predeclare
+    // rounds register every loaded module's declarations, so type checking
+    // resolves through them, while std bodies are trusted as pre-checked.
     for key in &std_keys {
         if let Some(m) = loader.get_module_by_key(key) {
             if seen_module_ptrs.insert(m as *const _ as usize) {
@@ -157,6 +169,16 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
             .build()
     };
 
+    // IR owns the names, constants, and metadata needed at runtime. Release
+    // the parsed source trees and semantic tables before optimization so the
+    // compiler does not keep both representations resident together.
+    drop(loader);
+    drop(entry_module);
+    drop(arena);
+    drop(source);
+    drop(type_arena);
+    drop(sema_result);
+
     // Check for IR compilation errors (unimplemented feature fallbacks, missing functions, etc.).
     if !graph.ir_errors.is_empty() {
         for err in &graph.ir_errors {
@@ -177,25 +199,25 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
     }
 
     // Loop analysis (after IR): identify invariants + unrollable loops, populating analysis_report.loop_analysis.
-    analysis_report.loop_analysis = crate::pass::Analyzer::analyze_loops(&graph);
     if debug {
+        analysis_report.loop_analysis = crate::pass::Analyzer::analyze_loops(&graph);
         eprintln!("  LoopAnalysis: invariants={} unrollable={}",
             analysis_report.loop_analysis.invariants.len(),
             analysis_report.loop_analysis.unrollable.len());
     }
 
+    // TEMP (stmt-drop hunt): --dump-pre dumps the pre-optimizer graph so
+    // build-time vs optimizer-introduced range scatter can be distinguished.
+
     // Post-IR optimization: LICM/Unroll/Inline + ConstFold/CSE/CopyProp/DCE fixed-point iteration.
     // Driven by opt_level: O0 skips, O1 fixed-point only, O2 full, O3 full + wider stall window.
-    crate::pass::Optimizer::optimize_with_analysis(&mut graph, Some(&analysis_report), opt_level);
+    crate::pass::Optimizer::optimize_compiled_graph(&mut graph, debug.then_some(&analysis_report.loop_analysis), opt_level);
+    drop(analysis_report);
 
     // W5: optimization compaction (rebuild) invalidates the build-time
     // condition-tree reset plans — recompute them on the final graph so the
     // engine applies the mechanical fast path.
     graph.precompute_reset_plans();
-
-    if std::env::var("FROND_DUMP_IR").is_ok() {
-        dump_ir(&graph);
-    }
 
     if debug {
         eprintln!("  IR (after opt):  {} nodes, {} subgraphs, {} compute_fns",
@@ -208,50 +230,6 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
     graph
 }
 
-/// FROND_DUMP_IR: human-readable graph dump (subgraphs + nodes + edges + metadata).
-fn dump_ir(graph: &crate::ir::Ir::DataFlowGraph) {
-    eprintln!("=== IR DUMP: {} nodes, {} subgraphs, entry={:?} ===",
-        graph.nodes.len(), graph.subgraphs.len(), graph.entry_subgraph);
-    for (si, sg) in graph.subgraphs.iter().enumerate() {
-        eprintln!("[sg {}] range={:?} params={} entry={:?} ret={:?} loop={:?} fn_id={} suspend={} conv={}",
-            si, (sg.node_range.0 .0, sg.node_range.1 .0), sg.param_count,
-            sg.entry_node.0, sg.return_node.0, format!("{:?}", sg.loop_kind), sg.function_id, sg.has_suspend, sg.converter_generated);
-        for n in sg.node_range.0 .0..sg.node_range.1 .0 {
-            let node = &graph.nodes[n as usize];
-            let inputs: Vec<u32> = graph.inputs_pool
-                .get(node.inputs_offset, node.input_count)
-                .iter().map(|i| i.0).collect();
-            let mut extra = String::new();
-            if let Some(t) = graph.call_targets.get(n as usize).and_then(|t| *t) {
-                extra += &format!(" call_sg={}", t.0);
-            }
-            if let Some(info) = graph.dyn_ffi_infos.get(n as usize).and_then(|i| i.as_ref()) {
-                extra += &format!(" ffi={}", info.symbol);
-            }
-            if let Some(gb) = graph.gate_branches.get(n as usize) {
-                if let Some(gb) = gb {
-                    extra += &format!(" gate[cond={:?} capture={}", gb.condition_input.0, gb.capture);
-                    for (val, bsg, params) in &gb.branches {
-                        extra += &format!(" {}=>sg{}({:?})", val, bsg.0, params.iter().map(|p| p.0).collect::<Vec<_>>());
-                    }
-                    extra += "]";
-                }
-            }
-            if let Some(cv) = graph.const_values.get(n as usize) {
-                if let Some(cv) = cv {
-                    extra += &format!(" const={:?}", cv);
-                }
-            }
-            if std::env::var("FROND_DUMP_DOWNSTREAM").is_ok() {
-                let ds: Vec<u32> = graph.downstreams.get(n as usize)
-                    .map(|d| d.iter().map(|x| x.0).collect()).unwrap_or_default();
-                let cnt = graph.downstream_counts.get(n as usize).copied().unwrap_or(0);
-                extra += &format!(" ds={:?} cnt={}", ds, cnt);
-            }
-            eprintln!("  n{} {:?} cf{} in={:?}{}", n, node.kind, node.compute_fn.0, inputs, extra);
-        }
-    }
-}
 
 /// Compile + execute within a project (also reused by debug full).
 pub fn run_from_project(opt_level: crate::pass::Optimizer::OptLevel, debug: bool) {
@@ -276,16 +254,11 @@ pub fn run_from_project(opt_level: crate::pass::Optimizer::OptLevel, debug: bool
     // The graph Arc is kept for the panic path so execution-coverage
     // instrumentation still reports what ran before the crash.
     let engine = EngineRef::new(graph);
-    let cov_graph = match &engine {
-        EngineRef::Single(e) => e.graph.clone(),
-        EngineRef::Multi(e) => e.graph.clone(),
-    };
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run()
     })) {
         Ok(result) => result,
         Err(payload) => {
-            crate::engine::EngineCore::exec_cov_dump(&cov_graph);
             eprintln!(
                 "error: internal runtime error: {}",
                 crate::pass::Optimizer::panic_payload_message(&payload)

@@ -1,0 +1,318 @@
+import builtin.address.Raw.{raw_copy, raw_fill, raw_load, raw_store}
+import memory.target.heap.Immix.{account, allocators, blocks, bump, cancel_evacuation, copied_mature, copied_young, copy_limit, data_of, extent, generation, large, mature, owner, previous_roots, remove_runs, touch}
+import memory.target.lxr.Lxr.{drain_decrements, drain_decrements_step}
+import std.core.atomics.internal.Word.{load_acquire}
+import std.core.mem.internal.Bitmap.{next_set_bit}
+import std.core.mem.internal.WordBuffer.{buffer_append, buffer_clear, buffer_get, buffer_len, buffer_pop, buffer_push, buffer_put, buffer_trim}
+
+// Snapshot-at-the-beginning tracing for cycles and sticky two-bit counts.
+// The tracing worker can be interrupted at a slice boundary by a new RC
+// epoch. A continuation is valid only for the same allocation generation.
+// The backend aligns decrements. Keep worker reads on this side of
+// that boundary, away from the mutator's write log.
+var decrements: u64 = 0
+var tracing_now: bool = false
+var sweep_pending: bool = false
+var evacuation_ready: bool = false
+var trace_queue: u64 = 0
+var incoming: u64 = 0
+var targets: u64 = 0
+var doomed: u64 = 0
+var moved: u64 = 0
+var traces: u64 = 0
+var trace_slices: u64 = 0
+var cycle_bytes: u64 = 0
+var target_bytes: u64 = 0
+var sweep_cursor_block: u64 = 0
+var sweep_cursor_offset: u64 = 0
+var sweep_stage: u64 = 0
+var sweep_retire_obj: u64 = 0
+var sweep_retire_index: u64 = 0
+var sweep_retire_count: u64 = 0
+
+fun edges(obj: u64): u64 {
+    val descriptor = raw_load(obj - 16)
+    if descriptor == 0 { return 0u64 }
+    val n = raw_load(descriptor)
+    if n == 0xffffffffffffffffu64 { return raw_load(obj) }
+    n
+}
+
+fun edge(obj: u64, i: u64): u64 {
+    val descriptor = raw_load(obj - 16)
+    if raw_load(descriptor) == 0xffffffffffffffffu64 { return obj + 16 + i * 8 }
+    obj + raw_load(descriptor + 8 + i * 8)
+}
+
+fun marked(obj: u64): bool { (raw_load(obj - 8) & 4) != 0 }
+
+fun enqueue_trace(block: u64, obj: u64, index: u64): void {
+    val row = buffer_append(trace_queue, 3)
+    raw_store(row, obj)
+    raw_store(row + 8, generation(block, obj))
+    raw_store(row + 16, index)
+}
+
+fun shade(obj: u64): void {
+    val block = owner(obj)
+    if !mature(block, obj) || marked(obj) { return }
+    raw_store(obj - 8, raw_load(obj - 8) | 4)
+    if raw_load(obj - 16) != 0 { enqueue_trace(block, obj, 0) }
+}
+
+fun remember(source: u64, slot: u64, target: u64): void {
+    if target_bytes == 0 || cancel_evacuation { return }
+    val block = owner(target)
+    if block == 0 || raw_load(block + 48) == 0 { return }
+    if buffer_len(incoming) >= 196608 {
+        cancel_evacuation = true
+        return
+    }
+    val row = buffer_append(incoming, 3)
+    raw_store(row, source)
+    raw_store(row + 8, slot)
+    raw_store(row + 16, generation(owner(source), source))
+}
+
+fun trace_slice(limit: u64): void {
+    trace_slices = trace_slices + 1
+    var budget = limit
+    while buffer_len(trace_queue) != 0 && budget > 0 {
+        var i = buffer_pop(trace_queue)
+        val version = buffer_pop(trace_queue)
+        val obj = buffer_pop(trace_queue)
+        val block = owner(obj)
+        if !mature(block, obj) || generation(block, obj) != version || !marked(obj) {
+            budget = budget - 1
+            continue
+        }
+        val count = edges(obj)
+        val start = i
+        val end = if count - i > 256 { i + 256 } else { count }
+        if end < count { enqueue_trace(block, obj, end) }
+        while i < end {
+            val slot = edge(obj, i)
+            val child = load_acquire(slot)
+            shade(child)
+            remember(obj, slot, child)
+            i = i + 1
+        }
+        val cost = end - start + 1
+        budget = if budget > cost { budget - cost } else { 0u64 }
+    }
+}
+
+// Walk start bits only. A block can contain holes, unregistered nursery
+// objects or forwarding stubs, none of which have a mature start bit.
+fun next_object(block: u64, start: u64): u64 {
+    val words = if large(block) { 1u64 } else { 32u64 }
+    val bit = next_set_bit(block + 96, words, start)
+    if bit == words * 64 { 0u64 } else { data_of(block) + 16 + bit * 16 }
+}
+
+fun next_offset(block: u64, obj: u64): u64 { (obj - data_of(block)) >> 4 }
+
+// Bounded selection, in ascending occupied-byte order. Remove these blocks
+// from the free-run list until all remembered pointers have been processed.
+fun choose_targets(): void {
+    raw_fill(allocators + 48, 0u8, 48)
+    var block = blocks
+    while block != 0 {
+        val n = raw_load(block + 24)
+        if !large(block) && n != 0 && n < 16384 {
+            var i = buffer_len(targets)
+            if i < 32 || n < raw_load(buffer_get(targets, i - 1) + 24) {
+                if i < 32 { buffer_push(targets, block) } else { i = i - 1 }
+                while i != 0 && raw_load(buffer_get(targets, i - 1) + 24) > n {
+                    buffer_put(targets, i, buffer_get(targets, i - 1))
+                    i = i - 1
+                }
+                buffer_put(targets, i, block)
+            }
+        }
+        block = raw_load(block)
+    }
+    var i = 0u64
+    while i < buffer_len(targets) {
+        val chosen = buffer_get(targets, i)
+        remove_runs(chosen)
+        raw_store(chosen + 48, 1)
+        target_bytes = target_bytes + raw_load(chosen + 24)
+        i = i + 1
+    }
+}
+
+fun begin_trace(evacuate: bool): void {
+    tracing_now = true
+    cancel_evacuation = false
+    if evacuate { choose_targets() }
+    var i = 0u64
+    while i < buffer_len(previous_roots) {
+        shade(buffer_get(previous_roots, i))
+        i = i + 1
+    }
+}
+
+fun copy_object(block: u64, obj: u64, young: bool): u64 {
+    val size = extent(obj)
+    if size > copy_limit || size > 16384 || (raw_load(obj - 8) & 8) != 0 { return obj }
+    val dest = bump(size, true)
+    if dest == 0 { return obj }
+    raw_copy(dest - 16, obj - 16, size)
+    if young { copied_young = copied_young + size }
+    else {
+        account(block, obj, false)
+        account(owner(dest), dest, true)
+        copied_mature = copied_mature + size
+    }
+    copy_limit = copy_limit - size
+    raw_store(obj - 16, dest)
+    raw_store(obj - 8, 0)
+    dest
+}
+
+fun forwarded(obj: u64): u64 {
+    if owner(obj) != 0 && raw_load(obj - 8) == 0 { return raw_load(obj - 16) }
+    obj
+}
+
+fun evacuate_targets(): void {
+    raw_fill(allocators + 48, 0u8, 48)
+    var i = 0u64
+    while i < buffer_len(targets) {
+        val block = buffer_get(targets, i)
+        if !cancel_evacuation {
+            var obj = next_object(block, 0)
+            while obj != 0 && copy_limit > 0 {
+                val next = next_offset(block, obj)
+                if copy_object(block, obj, false) != obj { buffer_push(moved, obj) }
+                obj = next_object(block, next)
+            }
+        }
+        i = i + 1
+    }
+    // Both ends can move. A source stub is valid until sweep_touched.
+    if buffer_len(moved) != 0 {
+        i = 0
+        while i < buffer_len(incoming) {
+            val source = buffer_get(incoming, i)
+            val block = owner(source)
+            if block != 0 && generation(block, source) == buffer_get(incoming, i + 2) {
+                var dest = source
+                if !mature(block, source) {
+                    dest = 0
+                    if raw_load(block + 48) != 0 && raw_load(source - 8) == 0 { dest = raw_load(source - 16) }
+                }
+                if dest != 0 && mature(owner(dest), dest) {
+                    val slot = dest + (buffer_get(incoming, i + 1) - source)
+                    val old = raw_load(slot)
+                    val new_ref = forwarded(old)
+                    if old != new_ref { raw_store(slot, new_ref) }
+                }
+            }
+            i = i + 3
+        }
+    }
+    i = 0
+    while i < buffer_len(targets) {
+        val block = buffer_get(targets, i)
+        raw_store(block + 48, 0)
+        touch(block)
+        i = i + 1
+    }
+    buffer_clear(moved)
+    buffer_clear(incoming)
+    buffer_trim(incoming, 65536)
+    buffer_trim(trace_queue, 65536)
+    buffer_trim(doomed, 65536)
+    buffer_clear(targets)
+    target_bytes = 0
+}
+
+// Unlink the entire dead subgraph before decrementing its outgoing edges.
+// Internal edges then have no registered target and cannot double-release.
+fun sweep_snapshot_step(limit: u64): bool {
+    if !sweep_pending { return true }
+    if sweep_stage == 0 {
+        sweep_cursor_block = blocks
+        sweep_cursor_offset = 0
+        buffer_clear(doomed)
+        sweep_stage = 1
+    }
+    var budget = limit
+    while sweep_stage == 1 && budget != 0 {
+        if sweep_cursor_block == 0 {
+            sweep_stage = 2
+            break
+        }
+        val obj = next_object(sweep_cursor_block, sweep_cursor_offset)
+        if obj == 0 {
+            sweep_cursor_block = raw_load(sweep_cursor_block)
+            sweep_cursor_offset = 0
+        } else {
+            sweep_cursor_offset = next_offset(sweep_cursor_block, obj)
+            if marked(obj) { raw_store(obj - 8, raw_load(obj - 8) ^ 4) }
+            else {
+                cycle_bytes = cycle_bytes + extent(obj)
+                account(sweep_cursor_block, obj, false)
+                buffer_push(doomed, obj)
+            }
+        }
+        budget = budget - 1
+    }
+    while sweep_stage == 2 && (sweep_retire_obj != 0 || buffer_len(doomed) != 0) && budget != 0 {
+        if sweep_retire_obj == 0 {
+            sweep_retire_obj = buffer_pop(doomed)
+            sweep_retire_index = 0
+            sweep_retire_count = edges(sweep_retire_obj)
+        }
+        if sweep_retire_index < sweep_retire_count {
+            val child = load_acquire(edge(sweep_retire_obj, sweep_retire_index))
+            if child != 0 {
+                if tracing_now { shade(child) }
+                buffer_push(decrements, child)
+            }
+            sweep_retire_index = sweep_retire_index + 1
+        } else {
+            sweep_retire_obj = 0
+            sweep_retire_index = 0
+            sweep_retire_count = 0
+        }
+        budget = budget - 1
+    }
+    if sweep_stage == 2 && sweep_retire_obj == 0 && buffer_len(doomed) == 0 { sweep_stage = 3 }
+    if sweep_stage == 3 {
+        if drain_decrements_step(limit) {
+            sweep_pending = false
+            sweep_cursor_block = 0
+            sweep_cursor_offset = 0
+            sweep_stage = 0
+            sweep_retire_obj = 0
+            sweep_retire_index = 0
+            sweep_retire_count = 0
+            evacuation_ready = true
+            traces = traces + 1
+        }
+    }
+    if sweep_pending { false } else { true }
+}
+
+fun sweep_snapshot(): void {
+    while !sweep_snapshot_step(256) {}
+}
+
+// Evacuation needs a short exclusive interval to rewrite incoming pointers.
+// Decrements from the current pause also hold references into the selected set.
+fun finish_evacuation(): void {
+    if !evacuation_ready { return }
+    evacuation_ready = false
+    val before = copied_mature
+    evacuate_targets()
+    if copied_mature != before {
+        var i = 0u64
+        while i < buffer_len(decrements) {
+            buffer_put(decrements, i, forwarded(buffer_get(decrements, i)))
+            i = i + 1
+        }
+    }
+}

@@ -10,16 +10,15 @@
 // ─── Text IO ──────────────────────────────────────────────────────
 
 // One-shot read entire file content as str
+import std.io.IOError
 pub async fun read_file(path: Path): Async<Throw<str, IOError>> {
-    val f = File.open(path, File.read_only()).await()?
-    defer f.close().await()
-    val reader = Buffered.new_reader(f)
-    reader.read_to_string().await()?
+    val bytes = read_file_bytes(path).await()?
+    Ok(bytes as str)
 }
 
 // One-shot write str to file (overwrite existing content)
 pub async fun write_file(path: Path, content: str): Async<Throw<void, IOError>> {
-    val f = File.open(path, File.create_rw()).await()?
+    val f = File.open(path, File.overwrite_mode()).await()?
     defer f.close().await()
     val writer = Buffered.new_writer(f)
     writer.write_str(content).await()?
@@ -32,7 +31,7 @@ pub async fun append_file(path: Path, content: str): Async<Throw<void, IOError>>
     val f = File.open(path, File.append_mode()).await()?
     defer f.close().await()
     val bytes = content.bytes()
-    f.write(bytes, bytes.len()).await()?
+    f.write_all(bytes, bytes.len()).await()?
     Ok(void)
 }
 
@@ -43,14 +42,18 @@ pub async fun read_file_bytes(path: Path): Async<Throw<u8[], IOError>> {
     val f = File.open(path, File.read_only()).await()?
     defer f.close().await()
     val reader = Buffered.new_reader(f)
-    reader.read_to_end().await()?
+    val hint = match File.stat_of(path).await() {
+        Ok(info) => info.size as usize,
+        Error(_) => File.DEFAULT_BUF_SIZE,
+    }
+    reader.read_with_hint(hint).await()?
 }
 
 // One-shot write bytes to file (overwrite existing content)
 pub async fun write_file_bytes(path: Path, content: u8[]): Async<Throw<void, IOError>> {
-    val f = File.open(path, File.create_rw()).await()?
+    val f = File.open(path, File.overwrite_mode()).await()?
     defer f.close().await()
-    f.write(content, content.len()).await()?
+    f.write_all(content, content.len()).await()?
     Ok(void)
 }
 
@@ -85,8 +88,8 @@ pub async fun chmod(path: Path, mode: i32): Async<Throw<void, IOError>> {
 
 // Resolve a path to its absolute, normalized form (realpath(3) semantics:
 // resolves symlinks and ../ segments against the working directory).
-// Windows: _fullpath — separator normalization and ..-removal only, no
-// symlink resolution (the Windows io layer has no symlink support at all).
+// Windows resolves the final file or directory path through its open handle,
+// including symlinks and junctions.
 pub async fun realpath(path: Path): Async<Throw<Path, IOError>> {
     val buf: u8[] = [0, ..4096]
     val n = __fs_realpath_into(path.to_str(), buf)

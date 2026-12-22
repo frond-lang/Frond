@@ -1,3 +1,6 @@
+import std.core.types.Str
+import std.time.TimeError
+
 // DateTime.frond — calendar representation + formatting (pure Frond)
 //
 // Design doc §5.7: DateTime newtype + arithmetic + strftime-like formatting
@@ -32,7 +35,7 @@ pub type DateTime = DateTime(pub year: i32, pub month: u8, pub day: u8, pub hour
     // ─── strftime-like formatting ─────────────────────────────────────────
 
     // Supported placeholders: %Y %m %d %H %M %S %y %j %A %a %B %b %e %%
-    // Uses an array to collect pieces + __str_array_join for a single O(n) concatenation, avoiding the O(n²) of loop result = result + piece
+    // Uses an array to collect pieces + Str.join for a single O(n) concatenation, avoiding the O(n²) of loop result = result + piece
     pub fun format(pattern: str): str {
         var pieces: str[] = []
         var i: usize = 0
@@ -72,7 +75,7 @@ pub type DateTime = DateTime(pub year: i32, pub month: u8, pub day: u8, pub hour
             }
             i = i + 1
         }
-        __str_array_join(pieces, "")
+        Str.join(pieces, "")
     }
 
     // ─── ISO 8601 ─────────────────────────────────────────────────────
@@ -162,7 +165,6 @@ pub fun weekday_abbr(w: u8): str {
 // ─── ISO 8601 parse ─────────────────────────────────────────────────────────
 
 // Parse exactly `count` decimal digits at `pos`, error on anything else.
-@internal
 fun __expect_digits(b: u8[], pos: usize, count: usize): Throw<i64, TimeError> {
     var v: i64 = 0
     var i: usize = 0
@@ -182,7 +184,6 @@ fun __expect_digits(b: u8[], pos: usize, count: usize): Throw<i64, TimeError> {
 }
 
 // Expect exactly one byte value at `pos`.
-@internal
 fun __expect_byte(b: u8[], pos: usize, expected: u8): Throw<void, TimeError> {
     if pos >= b.len() || b[pos] != expected {
         throw TimeError(ParseFailed, "unexpected separator", "")
@@ -192,7 +193,6 @@ fun __expect_byte(b: u8[], pos: usize, expected: u8): Throw<void, TimeError> {
 
 // Expect the date/time separator at `pos`: 'T' (ISO 8601), 't' or ' '
 // (RFC 3339 §5.6 NOTE allows a human-readable space).
-@internal
 fun __expect_date_sep(b: u8[], pos: usize): Throw<void, TimeError> {
     if pos >= b.len() || (b[pos] != 84 && b[pos] != 116 && b[pos] != 32) {
         throw TimeError(ParseFailed, "expected T separator", "")

@@ -121,7 +121,11 @@ impl TypeArena {
         self.make(Type::ForeignFn(id))
     }
     pub fn make_array(&mut self, elem: TypeHandle, size: Option<u64>) -> TypeHandle {
-        let id = self.make_detail(TypeDetail::Array { elem, size });
+        let id = self.make_detail(TypeDetail::Array { elem, size, fixed_length: false });
+        self.make(Type::Array(id))
+    }
+    pub fn make_fixed_array(&mut self, elem: TypeHandle, size: Option<u64>) -> TypeHandle {
+        let id = self.make_detail(TypeDetail::Array { elem, size, fixed_length: size.is_some() });
         self.make(Type::Array(id))
     }
     pub fn make_ref(&mut self, inner: TypeHandle, is_raw: bool) -> TypeHandle {
@@ -294,8 +298,15 @@ impl TypeArena {
     #[inline]
     pub fn array_parts(&self, h: TypeHandle) -> (TypeHandle, Option<u64>) {
         match self.detail(self.detail_id_of(self.get(h))) {
-            TypeDetail::Array { elem, size } => (*elem, *size),
+            TypeDetail::Array { elem, size, .. } => (*elem, *size),
             _ => unreachable!(),
+        }
+    }
+    #[inline]
+    pub fn array_is_fixed(&self, h: TypeHandle) -> bool {
+        match self.detail(self.detail_id_of(self.get(h))) {
+            TypeDetail::Array { fixed_length, .. } => *fixed_length,
+            _ => false,
         }
     }
     /// The `(inner, is_raw)` of a `Ref`.
@@ -681,7 +692,7 @@ impl TypeArena {
         }
     }
 
-    /// Unify two types (in-place mutation of `type_var.bound` or overwriting `never`/`unknown` slots).
+    /// Unify two types by binding type variables and filling unknown slots.
     pub fn unify(&mut self, t1: TypeHandle, t2: TypeHandle) -> Result<(), UnifyError> {
         let a = self.resolve_mut(t1);
         let b = self.resolve_mut(t2);
@@ -746,20 +757,18 @@ impl TypeArena {
             return Ok(());
         }
 
-        // -- never / unknown unify with any type as the other side (in-place overwrite of the original slot) --
-        match a_ty {
-            Type::Never | Type::Unknown => {
-                self.types[t1.0 as usize] = b_ty;
-                return Ok(());
-            }
-            _ => {}
+        // A diverging expression coerces without changing its type. Block
+        // reachability still relies on that same handle after unification.
+        if matches!(a_ty, Type::Never) || matches!(b_ty, Type::Never) {
+            return Ok(());
         }
-        match b_ty {
-            Type::Never | Type::Unknown => {
-                self.types[t2.0 as usize] = a_ty;
-                return Ok(());
-            }
-            _ => {}
+        if matches!(a_ty, Type::Unknown) {
+            self.types[t1.0 as usize] = b_ty;
+            return Ok(());
+        }
+        if matches!(b_ty, Type::Unknown) {
+            self.types[t2.0 as usize] = a_ty;
+            return Ok(());
         }
 
         // -- Structural unification --
@@ -923,7 +932,7 @@ impl TypeArena {
     /// Recursive cases require arena access to child nodes.
     pub fn type_name(&self, ty: TypeHandle) -> Option<&str> {
         let t = self.get(ty);
-        // Builtin scalars + Str/Null/Void + builtin generic names: return the static name.
+        // Builtin scalars + Str/Null/Void + builtin generic names: return the source spelling.
         if t.is_scalar()
             || matches!(
                 t,
@@ -932,7 +941,7 @@ impl TypeArena {
                     | Type::Sender(_) | Type::Receiver(_)
             )
         {
-            return Some(t.name());
+            return Some(t.source_name());
         }
         match t {
             Type::Adt(_) => Some(self.adt_parts(ty).0),
@@ -956,7 +965,7 @@ impl TypeArena {
             let (elem, _size) = self.array_parts(ty);
             let elem_name = self
                 .type_name_concrete(elem)
-                .unwrap_or_else(|| self.get(elem).name().to_string());
+                .unwrap_or_else(|| self.get(elem).source_name().to_string());
             return Some(format!("{}[]", elem_name));
         }
         self.type_name(ty).map(|s| s.to_string())

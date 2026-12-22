@@ -23,6 +23,7 @@ import std.crypto.X25519
 import std.crypto.AesGcm
 import std.encoding.Hex
 import std.rand.Rand
+import std.io.IOError
 
 // ─── byte helpers ────────────────────────────────────────────────────
 

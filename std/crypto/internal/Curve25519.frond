@@ -1,0 +1,168 @@
+// RFC 7748 Montgomery ladder. Field elements occupy 16 little-endian
+// radix-2^16 limbs, with a 15-bit top limb. Scratch storage is per call.
+import builtin.address.Raw.{raw_copy, raw_fill, raw_load, raw_load8, raw_os_free, raw_store, raw_store8}
+import std.core.mem.internal.Storage.{zeroed}
+
+fun carry(a: u64): void {
+    var round = 0
+    while round < 3 {
+        var c = 0u64
+        var i = 0u64
+        while i < 120 {
+            val x = raw_load(a + i) + c
+            raw_store(a + i, x & 65535)
+            c = x >> 16
+            i = i + 8
+        }
+        val top = raw_load(a + 120) + c
+        raw_store(a + 120, top & 32767)
+        raw_store(a, raw_load(a) + (top >> 15) * 19)
+        round = round + 1
+    }
+}
+
+fun sum(dst: u64, a: u64, b: u64): void {
+    var i = 0u64
+    while i < 128 {
+        raw_store(dst + i, raw_load(a + i) + raw_load(b + i))
+        i = i + 8
+    }
+}
+
+fun difference(dst: u64, a: u64, b: u64): void {
+    // Bias by 2p to keep the representation unsigned.
+    var i = 0u64
+    while i < 128 {
+        val bias = if i == 0 { 131034u64 } else if i == 120 { 65534u64 } else { 131070u64 }
+        raw_store(dst + i, bias + raw_load(a + i) - raw_load(b + i))
+        i = i + 8
+    }
+}
+
+fun product(dst: u64, a: u64, b: u64, t: u64): void {
+    raw_fill(t, 0u8, 256)
+    var i = 0u64
+    while i < 128 {
+        val x = raw_load(a + i)
+        var j = 0u64
+        while j < 128 {
+            val p = t + i + j
+            raw_store(p, raw_load(p) + x * raw_load(b + j))
+            j = j + 8
+        }
+        i = i + 8
+    }
+    i = 0
+    while i < 128 {
+        raw_store(dst + i, raw_load(t + i) + 38u64 * raw_load(t + 128 + i))
+        i = i + 8
+    }
+    carry(dst)
+}
+
+fun swap(a: u64, b: u64, bit: u64): void {
+    val mask = 0u64 - bit
+    var i = 0u64
+    while i < 128 {
+        val x = raw_load(a + i)
+        val y = raw_load(b + i)
+        val delta = (x ^ y) & mask
+        raw_store(a + i, x ^ delta)
+        raw_store(b + i, y ^ delta)
+        i = i + 8
+    }
+}
+
+fun rt_x25519(out: u64, cap: u64, scalar: u64, sn: u64, point: u64, pn: u64): i64 {
+    if cap < 32 || sn != 32 || pn != 32 { return -1i64 }
+    val mem = zeroed(2048)
+    val x1 = mem
+    val x2 = mem + 128
+    val z2 = mem + 256
+    val x3 = mem + 384
+    val z3 = mem + 512
+    val a = mem + 640
+    val b = mem + 768
+    val c = mem + 896
+    val d = mem + 1024
+    val aa = mem + 1152
+    val bb = mem + 1280
+    val e = mem + 1408
+    val a24 = mem + 1536
+    val k = mem + 1664
+    val t = mem + 1792
+    raw_copy(k, scalar, 32)
+    raw_store8(k, raw_load8(k) & 248u8)
+    raw_store8(k + 31, (raw_load8(k + 31) & 127u8) | 64u8)
+    var i = 0u64
+    while i < 16 {
+        val p = point + 2 * i
+        raw_store(x1 + 8 * i, (raw_load8(p) as u64) | ((raw_load8(p + 1) as u64) << 8))
+        i = i + 1
+    }
+    raw_store(x1 + 120, raw_load(x1 + 120) & 32767)
+    raw_store(x2, 1)
+    raw_copy(x3, x1, 128)
+    raw_store(z3, 1)
+    raw_store(a24, 121665)
+    var previous = 0u64
+    i = 255
+    while i > 0 {
+        i = i - 1
+        val bit = ((raw_load8(k + i / 8) as u64) >> (i % 8)) & 1
+        swap(x2, x3, bit ^ previous)
+        swap(z2, z3, bit ^ previous)
+        previous = bit
+        sum(a, x2, z2)
+        difference(b, x2, z2)
+        product(aa, a, a, t)
+        product(bb, b, b, t)
+        difference(e, aa, bb)
+        sum(c, x3, z3)
+        difference(d, x3, z3)
+        product(d, d, a, t)
+        product(c, c, b, t)
+        sum(a, d, c)
+        difference(b, d, c)
+        product(x3, a, a, t)
+        product(z3, b, b, t)
+        product(z3, x1, z3, t)
+        product(x2, aa, bb, t)
+        product(z2, e, a24, t)
+        sum(z2, aa, z2)
+        product(z2, e, z2, t)
+    }
+    swap(x2, x3, previous)
+    swap(z2, z3, previous)
+    // Fermat inversion with the public exponent 2^255 - 21.
+    raw_copy(a, z2, 128)
+    i = 254
+    while i > 0 {
+        i = i - 1
+        product(a, a, a, t)
+        if i != 2 && i != 4 { product(a, a, z2, t) }
+    }
+    product(x2, x2, a, t)
+    // Select x - p exactly when x + 19 carries past bit 254.
+    var overflow = 19u64
+    i = 0
+    while i < 16 {
+        val v = raw_load(x2 + i * 8) + overflow
+        raw_store(b + i * 8, v & 65535)
+        overflow = v >> 16
+        i = i + 1
+    }
+    val high = raw_load(b + 120)
+    raw_store(b + 120, high & 32767)
+    swap(x2, b, high >> 15)
+    i = 0
+    while i < 16 {
+        val v = raw_load(x2 + i * 8)
+        raw_store8(out + 2 * i, v as u8)
+        raw_store8(out + 2 * i + 1, (v >> 8) as u8)
+        i = i + 1
+    }
+    raw_fill(mem, 0u8, 2048)
+    raw_os_free(mem)
+    0i64
+}

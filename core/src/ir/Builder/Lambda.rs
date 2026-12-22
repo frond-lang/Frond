@@ -57,17 +57,19 @@ impl<'a> IrBuilder<'a> {
                 entry_node: NodeId(node_start),
                 return_node: NodeId(node_start),
                 has_suspend: true,
+                cancel_on_no_waiters: false,
+                arithmetic_error_return: false,
                 event_source_decls: Vec::new(),
                 defer_table: Vec::new(),
-            loop_kind: LoopKind::None,
-            loop_parent_sg: None,
-            cond_node: None,
-            function_id: self.current_function_id,
-            iter_next_node: None,
-            upvalue_count: 0,
-            upvalue_outer_nodes: Vec::new(),
-            nested_ranges: Vec::new(),
-            reset_plan: None,
+                loop_kind: LoopKind::None,
+                loop_parent_sg: None,
+                cond_node: None,
+                function_id: self.current_function_id,
+                iter_next_node: None,
+                upvalue_count: 0,
+                upvalue_outer_nodes: Vec::new(),
+                nested_ranges: Vec::new(),
+                reset_plan: None,
             });
 
             let prev_sg = self.current_function_sg;
@@ -200,17 +202,11 @@ impl<'a> IrBuilder<'a> {
             }
             if let Some(node) = self.lookup_var(ident) {
                 if !captured.iter().any(|(n, _)| n.as_str() == ident) {
-                    // If the variable has already been captured by an outer lambda, use the outer
-                    // original node.
-                    // This ensures the WriteBack target points to the outermost defining node (root
-                    // frame), not an intermediate lambda's upvalue parameter node (an
-                    // intermediate-frame copy).
-                    let outer_node = self.captured_scopes.iter().rev()
-                        .find_map(|scope| scope.iter()
-                            .find(|(n, _)| n.as_str() == ident)
-                            .map(|(_, node)| *node))
-                            .unwrap_or(node);
-                    captured.push((ident.to_string(), outer_node));
+                    // Capture the nearest binding. It may be an enclosing
+                    // closure's upvalue on another thread, where the original
+                    // defining frame is absent. Mutable bindings already
+                    // carry their shared cell through each capture level.
+                    captured.push((ident.to_string(), node));
                 }
             }
         }
@@ -347,6 +343,14 @@ impl<'a> IrBuilder<'a> {
             })
             .map(|t| self.handle_returns_throw(t))
             .unwrap_or(false);
+        let arithmetic_error_return = lambda_expr_id
+            .and_then(|lid| {
+                let key = crate::sema::Sema::module_expr_key(self.expr_key_module(), lid.0 as u64);
+                self.sema.expr_types.get(&key).map(|info| info.ty)
+            })
+            .is_some_and(|t| {
+                self.function_type_accepts_arithmetic_error(t, self.current_module().name)
+            });
         let return_node = self.compile_function_body(lambda_name, None, body_expr, params, false, is_async, fn_returns_throw);
 
         self.current_sg_start = prev_sg_start;
@@ -372,6 +376,7 @@ impl<'a> IrBuilder<'a> {
         sg.return_node = return_node;
         sg.has_suspend = is_async;
         sg.function_id = if escapes { sg_id.0 } else { prev_func_id };
+        sg.arithmetic_error_return = arithmetic_error_return;
         sg.upvalue_count = captured.len() as u8;
         sg.upvalue_outer_nodes = captured.iter().map(|(_, n)| *n).collect();
 
@@ -423,7 +428,7 @@ impl<'a> IrBuilder<'a> {
         let method_order: Vec<usize> = if let Some(trait_def) = self.sema.get_trait_def(&trait_name) {
             let mut order: Vec<usize> = (0..methods.len()).collect();
             order.sort_by_key(|&i| {
-                trait_def.methods.iter().position(|tm| tm.name.as_ref() == methods[i].name)
+                trait_def.methods.iter().position(|tm| tm.name.as_ref() == methods[i].name && tm.is_async == methods[i].is_async)
                     .unwrap_or(usize::MAX)
             });
             order
@@ -513,22 +518,32 @@ impl<'a> IrBuilder<'a> {
             self.current_sg_start = node_start;
             let prev_effect = self.current_effect;
             self.current_effect = None;
+            let prev_function_sg = self.current_function_sg;
+            self.current_function_sg = Some(sg_id);
+            let prev_function_id = self.current_function_id;
+            self.current_function_id = sg_id.0;
             self.captured_scopes.push(captured.clone());
 
             let return_node = self.compile_expr(body_expr);
 
             self.current_sg_start = prev_sg_start;
             self.current_effect = prev_effect;
+            self.current_function_sg = prev_function_sg;
+            self.current_function_id = prev_function_id;
             self.captured_scopes.pop();
             self.exit_scope();
 
             // 5. Fill in the subgraph's `node_range` + upvalue metadata.
             let node_end = self.graph.nodes.len() as u32;
+            let arithmetic_error_return =
+                self.type_ref_accepts_arithmetic_error(self.current_module(), m.return_type);
             let sg = &mut self.graph.subgraphs[sg_id.0 as usize];
             sg.node_range = (NodeId(node_start), NodeId(node_end));
             sg.entry_node = NodeId(node_start);
             sg.return_node = return_node;
             sg.has_suspend = m.is_async;
+            sg.function_id = sg_id.0;
+            sg.arithmetic_error_return = arithmetic_error_return;
             sg.upvalue_count = captured.len() as u8;
             sg.upvalue_outer_nodes = captured.iter().map(|(_, n)| *n).collect();
 

@@ -59,14 +59,6 @@ impl<'a> IrBuilder<'a> {
                 ],
             },
         );
-        if std::env::var("FROND_DEBUG_COMPILE").is_ok() {
-            let then_r = self.graph.subgraphs[then_sg.0 as usize].node_range;
-            let else_r = self.graph.subgraphs[else_sg.0 as usize].node_range;
-            eprintln!("[COMPILE_IF] cond_node={} then_sg={} then_range=[{},{}) else_sg={} else_range=[{},{}) gate_node={} cur_mod={:?}",
-                cond_node.0, then_sg.0, then_r.0.0, then_r.1.0,
-                else_sg.0, else_r.0.0, else_r.1.0,
-                gate_node.0, self.current_module().name);
-        }
         gate_node
     }
 
@@ -113,6 +105,8 @@ impl<'a> IrBuilder<'a> {
             entry_node: NodeId(node_start),
             return_node: NodeId(node_start),
             has_suspend: false,
+            cancel_on_no_waiters: false,
+            arithmetic_error_return: false,
             event_source_decls: Vec::new(),
             defer_table: Vec::new(),
             loop_kind: LoopKind::None,
@@ -179,6 +173,8 @@ impl<'a> IrBuilder<'a> {
             entry_node: node,
             return_node: node,
             has_suspend: false,
+            cancel_on_no_waiters: false,
+            arithmetic_error_return: false,
             event_source_decls: Vec::new(),
             defer_table: Vec::new(),
             loop_kind: LoopKind::None,
@@ -217,6 +213,8 @@ impl<'a> IrBuilder<'a> {
             entry_node: node,
             return_node: node,
             has_suspend: false,
+            cancel_on_no_waiters: false,
+            arithmetic_error_return: false,
             event_source_decls: Vec::new(),
             defer_table: Vec::new(),
             loop_kind: LoopKind::None,
@@ -232,9 +230,40 @@ impl<'a> IrBuilder<'a> {
         sg_id
     }
 
-    /// Compile a panic subgraph (used as match fallback when no arm matches).
-    /// The single node uses CF_MATCH_FALLBACK which panics at runtime.
-    pub(super) fn compile_panic_subgraph(&mut self) -> SubGraphId {
+    /// Short description of a match's arm patterns (panic-fallback label).
+    fn match_arms_label(&self, arms: &[crate::ast::Ast::MatchArm]) -> String {
+        let arena = &self.current_module().arena;
+        let module = &self.current_module().name;
+        let parts: Vec<String> = arms
+            .iter()
+            .map(|a| self.pattern_desc(a.pattern, arena))
+            .collect();
+        format!("{}: match arms [{}]", module, parts.join(" | "))
+    }
+
+    fn pattern_desc(
+        &self,
+        pat: crate::ast::Ast::PatternId,
+        arena: &crate::ast::Ast::AstArena<'_>,
+    ) -> String {
+        use crate::ast::Ast::Pattern as P;
+        match &arena.pattern(pat).node {
+            P::Wildcard => "_".into(),
+            P::Variable { name } => (*name).into(),
+            P::Literal(_) => "<lit>".into(),
+            P::Constructor { name, .. } => (*name).into(),
+            P::Record { .. } => "{..}".into(),
+            P::OrPattern { left, right } => {
+                format!("{}|{}", self.pattern_desc(*left, arena), self.pattern_desc(*right, arena))
+            }
+            P::Guard { pattern, .. } => format!("{} if", self.pattern_desc(*pattern, arena)),
+        }
+    }
+
+    /// `compile_panic_subgraph` with a match-arm label: carried on the panic
+    /// node via `pattern_ctor_names` and printed by `compute_match_fallback`
+    /// — identifies WHICH source match tripped at runtime.
+    pub(super) fn compile_panic_subgraph_labeled(&mut self, label: String) -> SubGraphId {
         let inputs_offset = self.graph.inputs_pool.push(&[]);
         let node = self.graph.add_node(Node {
             kind: NodeKind::BinOp,
@@ -242,6 +271,9 @@ impl<'a> IrBuilder<'a> {
             inputs_offset,
             compute_fn: CF_MATCH_FALLBACK,
         });
+        if !label.is_empty() {
+            self.graph.set_pattern_ctor_name(node, label);
+        }
         let sg_id = SubGraphId(self.graph.subgraphs.len() as u32);
         self.graph.add_subgraph(SubGraph {
             converter_generated: false,
@@ -251,6 +283,8 @@ impl<'a> IrBuilder<'a> {
             entry_node: node,
             return_node: node,
             has_suspend: false,
+            cancel_on_no_waiters: false,
+            arithmetic_error_return: false,
             event_source_decls: Vec::new(),
             defer_table: Vec::new(),
             loop_kind: LoopKind::None,
@@ -338,10 +372,14 @@ impl<'a> IrBuilder<'a> {
 
             // Compile the pattern: produce the discriminant node + bind variables to field-extraction nodes.
             // The scrutinee's static type drives literal-pattern equality routing
-            // (see pattern_scrutinee_ty / int_pattern_eq_fn).
+            // (see pattern_scrutinee_ty / int_pattern_eq_fn) and the ctor-match
+            // null gate (pattern_scrutinee_nullable / handle_nullability).
             self.pattern_scrutinee_ty = self.expr_type_name(scrutinee).map(Box::from);
-            let pattern_node = self.compile_pattern_match(scrutinee_in_frame, arm.pattern);
+            self.pattern_scrutinee_nullable =
+                self.expr_type_handle(scrutinee).and_then(|h| self.handle_nullability(h));
+            let pattern_node = self.compile_pattern_match(scrutinee_in_frame, arm.pattern, None);
             self.pattern_scrutinee_ty = None;
+            self.pattern_scrutinee_nullable = None;
 
             // Guard condition: pattern_match && guard
             let cond_node = if let Some(guard) = arm.guard {
@@ -381,7 +419,7 @@ impl<'a> IrBuilder<'a> {
             // If there is no else (non-exhaustive match), use a panic subgraph as runtime safety net.
             let (false_sg, false_inputs) = match pending_else_sg {
                 Some(else_sg) => (else_sg, vec![ad.scrutinee_in_frame]),
-                None => (self.compile_panic_subgraph(), Vec::new()),
+                None => (self.compile_panic_subgraph_labeled(self.match_arms_label(arms)), Vec::new()),
             };
 
             // The Gate depends on pattern_node (the condition value) and the effect before this arm was compiled (prior side effects).
@@ -425,6 +463,8 @@ impl<'a> IrBuilder<'a> {
                     entry_node: NodeId(ad.wrap_start),
                     return_node: gate_node,
                     has_suspend: false,
+                    cancel_on_no_waiters: false,
+            arithmetic_error_return: false,
                     event_source_decls: Vec::new(),
                     defer_table: Vec::new(),
                     loop_kind: LoopKind::None,
@@ -457,6 +497,7 @@ impl<'a> IrBuilder<'a> {
         &mut self,
         scrutinee_node: NodeId,
         pattern_id: crate::ast::Ast::PatternId,
+        parent_match: Option<NodeId>,
     ) -> NodeId {
         let pattern = self.current_module().arena.pattern(pattern_id);
         let module_name = self.current_module().name.to_string();
@@ -465,11 +506,11 @@ impl<'a> IrBuilder<'a> {
             crate::ast::Ast::Pattern::Variable { name } => {
                 // Nullary ADT constructors (e.g. JNull, Nil) cannot be distinguished from variables at parse time;
                 // disambiguate via sema's ctor_def_index: if it is a known constructor, compile as Constructor
-                if self.sema.ctor_def_index.contains_key(*name) {
+                if self.sema.ctor_def_has(name) {
                     let type_name = self.sema.pattern_ctor_types
                         .get(&(module_name.clone(), pattern_id.0))
                         .map(|s| s.as_ref());
-                    self.compile_pattern_constructor(scrutinee_node, name, &[], type_name)
+                    self.compile_pattern_constructor(scrutinee_node, name, &[], type_name, parent_match)
                 } else {
                     self.bind_var(name, scrutinee_node);
                     self.compile_bool_const(true)
@@ -482,18 +523,18 @@ impl<'a> IrBuilder<'a> {
                 let type_name = self.sema.pattern_ctor_types
                     .get(&(module_name, pattern_id.0))
                     .map(|s| s.as_ref());
-                self.compile_pattern_constructor(scrutinee_node, name, patterns, type_name)
+                self.compile_pattern_constructor(scrutinee_node, name, patterns, type_name, parent_match)
             }
             crate::ast::Ast::Pattern::Record { fields } => {
-                self.compile_pattern_record(scrutinee_node, fields)
+                self.compile_pattern_record(scrutinee_node, fields, parent_match)
             }
             crate::ast::Ast::Pattern::OrPattern { left, right } => {
-                let left_match = self.compile_pattern_match(scrutinee_node, *left);
-                let right_match = self.compile_pattern_match(scrutinee_node, *right);
+                let left_match = self.compile_pattern_match(scrutinee_node, *left, parent_match);
+                let right_match = self.compile_pattern_match(scrutinee_node, *right, parent_match);
                 self.compile_bool_or(left_match, right_match)
             }
             crate::ast::Ast::Pattern::Guard { pattern, condition } => {
-                let pattern_match = self.compile_pattern_match(scrutinee_node, *pattern);
+                let pattern_match = self.compile_pattern_match(scrutinee_node, *pattern, parent_match);
                 let cond_node = self.compile_subexpr(*condition);
                 self.compile_bool_and(pattern_match, cond_node)
             }
@@ -652,16 +693,72 @@ impl<'a> IrBuilder<'a> {
         name: &str,
         patterns: &[crate::ast::Ast::PatternRef],
         type_name: Option<&str>,
+        parent_match: Option<NodeId>,
     ) -> NodeId {
+        // Ctor-match null gate (three-way, driven by pattern_scrutinee_nullable):
+        //   Some(false) — statically non-null: a runtime Null is an upstream
+        //     binding/eval bug symptom (the historical ctor-match-null class).
+        //     Attach a nonnull_assert as an extra scheduling input (compute
+        //     reads only inputs[0]; inputs[1] guarantees the assert runs first
+        //     — same pattern as and_bool's inputs[2]): Null panics with the
+        //     `expr!` semantics instead of silently discriminating to false.
+        //   Some(true) — statically nullable (T?): Null legitimately
+        //     discriminates to false. Attach an is_null probe as inputs[1]:
+        //     its presence tells Compute to stay quiet (vs. the unknown class
+        //     below, which keeps the warning). No metadata field needed —
+        //     input_count round-trips through .fndo serialization natively.
+        //   None — unknown (soft typevar / untyped field): conservative
+        //     pass-through, single input; the Compute-side warning stays.
+        let null_gate_node = match self.pattern_scrutinee_nullable {
+            Some(false) => {
+                // The dataflow engine evaluates both operands of pattern AND.
+                // A field of another variant can legally contain null at this
+                // offset. Assert its declared type only on the matching path.
+                let (off, input_count) = match parent_match {
+                    Some(parent) => (self.graph.inputs_pool.push(&[scrutinee_node, parent]), 2),
+                    None => (self.graph.inputs_pool.push(&[scrutinee_node]), 1),
+                };
+                self.graph.add_node(Node {
+                    kind: NodeKind::UnOp,
+                    input_count,
+                    inputs_offset: off,
+                    compute_fn: CF_NON_NULL_ASSERT,
+                })
+            }
+            Some(true) => {
+                let off = self.graph.inputs_pool.push(&[scrutinee_node]);
+                self.graph.add_node(Node {
+                    kind: NodeKind::BinOp,
+                    input_count: 1,
+                    inputs_offset: off,
+                    compute_fn: CF_IS_NULL,
+                })
+            }
+            None => scrutinee_node,
+        };
         // Constructor-name discriminant node
-        let ctor_match_off = self.graph.inputs_pool.push(&[scrutinee_node]);
-        let ctor_match_node = self.graph.add_node(Node {
-            kind: NodeKind::BinOp,
-            input_count: 1,
-            inputs_offset: ctor_match_off,
-            compute_fn: CF_PATTERN_CTOR_MATCH, // pattern_ctor_match
-        });
-        self.graph.set_pattern_ctor_name(ctor_match_node, name.to_string());
+        let ctor_match_node = if self.pattern_scrutinee_nullable.is_some() {
+            let ctor_match_off = self.graph.inputs_pool.push(&[scrutinee_node, null_gate_node]);
+            self.graph.add_node(Node {
+                kind: NodeKind::BinOp,
+                input_count: 2,
+                inputs_offset: ctor_match_off,
+                compute_fn: CF_PATTERN_CTOR_MATCH, // pattern_ctor_match
+            })
+        } else {
+            let ctor_match_off = self.graph.inputs_pool.push(&[scrutinee_node]);
+            self.graph.add_node(Node {
+                kind: NodeKind::BinOp,
+                input_count: 1,
+                inputs_offset: ctor_match_off,
+                compute_fn: CF_PATTERN_CTOR_MATCH, // pattern_ctor_match
+            })
+        };
+        // Qualified pattern spellings (`A.TEf`) store the bare constructor
+        // name: runtime AdtValue constructor names are bare — the module
+        // prefix only disambiguated the sema lookup.
+        let bare_ctor_name = name.rsplit('.').next().unwrap_or(name);
+        self.graph.set_pattern_ctor_name(ctor_match_node, bare_ctor_name.to_string());
         // Record the constructor's owning type name for runtime disambiguation
         // (same-named constructors across different types, e.g. FileKind.File vs File).
         // Prefer the sema-disambiguated type_name; fall back to get_ctor_def.
@@ -671,8 +768,30 @@ impl<'a> IrBuilder<'a> {
             self.graph.set_pattern_type_name(ctor_match_node, ctor_def.type_name.to_string());
         }
 
+        // Nested sub-pattern scrutinee nullability: pre-copy this ctor's
+        // per-field nullability (the borrow must end before the &mut self
+        // recursion). Disambiguate same-named ctors by the sema-resolved
+        // owning type when available; when no def is reachable the field
+        // stays None (conservative pass-through).
+        let ctor_defs = self.sema.get_ctor_defs(name);
+        let field_nullability: Vec<Option<bool>> = {
+            let def = if let Some(tn) = type_name {
+                ctor_defs.into_iter().find(|d| &*d.type_name == tn)
+            } else {
+                ctor_defs.into_iter().next()
+            };
+            def.map(|d| {
+                d.field_types.iter().map(|&h| self.handle_nullability(h)).collect()
+            })
+            .unwrap_or_default()
+        };
+
         // Recursively process sub-patterns: extract fields + discriminate
-        let mut result = ctor_match_node;
+        let matched = match parent_match {
+            Some(parent) if !patterns.is_empty() => self.compile_bool_and(parent, ctor_match_node),
+            _ => ctor_match_node,
+        };
+        let mut result = matched;
         for (i, &sub_pattern_id) in patterns.iter().enumerate() {
             // Field-extraction node (by position)
             let field_get_off = self.graph.inputs_pool.push(&[scrutinee_node]);
@@ -683,13 +802,24 @@ impl<'a> IrBuilder<'a> {
                 compute_fn: CF_PATTERN_ADT_FIELD_GET, // pattern_adt_field_get
             });
             self.graph.set_pattern_field_index(field_get_node, i as u16);
+            // Error(message) is a named projection when a concrete error
+            // record is viewed through Error. Throw payloads remain positional.
+            if bare_ctor_name == crate::ir::Compute::CTOR_ERR
+                && self.graph.pattern_type_name(ctor_match_node.0 as usize) == Some("Error")
+            {
+                self.graph.set_pattern_type_name(field_get_node, "Error".into());
+            }
 
             // Recursively compile the sub-pattern (may bind variables). The
             // outer scrutinee's type does not describe this FIELD: drop it so
-            // nested literal patterns keep their legacy literal-based routing.
+            // nested literal patterns keep their legacy literal-based routing
+            // (nullability switches to the i-th FIELD's own type).
             let outer_scrutinee_ty = self.pattern_scrutinee_ty.take();
-            let sub_match = self.compile_pattern_match(field_get_node, sub_pattern_id);
+            let outer_nullable = self.pattern_scrutinee_nullable.take();
+            self.pattern_scrutinee_nullable = field_nullability.get(i).copied().flatten();
+            let sub_match = self.compile_pattern_match(field_get_node, sub_pattern_id, Some(matched));
             self.pattern_scrutinee_ty = outer_scrutinee_ty;
+            self.pattern_scrutinee_nullable = outer_nullable;
 
             // result = result && sub_match
             // field_get_node is an extra dependency input: ensures the variable-bound field-extraction node
@@ -711,6 +841,7 @@ impl<'a> IrBuilder<'a> {
         &mut self,
         scrutinee_node: NodeId,
         fields: &[crate::ast::Ast::PatternRecordField<'_>],
+        parent_match: Option<NodeId>,
     ) -> NodeId {
         let mut result = self.compile_bool_const(true);
 
@@ -727,10 +858,14 @@ impl<'a> IrBuilder<'a> {
 
             // Recursively compile the sub-pattern. The outer scrutinee's type
             // does not describe this FIELD: drop it so nested literal patterns
-            // keep their legacy literal-based routing.
+            // keep their legacy literal-based routing. Record-field types are
+            // not tracked here — the field's nullability stays None
+            // (conservative pass-through for the ctor-match null gate).
             let outer_scrutinee_ty = self.pattern_scrutinee_ty.take();
-            let sub_match = self.compile_pattern_match(field_get_node, field.pattern);
+            let outer_nullable = self.pattern_scrutinee_nullable.take();
+            let sub_match = self.compile_pattern_match(field_get_node, field.pattern, parent_match);
             self.pattern_scrutinee_ty = outer_scrutinee_ty;
+            self.pattern_scrutinee_nullable = outer_nullable;
 
             // field_get_node is an extra dependency input (same as compile_pattern_constructor)
             let and_off = self.graph.inputs_pool.push(&[result, sub_match, field_get_node]);

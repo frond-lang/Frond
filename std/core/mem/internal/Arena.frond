@@ -1,0 +1,42 @@
+import builtin.address.Raw.{raw_fill, raw_load, raw_os_free, raw_store, raw_trap}
+import std.core.mem.Layout.{aligned_size}
+import std.core.mem.internal.Bump.{try_bump}
+import std.core.mem.internal.Storage.{reserve}
+
+// A zero-initialized arena owns its pages and two [next, end) pairs.
+// Reset releases all pages, invalidating every borrowed address.
+fun arena_size(): u64 { 40u64 }
+
+fun arena_reset(region: u64): void {
+    var page = raw_load(region)
+    raw_fill(region, 0u8, arena_size())
+    while page != 0 {
+        val next = raw_load(page)
+        raw_os_free(page)
+        page = next
+    }
+}
+
+fun arena_refill(region: u64, cursor: u64, stride: u64): u64 {
+    val capacity = if stride > 8192 { stride } else { 65536u64 }
+    val page = reserve(capacity + 16)
+    raw_store(page, raw_load(region))
+    raw_store(region, page)
+    val data = page + 16
+    if stride <= 8192 {
+        raw_store(cursor, data + stride)
+        raw_store(cursor + 8, data + capacity)
+    }
+    data
+}
+
+fun arena_alloc(region: u64, bytes: u64): u64 {
+    if bytes > 0x7fffffffffffffe0u64 { raw_trap() }
+    val stride = aligned_size(bytes, 16)
+    val cursor = region + (if stride > 256 { 24u64 } else { 8u64 })
+    if stride <= 8192 {
+        val data = try_bump(cursor, stride)
+        if data != 0 { return data }
+    }
+    arena_refill(region, cursor, stride)
+}

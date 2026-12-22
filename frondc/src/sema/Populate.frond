@@ -1,0 +1,1487 @@
+// Convert syntax declarations into semantic definitions and register types, functions, traits, and inheritance metadata.
+// Repeated population is idempotent. Type inheritance merges fields and methods; alias and newtype expansion checks for cycles.
+
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{adt_parts, array_is_fixed, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, generic_parts, lazy_value, make, make_adt, make_array, make_fixed_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_parts}
+import std.os.Proc
+import types.Ty.{ty_source_name}
+
+import sema.Data.{new_err, new_err_path}
+import sema.Semares.{cached_tail_seg, canonical_type_key, dynamic_type_id, get_trait_def, get_type_def, list_has_str, list_remove_str, put_func_sig, put_trait_def, put_type_def, record_module_import, resolve_trait_key, resolve_trait_key_in, resolve_type_key, resolve_type_key_in, set_pending_own_names, tail_seg, trait_parent_closure, type_def_has, type_def_idx}
+
+// ── Name utilities ──────────────────────────────────────────────────────────
+
+// Resolve scalar, Lib, and builtin generic names without explicit arguments. Use u32::MAX as the placeholder detail ID;
+// builtin generics, including Timer, use this representation.
+pub fun from_type_name_full(name: str): Ty? {
+    val base = first_seg_before_lt(name)
+    val t = from_type_name(base)
+    if t != TUnknown {
+        return t
+    }
+    match base {
+        "Throw" => { return TThrow(4294967295) }
+        "Channel" => { return TChannel(4294967295) }
+        "Async" => { return TAsync(4294967295) }
+        "Lazy" => { return TLazy(4294967295) }
+        "Atomic" => { return TAtomic(4294967295) }
+        "Sender" => { return TSender(4294967295) }
+        "Receiver" => { return TReceiver(4294967295) }
+        "Timer" => { return TTimer(4294967295) }
+        "ForeignFn" => { return TForeignFn(4294967295) }
+        _ => { return null }
+    }
+}
+
+fun first_seg_before_lt(s: str): str {
+    val b = s.bytes()
+    var i: usize = 0
+    while i < b.len() {
+        if b[i] == 60 {
+            return Str.substring(s, 0, i)
+        }
+        i = i + 1
+    }
+    s
+}
+
+// For Adt, Generic, and Trait, compare the name stored in the detail. For other types, use ty_source_name
+// because the matched name comes from source code and must retain source spelling.
+pub fun type_handle_name_matches(a: TypeArena, h: u32, name: str): bool {
+    val t = Arena.get(a, h)
+    match t {
+        TAdt(id) => { (adt_parts(a, h)).a == name }
+        TGeneric(id) => { (generic_parts(a, h)).a == name }
+        TTrait(id) => { (trait_parts(a, h)).a == name }
+        _ => { ty_source_name(t) == name }
+    }
+}
+
+// Extract a type name from a node after removing & and * wrappers. Accept Named and Generic nodes; otherwise return null.
+pub fun type_name_from_node(ast: AstArena, type_ref: i64?): str? {
+    match type_ref {
+        null => { return null }
+        tr => {
+            var tn = (ast.ty(tr)).node
+            var eff = tn
+            var cur = tr
+            var go = true
+            while go {
+                go = false
+                match ast.ty(cur).node {
+                    TRef(inner) => { cur = inner; go = true }
+                    TRawPtr(inner) => { cur = inner; go = true }
+                    _ => { eff = (ast.ty(cur)).node }
+                }
+            }
+            match eff {
+                TNamed(name) => { name }
+                TGeneric(name, _) => { name }
+                _ => { null }
+            }
+        },
+    }
+}
+
+// Check whether the type is Throw<T, E>, whose Generic name is "Throw".
+fun is_throw_type(tn: TypeN): bool {
+    match tn {
+        TGeneric(name, _) => { name == "Throw" }
+        _ => { false }
+    }
+}
+
+// ─── TypeRepr ─────────────────────────────────────────────────────
+
+pub fun type_node_to_repr(ast: AstArena, tn: TypeN): TR {
+
+
+    match tn {
+        TNamed(name) => { TRNamed(name) }
+        TThis => { TRThis }
+        TGeneric(name, args) => {
+            var out: TR[] = []
+            var i: usize = 0
+            while i < args.len() {
+                out = out ++ [type_node_to_repr(ast, (ast.ty(args[i])).node)]
+                i = i + 1
+            }
+            TRGeneric(name, out)
+        },
+        TNullable(inner) => { TRNullable(type_node_to_repr(ast, (ast.ty(inner)).node)) }
+        TRef(inner) => { TRRef(type_node_to_repr(ast, (ast.ty(inner)).node)) }
+        TRawPtr(inner) => { TRRaw(type_node_to_repr(ast, (ast.ty(inner)).node)) }
+        TFunction(params, rt) => {
+            var ps: TR[] = []
+            var i: usize = 0
+            while i < params.len() {
+            ps = ps ++ [type_node_to_repr(ast, (ast.ty(params[i])).node)]
+                i = i + 1
+            }
+            TRFun(ps, type_node_to_repr(ast, (ast.ty(rt)).node))
+        },
+        TRecord(_) => { TRNamed("record") }
+        TArray(elem, size) => { TRArray(type_node_to_repr(ast, (ast.ty(elem)).node), size) }
+        TKindAnn(inner, _) => { type_node_to_repr(ast, (ast.ty(inner)).node) }
+    }
+}
+
+// Substitute base-type parameters by name in inherited method signatures.
+pub fun substitute_type_repr(ty: TR, pairs: List<PairStrTR>): TR {
+    if pairs.len() == 0 {
+        return ty
+    }
+    match ty {
+        TRNamed(n) => {
+            var i: usize = 0
+            while i < pairs.len() {
+                val p = pairs.get(i) ?? PairStrTR("", TRNamed(""))
+                if p.a == n {
+                    return p.b
+                }
+                i = i + 1
+            }
+            TRNamed(n)
+        },
+        TRThis => { TRThis }
+        TRGeneric(g, args) => {
+            var out: TR[] = []
+            var i: usize = 0
+            while i < args.len() {
+                out = out ++ [substitute_type_repr(args[i], pairs)]
+                i = i + 1
+            }
+            TRGeneric(g, out)
+        },
+        TRNullable(i0) => { TRNullable(substitute_type_repr(i0, pairs)) }
+        TRRef(i0) => { TRRef(substitute_type_repr(i0, pairs)) }
+        TRRaw(i0) => { TRRaw(substitute_type_repr(i0, pairs)) }
+        TRFun(ps, r) => {
+            var out: TR[] = []
+            var i: usize = 0
+            while i < ps.len() {
+                out = out ++ [substitute_type_repr(ps[i], pairs)]
+                i = i + 1
+            }
+            TRFun(out, substitute_type_repr(r, pairs))
+        },
+        TRArray(e, sz) => { TRArray(substitute_type_repr(e, pairs), sz) }
+    }
+}
+
+pub type PairStrTR = PairStrTR(pub a: str, pub b: TR)
+pub type PairStrH = PairStrH(pub a: str, pub b: u32)
+
+// Both inference and native signatures must see the target shape of an alias.
+pub fun expand_type_alias(a: TypeArena, td: TDef, args: u32[]): u32? {
+    if td.kind != TAlias || td.target_type == null || td.type_params.len() != args.len() {
+        return null
+    }
+    val pairs = List.empty<PairStrH>()
+    var i: usize = 0
+    while i < args.len() {
+        pairs.push(PairStrH(td.type_params[i], args[i]))
+        i = i + 1
+    }
+    substitute_named_adts_free(a, td.target_type!, pairs)
+}
+
+// ── Replace named type keys during registration with substitute_named_adts_free ──
+
+pub fun substitute_named_adts_free(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
+    if pairs.len() == 0 {
+        return ty
+    }
+    subst_inner(a, ty, pairs)
+}
+
+fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
+    val resolved = resolve(a, ty)
+    val t = Arena.get(a, resolved)
+    match t {
+        TAdt(_) => {
+            val parts = adt_parts(a, resolved)
+            var i: usize = 0
+            while i < pairs.len() {
+                val p = pairs.get(i) ?? PairStrH("", 0)
+                if p.a == parts.a {
+                    return p.b
+                }
+                i = i + 1
+            }
+            var new_args: u32[] = []
+            var k: usize = 0
+            while k < parts.b.len() {
+            new_args = new_args ++ [subst_inner(a, parts.b[k], pairs)]
+                k = k + 1
+            }
+            make_adt(a, parts.a, new_args)
+        },
+        TFn(_) => {
+            val parts = fn_parts(a, resolved)
+            var ps: u32[] = []
+            var k: usize = 0
+            while k < parts.ps.len() {
+            ps = ps ++ [subst_inner(a, parts.ps[k], pairs)]
+                k = k + 1
+            }
+            make_fn(a, ps, subst_inner(a, parts.ret, pairs))
+        },
+        TRecord(_) => {
+            val fields = record_fields(a, resolved)
+            val name = record_name_of(a, resolved)
+            var out: FT[] = []
+            var k: usize = 0
+            while k < fields.len() {
+                val f = fields[k]
+                out = out ++ [FT(f.name, subst_inner(a, f.ty, pairs))]
+                k = k + 1
+            }
+            make_record(a, out, name)
+        },
+        TNullable(_) => {
+            make_nullable(a, subst_inner(a, nullable_inner(a, resolved), pairs))
+        },
+        TGeneric(_) => {
+            val parts = generic_parts(a, resolved)
+            var new_args: u32[] = []
+            var k: usize = 0
+            while k < parts.b.len() {
+            new_args = new_args ++ [subst_inner(a, parts.b[k], pairs)]
+                k = k + 1
+            }
+            make_generic(a, parts.a, new_args)
+        },
+        TArray(_) => {
+            val parts = array_parts(a, resolved)
+            if array_is_fixed(a, resolved) {
+                make_fixed_array(a, subst_inner(a, parts.a, pairs), parts.b)
+            } else {
+                make_array(a, subst_inner(a, parts.a, pairs), parts.b)
+            }
+        },
+        TThrow(_) => {
+            val parts = thr_parts(a, resolved)
+            make_throw(a, subst_inner(a, parts.a, pairs), subst_inner(a, parts.b, pairs))
+        },
+        TTrait(_) => {
+            val parts = trait_parts(a, resolved)
+            var new_args: u32[] = []
+            var k: usize = 0
+            while k < parts.b.len() {
+            new_args = new_args ++ [subst_inner(a, parts.b[k], pairs)]
+                k = k + 1
+            }
+            make_trait(a, parts.a, new_args)
+        },
+        TRef(_) => {
+            val parts = ref_parts(a, resolved)
+            make_ref(a, subst_inner(a, parts.a, pairs), parts.b)
+        },
+        TChannel(_) => {
+            make_channel(a, subst_inner(a, channel_elem(a, resolved), pairs))
+        },
+        TAsync(_) => {
+            make_async(a, subst_inner(a, async_value(a, resolved), pairs))
+        },
+        TLazy(_) => {
+            make_lazy(a, subst_inner(a, lazy_value(a, resolved), pairs))
+        },
+        TAtomic(_) => {
+            make_atomic(a, subst_inner(a, atomic_elem(a, resolved), pairs))
+        },
+        TSender(_) => {
+            make_sender(a, subst_inner(a, sender_elem(a, resolved), pairs))
+        },
+        TReceiver(_) => {
+            make_receiver(a, subst_inner(a, receiver_elem(a, resolved), pairs))
+        },
+        TForeignFn(_) => {
+            make_foreign_fn(a, subst_inner(a, foreign_fn_ret(a, resolved), pairs))
+        },
+        // Scalar, Never, Unknown, Void, Null, TraitObject, and ModuleRef have no child types and pass through unchanged.
+        _ => { resolved }
+    }
+}
+
+fun record_name_of(a: TypeArena, h: u32): str? {
+    match detail_of(a, detail_id_of_ty(Arena.get(a, h))) {
+        DRecord(_, name) => { name }
+        _ => { null }
+    }
+}
+
+fun detail_id_of_ty(t: Ty): u32 {
+    match t {
+        TThrow(id) => { id }
+        TChannel(id) => { id }
+        TAsync(id) => { id }
+        TLazy(id) => { id }
+        TAtomic(id) => { id }
+        TSender(id) => { id }
+        TReceiver(id) => { id }
+        TForeignFn(id) => { id }
+        TTimer(id) => { id }
+        TArray(id) => { id }
+        TRef(id) => { id }
+        TFn(id) => { id }
+        TNullable(id) => { id }
+        TAdt(id) => { id }
+        TRecord(id) => { id }
+        TTrait(id) => { id }
+        TTraitObject(id) => { id }
+        TModuleRef(id) => { id }
+        TGeneric(id) => { id }
+        _ => { 0 }
+    }
+}
+
+// ── Resolve one concrete type during registration ────────────────────────────
+
+pub fun concretize_type(a: TypeArena, s: SemaRes, type_ref: i64, type_args: u32[], ast: AstArena): u32 {
+    val tn = (ast.ty(type_ref)).node
+    match tn {
+        TNamed(name) => {
+            val visiting = List.empty<str>()
+            resolve_named_type_resolved(a, name, type_args, s, visiting)
+        },
+        TGeneric(name, args) => {
+            var resolved: u32[] = []
+            var i: usize = 0
+            while i < args.len() {
+                resolved = resolved ++ [concretize_type(a, s, args[i], type_args, ast)]
+                i = i + 1
+            }
+            if name == "Throw" && resolved.len() == 2 {
+                make_throw(a, resolved[0], resolved[1])
+            } else if name == "Channel" && resolved.len() == 1 {
+                make_channel(a, resolved[0])
+            } else if name == "Async" && resolved.len() == 1 {
+                make_async(a, resolved[0])
+            } else if name == "Lazy" && resolved.len() == 1 {
+                make_lazy(a, resolved[0])
+            } else if name == "Atomic" && resolved.len() == 1 {
+                make_atomic(a, resolved[0])
+            } else if name == "Sender" && resolved.len() == 1 {
+                make_sender(a, resolved[0])
+            } else if name == "Receiver" && resolved.len() == 1 {
+                make_receiver(a, resolved[0])
+            } else if name == "ForeignFn" && resolved.len() == 1 {
+                make_foreign_fn(a, resolved[0])
+            } else {
+                match from_type_name_full(name) {
+                    null => {
+                        val canonical = resolve_type_key(s, name)
+                        val td = get_type_def(s, canonical)
+                        if td != null {
+                            if td.kind != TAlias && td.type_params.len() == resolved.len() {
+                                return make_adt(a, canonical, resolved)
+                            }
+                            if td.kind == TAlias {
+                                val alias = expand_type_alias(a, td, resolved)
+                                if alias != null { return alias! }
+                            }
+                        }
+                        make_generic(a, canonical, resolved)
+                    }
+                    t => { make(a, t) }
+                }
+            }
+        },
+        TNullable(inner) => {
+            make_nullable(a, concretize_type(a, s, inner, type_args, ast))
+        },
+        TRef(inner) => {
+            make_ref(a, concretize_type(a, s, inner, type_args, ast), false)
+        },
+        TRawPtr(inner) => {
+            make_ref(a, concretize_type(a, s, inner, type_args, ast), true)
+        },
+        TRecord(_) => {
+            make_record(a, [], null)
+        },
+        TFunction(params, rt) => {
+            var ps: u32[] = []
+            var i: usize = 0
+            while i < params.len() {
+            ps = ps ++ [concretize_type(a, s, params[i], type_args, ast)]
+                i = i + 1
+            }
+            make_fn(a, ps, concretize_type(a, s, rt, type_args, ast))
+        },
+        TArray(elem, size) => {
+            make_fixed_array(a, concretize_type(a, s, elem, type_args, ast), size)
+        },
+        TThis => {
+            // This is stored in the ADT detail. Comparing only the type tag would lose this name.
+            var i: usize = 0
+            while i < type_args.len() {
+                if type_handle_name_matches(a, type_args[i], "This") {
+                    return type_args[i]
+                }
+                i = i + 1
+            }
+            make_adt(a, "This", [])
+        },
+        TKindAnn(inner, _) => {
+            concretize_type(a, s, inner, type_args, ast)
+        },
+    }
+}
+
+fun resolve_named_type_resolved(a: TypeArena, name: str, type_args: u32[], s: SemaRes, visiting: List<str>): u32 {
+
+    // Type parameters in the current scope take precedence over same-named builtin and user types.
+    var i: usize = 0
+    while i < type_args.len() {
+        if type_handle_name_matches(a, type_args[i], name) {
+            return type_args[i]
+        }
+        i = i + 1
+    }
+    // Resolve builtin types first, then resolve other names in the module scope.
+    match from_type_name_full(name) {
+        null => {}
+        t => {
+            return make(a, t)
+        }
+    }
+    val canonical = resolve_type_key(s, name)
+    if list_has_str(visiting, canonical) {
+        return make_adt(a, canonical, [])
+    }
+    if visiting.len() >= 256 {
+        return make_adt(a, canonical, [])
+    }
+    visiting.push(canonical)
+    var inner_ty: u32? = null
+    var target_key: str? = null
+    match get_type_def(s, canonical) {
+        null => {}
+        td => {
+            if td.kind == TAlias {
+                inner_ty = td.target_type
+                target_key = match td.target_type_name {
+                    null => null
+                    n0 => resolve_type_key(s, n0)
+                }
+            }
+        },
+    }
+    match inner_ty {
+        null => {}
+        h => {
+            list_remove_str(visiting, canonical)
+            return h
+        },
+    }
+    match target_key {
+        null => {}
+        ttn => {
+            val result = resolve_named_type_resolved(a, ttn, type_args, s, visiting)
+            list_remove_str(visiting, canonical)
+            return result
+        },
+    }
+    list_remove_str(visiting, canonical)
+    make_adt(a, canonical, [])
+}
+
+// ── Resolve parameter types ─────────────────────────────────────────────────
+
+pub type ParamInfo = ParamInfo(pub ty: u32, pub is_ref: bool, pub name: str?, pub repr: TR)
+
+pub fun resolve_param_type(a: TypeArena, param: Prm, ast: AstArena, s: SemaRes): ParamInfo {
+    match param.ta {
+        null => { ParamInfo(make_adt(a, "param", []), false, null, TRNamed("unknown")) }
+        tr => {
+            val node = (ast.ty(tr)).node
+            var is_ref = false
+            match node {
+                TRef(_) => { is_ref = true }
+                _ => {}
+            }
+            val ty = concretize_type(a, s, tr, [], ast)
+            ParamInfo(ty, is_ref, type_name_from_node(ast, tr), type_node_to_repr(ast, node))
+        },
+    }
+}
+
+// ─── fun → func_sig ───────────────────────────────────────────────
+
+pub fun ast_fun_decl_to_func_sig(a: TypeArena, s: SemaRes, name: str, tps: Tp[],
+    params: Prm[], return_type: i64?, is_async: bool, ast: AstArena, module_name: str): bool {
+    var tp_names: str[] = []
+    var i: usize = 0
+    while i < tps.len() {
+        tp_names = tp_names ++ [tps[i].name]
+        i = i + 1
+    }
+    var pir: bool[] = []
+    i = 0
+    while i < params.len() {
+        val info = resolve_param_type(a, params[i], ast, s)
+        pir = pir ++ [info.is_ref]
+        i = i + 1
+    }
+    var return_ty: u32 = 0
+    var throwing = false
+    match return_type {
+        null => { return_ty = make(a, TVoid) }
+        rt => {
+            return_ty = concretize_type(a, s, rt, [], ast)
+            throwing = is_throw_type((ast.ty(rt)).node)
+        },
+    }
+    var return_is_ref = false
+    match return_type {
+        null => {}
+        rt => {
+            match ast.ty(rt).node {
+                TRef(_) => { return_is_ref = true }
+                _ => {}
+            }
+        },
+    }
+    put_func_sig(s, FSig(name, module_name, tp_names, return_ty, pir, return_is_ref, is_async, throwing))
+}
+
+// ─── method → MethodSigInfo ───────────────────────────────────────
+
+pub fun build_method_sig_info(a: TypeArena, s: SemaRes, m: Md, ast: AstArena): MSig {
+    var pir: bool[] = []
+    var ptrs: TR[] = []
+    var i: usize = 0
+    while i < m.params.len() {
+        val info = resolve_param_type(a, m.params[i], ast, s)
+        pir = pir ++ [info.is_ref]
+        ptrs = ptrs ++ [info.repr]
+        i = i + 1
+    }
+    var throwing = false
+    val rtr: TR? = match m.rt {
+        null => null
+        rt => type_node_to_repr(ast, (ast.ty(rt)).node)
+    }
+    match m.rt {
+        null => {}
+        rt => { throwing = is_throw_type((ast.ty(rt)).node) }
+    }
+    var return_is_ref = false
+    match m.rt {
+        null => {}
+        rt => {
+            match ast.ty(rt).node {
+                TRef(_) => { return_is_ref = true }
+                _ => {}
+            }
+        },
+    }
+    val delegate: str? = match m.delegate {
+        null => null
+        d => resolve_trait_key(s, d.trait_name)
+    }
+    var pubness = m.vis == Pub
+    if m.is_override || m.delegate != null {
+        pubness = true
+    }
+    MSig(m.name, pir, return_is_ref, m.is_async, throwing, ptrs, rtr, null, m.body != null, delegate, pubness)
+}
+
+// Store methods in TDef.methods. Same-named synchronous and asynchronous methods form a pair; other duplicates are reported by declaration checking.
+pub fun ast_method_to_func_sig(a: TypeArena, s: SemaRes, type_name: str, m: Md, ast: AstArena): bool {
+    val sig = build_method_sig_info(a, s, m, ast)
+    val canonical = resolve_type_key(s, type_name)
+    match type_def_idx(s, canonical) {
+        null => { false }
+        type_idx => {
+            match s.type_defs.get(type_idx as usize) {
+                null => { false }
+                type_def => {
+                    var k: usize = 0
+                    while k < type_def.methods.len() {
+                        if type_def.methods[k].name == sig.name &&
+                            type_def.methods[k].is_async == sig.is_async {
+                            return true
+                        }
+                        k = k + 1
+                    }
+                    type_def.methods = type_def.methods ++ [sig]
+                    true
+                },
+            }
+        },
+    }
+}
+
+// ─── trait → trait_def ────────────────────────────────────────────
+
+pub fun ast_trait_decl_to_trait_def(a: TypeArena, s: SemaRes, name: str, parents: Tb[],
+    methods: Md[], ast: AstArena, def_module: str): bool {
+    val canonical_name = canonical_type_key(def_module, name)
+    var parent_names: str[] = []
+    var i: usize = 0
+    while i < parents.len() {
+        val pn = resolve_trait_key_in(s, def_module, parents[i].trait_name)
+        if pn == canonical_name {
+            Semares.add_error(s, new_err("trait '{canonical_name}' cannot inherit from itself", 0, 1))
+            i = i + 1
+            continue
+        }
+        var dup = false
+        var k: usize = 0
+        while k < parent_names.len() {
+            if parent_names[k] == pn {
+                dup = true
+            }
+            k = k + 1
+        }
+        if dup {
+            i = i + 1
+            continue
+        }
+        if get_trait_def(s, pn) == null {
+            Semares.add_error(s, new_err(
+                "trait '{canonical_name}' parent '{pn}' is not a known trait (parents must be declared before the child)", 0, 1))
+            i = i + 1
+            continue
+        }
+        val closure = trait_parent_closure(s, pn)
+        var cyc = false
+        k = 0
+        while k < closure.len() {
+            if (closure.get(k) ?? "") == canonical_name {
+                cyc = true
+            }
+            k = k + 1
+        }
+        if cyc {
+            Semares.add_error(s, new_err("cyclic trait inheritance: '{pn}' already inherits from '{canonical_name}'", 0, 1))
+            i = i + 1
+            continue
+        }
+        parent_names = parent_names ++ [pn]
+        i = i + 1
+    }
+    var msigs: TMS[] = []
+    i = 0
+    while i < methods.len() {
+        val m = methods[i]
+        // The receiver is supplied by the implementation. Keep the remaining
+        // arguments with the declaration so callers and method bodies agree.
+        var args: u32[] = []
+        var pi: usize = 1
+        while pi < m.params.len() {
+            val ph = match m.params[pi].ta {
+                null => Arena.fresh_type_var(a)
+                ta => concretize_type(a, s, ta ?? 0, [], ast)
+            }
+            args = args ++ [ph]
+            pi = pi + 1
+        }
+        s.trait_methods.set(Semares.trait_method_key(canonical_name, m.name, m.is_async), Semares.TraitMethod(def_module, ast, m, args))
+        var rt: u32 = make(a, TVoid)
+        match m.rt {
+            null => {}
+            r => { rt = concretize_type(a, s, r, [], ast) }
+        }
+        msigs = msigs ++ [TMS(m.name, m.params.len() as i64, rt, m.is_async, m.body != null)]
+        i = i + 1
+    }
+    put_trait_def(s, TTDef(canonical_name, parent_names, msigs))
+}
+
+// ── Convert constructors ────────────────────────────────────────────────────
+
+fun ctor_def_to_ctor_info(a: TypeArena, c: Cd, type_name: str, ast: AstArena,
+    s: SemaRes, def_span: Span, def_module: str): Ctor {
+    var names: str?[] = []
+    var types: u32[] = []
+    var reprs: TR[] = []
+    var pubs: bool[] = []
+    var i: usize = 0
+    while i < c.fields.len() {
+        val f = c.fields[i]
+        names = names ++ [f.name]
+        types = types ++ [concretize_type(a, s, f.ty, [], ast)]
+        reprs = reprs ++ [type_node_to_repr(ast, (ast.ty(f.ty)).node)]
+        pubs = pubs ++ [f.is_pub]
+        i = i + 1
+    }
+    Ctor(c.name, type_name, names, types, pubs, false, null, c.return_type, reprs, def_span, def_module)
+}
+
+fun record_fields_to_ctor_info(a: TypeArena, fields: Rft[], type_name: str, ast: AstArena,
+    s: SemaRes, def_span: Span, def_module: str): Ctor {
+    var names: str?[] = []
+    var types: u32[] = []
+    var reprs: TR[] = []
+    var pubs: bool[] = []
+    var i: usize = 0
+    while i < fields.len() {
+        val f = fields[i]
+        names = names ++ [f.name]
+        types = types ++ [concretize_type(a, s, f.ty, [], ast)]
+        reprs = reprs ++ [type_node_to_repr(ast, (ast.ty(f.ty)).node)]
+        pubs = pubs ++ [f.is_pub]
+        i = i + 1
+    }
+    Ctor(type_name, type_name, names, types, pubs, false, null, null, reprs, def_span, def_module)
+}
+
+// Merge inherited field prefixes. Duplicate names across a base and the current type are errors.
+fun merge_base_fields_into_ctor(ctor: Ctor, base_fields: List<BaseField>, s: SemaRes,
+    def_span: Span, def_module: str): void {
+    val seen = List.empty<str>()
+    var i: usize = 0
+    while i < base_fields.len() {
+        val bf = base_fields.get(i) ?? BaseField("", 0, false, TRNamed(""))
+        if !list_has_str(seen, bf.name) {
+            seen.push(bf.name)
+        } else {
+            Semares.add_error(s, new_err_path(
+                "inherited field name collision: '{bf.name}' appears in more than one base", def_module, def_span.line, def_span.column))
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < ctor.field_names.len() {
+        match ctor.field_names[i] {
+            null => {}
+            n => {
+                if !list_has_str(seen, n) {
+                    seen.push(n)
+                } else {
+                    Semares.add_error(s, new_err_path(
+                        "field '{n}' collides with an inherited base field", def_module, def_span.line, def_span.column))
+                }
+            },
+        }
+        i = i + 1
+    }
+    var names: str?[] = []
+    var types: u32[] = []
+    var pubs: bool[] = []
+    var reprs: TR[] = []
+    i = 0
+    while i < base_fields.len() {
+        val bf = base_fields.get(i) ?? BaseField("", 0, false, TRNamed(""))
+        // Keep one entry per name. Conflicts have already been reported; duplicates would also trigger constructor-field checks.
+        var dup = false
+        var k: usize = 0
+        while k < names.len() {
+            match names[k] {
+                null => {}
+                n => {
+                    if n == bf.name {
+                        dup = true
+                    }
+                },
+            }
+            k = k + 1
+        }
+        if !dup {
+            names = names ++ [bf.name]
+            types = types ++ [bf.ty]
+            pubs = pubs ++ [bf.is_pub]
+            reprs = reprs ++ [bf.repr]
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < ctor.field_names.len() {
+        names = names ++ [ctor.field_names[i]]
+        i = i + 1
+    }
+    i = 0
+    while i < ctor.field_types.len() {
+        types = types ++ [ctor.field_types[i]]
+        i = i + 1
+    }
+    i = 0
+    while i < ctor.field_is_pub.len() {
+        pubs = pubs ++ [ctor.field_is_pub[i]]
+        i = i + 1
+    }
+    i = 0
+    while i < ctor.field_type_reprs.len() {
+        reprs = reprs ++ [ctor.field_type_reprs[i]]
+        i = i + 1
+    }
+    ctor.field_names = names
+    ctor.field_types = types
+    ctor.field_is_pub = pubs
+    ctor.field_type_reprs = reprs
+}
+
+pub type BaseField = BaseField(pub name: str, pub ty: u32, pub is_pub: bool, pub repr: TR)
+
+// Flatten base constructors in order and record each base’s length for multi-constructor detection.
+
+// Collect all ancestor names, including direct parents, but excluding the type itself. Guard against cycles.
+fun collect_ancestor_names(s: SemaRes, type_name: str, out: List<str>): void {
+    match get_type_def(s, type_name) {
+        null => {}
+        def => {
+            var i: usize = 0
+            while i < def.bases.len() {
+                val b = def.bases[i]
+                if !list_has_str(out, b) {
+                    out.push(b)
+                    collect_ancestor_names(s, b, out)
+                }
+                i = i + 1
+            }
+        },
+    }
+}
+
+// ── Convert type_decl to type_def with merged inheritance ───────────────────
+
+pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[],
+    base_types: Tb[], def: TypeD, ast: AstArena, def_span: Span, def_module: str): bool {
+    val canonical_name = canonical_type_key(def_module, name)
+    var tp_names: str[] = []
+    var i: usize = 0
+    while i < tps.len() {
+        tp_names = tp_names ++ [tps[i].name]
+        i = i + 1
+    }
+
+    // ── Validate bases and prepare inherited-field merging ──
+    var base_names: str[] = []
+    val base_fields = List.empty<BaseField>()
+    val base_all_flat = List.empty<Ctor>()
+    val base_set_lens = List.empty<i64>()
+    val already_registered = type_def_has(s, canonical_name)
+    var bidx: usize = 0
+    val base_limit: usize = if already_registered { 0 } else { base_types.len() }
+    while bidx < base_limit {
+        val b = base_types[bidx]
+        val bname = resolve_type_key_in(s, def_module, b.trait_name)
+        var base_kind: TDK = TAlias
+        var base_params: str[] = []
+        var base_all_ctors: Ctor[] = []
+        var found = false
+        match get_type_def(s, bname) {
+            null => {}
+            d => {
+                base_kind = d.kind
+                base_params = d.type_params
+                var k: usize = 0
+                while k < d.constructors.len() {
+                    base_all_ctors = base_all_ctors ++ [d.constructors[k]]
+                    k = k + 1
+                }
+                found = true
+            },
+        }
+        if !found {
+            Semares.add_error(s, new_err_path(
+                "inheritance base '{bname}' is not a known type (bases must be declared before the child)",
+                def_module, def_span.line, def_span.column))
+            bidx = bidx + 1
+            continue
+        }
+        var admissible = false
+        match base_kind {
+            TRecord => { admissible = true }
+            TAdt => { admissible = true }
+            _ => {}
+        }
+        if !admissible {
+            Semares.add_error(s, new_err_path(
+                "inheritance base '{bname}' must be a record or ADT (newtype/alias bases are rejected)",
+                def_module, def_span.line, def_span.column))
+            bidx = bidx + 1
+            continue
+        }
+        // Check for a diamond-shaped inheritance graph.
+        val chain = List.empty<str>()
+        collect_ancestor_names(s, bname, chain)
+        val earlier_chain = List.empty<str>()
+        var k: usize = 0
+        while k < base_names.len() {
+            collect_ancestor_names(s, base_names[k], earlier_chain)
+            k = k + 1
+        }
+        k = 0
+        while k < base_names.len() {
+            if list_has_str(chain, base_names[k]) {
+                Semares.add_error(s, new_err_path(
+                    "diamond inheritance forbidden: base '{base_names[k]}' is a transitive ancestor of base '{bname}'",
+                    def_module, def_span.line, def_span.column))
+            }
+            k = k + 1
+        }
+        if list_has_str(earlier_chain, bname) {
+            Semares.add_error(s, new_err_path(
+                "diamond inheritance forbidden: base '{bname}' is a transitive ancestor of an earlier base",
+                def_module, def_span.line, def_span.column))
+        }
+        base_names = base_names ++ [bname]
+        // Substitute base declaration parameters with their bound arguments.
+        var arg_handles: u32[] = []
+        k = 0
+        while k < b.type_args.len() {
+            arg_handles = arg_handles ++ [concretize_type(a, s, b.type_args[k], [], ast)]
+            k = k + 1
+        }
+        val pairs = List.empty<PairStrH>()
+        val repr_pairs = List.empty<PairStrTR>()
+        k = 0
+        while k < base_params.len() {
+            if k < arg_handles.len() {
+                pairs.push(PairStrH(base_params[k], arg_handles[k]))
+                if k < b.type_args.len() {
+                    repr_pairs.push(PairStrTR(base_params[k], type_node_to_repr(ast, (ast.ty(b.type_args[k])).node)))
+                }
+            }
+            k = k + 1
+        }
+        // Substitute the full set of base constructors.
+        val sub_ctors = List.empty<Ctor>()
+        var ci: usize = 0
+        while ci < base_all_ctors.len() {
+            val bc = base_all_ctors[ci]
+            var ft: u32[] = []
+            var fi: usize = 0
+            while fi < bc.field_types.len() {
+                ft = ft ++ [substitute_named_adts_free(a, bc.field_types[fi], pairs)]
+                fi = fi + 1
+            }
+            var fr: TR[] = []
+            fi = 0
+            while fi < bc.field_type_reprs.len() {
+                fr = fr ++ [substitute_type_repr(bc.field_type_reprs[fi], repr_pairs)]
+                fi = fi + 1
+            }
+            sub_ctors.push(Ctor(bc.name, canonical_name, bc.field_names, ft, bc.field_is_pub, bc.is_newtype, bc.return_type_name, bc.return_type_node, fr, bc.def_span, bc.def_module))
+            ci = ci + 1
+        }
+        var sci: usize = 0
+        while sci < sub_ctors.len() {
+            base_all_flat.push(sub_ctors.get(sci) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), ""))
+            sci = sci + 1
+        }
+        base_set_lens.push(sub_ctors.len() as i64)
+        // Add fields from a single-constructor base to base_fields.
+        if base_all_ctors.len() > 0 {
+            val base_ctor = base_all_ctors[0]
+            var fi: usize = 0
+            while fi < base_ctor.field_names.len() {
+                var fname = "_"
+                match base_ctor.field_names[fi] {
+                    null => {}
+                    n => { fname = n }
+                }
+                base_fields.push(BaseField(fname, substitute_named_adts_free(a, base_ctor.field_types[fi], pairs), base_ctor.field_is_pub[fi], substitute_type_repr(base_ctor.field_type_reprs[fi], repr_pairs)))
+                fi = fi + 1
+            }
+        }
+        bidx = bidx + 1
+    }
+
+    match def {
+        AdtD(ctor_defs) => {
+            if base_names.len() > 0 && ctor_defs.len() > 1 {
+                Semares.add_error(s, new_err_path(
+                    "inheritance on a multi-constructor ADT is not supported (ADT children may not add constructors)",
+                    def_module, def_span.line, def_span.column))
+            }
+            var ctors: Ctor[] = []
+            var ci: usize = 0
+            while ci < ctor_defs.len() {
+                ctors = ctors ++ [ctor_def_to_ctor_info(a, ctor_defs[ci], canonical_name, ast, s, def_span, def_module)]
+                ci = ci + 1
+            }
+            var multi_ctor_base = false
+            ci = 0
+            while ci < base_set_lens.len() {
+                if (base_set_lens.get(ci) ?? 0) > 1 {
+                    multi_ctor_base = true
+                }
+                ci = ci + 1
+            }
+            if multi_ctor_base {
+                if ctors.len() != 1 || ctor_defs[0].fields.len() != 0 {
+                    Semares.add_error(s, new_err_path(
+                        "a multi-constructor ADT base requires the zero-field child form '= Child() \{ ... \}' (no own fields, no added constructors)",
+                        def_module, def_span.line, def_span.column))
+                }
+                ctors = []
+                var fi2: usize = 0
+                while fi2 < base_all_flat.len() {
+                    ctors = ctors ++ [base_all_flat.get(fi2) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")]
+                    fi2 = fi2 + 1
+                }
+            } else if ctors.len() == 1 && base_fields.len() > 0 {
+                merge_base_fields_into_ctor(ctors[0], base_fields, s, def_span, def_module)
+            }
+            put_type_def(s, TDef(canonical_name, TAdt, ctors, tp_names,
+                null, null, [], base_names), def_module)
+        },
+        RecordD(fields) => {
+            val ctor = record_fields_to_ctor_info(a, fields, canonical_name, ast, s, def_span, def_module)
+            if base_fields.len() > 0 {
+                merge_base_fields_into_ctor(ctor, base_fields, s, def_span, def_module)
+            }
+            put_type_def(s, TDef(canonical_name, TRecord, [ctor], tp_names,
+                null, null, [], base_names), def_module)
+        },
+        AliasD(target) => {
+            var placeholder_args: u32[] = []
+            var k: usize = 0
+            while k < tp_names.len() {
+                placeholder_args = placeholder_args ++ [make_adt(a, tp_names[k], [])]
+                k = k + 1
+            }
+            val target_ty = concretize_type(a, s, target, placeholder_args, ast)
+            val ttn_branch: str? = match type_name_from_node(ast, target) {
+                null => null
+                n0 => resolve_type_key_in(s, def_module, n0)
+            }
+            put_type_def(s, TDef(canonical_name, TAlias, [], tp_names,
+                ttn_branch, target_ty, [], base_names), def_module)
+        },
+        NewtypeD(nt_name, inner) => {
+            val target_ty = concretize_type(a, s, inner, [], ast)
+            val ttn_branch: str? = match type_name_from_node(ast, inner) {
+                null => null
+                n0 => resolve_type_key_in(s, def_module, n0)
+            }
+            val target_repr = type_node_to_repr(ast, (ast.ty(inner)).node)
+            val ctor = Ctor(nt_name, canonical_name, ["_0"], [target_ty], [true], true, null, null, [target_repr], def_span, def_module)
+            put_type_def(s, TDef(canonical_name, TNewtype, [ctor], tp_names,
+                ttn_branch, target_ty, [], base_names), def_module)
+        },
+    }
+}
+
+// ── Populate one declaration ────────────────────────────────────────────────
+
+pub fun populate_decl(a: TypeArena, s: SemaRes, decl: Decl, ast: AstArena, module_name: str, span: Span): bool {
+    match decl {
+        FunDeclD(_, name, tps, params, rt, _, is_async, _, _, _) => {
+            if ast_fun_decl_to_func_sig(a, s, name, tps, params, rt, is_async, ast, module_name) {
+                true
+            } else {
+                false
+            }
+        },
+        TypeDeclD(_, name, tps, bases, _, def, methods) => {
+            ast_type_decl_to_type_def(a, s, name, tps, bases, def, ast, span, module_name)
+            var i: usize = 0
+            while i < methods.len() {
+                ast_method_to_func_sig(a, s, name, methods[i], ast)
+                i = i + 1
+            }
+            true
+        },
+        TraitDeclD(_, name, _, parents, _, methods) => {
+            if ast_trait_decl_to_trait_def(a, s, name, parents, methods, ast, module_name) {
+                true
+            } else {
+                false
+            }
+        },
+        _ => { true }
+    }
+}
+
+// ── Collect module-level declarations ───────────────────────────────────────
+
+// Top-level type names for this module. Infer collects local types when entering the block that declares them.
+pub fun collect_module_type_names(m: ModuleAst): List<str> {
+    val out = List.empty<str>()
+    var i: usize = 0
+    while i < m.decls.len() {
+        match m.decls[i].decl {
+            TypeDeclD(_, name, _, _, _, _, _) => {
+                if !list_has_str(out, name) {
+                    out.push(name)
+                }
+            },
+            _ => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fun collect_module_trait_names(m: ModuleAst): List<str> {
+    val out = List.empty<str>()
+    var i: usize = 0
+    while i < m.decls.len() {
+        match m.decls[i].decl {
+            TraitDeclD(_, name, _, _, _, _) => {
+                if !list_has_str(out, name) {
+                    out.push(name)
+                }
+            },
+            _ => {}
+        }
+        i = i + 1
+    }
+    out
+}
+
+// ── Extend inherited method tables ──────────────────────────────────────────
+
+// Present-entry record: method name and owner. Null means declared here; an inherited entry stores its base canonical name.
+pub type PresentEntry = PresentEntry(pub name: str, pub is_async: bool, pub own: bool, pub src: str?)
+
+// Substitute representations for bound inherited types. Map base parameter names to argument representations in the child module arena.
+fun inheritance_bound_repr_pairs(b: Tb, base_params: str[], child_ast: AstArena): List<PairStrTR> {
+    val out = List.empty<PairStrTR>()
+    var i: usize = 0
+    while i < b.type_args.len() {
+        if i < base_params.len() {
+            val tp = base_params[i]
+            out.push(PairStrTR(tp, type_node_to_repr(child_ast, (child_ast.ty(b.type_args[i])).node)))
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Find a type declaration by bare name in the candidate module and select methods[src_idx].
+fun find_method_decl(s: SemaRes, mods: List<ModuleAst>, src_type: str, src_idx: i64): MethodDeclHit? {
+    val bare = cached_tail_seg(s, src_type)
+    var i: usize = 0
+    while i < mods.len() {
+        val m = mods.get(i) ?? mods.get(0)
+        var k: usize = 0
+        while k < m.decls.len() {
+            match m.decls[k].decl {
+                TypeDeclD(_, bn, _, _, _, _, mds) => {
+                    if bn == bare && src_idx >= 0 && src_idx < mds.len() as i64 {
+                        return MethodDeclHit(mds[src_idx as usize], m)
+                    }
+                },
+                _ => {}
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    null
+}
+
+pub type MethodDeclHit = MethodDeclHit(pub method: Md, pub module: ModuleAst)
+
+// Append base methods to the child method table. Resolve bodies from the child declaration or inheritance chain; skip or report unresolved and ambiguous cases.
+// Reuse existing InhI entries when populating the same type again to keep the operation idempotent.
+pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: TypeArena, s: SemaRes): void {
+    var di: usize = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        var decl_name = ""
+        var base_types: Tb[] = []
+        match sd.decl {
+            TypeDeclD(_, n, _, bt, _, _, _) => {
+                decl_name = n
+                base_types = bt
+            },
+            _ => { di = di + 1; continue },
+        }
+        if base_types.len() == 0 {
+            di = di + 1
+            continue
+        }
+        val canonical_name = resolve_type_key(s, decl_name)
+        var already = false
+        var ii: usize = 0
+        while ii < s.inherited_method_instances.len() {
+            val inst_probe = s.inherited_method_instances.get(ii) ?? InhI(0, "", 0, "", "", 0)
+            if inst_probe.type_name == canonical_name {
+                already = true
+            }
+            ii = ii + 1
+        }
+        if already {
+            di = di + 1
+            continue
+        }
+        match type_def_idx(s, canonical_name) {
+            null => { di = di + 1; continue }
+            child_idx => {
+                // Count methods with bodies declared on this type. This prefix identifies own methods.
+                var own_method_count: i64 = 0
+                var k: usize = 0
+                while k < m.decls.len() {
+                    match m.decls[k].decl {
+                        TypeDeclD(_, n2, _, _, _, _, mds) => {
+                            if n2 == decl_name {
+                                var q: usize = 0
+                                while q < mds.len() {
+                                    if mds[q].body != null {
+                                        own_method_count = own_method_count + 1
+                                    }
+                                    q = q + 1
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                    k = k + 1
+                }
+                match s.type_defs.get(child_idx as usize) {
+                    null => {}
+                    child_def => {
+                        // Initialize present entries with own methods marked as own and all others pending.
+                        val present = List.empty<PresentEntry>()
+                        var mi: usize = 0
+                        while mi < child_def.methods.len() {
+                            val mname = child_def.methods[mi].name
+                            if (mi as i64) < own_method_count {
+                                present.push(PresentEntry(mname, child_def.methods[mi].is_async, true, null))
+                            } else {
+                                present.push(PresentEntry(mname, child_def.methods[mi].is_async, false, "__pending__"))
+                            }
+                            mi = mi + 1
+                        }
+                        var bi: usize = 0
+                        while bi < base_types.len() {
+                            val b = base_types[bi]
+                            // Look for the base method AST in the same module first, then across all modules by exact bare name.
+                            var base_methods: Md[] = []
+                            var base_mod_name = ""
+                            var found = false
+                            k = 0
+                            while k < m.decls.len() {
+                                match m.decls[k].decl {
+                                    TypeDeclD(_, bn, _, _, _, _, mds) => {
+                                        if bn == b.trait_name {
+                                            base_methods = mds
+                                            base_mod_name = m.name
+                                            found = true
+                                        }
+                                    },
+                                    _ => {}
+                                }
+                                k = k + 1
+                            }
+                            if !found {
+                                k = 0
+                                while k < all_modules.len() {
+                                    val mod2 = all_modules.get(k) ?? m
+                                    var q: usize = 0
+                                    while q < mod2.decls.len() {
+                                        match mod2.decls[q].decl {
+                                            TypeDeclD(_, bn, _, _, _, _, mds) => {
+                                                if bn == b.trait_name {
+                                                    base_methods = mds
+                                                    base_mod_name = mod2.name
+                                                    found = true
+                                                }
+                                            },
+                                            _ => {}
+                                        }
+                                        q = q + 1
+                                    }
+                                    k = k + 1
+                                }
+                            }
+                            if !found {
+                                bi = bi + 1
+                                continue
+                            }
+                            val base_ast_method_count: i64 = base_methods.len() as i64
+                            val bname = resolve_type_key(s, b.trait_name)
+                            var base_table_len: usize = 0
+                            match get_type_def(s, bname) {
+                                null => {}
+                                d => { base_table_len = d.methods.len() }
+                            }
+                            var table_idx: usize = 0
+                            while table_idx < base_table_len {
+                                var m_name = ""
+                                var method_async = false
+                                match get_type_def(s, bname) {
+                                    null => {}
+                                    d => {
+                                        if table_idx < d.methods.len() {
+                                            m_name = d.methods[table_idx].name
+                                            method_async = d.methods[table_idx].is_async
+                                        }
+                                    },
+                                }
+                                if m_name.len() == 0 {
+                                    table_idx = table_idx + 1
+                                    continue
+                                }
+                                // Resolve the body from the child AST when declared here, or from the base type’s inherited chain.
+                                var src_module = ""
+                                var src_type = ""
+                                var src_idx: i64 = -1
+                                var has_src = false
+                                if (table_idx as i64) < base_ast_method_count {
+                                    if base_methods[table_idx].body != null {
+                                        src_module = base_mod_name
+                                        src_type = bname
+                                        src_idx = table_idx as i64
+                                        has_src = true
+                                    }
+                                } else {
+                                    var qi: usize = 0
+                                    while qi < s.inherited_method_instances.len() {
+                                        val inst = s.inherited_method_instances.get(qi)
+                                            ?? InhI(0, "", 0, "", "", 0)
+                                        if inst.type_name == bname && inst.method_idx == table_idx as i64 {
+                                            src_module = inst.base_module
+                                            src_type = inst.base_type_name
+                                            src_idx = inst.base_method_idx
+                                            has_src = true
+                                        }
+                                        qi = qi + 1
+                                    }
+                                }
+                                if !has_src {
+                                    table_idx = table_idx + 1
+                                    continue
+                                }
+                                // Methods declared by the child take precedence. Inherit a base method only once; report ambiguity when different bases provide the same name.
+                                var hit: i64 = -1
+                                var pi: usize = 0
+                                while pi < present.len() {
+                                    val pe_probe = present.get(pi) ?? PresentEntry("", false, true, null)
+                                    if pe_probe.name == m_name && pe_probe.is_async == method_async {
+                                        hit = pi as i64
+                                    }
+                                    pi = pi + 1
+                                }
+                                if hit >= 0 {
+                                    val pe = present.get(hit) ?? PresentEntry("", false, true, null)
+                                    if !pe.own {
+                                        match pe.src {
+                                            null => {}
+                                            prev => {
+                                                if prev != "__pending__" && prev != bname {
+                                                    Semares.add_error(s, new_err_path(
+                                                        "ambiguous inherited method '{m_name}': offered by bases '{prev}' and '{bname}' — override it in '{decl_name}' to disambiguate",
+                                                        m.name, sd.span.line, sd.span.column))
+                                                }
+                                            },
+                                        }
+                                    }
+                                    table_idx = table_idx + 1
+                                    continue
+                                }
+                                present.push(PresentEntry(m_name, method_async, false, bname))
+                                // AST method for the declaring type, which may belong to a base of the base in another module.
+                                val here = List.empty<ModuleAst>()
+                here.push(m)
+                                var hit_decl = find_method_decl(s, here, src_type, src_idx)
+                                if hit_decl == null {
+                                    hit_decl = find_method_decl(s, all_modules, src_type, src_idx)
+                                }
+                                match hit_decl {
+                                    null => {}
+                                    hd => {
+                                        ast_method_to_func_sig(a, s, decl_name, hd.method, hd.module.arena)
+                                        match get_type_def(s, decl_name) {
+                                            null => {}
+                                            child_now => {
+                                                val method_idx = child_now.methods.len() as i64 - 1
+                                                // Substitute the bound child arguments for the pinned base parameters:
+                                                // use the corresponding argument representations.
+                                                var base_sig_params: str[] = []
+                                                match get_type_def(s, bname) {
+                                                    null => {}
+                                                    d => { base_sig_params = d.type_params }
+                                                }
+                                                val pairs = inheritance_bound_repr_pairs(b, base_sig_params, m.arena)
+                                                if pairs.len() > 0 {
+                                                    if method_idx >= 0 && (method_idx as usize) < child_now.methods.len() {
+                                                        val sig = child_now.methods[method_idx as usize]
+                                                        var qi: usize = 0
+                                                        while qi < sig.param_type_reprs.len() {
+                                                            sig.param_type_reprs[qi] = substitute_type_repr(sig.param_type_reprs[qi], pairs)
+                                                            qi = qi + 1
+                                                        }
+                                                        match sig.return_type_repr {
+                                                            null => {}
+                                                            r0 => { sig.return_type_repr = substitute_type_repr(r0, pairs) }
+                                                        }
+                                                    }
+                                                }
+                                                s.inherited_method_instances.push(InhI(dynamic_type_id(child_idx), canonical_name, method_idx, hd.module.name, src_type, src_idx))
+                                            },
+                                        }
+                                    },
+                                }
+                                table_idx = table_idx + 1
+                            }
+                            bi = bi + 1
+                        }
+                    },
+                }
+            },
+        }
+        di = di + 1
+    }
+}
+
+// ── Populate a module ───────────────────────────────────────────────────────
+
+pub fun populate_module(a: TypeArena, s: SemaRes, m: ModuleAst, all_modules: List<ModuleAst>): bool {
+    s.current_module_name = m.name
+    set_pending_own_names(s, collect_module_type_names(m), collect_module_trait_names(m))
+    var i: usize = 0
+    while i < m.decls.len() {
+        match m.decls[i].decl {
+            ImportDeclD(path, _, _) => {
+                if path.len() > 0 {
+                    record_module_import(s, m.name, Semares.str_join(path, "."))
+                }
+            },
+            _ => {}
+        }
+        i = i + 1
+    }
+    var ok = true
+    val declared_traits = List.empty<str>()
+    val declared_types = List.empty<str>()
+    i = 0
+    while i < m.decls.len() {
+        val sd = m.decls[i]
+        match sd.decl {
+            TraitDeclD(_, name, _, _, _, _) => {
+                if list_has_str(declared_traits, name) {
+                    Semares.add_error(s, new_err_path(
+                        "duplicate trait definition: '{canonical_type_key(m.name, name)}'",
+                        m.name, sd.span.line, sd.span.column))
+                    ok = false
+                    i = i + 1
+                    continue
+                }
+                declared_traits.push(name)
+            },
+            _ => {}
+        }
+        match sd.decl {
+            TypeDeclD(_, name, _, _, _, _, _) => {
+                if list_has_str(declared_types, name) {
+                    Semares.add_error(s, new_err_path(
+                        "duplicate type definition: '{canonical_type_key(m.name, name)}'",
+                        m.name, sd.span.line, sd.span.column))
+                    ok = false
+                    i = i + 1
+                    continue
+                }
+                declared_types.push(name)
+            },
+            _ => {}
+        }
+        if !populate_decl(a, s, sd.decl, m.arena, m.name, sd.span) {
+            ok = false
+        }
+        i = i + 1
+    }
+    expand_inherited_methods(m, all_modules, a, s)
+    ok
+}

@@ -1,0 +1,258 @@
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{TypeArena, fresh_type_var, resolve}
+import sema.Envs.{lookup_local}
+import sema.Semares.{SemaRes, cached_tail_seg, find_last_sub, get_ctor_def, get_expr}
+import sema.Ictx.{ICtx, current_this_type}
+import sema.inference.Diagnostics.{add_error_at}
+import sema.inference.FlowNarrow.{flow_lookup_narrowed}
+import sema.inference.Members.{try_implicit_this_field}
+import sema.inference.Privacy.{private_std_function}
+import sema.inference.Subst.{freshen_type}
+
+// Resolve identifiers, local bindings, and module functions.
+// When want_fn is true, accept only bindings with function types.
+pub fun env_lookup_with_pred(s: SemaRes, a: TypeArena, env: u32, name: str, want_fn: bool): u32? {
+    var cur = env
+    var guard: i64 = 0
+    while guard <= s.env.envs.len() as i64 {
+        val node = Envs.node_of(s.env, cur)
+        match Envs.node_binding(node, name) {
+            null => {}
+            ty => {
+                var pass = true
+                if want_fn {
+                    pass = is_fn_ty(a, ty)
+                }
+                if pass {
+                    return ty
+                }
+            },
+        }
+        match node.parent {
+            null => { return null }
+            p => { cur = p }
+        }
+        guard = guard + 1
+    }
+    null
+}
+
+fun is_fn_ty(a: TypeArena, h: u32): bool {
+    match Arena.get(a, h) {
+        TFn(_) => { true }
+        _ => { false }
+    }
+}
+
+// A local val/var is one runtime value. Its reads share the initializer's
+// inference variables so later argument constraints reach the factory call.
+fun ident_binding_type(ctx: ICtx, a: TypeArena, s: SemaRes, scope: u32, name: str): u32 {
+    val ty = lookup_local(s.env, scope, name) ?? 0
+    if ctx.local_bindings.has("{scope}\u{0}{name}") { return ty }
+    freshen_type(a, ty)
+}
+
+// A free name must pass through every intervening closure. Stop at its
+// lexical owner, so shadowing never promotes an unrelated var to a cell.
+pub fun capture_ident(ctx: ICtx, s: SemaRes, env: u32, name: str): void {
+    var scope = env
+    var captured = false
+    while lookup_local(s.env, scope, name) == null {
+        match s.lambda_scopes.get(scope as i64) {
+            null => {}
+            key => {
+                s.lambda_captures.get(key ?? "")!.set(name, true)
+                captured = true
+            }
+        }
+        val parent = Envs.node_of(s.env, scope).parent
+        if parent == null { return }
+        scope = parent ?? 0u32
+    }
+    if captured {
+        val stmt = ctx.local_bindings.get("{scope}\u{0}{name}") ?? -1i64
+        if stmt >= 0 {
+            s.captured_vars.set(Semares.module_expr_key(ctx.current_module_name, stmt), true)
+        }
+    }
+}
+
+// Resolve identifiers in this order: flow narrowing, local binding, implicit this field, parent scopes, then
+// trait-default field fallback. Report an error if the name remains undefined.
+pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
+    env: u32): u32 {
+    match ast.expr(expr).node {
+        Ident(name) => {
+            if name == "super" {
+                val sp = ast.expr(expr).span
+                add_error_at(s, "super is not a value; use it as a method-call receiver (super.method(...))",
+                    sp.line, sp.column)
+                return fresh_type_var(a)
+            }
+            // Check flow-narrowing facts first.
+            match flow_lookup_narrowed(ctx, name) {
+                null => {}
+                narrowed => { return narrowed ?? 0 }
+            }
+            val scope = Envs.binding_scope(s.env, env, name)
+            match current_this_type(ctx) {
+                null => {}
+                this_ty => {
+                    // A local binding in the current scope takes precedence over an implicit this field.
+                    if scope == env {
+                        return ident_binding_type(ctx, a, s, env, name)
+                    }
+                    var is_typevar = false
+                    match Arena.get(a, resolve(a, this_ty ?? 0)) {
+                        TTypeVar(_) => { is_typevar = true }
+                        _ => {},
+                    }
+                    // When the receiver type is known, look for its field before searching outer scopes.
+                    if !is_typevar {
+                        match try_implicit_this_field(ctx, a, s, this_ty ?? 0, name) {
+                            null => {}
+                            field_ty => {
+                                if !s.lambda_scopes.is_empty() { capture_ident(ctx, s, env, "this") }
+                                return field_ty ?? 0
+                            }
+                        }
+                    }
+                    // Inside a trait default method, resolve a this field only when no same-named binding exists.
+                    if is_typevar && scope == null {
+                        match try_implicit_this_field(ctx, a, s, this_ty ?? 0, name) {
+                            null => {}
+                            field_ty => {
+                                if !s.lambda_scopes.is_empty() { capture_ident(ctx, s, env, "this") }
+                                return field_ty ?? 0
+                            }
+                        }
+                    }
+                },
+            }
+            match scope {
+                null => {}
+                owner => { return ident_binding_type(ctx, a, s, owner ?? 0, name) }
+            }
+            // During generic-instance replay, prefer the collected expression type. Create a fresh type variable only if none was recorded.
+            match ctx.inst {
+                null => {}
+                inst => {
+                    // Results that depend on earlier inference context must be resolved again during emission.
+                    inst.reusable = false
+                    match get_expr(s, ctx.current_module_name, expr) {
+                        null => {}
+                        info => { return info ?? 0 }
+                    }
+                    return fresh_type_var(a)
+                }
+            }
+            val sp = ast.expr(expr).span
+            val owner = s.func_sig_owners.get(name) ?? ""
+            if s.raw_owners.has(name) || s.private_functions.has(owner + "\u{0}" + name) {
+                add_error_at(s, "'{name}' is @internal (a stdlib implementation primitive)", sp.line, sp.column)
+                return fresh_type_var(a)
+            }
+            // If a name is unresolved, check function and constructor registries to distinguish an unknown name from a missing import.
+            val diag = {
+                var msg = "undefined variable '{name}'"
+                var found = false
+                match s.func_sig_owners.get(name) {
+                    null => {}
+                    owners_csv => {
+                        val oc = owners_csv ?? ""
+                        if oc.len() > 0 {
+                            val parts = Str.split(oc, ",")
+                            var mods: str[] = []
+                            var mi: usize = 0
+                            while mi < parts.len() {
+                                var m = parts[mi]
+                                if Str.ends_with(m, ".frond") {
+                                    m = Str.substring(m, 0, m.len() - 6)
+                                }
+                                mods = mods ++ [Str.replace(m, "/", ".")]
+                                mi = mi + 1
+                            }
+                            msg = "function '{name}' exists in module(s) [{Semares.str_join(mods, ", ")}] — import it explicitly (e.g. import {mods[0]}.\{{name}\}) or use the qualified form"
+                            found = true
+                        }
+                    },
+                }
+                if !found {
+                    // Check whether the final component of a module name matches the current identifier.
+                    var tail_mods: str[] = []
+                    val all_env_keys = s.module_envs.keys()
+                    var tk: usize = 0
+                    while tk < all_env_keys.len() {
+                        val k = all_env_keys[tk]
+                        if cached_tail_seg(s, k) == name {
+                            tail_mods = tail_mods ++ [k]
+                        }
+                        tk = tk + 1
+                    }
+                    if tail_mods.len() > 0 {
+                        msg = "module '{name}' exists — import it explicitly (e.g. import {tail_mods[0]}) to use its members"
+                        found = true
+                    }
+                }
+                if !found {
+                    match get_ctor_def(s, name) {
+                        null => {}
+                        c => {
+                            var m = c.def_module
+                            if Str.ends_with(m, ".frond") {
+                                m = Str.substring(m, 0, m.len() - 6)
+                            }
+                            m = Str.replace(m, "/", ".")
+                            msg = "constructor '{name}' of type '{c.type_name}' exists in module [{m}] — import it explicitly (e.g. import {m}.\{{c.type_name}\}) or use the qualified form"
+                        },
+                    }
+                }
+                msg
+            }
+            add_error_at(s, diag, sp.line, sp.column)
+            fresh_type_var(a)
+        },
+        _ => { fresh_type_var(a) }
+    }
+}
+
+// For modules in the same directory, look for free functions in sibling module environments.
+pub fun lookup_sibling_module_fn(ctx: ICtx, s: SemaRes, mod_path: str, self_env: u32, method: str): u32? {
+    val dot_pos = find_last_sub(mod_path, ".")
+    if dot_pos < 0 {
+        return null
+    }
+    val dir_prefix = Str.substring(mod_path, 0, dot_pos as usize)
+    val sibling_prefix = "{dir_prefix}."
+    val keys = s.module_envs.keys()
+    var i: usize = 0
+    while i < keys.len() {
+        val path = keys[i]
+        if Str.starts_with(path, sibling_prefix) && path != mod_path {
+            match s.module_envs.get(path) {
+                null => {}
+                env_id => {
+                    if env_id != self_env {
+                        match lookup_local(s.env, env_id ?? 0, method) {
+                            null => {}
+                            ty => { if !private_std_function(ctx, s, path, method) { return ty } }
+                        }
+                    }
+                },
+            }
+        }
+        i = i + 1
+    }
+    null
+}
+
+pub fun has_module_tail(s: SemaRes, name: str): bool {
+    val keys = s.module_envs.keys()
+    var i: usize = 0
+    while i < keys.len() {
+        if cached_tail_seg(s, keys[i]) == name { return true }
+        i = i + 1
+    }
+    false
+}

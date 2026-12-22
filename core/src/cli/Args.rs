@@ -43,9 +43,8 @@ pub enum Commands {
     Debug {
         /// Entry file (defaults to the manifest; `-` means stdin).
         file: Option<String>,
-        /// Diagnostic stage: tokens (lex only), ast (print AST after parsing),
-        /// check (type check only), emit-c (extract C code),
-        /// full (default: full pipeline + execution statistics).
+        /// Diagnostic stage: tokens, ast, check, sema, load, ty-ops, emit-c,
+        /// or full (default: full pipeline + execution statistics).
         #[arg(long)]
         stage: Option<DebugStage>,
     },
@@ -86,6 +85,7 @@ pub enum Commands {
     Lsp,
 }
 
+
 /// Stage options for the debug subcommand.
 #[derive(Clone, Debug, clap::ValueEnum)]
 pub enum DebugStage {
@@ -95,6 +95,12 @@ pub enum DebugStage {
     Ast,
     /// Type check only.
     Check,
+    /// Canonical sema dump (differential oracle; see cli/Dump.rs).
+    Sema,
+    /// Canonical module-load dump (1C differential oracle; see cli/Dump.rs).
+    Load,
+    /// Canonical type-arena operations dump (1D differential oracle; see cli/Dump.rs).
+    TyOps,
     /// Extract @extern("C") functions and emit .c to stdout.
     EmitC,
     /// Full pipeline + execution statistics (default).

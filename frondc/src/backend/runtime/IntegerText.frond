@@ -1,0 +1,119 @@
+import backend.Llvm
+import types.Ty
+import std.collections.Map
+import backend.Target.{current_module}
+import backend.layout.Scalar.{llty_for, opaque_ptr, tmp, ty_bits, ty_signed}
+import backend.runtime.Alloc.{call_alloc_dyn}
+import std.ffi.FfiError
+
+// Decimal conversion preserves the source integer’s sign and width. Widen narrow integers to 64 bits and use the same runtime function.
+pub fun integer_string_ir(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    v: u64, source: Ty): Throw<u64, FfiError> {
+    val wide = ty_bits(source) == 128
+    val int_ty = llty_for(lib, ctx, cache, if wide { TI128 } else { TI64 })?
+    val signed = ty_signed(source)
+    var input = v
+    if ty_bits(source) < 64 {
+        input = if signed { Llvm.build_sext(lib, builder, v, int_ty, "decimal.sx")? }
+            else { Llvm.build_zext(lib, builder, v, int_ty, "decimal.zx")? }
+    }
+    val ft = Llvm.function_type(lib, opaque_ptr(lib, ctx, cache)?, [int_ty], false)?
+    val prefix = if signed { "frond_decimal_i" } else { "frond_decimal_u" }
+    val name = prefix + (if wide { "128" } else { "64" })
+    val fnh = match cache.get(name) {
+        null => {
+            val f = emit_itoa(lib, ctx, cache, ft, name, int_ty, signed)?
+            cache.set(name, f)
+            f
+        }
+        f => f
+    }
+    Llvm.build_call2(lib, builder, ft, fnh, [input], tmp())
+}
+
+fun emit_itoa(lib: Lib, ctx: u64, cache: Map<str, u64>, ft: u64, name: str,
+    int_ty: u64, signed: bool): Throw<u64, FfiError> {
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val fnh = Llvm.add_function(lib, current_module(), name, ft)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val entry_blk = Llvm.append_block(lib, ctx, fnh, "entry")?
+    Llvm.position_builder_at_end(lib, builder, entry_blk)?
+    val v = Llvm.get_param(lib, fnh, 0u32)?
+    val zero = Llvm.const_int(lib, i64ty, 0u64, false)?
+    val one = Llvm.const_int(lib, i64ty, 1u64, false)?
+    val int_zero = Llvm.const_int(lib, int_ty, 0u64, false)?
+    val ten = Llvm.const_int(lib, int_ty, 10u64, false)?
+    val c48 = Llvm.const_int(lib, int_ty, 48u64, false)?
+    val capacity = Llvm.const_int(lib, i64ty, 40u64, false)?
+    val bufty = Llvm.array_type2(lib, i8ty, 40u64)?
+    val buf = Llvm.build_alloca(lib, builder, bufty, "buf")?
+    val isneg = if signed { Llvm.build_icmp(lib, builder, v, int_zero, 40u32, "isneg")? }
+        else { Llvm.const_int(lib, llty_for(lib, ctx, cache, TBool)?, 0u64, false)? }
+    val negv = Llvm.build_sub(lib, builder, int_zero, v, "negv")?
+    val av = Llvm.build_select(lib, builder, isneg, negv, v, "av")?
+    val pslot = Llvm.build_alloca(lib, builder, i64ty, "p")?
+    val rslot = Llvm.build_alloca(lib, builder, int_ty, "rem")?
+    Llvm.build_store(lib, builder, capacity, pslot)?
+    Llvm.build_store(lib, builder, av, rslot)?
+    val loop_blk = Llvm.append_block(lib, ctx, fnh, "loop")?
+    val neg_blk = Llvm.append_block(lib, ctx, fnh, "neg")?
+    val done_blk = Llvm.append_block(lib, ctx, fnh, "done")?
+    Llvm.build_br(lib, builder, loop_blk)?
+    Llvm.position_builder_at_end(lib, builder, loop_blk)?
+    val rem0 = Llvm.build_load(lib, builder, int_ty, rslot, "rem")?
+    val d = Llvm.build_urem(lib, builder, rem0, ten, "d")?
+    val bc = Llvm.build_add(lib, builder, d, c48, "bc")?
+    val p0 = Llvm.build_load(lib, builder, i64ty, pslot, "p0")?
+    val p1 = Llvm.build_sub(lib, builder, p0, one, "p1")?
+    Llvm.build_store(lib, builder, p1, pslot)?
+    val baddr = Llvm.build_inbounds_gep2(lib, builder, i8ty, buf, [p1], "ba")?
+    val b8 = Llvm.build_trunc(lib, builder, bc, i8ty, "b8")?
+    Llvm.build_store(lib, builder, b8, baddr)?
+    val rem1 = Llvm.build_udiv(lib, builder, rem0, ten, "rem1")?
+    Llvm.build_store(lib, builder, rem1, rslot)?
+    val more = Llvm.build_icmp(lib, builder, rem1, int_zero, 33u32, "more")?
+    Llvm.build_cond_br(lib, builder, more, loop_blk, neg_blk)?
+    Llvm.position_builder_at_end(lib, builder, neg_blk)?
+    val p2 = Llvm.build_load(lib, builder, i64ty, pslot, "p2")?
+    val p3 = Llvm.build_sub(lib, builder, p2, one, "p3")?
+    val pfinal = Llvm.build_select(lib, builder, isneg, p3, p2, "pfinal")?
+    Llvm.build_store(lib, builder, pfinal, pslot)?
+    val negaddr = Llvm.build_inbounds_gep2(lib, builder, i8ty, buf, [p3], "na")?
+    val dash = Llvm.const_int(lib, i8ty, 45u64, false)?
+    Llvm.build_store(lib, builder, dash, negaddr)?
+    Llvm.build_br(lib, builder, done_blk)?
+    Llvm.position_builder_at_end(lib, builder, done_blk)?
+    val len = Llvm.build_sub(lib, builder, capacity, pfinal, "len")?
+    val c8v = Llvm.const_int(lib, i64ty, 8u64, false)?
+    val sz = Llvm.build_add(lib, builder, len, c8v, "sz")?
+    val blk2 = call_alloc_dyn(lib, builder, cache, sz)?
+    Llvm.build_store(lib, builder, len, blk2)?
+    val islot = Llvm.build_alloca(lib, builder, i64ty, "ci")?
+    Llvm.build_store(lib, builder, zero, islot)?
+    val cloop = Llvm.append_block(lib, ctx, fnh, "cloop")?
+    val cbody = Llvm.append_block(lib, ctx, fnh, "cbody")?
+    val cstep = Llvm.append_block(lib, ctx, fnh, "cstep")?
+    val cend = Llvm.append_block(lib, ctx, fnh, "cend")?
+    Llvm.build_br(lib, builder, cloop)?
+    Llvm.position_builder_at_end(lib, builder, cloop)?
+    val iv = Llvm.build_load(lib, builder, i64ty, islot, "i")?
+    val cmore = Llvm.build_icmp(lib, builder, iv, len, 36u32, "cmore")?
+    Llvm.build_cond_br(lib, builder, cmore, cbody, cend)?
+    Llvm.position_builder_at_end(lib, builder, cbody)?
+    val srcp = Llvm.build_add(lib, builder, pfinal, iv, "srcp")?
+    val srcaddr = Llvm.build_inbounds_gep2(lib, builder, i8ty, buf, [srcp], "sa")?
+    val bv = Llvm.build_load(lib, builder, i8ty, srcaddr, "bv")?
+    val dstoff = Llvm.build_add(lib, builder, c8v, iv, "dstoff")?
+    val dstaddr = Llvm.build_inbounds_gep2(lib, builder, i8ty, blk2, [dstoff], "da")?
+    Llvm.build_store(lib, builder, bv, dstaddr)?
+    Llvm.build_br(lib, builder, cstep)?
+    Llvm.position_builder_at_end(lib, builder, cstep)?
+    val i2 = Llvm.build_load(lib, builder, i64ty, islot, "i2")?
+    Llvm.build_store(lib, builder, Llvm.build_add(lib, builder, i2, one, "i3")?, islot)?
+    Llvm.build_br(lib, builder, cloop)?
+    Llvm.position_builder_at_end(lib, builder, cend)?
+    Llvm.build_ret(lib, builder, blk2)?
+    Llvm.dispose_builder(lib, builder)
+    Ok(fnh)
+}

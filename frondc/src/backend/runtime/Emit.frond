@@ -1,0 +1,50 @@
+import types.Arena
+import std.collections.Map
+import std.core.types.Str
+import backend.Target.{target_windows}
+import backend.runtime.Alloc.{emit_arena, emit_record_allocator}
+import backend.runtime.Args.{emit_rt_args}
+import backend.runtime.Bytes.{emit_rt_find_bytes, emit_rt_fnv1a_bytes, emit_rt_hash_key_str, emit_rt_str_bytes_cmp}
+import backend.runtime.FileSystem.{emit_rt_dir_create, emit_rt_dir_remove, emit_rt_file_fd, emit_rt_file_path, emit_rt_file_rename, emit_rt_file_stat}
+import backend.runtime.System.{emit_rt_os_cwd_into, emit_rt_os_env_get_into, emit_rt_os_getpid, emit_rt_os_name_into, emit_rt_size_consts}
+import backend.runtime.Utf8.{emit_rt_str_join_packed, emit_rt_str_utf8}
+import std.ffi.FfiError
+
+// Declare runtime functions in a fixed order, then look them up by name at each call site.
+pub fun emit_runtime(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena, triple: str): Throw<void, FfiError> {
+    // Emit a wrapper for the runtime allocator. LLVM removes it when no aggregate allocation uses it.
+    emit_arena(lib, ctx, module, cache, a)?
+    emit_record_allocator(lib, ctx, module, cache)?
+    // Emit runtime primitives for memory copying, hashing, strings, and system access used by the standard library.
+    emit_rt_hash_key_str(lib, ctx, module, cache, a)?
+    emit_rt_fnv1a_bytes(lib, ctx, module, cache, a)?
+    emit_rt_find_bytes(lib, ctx, module, cache, a)?
+    emit_rt_str_bytes_cmp(lib, ctx, module, cache, a)?
+    emit_rt_args(lib, ctx, module, cache, a)?
+    emit_rt_size_consts(lib, ctx, module, cache, a)?
+    val platform = if target_windows() { "windows" } else if Str.contains(triple, "apple") {
+        "macos"
+    } else if Str.contains(triple, "linux") { "linux" } else { "unknown" }
+    val arch = if Str.starts_with(triple, "x86_64-") { "x86_64" } else if Str.starts_with(triple, "aarch64-") {
+        "aarch64"
+    } else { "unknown" }
+    emit_rt_os_name_into(lib, ctx, module, cache, a, "__os_platform_into", platform)?
+    emit_rt_os_name_into(lib, ctx, module, cache, a, "__os_arch_into", arch)?
+    emit_rt_os_getpid(lib, ctx, module, cache)?
+    emit_rt_os_env_get_into(lib, ctx, module, cache, a)?
+    emit_rt_os_cwd_into(lib, ctx, module, cache, a)?
+    emit_rt_file_path(lib, ctx, module, cache, a, "__file_exists_raw", platform)?
+    emit_rt_file_path(lib, ctx, module, cache, a, "__file_open_raw", platform)?
+    emit_rt_file_path(lib, ctx, module, cache, a, "__file_remove_raw", platform)?
+    emit_rt_file_fd(lib, ctx, module, cache, a, "__file_close_raw", "close")?
+    emit_rt_file_fd(lib, ctx, module, cache, a, "__file_read_into", "read")?
+    emit_rt_file_fd(lib, ctx, module, cache, a, "__file_write", "write")?
+    emit_rt_dir_create(lib, ctx, module, cache, a)?
+    emit_rt_dir_remove(lib, ctx, module, cache, a)?
+    emit_rt_file_rename(lib, ctx, module, cache, a)?
+    emit_rt_file_stat(lib, ctx, module, cache, a)?
+    emit_rt_str_utf8(lib, ctx, module, cache, a)?
+    emit_rt_str_join_packed(lib, ctx, module, cache, a)?
+    Ok(void)
+}

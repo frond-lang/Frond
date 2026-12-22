@@ -1,0 +1,10 @@
+import builtin.address.Raw.{raw_load, raw_store}
+
+// Caller supplies a valid [next, end) pair. A failed request leaves both
+// words untouched. Refill and page ownership belong to the caller.
+fun try_bump(cursor: u64, stride: u64): u64 {
+    val next = raw_load(cursor)
+    if raw_load(cursor + 8) - next < stride { return 0u64 }
+    raw_store(cursor, next + stride)
+    next
+}

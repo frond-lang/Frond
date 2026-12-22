@@ -1,0 +1,645 @@
+import std.collections.List
+import syntax.Ast
+import types.Arena.{TypeArena, adt_parts, resolve, thr_parts}
+import sema.Data
+import sema.Semares.{SemaRes, cached_tail_seg, get_ctor_def, get_type_def}
+import sema.Ictx.{ICtx}
+import sema.inference.Constructors.{is_upper_name}
+import sema.inference.Diagnostics.{add_error_at, add_warning_at}
+import sema.inference.Signatures.{ctor_field_type_sub}
+
+// ── Exhaustiveness checking with Maranget’s usefulness matrix ──
+
+// Constructor identity.
+pub type PC =
+    | PCAdt(str)
+    | PCBool(bool)
+    | PCInt(str)
+    | PCFloat(str)
+    | PCChar(i64)
+    | PCStr(str)
+    | PCNull
+
+// Normalize patterns by expanding Or patterns into alternatives.
+pub type NP =
+    | NPWild
+    | NPCtor(PC, List<NP>)
+
+fun pc_eq(x: PC, y: PC): bool {
+    x == y
+}
+
+fun np_list_has(list: List<PC>, c: PC): bool {
+    var i: usize = 0
+    while i < list.len() {
+        if pc_eq(list.get(i) ?? PCNull, c) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Unwrap an inline Guard pattern.
+fun unwrap_guard_pat(ast: AstArena, pat: i64): i64 {
+    match ast.pat(pat).node {
+        PGuard(pattern, _) => { pattern }
+        _ => { pat }
+    }
+}
+
+// Convert an AST pattern into normalized alternatives. Form Cartesian products of subpattern Or alternatives and use the final name of a qualified constructor.
+fun normalize_pattern(s: SemaRes, ast: AstArena, pat: i64): List<NP> {
+    val out = List.empty<NP>()
+    match ast.pat(pat).node {
+        PWild => { out.push(NPWild) }
+        PVar(name) => {
+            if is_upper_name(name) {
+                out.push(NPCtor(PCAdt(name), List.empty<NP>()))
+            } else {
+                out.push(NPWild)
+            }
+        },
+        PCtor(name, patterns) => {
+            val bare = cached_tail_seg(s, name)
+            val ctor = PCAdt(bare)
+            // Form the Cartesian product of subpattern alternatives.
+            var alternatives = List.empty<List<NP>>()
+            alternatives.push(List.empty<NP>())
+            var i: usize = 0
+            while i < patterns.len() {
+                val sub_alts = normalize_pattern(s, ast, patterns[i])
+                var next = List.empty<List<NP>>()
+                var k: usize = 0
+                while k < alternatives.len() {
+                    var j: usize = 0
+                    while j < sub_alts.len() {
+                        val combined = List.empty<NP>()
+                        val existing = alternatives.get(k) ?? List.empty<NP>()
+                        var m: usize = 0
+                        while m < existing.len() {
+                            combined.push(existing.get(m) ?? NPWild)
+                            m = m + 1
+                        }
+                        combined.push(sub_alts.get(j) ?? NPWild)
+                        next.push(combined)
+                        j = j + 1
+                    }
+                    k = k + 1
+                }
+                alternatives = next
+                i = i + 1
+            }
+            var k: usize = 0
+            while k < alternatives.len() {
+                out.push(NPCtor(ctor, alternatives.get(k) ?? List.empty<NP>()))
+                k = k + 1
+            }
+        },
+        PLit(lit) => {
+            match lit {
+                PLBool(b) => { out.push(NPCtor(PCBool(b), List.empty<NP>())) }
+                PLInt(v) => { out.push(NPCtor(PCInt(v), List.empty<NP>())) }
+                PLFloat(v) => { out.push(NPCtor(PCFloat(v), List.empty<NP>())) }
+                PLChar(c) => { out.push(NPCtor(PCChar(c), List.empty<NP>())) }
+                PLStr(v) => { out.push(NPCtor(PCStr(v), List.empty<NP>())) }
+                PLNull => { out.push(NPCtor(PCNull, List.empty<NP>())) }
+            }
+        },
+        PRecord(_) => { out.push(NPWild) }
+        POr(left, right) => {
+            val ls = normalize_pattern(s, ast, left)
+            val rs = normalize_pattern(s, ast, right)
+            var i: usize = 0
+            while i < ls.len() {
+                out.push(ls.get(i) ?? NPWild)
+                i = i + 1
+            }
+            i = 0
+            while i < rs.len() {
+                out.push(rs.get(i) ?? NPWild)
+                i = i + 1
+            }
+        },
+        PGuard(pattern, _) => {
+            val subs = normalize_pattern(s, ast, pattern)
+            var i: usize = 0
+            while i < subs.len() {
+                out.push(subs.get(i) ?? NPWild)
+                i = i + 1
+            }
+        },
+    }
+    out
+}
+
+// Return constructor arity and field types. Builtin Throw constructors are Ok and Error; substitute generic parameters
+// from the scrutinee’s type arguments.
+pub type AF = AF(pub arity: i64, pub fields: u32[])
+
+fun ctor_arity_and_fields(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32, ctor: PC): AF {
+    match ctor {
+        PCAdt(name) => {
+            val resolved = resolve(a, col_type)
+            match Arena.get(a, resolved) {
+                TThrow(_) => {
+                    val p = thr_parts(a, resolved)
+                    val field_ty = if name == "Ok" { p.a } else { p.b }
+                    AF(1, [field_ty])
+                },
+                TAdt(_) => {
+                    val parts = adt_parts(a, resolved)
+                    match get_type_def(s, parts.a) {
+                        null => { AF(0, []) }
+                        td => {
+                            val target = td ?? TDef("", TAlias, [], [], null, null, [], [])
+                            var ci: usize = 0
+                            while ci < target.constructors.len() {
+                                val c = target.constructors[ci]
+                                if c.name == name {
+                                    var fields: u32[] = []
+                                    var fi: usize = 0
+                                    while fi < c.field_type_reprs.len() {
+                                        fields = fields ++ [ctor_field_type_sub(ctx, a, s, c.field_type_reprs[fi], target.type_params, parts.b)]
+                                        fi = fi + 1
+                                    }
+                                    return AF(fields.len() as i64, fields)
+                                }
+                                ci = ci + 1
+                            }
+                            AF(0, [])
+                        },
+                    }
+                },
+                _ => {
+                    match get_ctor_def(s, name) {
+                        null => { AF(0, []) }
+                        c => {
+                            var cfields: u32[] = []
+                            var cfi: usize = 0
+                            while cfi < c.field_type_reprs.len() {
+                                cfields = cfields ++ [ctor_field_type_sub(ctx, a, s, c.field_type_reprs[cfi], [], [])]
+                                cfi = cfi + 1
+                            }
+                            AF(cfields.len() as i64, cfields)
+                        }
+                    }
+                },
+            }
+        },
+        _ => { AF(0, []) },
+    }
+}
+
+// Finite constructor set for ADTs and bool. Null represents an infinite type.
+fun type_all_ctors(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32): List<PC>? {
+    val resolved = resolve(a, col_type)
+    match Arena.get(a, resolved) {
+        TAdt(_) => {
+            val name = adt_parts(a, resolved).a
+            match get_type_def(s, name) {
+                null => { null }
+                td => {
+                    val target = td ?? TDef("", TAlias, [], [], null, null, [], [])
+                    if target.constructors.len() == 0 {
+                        return null
+                    }
+                    val out = List.empty<PC>()
+                    var ci: usize = 0
+                    while ci < target.constructors.len() {
+                        out.push(PCAdt(target.constructors[ci].name))
+                        ci = ci + 1
+                    }
+                    out
+                },
+            }
+        },
+        TBool => {
+            val out = List.empty<PC>()
+            out.push(PCBool(true))
+            out.push(PCBool(false))
+            out
+        },
+        _ => { null },
+    }
+}
+
+// Specialize the matrix for one target constructor and its arity.
+pub type MN = MN(pub matrix: List<List<NP>>, pub col_types: u32[])
+
+fun specialize_matrix(matrix: List<List<NP>>, col_types: u32[], target: PC, arity: i64,
+    field_types: u32[]): MN {
+    val new_matrix = List.empty<List<NP>>()
+    var ri: usize = 0
+    while ri < matrix.len() {
+        val row = matrix.get(ri) ?? List.empty<NP>()
+        if row.len() > 0 {
+            val head = row.get(0) ?? NPWild
+            var hit = false
+            match head {
+                NPWild => { hit = true }
+                NPCtor(c, sub) => {
+                    if pc_eq(c, target) {
+                        hit = true
+                        val new_row = List.empty<NP>()
+                        var k: usize = 0
+                        while k < sub.len() {
+                            new_row.push(sub.get(k) ?? NPWild)
+                            k = k + 1
+                        }
+                        while new_row.len() as i64 > arity {
+                            val dropped = new_row.pop()
+                        }
+                        while new_row.len() as i64 < arity {
+                            new_row.push(NPWild)
+                        }
+                        var j: usize = 1
+                        while j < row.len() {
+                            new_row.push(row.get(j) ?? NPWild)
+                            j = j + 1
+                        }
+                        new_matrix.push(new_row)
+                    }
+                },
+            }
+            match head {
+                NPWild => {
+                    val new_row = List.empty<NP>()
+                    var k: i64 = 0
+                    while k < arity {
+                        new_row.push(NPWild)
+                        k = k + 1
+                    }
+                    var j: usize = 1
+                    while j < row.len() {
+                        new_row.push(row.get(j) ?? NPWild)
+                        j = j + 1
+                    }
+                    new_matrix.push(new_row)
+                }
+                _ => {},
+            }
+        }
+        ri = ri + 1
+    }
+    var new_col_types: u32[] = []
+    var fi: usize = 0
+    while fi < field_types.len() {
+        new_col_types = new_col_types ++ [field_types[fi]]
+        fi = fi + 1
+    }
+    var ci: usize = 1
+    while ci < col_types.len() {
+        new_col_types = new_col_types ++ [col_types[ci]]
+        ci = ci + 1
+    }
+    MN(new_matrix, new_col_types)
+}
+
+// Default matrix formed by removing the first column from wildcard rows.
+fun default_matrix(matrix: List<List<NP>>, col_types: u32[]): MN {
+    val new_matrix = List.empty<List<NP>>()
+    var ri: usize = 0
+    while ri < matrix.len() {
+        val row = matrix.get(ri) ?? List.empty<NP>()
+        if row.len() == 0 {
+            new_matrix.push(List.empty<NP>())
+        } else {
+            match row.get(0) ?? NPWild {
+                NPWild => {
+                    val new_row = List.empty<NP>()
+                    var j: usize = 1
+                    while j < row.len() {
+                        new_row.push(row.get(j) ?? NPWild)
+                        j = j + 1
+                    }
+                    new_matrix.push(new_row)
+                }
+                _ => {},
+            }
+        }
+        ri = ri + 1
+    }
+    var new_col_types: u32[] = []
+    var ci: usize = 1
+    while ci < col_types.len() {
+        new_col_types = new_col_types ++ [col_types[ci]]
+        ci = ci + 1
+    }
+    MN(new_matrix, new_col_types)
+}
+
+// Core usefulness check: determine whether query is useful against matrix. Recurse over finite input patterns, consuming one at a time.
+fun is_useful(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col_types: u32[],
+    query: List<NP>): bool {
+    if query.len() == 0 {
+        return matrix.len() == 0
+    }
+    if col_types.len() == 0 {
+        return false
+    }
+    val col_type = col_types[0]
+    match query.get(0) ?? NPWild {
+        NPWild => {
+            // Constructors already present in the first column.
+            val seen = List.empty<PC>()
+            var ri: usize = 0
+            while ri < matrix.len() {
+                val row = matrix.get(ri) ?? List.empty<NP>()
+                if row.len() > 0 {
+                    match row.get(0) ?? NPWild {
+                        NPWild => {}
+                        NPCtor(c, _) => {
+                            if !np_list_has(seen, c) {
+                                seen.push(c)
+                            }
+                        },
+                    }
+                }
+                ri = ri + 1
+            }
+            if seen.len() == 0 {
+                val dm = default_matrix(matrix, col_types)
+                val rest = List.empty<NP>()
+                var qi: usize = 1
+                while qi < query.len() {
+                    rest.push(query.get(qi) ?? NPWild)
+                    qi = qi + 1
+                }
+                return is_useful(ctx, a, s, dm.matrix, dm.col_types, rest)
+            }
+            var si: usize = 0
+            var useful = false
+            while si < seen.len() && !useful {
+                val ctor = seen.get(si) ?? PCNull
+                val af = ctor_arity_and_fields(ctx, a, s, col_type, ctor)
+                val sm = specialize_matrix(matrix, col_types, ctor, af.arity, af.fields)
+                val sq = List.empty<NP>()
+                var k: i64 = 0
+                while k < af.arity {
+                    sq.push(NPWild)
+                    k = k + 1
+                }
+                var qi: usize = 1
+                while qi < query.len() {
+                    sq.push(query.get(qi) ?? NPWild)
+                    qi = qi + 1
+                }
+                if is_useful(ctx, a, s, sm.matrix, sm.col_types, sq) {
+                    useful = true
+                }
+                si = si + 1
+            }
+            if useful {
+                return true
+            }
+            // If every constructor signature is covered, a wildcard row is useless.
+            var is_complete = false
+            match type_all_ctors(ctx, a, s, col_type) {
+                null => {}
+                all => {
+                    var complete = true
+                    var ai: usize = 0
+                    while ai < all.len() && complete {
+                        if !np_list_has(seen, all.get(ai) ?? PCNull) {
+                            complete = false
+                        }
+                        ai = ai + 1
+                    }
+                    is_complete = complete
+                },
+            }
+            if is_complete {
+                return false
+            }
+            val dm = default_matrix(matrix, col_types)
+            val rest = List.empty<NP>()
+            var qi: usize = 1
+            while qi < query.len() {
+                rest.push(query.get(qi) ?? NPWild)
+                qi = qi + 1
+            }
+            is_useful(ctx, a, s, dm.matrix, dm.col_types, rest)
+        },
+        NPCtor(target, sub) => {
+            val af = ctor_arity_and_fields(ctx, a, s, col_type, target)
+            val sm = specialize_matrix(matrix, col_types, target, af.arity, af.fields)
+            val sq = List.empty<NP>()
+            var k: usize = 0
+            while k < sub.len() {
+                sq.push(sub.get(k) ?? NPWild)
+                k = k + 1
+            }
+            while sq.len() as i64 > af.arity {
+                val dropped = sq.pop()
+            }
+            while sq.len() as i64 < af.arity {
+                sq.push(NPWild)
+            }
+            var qi: usize = 1
+            while qi < query.len() {
+                sq.push(query.get(qi) ?? NPWild)
+                qi = qi + 1
+            }
+            is_useful(ctx, a, s, sm.matrix, sm.col_types, sq)
+        },
+    }
+}
+
+// Build a non-exhaustiveness witness describing the missing constructors or subpatterns.
+fun witness_str(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col_types: u32[]): str {
+    if col_types.len() == 0 {
+        return ""
+    }
+    val col_type = col_types[0]
+    val resolved = resolve(a, col_type)
+    val ty = Arena.get(a, resolved)
+    val seen = List.empty<PC>()
+    var has_wild = false
+    var ri: usize = 0
+    while ri < matrix.len() {
+        val row = matrix.get(ri) ?? List.empty<NP>()
+        if row.len() > 0 {
+            match row.get(0) ?? NPWild {
+                NPWild => { has_wild = true }
+                NPCtor(c, _) => { seen.push(c) }
+            }
+        }
+        ri = ri + 1
+    }
+    match ty {
+        TAdt(_) => {
+            val type_name = adt_parts(a, resolved).a
+            var ctor_names: str[] = []
+            match get_type_def(s, type_name) {
+                null => {}
+                td => {
+                    val target = td ?? TDef("", TAlias, [], [], null, null, [], [])
+                    var ci: usize = 0
+                    while ci < target.constructors.len() {
+                        ctor_names = ctor_names ++ [target.constructors[ci].name]
+                        ci = ci + 1
+                    }
+                },
+            }
+            var missing: str[] = []
+            var mi: usize = 0
+            while mi < ctor_names.len() {
+                var found = false
+                var si: usize = 0
+                while si < seen.len() && !found {
+                    match seen.get(si) ?? PCNull {
+                        PCAdt(n) => {
+                            if n == ctor_names[mi] {
+                                found = true
+                            }
+                        },
+                        _ => {},
+                    }
+                    si = si + 1
+                }
+                if !found {
+                    missing = missing ++ [ctor_names[mi]]
+                }
+                mi = mi + 1
+            }
+            if missing.len() > 0 {
+                return ": missing {Semares.str_join(missing, ", ")}"
+            }
+            // All constructors are present, so recurse into their subpatterns.
+            var ci: usize = 0
+            while ci < ctor_names.len() {
+                val pc = PCAdt(ctor_names[ci])
+                if np_list_has(seen, pc) {
+                    val af = ctor_arity_and_fields(ctx, a, s, col_type, pc)
+                    val sm = specialize_matrix(matrix, col_types, pc, af.arity, af.fields)
+                    val q = List.empty<NP>()
+                    var k: i64 = 0
+                    while k < af.arity {
+                        q.push(NPWild)
+                        k = k + 1
+                    }
+                    if is_useful(ctx, a, s, sm.matrix, sm.col_types, q) {
+                        return ": `{ctor_names[ci]}` not exhaustive{witness_str(ctx, a, s, sm.matrix, sm.col_types)}"
+                    }
+                }
+                ci = ci + 1
+            }
+            ""
+        },
+        TBool => {
+            var has_true = false
+            var has_false = false
+            var si: usize = 0
+            while si < seen.len() {
+                match seen.get(si) ?? PCNull {
+                    PCBool(b) => {
+                        if b {
+                            has_true = true
+                        } else {
+                            has_false = true
+                        }
+                    },
+                    _ => {},
+                }
+                si = si + 1
+            }
+            if !has_true {
+                ": missing `true`"
+            } else {
+                if !has_false {
+                    ": missing `false`"
+                } else {
+                    ""
+                }
+            }
+        },
+        _ => {
+            if !has_wild {
+                ": missing catch-all `_`"
+            } else {
+                ""
+            }
+        },
+    }
+}
+
+// Check exhaustiveness and unreachable match arms.
+pub fun check_match_exhaustive(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena,
+    scrutinee: i64, scrutinee_ty: u32, arms: Marm[]): void {
+    val col_types = [scrutinee_ty]
+    // A guarded arm, whether the guard is attached to the arm or inline, does not guarantee coverage.
+    var ai: usize = 0
+    val exhaust_matrix = List.empty<List<NP>>()
+    while ai < arms.len() {
+        val arm = arms[ai]
+        var guarded = arm.guard != null
+        match ast.pat(arm.pattern).node {
+            PGuard(_, _) => { guarded = true }
+            _ => {},
+        }
+        if !guarded {
+            val alts = normalize_pattern(s, ast, unwrap_guard_pat(ast, arm.pattern))
+            var k: usize = 0
+            while k < alts.len() {
+                val row = List.empty<NP>()
+                row.push(alts.get(k) ?? NPWild)
+                exhaust_matrix.push(row)
+                k = k + 1
+            }
+        }
+        ai = ai + 1
+    }
+    // Report non-exhaustiveness only for finite types such as ADTs and bool.
+    var is_finite = false
+    match Arena.get(a, resolve(a, scrutinee_ty)) {
+        TAdt(_) => { is_finite = true }
+        TBool => { is_finite = true }
+        _ => {},
+    }
+    if is_finite {
+        val q = List.empty<NP>()
+        q.push(NPWild)
+        if is_useful(ctx, a, s, exhaust_matrix, col_types, q) {
+            val sp = ast.expr(scrutinee).span
+            add_error_at(s, "non-exhaustive match{witness_str(ctx, a, s, exhaust_matrix, col_types)}",
+                sp.line, sp.column)
+        }
+    }
+    // Unguarded rows make later rows unreachable when the pattern matrix is complete.
+    val prev_matrix = List.empty<List<NP>>()
+    ai = 0
+    while ai < arms.len() {
+        val arm = arms[ai]
+            val alts = normalize_pattern(s, ast, unwrap_guard_pat(ast, arm.pattern))
+        var any_useful = false
+        var k: usize = 0
+        while k < alts.len() && !any_useful {
+            val q = List.empty<NP>()
+            q.push(alts.get(k) ?? NPWild)
+            if is_useful(ctx, a, s, prev_matrix, col_types, q) {
+                any_useful = true
+            }
+            k = k + 1
+        }
+        if !any_useful && alts.len() > 0 {
+            val sp = ast.pat(arm.pattern).span
+            add_warning_at(s, "unreachable match arm", sp.line, sp.column)
+        }
+        var guarded = arm.guard != null
+        match ast.pat(arm.pattern).node {
+            PGuard(_, _) => { guarded = true }
+            _ => {},
+        }
+        if !guarded {
+            var k2: usize = 0
+            while k2 < alts.len() {
+                val row = List.empty<NP>()
+                row.push(alts.get(k2) ?? NPWild)
+                prev_matrix.push(row)
+                k2 = k2 + 1
+            }
+        }
+        ai = ai + 1
+    }
+}

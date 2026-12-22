@@ -1,0 +1,169 @@
+// A call through a base can precede the constructor of its concrete receiver.
+// Collect both during lowering, then close the reachable set over overrides.
+import backend.Llvm
+import backend.Target.{current_module, target_data}
+import backend.instance.Registry.{base_projection, mark_reachable, receiver_method_row_mode, record_upcast, row_async, row_handle, row_name, row_params, row_receiver, row_result, row_type}
+import backend.layout.Aggregate.{record_header, record_instances, record_layout_h, secondary_base}
+import backend.layout.Types.{ty_key}
+import backend.layout.Scalar.{ty_kind}
+import memory.Escape.{has_result_slot}
+import sema.Relate.{types_equal}
+import sema.Semares
+import types.Arena
+import std.collections.List
+import std.collections.Map
+import std.ffi.FfiError
+
+type Dispatch = Dispatch(row: usize, method: str, entry: u64, targets: List<usize>)
+var calls: List<Dispatch> = List.empty<Dispatch>()
+var entries: Map<usize, u64> = Map.empty<usize, u64>()
+
+type FieldOffset = FieldOffset(receiver: u32, index: u32, layout: u64, entry: u64)
+var offsets: List<FieldOffset> = List.empty<FieldOffset>()
+
+pub fun reset_dispatch(): void {
+    offsets = List.empty<FieldOffset>()
+    calls = List.empty<Dispatch>()
+    entries = Map.empty<usize, u64>()
+}
+
+pub fun method_handle(lib: Lib, a: TypeArena, row: usize): Throw<u64, FfiError> {
+    val recv = row_receiver(row)
+    if recv == 0 || record_header(a, recv) == 0 { return Ok(row_handle(row)) }
+    val cached = entries.get(row)
+    if cached != null { return Ok(cached!) }
+    val f = Llvm.add_function(lib, current_module(), "frond.dispatch.{row}", row_type(row))?
+    Llvm.set_linkage_private(lib, f)?
+    calls.push(Dispatch(row, Semares.tail_seg(row_name(row)), f, List.empty<usize>()))
+    entries.set(row, f)
+    Ok(f)
+}
+
+fun check_override(a: TypeArena, base: usize, impl: usize): bool {
+    if row_async(base) != row_async(impl) || row_type(base) != row_type(impl) { return false }
+    val ps = row_params(base)
+    val args = row_params(impl)
+    if ps.len() != args.len() || !types_equal(a, row_result(base)!, row_result(impl)!) { return false }
+    var i: usize = 1
+    while i < ps.len() {
+        if !types_equal(a, ps[i], args[i]) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Resolve each pair only once. Newly reached bodies can add constructors or
+// call sites, so the caller repeats this step when its worklist drains.
+pub fun resolve_dispatch(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>): Throw<void, FfiError> {
+    val types = record_instances()
+    var i: usize = 0
+    while i < calls.len() {
+        val call = calls.get(i)!
+        val receiver = row_receiver(call.row)
+        while call.targets.len() < types.len() {
+            val h = types.get(call.targets.len())!
+            var target = call.row
+            if record_upcast(a, s, h, receiver) {
+                target = receiver_method_row_mode(lib, ctx, a, s, cache, h, call.method, -1, row_async(call.row))? as usize
+                if target != call.row && !check_override(a, call.row, target) {
+                    throw FfiError(Other, "incompatible override of '{row_name(call.row)}' by '{row_name(target)}'")
+                }
+                mark_reachable(target)
+            }
+            call.targets.push(target)
+        }
+        i = i + 1
+    }
+    Ok(void)
+}
+
+// Compute the address only for the individual access. Returning a pointer
+// to a base subobject as a language value would lose the allocation owner.
+pub fun record_address(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    h: u32, layout: u64, object: u64, index: u32): Throw<u64, FfiError> {
+    val field = record_header(a, h) + index
+    if !secondary_base(a, h) {
+        return Llvm.build_struct_gep(lib, b, layout, object, field, "")
+    }
+    val word = Llvm.i64_type(lib, ctx)?
+    val ft = Llvm.function_type(lib, word, [word], false)?
+    val key = "base.offset:{ty_key(a, s, h)}:{index}"
+    var f = cache.get(key) ?? 0u64
+    if f == 0 {
+        f = Llvm.add_function(lib, current_module(), "frond.field.offset", ft)?
+        Llvm.set_linkage_private(lib, f)?
+        offsets.push(FieldOffset(h, field, layout, f))
+        cache.set(key, f)
+    }
+    val tag = Llvm.build_load(lib, b, word, object, "type.id")?
+    val offset = Llvm.build_call2(lib, b, ft, f, [tag], "field.offset")?
+    Llvm.build_inbounds_gep2(lib, b, Llvm.int_type(lib, ctx, 8u32)?, object, [offset], "field")
+}
+
+pub fun emit_dispatch(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>): Throw<void, FfiError> {
+    if calls.len() == 0 && offsets.len() == 0 { return Ok(void) }
+    val b = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, b)
+    val word = Llvm.i64_type(lib, ctx)?
+    var i: usize = 0
+    while i < offsets.len() {
+        val field = offsets.get(i)!
+        val f = field.entry
+        Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, f, "entry")?)?
+        val tag = Llvm.get_param(lib, f, 0u32)?
+        val normal = Llvm.offset_of_element(lib, target_data(), field.layout, field.index)?
+        var offset = Llvm.const_int(lib, word, normal, false)?
+        val types = record_instances()
+        var j: usize = 0
+        while j < types.len() {
+            val h = types.get(j)!
+            val start = base_projection(a, s, h, field.receiver)
+            if start != null && start! > 0 {
+                val layout = record_layout_h(lib, ctx, cache, a, s, h)?
+                val delta = Llvm.offset_of_element(lib, target_data(), layout, field.index + (start! as u32))?
+                val id = Llvm.const_int(lib, word, j as u64, false)?
+                val hit = Llvm.build_icmp(lib, b, tag, id, 32u32, "subclass")?
+                offset = Llvm.build_select(lib, b, hit, Llvm.const_int(lib, word, delta, false)?, offset, "offset")?
+            }
+            j = j + 1
+        }
+        Llvm.build_ret(lib, b, offset)?
+        i = i + 1
+    }
+    i = 0
+    while i < calls.len() {
+        val call = calls.get(i)!
+        val ri = call.row
+        val f = call.entry
+        Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, f, "entry")?)?
+        val ret = Arena.resolve(a, row_result(ri)!)
+        var count = row_params(ri).len()
+        if has_result_slot(a, ret) { count = count + 1 }
+        var args: u64[] = []
+        var j: usize = 0
+        while j < count {
+            args = args ++ [Llvm.get_param(lib, f, j as u32)?]
+            j = j + 1
+        }
+        var callee = row_handle(ri)
+        var tag = 0u64
+        j = 0
+        while j < call.targets.len() {
+            val target = call.targets.get(j)!
+            if target != ri {
+                if tag == 0 { tag = Llvm.build_load(lib, b, word, args[0], "type.id")? }
+                val id = Llvm.const_int(lib, word, j as u64, false)?
+                val hit = Llvm.build_icmp(lib, b, tag, id, 32u32, "override")?
+                callee = Llvm.build_select(lib, b, hit, row_handle(target), callee, "method")?
+            }
+            j = j + 1
+        }
+        val result = Llvm.build_call2(lib, b, row_type(ri), callee, args, "")?
+        if ty_kind(Arena.get(a, ret)) == 4 {
+            Llvm.clear_value_name(lib, result)?
+            Llvm.build_ret_void(lib, b)?
+        } else { Llvm.build_ret(lib, b, result)? }
+        i = i + 1
+    }
+    Ok(void)
+}

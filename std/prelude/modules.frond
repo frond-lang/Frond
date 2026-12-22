@@ -1,0 +1,5 @@
+// Modules whose public declarations are visible without an explicit import.
+// Keep one complete standard module path on each import declaration.
+import std.core.error.Err
+import std.core.error.Error
+import std.core.iter.Iterator

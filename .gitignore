@@ -1,4 +1,5 @@
 # Rust build output
+/core/target/
 /target/
 **/*.rs.bk
 Cargo.lock
@@ -12,11 +13,13 @@ Cargo.lock
 .DS_Store
 
 # Build artifacts
+/frondc/out/
 *.o
 *.so
 *.dylib
 *.dll
 *.exe
+*.astbin
 
 # Logs and local files
 *.log

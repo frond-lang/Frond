@@ -6,11 +6,21 @@
 // (`import std.core.types`).
 //
 //   types/  — value-type namespaces: Str, I8..I128, U8..U128, F16..F128, Bool
+//   str/    — mutable UTF-8 string construction
 //   fmt/    — number formatting: integer radix 2..36, hex/oct/bin, padding
 //   hash/   — hash algorithm collection: FNV-1a, CRC-32, Adler-32, xxHash64
 //             (+ the collections key scheme and fmix64 mixer in Hash)
-//   mem/    — T[] container primitives: fill/copy/swap/reverse/repeat/equal
+//   mem/    — checked layout and array operations
+//   error/  — common errors
+//   iter/   — iteration protocols
+//   reflect/ — type and value metadata
+//   sort/   — generic sorting and binary search
 pub pack types
+pub pack str
 pub pack fmt
 pub pack hash
 pub pack mem
+pub pack error
+pub pack iter
+pub pack reflect
+pub pack sort

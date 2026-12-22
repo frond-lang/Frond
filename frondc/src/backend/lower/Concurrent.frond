@@ -1,0 +1,354 @@
+// Typed application values cross the scheduler ABI in managed records.
+// Entry thunks are native LLVM functions with a uniform ptr(ptr) signature.
+import backend.Llvm
+import backend.lower.Globals.{application_globals, global_address, global_type}
+import backend.lower.Strings.{str_lit_global}
+import backend.lower.Variants.{build_throw}
+import backend.Target.{current_module, set_local_tls, target_data}
+import backend.instance.Dispatch.{method_handle}
+import backend.layout.Aggregate.{record_header, record_tag}
+import backend.instance.Registry.{row_async, row_handle, row_module, row_name, row_params, row_result, row_type}
+import backend.layout.Scalar.{llty_for, opaque_ptr, ty_kind, void_ir_value}
+import backend.layout.Types.{llty_for_h}
+import backend.runtime.Externals.{runtime_fn}
+import backend.runtime.Alloc.{alloc_record}
+import backend.runtime.Tracing.{gc_tagged, tracing, root_value}
+import memory.Escape.{has_result_slot}
+import types.Arena
+import types.Ty
+import sema.Semares
+import std.collections.Map
+import std.ffi.FfiError
+
+pub fun runtime_call(lib: Lib, ctx: u64, b: u64, name: str, signature: str, args: u64[]): Throw<u64, FfiError> {
+    if !tracing() { throw FfiError(Other, "native concurrency requires managed object layouts") }
+    val sig = signature.bytes()
+    val ptr = Llvm.ptr_type(lib, ctx)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val v = Llvm.void_type(lib, ctx)?
+    var ret = v
+    var params: u64[] = []
+    var i: usize = 0
+    while i < sig.len() {
+        val ty = if sig[i] == 112 { ptr } else if sig[i] == 119 { word } else { v }
+        if i == 0 { ret = ty } else { params = params ++ [ty] }
+        i = i + 1
+    }
+    if params.len() != args.len() { throw FfiError(Other, "bad concurrency ABI for " + name) }
+    val ft = if args.len() == 0 { Llvm.function_type0(lib, ret, false)? }
+        else { Llvm.function_type(lib, ret, params, false)? }
+    val fnref = runtime_fn(lib, current_module(), "__frond_" + name, ft)?
+    val result = if args.len() == 0 { Llvm.build_call2_0(lib, b, ft, fnref, "")? }
+        else { Llvm.build_call2(lib, b, ft, fnref, args, "")? }
+    if ret == ptr { root_value(lib, result)? }
+    Ok(result)
+}
+
+pub fun managed_pack(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
+    types: u64[], values: u64[], tag: u64): Throw<u64, FfiError> {
+    // Ordinary closures follow the program's allocator. Resource handles
+    // require the transfer descriptor supplied by the tracing runtime.
+    if tag != 0 && !tracing() { throw FfiError(Other, "native concurrency requires managed object layouts") }
+    val layout = Llvm.struct_type(lib, ctx, types)?
+    val size = Llvm.abi_size_of_type(lib, target_data(), layout)?
+    val packet = if tag == 0 { alloc_record(lib, ctx, cache, b, layout, size, true)? }
+        else { gc_tagged(lib, ctx, b, cache, layout, size, true, tag)? }
+    var i: usize = 0
+    while i < values.len() {
+        val dest = Llvm.build_struct_gep(lib, b, layout, packet, i as u32, "packet.slot")?
+        Llvm.build_store(lib, b, values[i], dest)?
+        i = i + 1
+    }
+    Ok(packet)
+}
+
+pub fun box_value(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    ty: u32, value: u64): Throw<u64, FfiError> {
+    if ty_kind(Arena.get(a, Arena.resolve(a, ty))) == 4 {
+        val byte = Llvm.int_type(lib, ctx, 8u32)?
+        return managed_pack(lib, ctx, b, cache, [byte], [Llvm.const_null(lib, byte)?], 0u64)
+    }
+    val lt = llty_for_h(lib, ctx, cache, a, s, ty)?
+    managed_pack(lib, ctx, b, cache, [lt], [value], 0u64)
+}
+
+pub fun unbox_value(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    ty: u32, box: u64): Throw<u64, FfiError> {
+    if ty_kind(Arena.get(a, Arena.resolve(a, ty))) == 4 { return void_ir_value(lib, ctx, cache) }
+    Llvm.build_load(lib, b, llty_for_h(lib, ctx, cache, a, s, ty)?, box, "payload")
+}
+
+pub fun make_cold_task(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, entry: u64, env: u64,
+    cancel_on_no_waiters: bool): Throw<u64, FfiError> {
+    val p = opaque_ptr(lib, ctx, cache)?
+    val w = llty_for(lib, ctx, cache, TI64)?
+    val code = Llvm.build_ptrtoint(lib, b, entry, w, "async.entry.code")?
+    val policy = Llvm.const_int(lib, w, if cancel_on_no_waiters { 1u64 } else { 0u64 }, false)?
+    val handle = managed_pack(lib, ctx, b, cache, [p, p, w, w, w, w, w],
+        [env, Llvm.const_null(lib, p)?, Llvm.const_int(lib, w, 0u64, false)?,
+         Llvm.const_int(lib, w, 0u64, false)?, code, policy,
+         Llvm.const_int(lib, w, 0u64, false)?], 1u64)?
+    Ok(handle)
+}
+
+// The argument packet remains a scheduler root throughout the call. There
+// is no poll between returning from the body and boxing its result.
+pub fun async_call(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    ri: usize, values: u64[], dispatch: bool): Throw<u64, FfiError> {
+    val p = opaque_ptr(lib, ctx, cache)?
+    val ph = row_params(ri)
+    var types: u64[] = []
+    var i: usize = 0
+    while i < ph.len() {
+        types = types ++ [llty_for_h(lib, ctx, cache, a, s, ph[i])?]
+        i = i + 1
+    }
+    val env = if types.len() == 0 { Llvm.const_null(lib, p)? }
+        else { managed_pack(lib, ctx, b, cache, types, values, 0u64)? }
+    // Registry stores method rows as Type.method, including generic instances.
+    // Only the stdlib join wrapper should stop polling when its last waiter leaves.
+    val cancel_on_no_waiters = thread_module(row_module(ri)) && row_name(ri) == "JoinHandle.join" && row_async(ri)
+    // A static super call and a virtual call can use the same method row.
+    val key = "async.entry.{ri}.{dispatch}"
+    val known = cache.get(key) ?? 0u64
+    if known != 0 { return make_cold_task(lib, ctx, b, cache, known, env, cancel_on_no_waiters) }
+    val ft = Llvm.function_type(lib, p, [p], false)?
+    val entry = Llvm.add_function(lib, current_module(), key, ft)?
+    Llvm.set_linkage_private(lib, entry)?
+    cache.set(key, entry)
+    val body = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, body)
+    Llvm.position_builder_at_end(lib, body, Llvm.append_block(lib, ctx, entry, "entry")?)?
+    var args: u64[] = []
+    if ph.len() != 0 {
+        val packet = Llvm.get_param(lib, entry, 0u32)?
+        val layout = Llvm.struct_type(lib, ctx, types)?
+        i = 0
+        while i < ph.len() {
+            val slot = Llvm.build_struct_gep(lib, body, layout, packet, i as u32, "arg")?
+            args = args ++ [Llvm.build_load(lib, body, types[i], slot, "value")?]
+            i = i + 1
+        }
+    }
+    val ret = Arena.resolve(a, row_result(ri) ?? 0u32)
+    if has_result_slot(a, ret) { args = args ++ [Llvm.const_null(lib, p)?] }
+    val callee = if dispatch { method_handle(lib, a, ri)? } else { row_handle(ri) }
+    val value = if args.len() == 0 { Llvm.build_call2_0(lib, body, row_type(ri), callee, "")? }
+        else { Llvm.build_call2(lib, body, row_type(ri), callee, args, "")? }
+    val box = box_value(lib, ctx, body, cache, a, s, ret, value)?
+    Llvm.build_ret(lib, body, box)?
+    make_cold_task(lib, ctx, b, cache, entry, env, cancel_on_no_waiters)
+}
+
+// An indirect call passes [closure, explicit arguments...] to its thunk.
+// A lexical body takes the closure as its hidden first parameter. An
+// ordinary module function uses just the explicit arguments.
+pub fun make_closure(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    ri: usize, env: u64, lexical: bool): Throw<u64, FfiError> {
+    closure_entry(lib, ctx, b, cache, a, s, ri, env, lexical, false)
+}
+
+// A bound method keeps its concrete receiver in the closure environment.
+// The caller always passes the trait object in the first explicit slot.
+pub fun closure_entry(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    ri: usize, env: u64, lexical: bool, bound: bool): Throw<u64, FfiError> {
+    val p = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val ph = row_params(ri)
+    var params = [p]
+    var i: usize = if lexical { 1usize } else { 0usize }
+    while i < ph.len() {
+        params = params ++ [llty_for_h(lib, ctx, cache, a, s, ph[i])?]
+        i = i + 1
+    }
+    val ft = Llvm.function_type(lib, p, [p], false)?
+    val entry = Llvm.add_function(lib, current_module(), "closure.entry.{ri}", ft)?
+    Llvm.set_linkage_private(lib, entry)?
+    val body = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, body)
+    Llvm.position_builder_at_end(lib, body, Llvm.append_block(lib, ctx, entry, "entry")?)?
+    val packet = Llvm.get_param(lib, entry, 0u32)?
+    var args: u64[] = []
+    val arg_layout = Llvm.struct_type(lib, ctx, params)?
+    i = if lexical { 0usize } else { 1usize }
+    if bound {
+        val closure = Llvm.build_load(lib, body, p, packet, "bound.method")?
+        val layout = Llvm.struct_type(lib, ctx, [word, p, word])?
+        val slot = Llvm.build_struct_gep(lib, body, layout, closure, 1u32, "")?
+        args = [Llvm.build_load(lib, body, p, slot, "receiver")?]
+        i = 2
+    }
+    while i < params.len() {
+        val addr = Llvm.build_struct_gep(lib, body, arg_layout, packet, i as u32, "")?
+        args = args ++ [Llvm.build_load(lib, body, params[i], addr, "arg")?]
+        i = i + 1
+    }
+    val ret = Arena.resolve(a, row_result(ri) ?? 0u32)
+    if has_result_slot(a, ret) { args = args ++ [Llvm.const_null(lib, p)?] }
+    val callee = if bound { method_handle(lib, a, ri)? } else { row_handle(ri) }
+    val value = if args.len() == 0 { Llvm.build_call2_0(lib, body, row_type(ri), callee, "")? }
+        else { Llvm.build_call2(lib, body, row_type(ri), callee, args, "")? }
+    val box = box_value(lib, ctx, body, cache, a, s, ret, value)?
+    Llvm.build_ret(lib, body, box)?
+    val code = Llvm.build_ptrtoint(lib, b, entry, word, "")?
+    val flag = Llvm.const_int(lib, word, if row_async(ri) { 1u64 } else { 0u64 }, false)?
+    // Closures retain their environment identity on a local deep clone.
+    managed_pack(lib, ctx, b, cache, [word, p, word], [code, env, flag], if tracing() { 4u64 } else { 0u64 })
+}
+
+pub fun invoke_closure(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    fref: u64, closure: u64, ph: u32[], values: u64[], ret: u32): Throw<u64, FfiError> {
+    val p = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    var fields = [p]
+    var i: usize = 0
+    while i < ph.len() {
+        fields = fields ++ [llty_for_h(lib, ctx, cache, a, s, ph[i])?]
+        i = i + 1
+    }
+    val packet = managed_pack(lib, ctx, b, cache, fields, [closure] ++ values, 0u64)?
+    val entry = Llvm.build_load(lib, b, p, closure, "entry")?
+    val ft = Llvm.function_type(lib, p, [p], false)?
+    match Arena.get(a, Arena.resolve(a, ret)) {
+        TAsync(_) => {
+            val result = Llvm.build_alloca(lib, b, p, "task")?
+            val async_block = Llvm.append_block(lib, ctx, fref, "enqueue")?
+            val sync_block = Llvm.append_block(lib, ctx, fref, "invoke")?
+            val done = Llvm.append_block(lib, ctx, fref, "called")?
+            val shape = Llvm.struct_type(lib, ctx, [word, p, word])?
+            val flag = Llvm.build_struct_gep(lib, b, shape, closure, 2u32, "")?
+            val mode = Llvm.build_load(lib, b, word, flag, "async")?
+            val check = Llvm.build_icmp(lib, b, mode, Llvm.const_null(lib, word)?, 33u32, "")?
+            Llvm.build_cond_br(lib, b, check, async_block, sync_block)?
+            Llvm.position_builder_at_end(lib, b, async_block)?
+            Llvm.build_store(lib, b, make_cold_task(lib, ctx, b, cache, entry, packet, false)?, result)?
+            Llvm.build_br(lib, b, done)?
+            Llvm.position_builder_at_end(lib, b, sync_block)?
+            val box = Llvm.build_call2(lib, b, ft, entry, [packet], "result")?
+            Llvm.build_store(lib, b, Llvm.build_load(lib, b, p, box, "task")?, result)?
+            Llvm.build_br(lib, b, done)?
+            Llvm.position_builder_at_end(lib, b, done)?
+            Llvm.build_load(lib, b, p, result, "task")
+        }
+        _ => {
+            val box = Llvm.build_call2(lib, b, ft, entry, [packet], "result")?
+            unbox_value(lib, ctx, b, cache, a, s, ret, box)
+        }
+    }
+}
+
+pub fun thread_module(owner: str): bool {
+    owner == "std/os/Thread.frond"
+}
+
+fun spawn_worker(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    closure: u64): Throw<u64, FfiError> {
+    val p = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val keys = application_globals()
+    var types = [p]
+    var values = [closure]
+    var slots: u64[] = []
+    var i: usize = 0
+    while i < keys.len() {
+        val key = keys.get(i) ?? ""
+        if global_type(key) != null {
+            val slot = global_address(lib, ctx, b, key)?
+            val lt = llty_for_h(lib, ctx, cache, a, s, global_type(key) ?? 0u32)?
+            set_local_tls(lib, slot)?
+            slots = slots ++ [slot]
+            types = types ++ [lt]
+            values = values ++ [Llvm.build_load(lib, b, lt, slot, "snapshot")?]
+        }
+        i = i + 1
+    }
+    val packet = managed_pack(lib, ctx, b, cache, types, values, 0u64)?
+    val ft = Llvm.function_type(lib, p, [p], false)?
+    val entry = Llvm.add_function(lib, current_module(), "thread.entry", ft)?
+    Llvm.set_linkage_private(lib, entry)?
+    val body = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, body)
+    Llvm.position_builder_at_end(lib, body, Llvm.append_block(lib, ctx, entry, "entry")?)?
+    val input = Llvm.get_param(lib, entry, 0u32)?
+    val shape = Llvm.struct_type(lib, ctx, types)?
+    i = 0
+    while i < slots.len() {
+        val addr = Llvm.build_struct_gep(lib, body, shape, input, (i + 1) as u32, "")?
+        val value = Llvm.build_load(lib, body, types[i + 1], addr, "restore")?
+        Llvm.build_store(lib, body, value, slots[i])?
+        if types[i + 1] == p { runtime_call(lib, ctx, body, "thread_global", "vp", [slots[i]])? }
+        i = i + 1
+    }
+    val task = Llvm.build_load(lib, body, p, input, "task")?
+    val code = Llvm.build_load(lib, body, p, task, "worker")?
+    val result = Llvm.build_call2(lib, body, ft, code, [input], "output")?
+    Llvm.build_ret(lib, body, result)?
+    val handle = managed_pack(lib, ctx, b, cache, [word], [Llvm.const_null(lib, word)?], 2u64)?
+    runtime_call(lib, ctx, b, "thread_spawn", "pppp", [handle, packet, entry])
+}
+
+pub fun thread_call(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
+    fref: u64, name: str, input: u64, ret: u32): Throw<u64, FfiError> {
+    if name == "current_id" { return runtime_call(lib, ctx, b, "thread_id", "w", []) }
+    if name == "yield_now" {
+        runtime_call(lib, ctx, b, "thread_yield", "v", [])?
+        return void_ir_value(lib, ctx, cache)
+    }
+    if name == "is_finished" {
+        val value = runtime_call(lib, ctx, b, "thread_is_finished", "wp", [input])?
+        val parts = Arena.thr_parts(a, Arena.resolve(a, ret))
+        return build_throw(lib, ctx, b, cache, a, s, value, parts.a, false, false, 0u64)
+    }
+    val spawn = name == "spawn"
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val parts = Arena.thr_parts(a, Arena.resolve(a, ret))
+    val slot = Llvm.build_alloca(lib, b, ptr, "thread.result")?
+    val success = Llvm.append_block(lib, ctx, fref, "thread.ok")?
+    val failure = Llvm.append_block(lib, ctx, fref, "thread.error")?
+    val done = Llvm.append_block(lib, ctx, fref, "thread.done")?
+    val result = if spawn { spawn_worker(lib, ctx, b, cache, a, s, input)? }
+        else { runtime_call(lib, ctx, b, "thread_join", "pp", [input])? }
+    val ok = Llvm.build_icmp(lib, b, result, Llvm.const_null(lib, ptr)?, 33u32, "")?
+    Llvm.build_cond_br(lib, b, ok, success, failure)?
+    Llvm.position_builder_at_end(lib, b, failure)?
+    val reason = runtime_call(lib, ctx, b, "thread_error", "w", [])?
+    val word = Llvm.i64_type(lib, ctx)?
+    val first = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 1u64, false)?, 32u32, "")?
+    val second = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 2u64, false)?, 32u32, "")?
+    val fourth = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 4u64, false)?, 32u32, "")?
+    val fifth = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 5u64, false)?, 32u32, "")?
+    val sixth = Llvm.build_icmp(lib, b, reason, Llvm.const_int(lib, word, 6u64, false)?, 32u32, "")?
+    val one = if spawn { "thread entry must be a synchronous function" } else { "thread already joined" }
+    val two = if spawn { "thread capture or global cannot cross the thread boundary" } else { "worker was cancelled" }
+    val other = if spawn { "failed to create OS thread" } else { "worker result cannot cross the thread boundary" }
+    val fallback = Llvm.build_select(lib, b, second, str_lit_global(lib, ctx, cache, two)?,
+        str_lit_global(lib, ctx, cache, other)?, "")?
+    val detailed = Llvm.build_select(lib, b, fourth, str_lit_global(lib, ctx, cache, "cyclic shared value")?, fallback, "")?
+    val async_message = if spawn { "Async<T> cannot cross a thread boundary" }
+        else { "worker result contains Async<T>" }
+    val resource_message = if spawn { "native resources cannot cross a thread boundary" }
+        else { "worker result contains a native resource" }
+    val async_detail = Llvm.build_select(lib, b, fifth,
+        str_lit_global(lib, ctx, cache, async_message)?, detailed, "")?
+    val resource_detail = Llvm.build_select(lib, b, sixth,
+        str_lit_global(lib, ctx, cache, resource_message)?, async_detail, "")?
+    val message = Llvm.build_select(lib, b, first, str_lit_global(lib, ctx, cache, one)?, resource_detail, "")?
+    val error = if record_header(a, parts.b) == 0 {
+        managed_pack(lib, ctx, b, cache, [ptr], [message], 0u64)?
+    } else {
+        val tag = Llvm.const_int(lib, word, record_tag(a, s, parts.b) as u64, false)?
+        managed_pack(lib, ctx, b, cache, [word, ptr], [tag, message], 0u64)?
+    }
+    val err = build_throw(lib, ctx, b, cache, a, s, error, parts.b, true, false, 0u64)?
+    Llvm.build_store(lib, b, err, slot)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, success)?
+    val value = if spawn { result }
+        else if ty_kind(Arena.get(a, Arena.resolve(a, parts.a))) == 4 { Llvm.const_null(lib, Llvm.i64_type(lib, ctx)?)? }
+        else { unbox_value(lib, ctx, b, cache, a, s, parts.a, result)? }
+    val wrapped = build_throw(lib, ctx, b, cache, a, s, value, parts.a, false, false, 0u64)?
+    Llvm.build_store(lib, b, wrapped, slot)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    Llvm.build_load(lib, b, ptr, slot, "thread.result")
+}

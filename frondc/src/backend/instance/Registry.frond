@@ -1,0 +1,1068 @@
+import backend.Llvm
+import syntax.Ast
+import sema.Semares
+import sema.Envs
+import sema.Relate.{types_equal}
+import sema.Data
+import sema.Mono
+import types.Arena
+import types.Ty
+import std.collections.List
+import std.collections.Map
+import backend.Declarations.{Declarations}
+import backend.Symbols.{env_of_module, fn_key, mangle, mangled_mod_fn}
+import backend.Target.{current_module}
+import backend.instance.Generics.{args_resolvable, inst_param_ty}
+import backend.layout.Aggregate.{ctor_fields, error_field, record_fields_h, reset_record_layouts}
+import backend.layout.Scalar.{opaque_ptr, ty_kind}
+import backend.layout.Types.{agg_kind, llty_for_h, record_name_of, sanitize_arg, ty_key}
+import backend.lower.Globals.{collect_gvars}
+import memory.Escape.{has_result_slot}
+import std.ffi.FfiError
+
+// Ordinary calls use (receiver, method). A default body also has a key
+// including its declaring trait, so super never replaces an override.
+var method_rows: Map<str, i64> = Map.empty<str, i64>()
+
+// Function table for non-generic, synchronous, non-throwing entry-module functions and main.
+var fn_names: List<str> = List.empty<str>()
+var fn_llvm: List<u64> = List.empty<u64>()
+var fn_lty: List<u64> = List.empty<u64>()
+var fn_params: List<u32[]> = List.empty<u32[]>()
+var fn_async: List<bool> = List.empty<bool>()
+var fn_rets: List<u32> = List.empty<u32>()
+var fn_ast_params: List<Prm[]> = List.empty<Prm[]>()
+var fn_bodies: List<i64> = List.empty<i64>()
+
+// Module for each function, keyed by the ModuleAst.name file path shared with sema
+// expr_types and module_envs, plus the owning module AST whose arena holds the body.
+var fn_mods: List<str> = List.empty<str>()
+var fn_asts: List<ModuleAst> = List.empty<ModuleAst>()
+
+// Map generic instance IDs to function rows. Instances share a body, so replay each row’s types before emission.
+var inst_rows: Map<str, i64> = Map.empty<str, i64>()
+
+// Generic type-method indexes: instance rows keyed by canonical name, method, and receiver type key;
+// a row-key map used to recover the canonical name and method during emission replay;
+// an owner map from canonical name and method to the declaring module;
+// and a module table used to look up TypeDeclD and Md nodes.
+var meth_inst_rows: Map<str, i64> = Map.empty<str, i64>()
+var meth_row_keys: Map<str, str> = Map.empty<str, str>()
+var gen_method_mods: Map<str, str> = Map.empty<str, str>()
+var local_methods: Map<str, MFound> = Map.empty<str, MFound>()
+var all_mods: List<ModuleAst> = List.empty<ModuleAst>()
+var meth_seq: i64 = 0
+
+fun method_mode_key(canon: str, method: str, asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{canon}\u{0}{method}\u{0}{mode}"
+}
+
+fun function_mode_key(module: str, name: str, asynchronous: bool): str {
+    if asynchronous { fn_key(module, name) + "\u{0}async" }
+    else { fn_key(module, name) }
+}
+
+// Function row to instance ID. Non-instance rows use -1. Emission replay uses this to locate an instance.
+var fn_inst_ids: List<i64> = List.empty<i64>()
+
+// Function row to this type. Non-method rows use 0. Method emission sets cur_this_*;
+// identifier lowering reads it when resolving bare fields and fallback method calls.
+var fn_this: List<u32> = List.empty<u32>()
+var fn_index: Map<str, i64> = Map.empty<str, i64>()
+
+// Reachability work queue. mark_reachable adds declarations before their bodies are emitted.
+var work_rows: List<i64> = List.empty<i64>()
+var work_marked: List<bool> = List.empty<bool>()
+
+// Register prototypes from the function type in env. Entry-module functions live in root_env,
+// so this lookup does not accidentally select a standard-library or builtin signature. main uses the i32 ABI.
+fun register_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    lookup_env: u32, cache: Map<str, u64>, name: str, is_main: bool,
+    owner: str, llvm_name: str, asynchronous: bool): Throw<void, FfiError> {
+    var fnty = 0u64
+    var ret_h = 0u32
+    var ph: u32[] = []
+    if is_main {
+        val i32ty = Llvm.int_type(lib, ctx, 32u32)?
+        cache.set("i32", i32ty)
+        // The main(argc, argv) ABI passes argv through a private global channel
+        // for __os_arg_count and __os_arg_get_into in Proc.args.
+        val ptrty = opaque_ptr(lib, ctx, cache)?
+        fnty = Llvm.function_type(lib, i32ty, [i32ty, ptrty], false)?
+    } else {
+        match Envs.lookup_local(s.env, lookup_env, name) {
+            null => throw FfiError(Other, "slice 1: no env type for fun '{name}'")
+            fh => {
+                var signature = fh ?? 0
+                if asynchronous && Semares.has_function_pair(s, owner, name) {
+                    signature = Semares.function_pair_async_type(s, signature) ?? signature
+                }
+                val parts = Arena.fn_parts(a, Arena.resolve(a, signature))
+                ph = parts.ps
+                ret_h = parts.ret
+                // The body returns the payload. Only its call sites construct a task.
+                val rr0 = Arena.resolve(a, ret_h)
+                match Arena.get(a, rr0) {
+                    TAsync(_) => { if asynchronous { ret_h = Arena.async_value(a, rr0) } }
+                    _ => {}
+                }
+                var ptys: u64[] = []
+                var j: usize = 0
+                while j < ph.len() {
+                    ptys = ptys ++ [llty_for_h(lib, ctx, cache, a, s,ph[j])?]
+                    j = j + 1
+                }
+                val ret_res = Arena.resolve(a, ret_h)
+                val ret_llvm = if ty_kind(Arena.get(a, ret_res)) == 4 {
+                    Llvm.void_type(lib, ctx)?
+                } else {
+                    llty_for_h(lib, ctx, cache, a, s,ret_res)?
+                }
+                if has_result_slot(a, ret_res) { ptys = ptys ++ [opaque_ptr(lib, ctx, cache)?] }
+                if ptys.len() == 0 {
+                    fnty = Llvm.function_type0(lib, ret_llvm, false)?
+                } else {
+                    fnty = Llvm.function_type(lib, ret_llvm, ptys, false)?
+                }
+            },
+        }
+    }
+    val fref = Llvm.add_function(lib, module, llvm_name, fnty)?
+    fn_names.push(name)
+    fn_llvm.push(fref)
+    fn_lty.push(fnty)
+    fn_params.push(ph)
+    fn_async.push(asynchronous)
+    fn_rets.push(ret_h)
+    val index_key = if asynchronous && Semares.has_function_pair(s, owner, name) {
+        function_mode_key(owner, name, true)
+    } else {
+        fn_key(owner, name)
+    }
+    fn_index.set(index_key, fn_names.len() as i64 - 1)
+    Ok(void)
+}
+
+// Register a generic function instance with a specialized signature. Parameter types come from the declaration AST
+// after resolve_tn_flat and type_args substitution. The return type comes from Mono.return_type, with Async unwrapped
+// as in register_fn. The LLVM name frond_g<id>_<fn> is unique to the instance.
+pub fun register_instance_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, tables: Mono.FTabs, inst: Data.Mono): Throw<void, FfiError> {
+    val mode = if inst.is_async { "async" } else { "sync" }
+    val key = "{inst.module_name}\u{0}{inst.func_name}\u{0}{mode}"
+    val default_key = "{inst.module_name}\u{0}{inst.func_name}"
+    match tables.decls.get(key) {
+        null => match tables.decls.get(default_key) {
+            null => throw FfiError(Other, "slice 6: no declaration for instance '{inst.func_name}' in '{inst.module_name}'")
+            _ => {
+                register_instance_fn_decl(lib, ctx, module, a, s, cache, tables, inst,
+                    default_key)?
+            }
+        }
+        _ => {
+            register_instance_fn_decl(lib, ctx, module, a, s, cache, tables, inst,
+                key)?
+        }
+    }
+    Ok(void)
+}
+
+fun register_instance_fn_decl(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, tables: Mono.FTabs, inst: Data.Mono, key: str): Throw<void, FfiError> {
+    match tables.decls.get(key) {
+        null => throw FfiError(Other, "slice 6: no declaration for instance '{inst.func_name}' in '{inst.module_name}'")
+        sd0 => {
+            val sd = sd0 ?? Mono.m_decls_dummy()
+            match sd.decl {
+                FunDeclD(_, _, tps, ps, irt, _, asynchronous, _, _, _) => {
+                    // Resolve the signature in the declaration module context so unqualified names such as List and
+                    // MapEntry use that module’s imports. Restore the caller’s module context afterward.
+                    val saved_cmod = s.current_module_name
+                    s.current_module_name = inst.module_name
+                    var itps: str[] = []
+                    var tk: usize = 0
+                    while tk < tps.len() {
+                        itps = itps ++ [tps[tk].name]
+                        tk = tk + 1
+                    }
+                    var ph: u32[] = []
+                    var ret_h = inst.return_type
+                    match tables.arenas.get(key) {
+                        null => {}
+                        ast0 => {
+                            val astv = ast0 ?? Arena.new_arena()
+                            var sargs: u32[] = []
+                            var si: usize = 0
+                            while si < inst.type_args.len() {
+                                sargs = sargs ++ [sanitize_arg(a, s, inst.type_args[si])]
+                                si = si + 1
+                            }
+                            var pi: usize = 0
+                            while pi < ps.len() {
+                                ph = ph ++ [inst_param_ty(a, s, astv, ps[pi].ta, itps, sargs)]
+                                pi = pi + 1
+                            }
+                            // Resolve the return type through the same path. Mono.return_type leaves a direct
+                            // type parameter as an unresolved placeholder Adt and cannot be used here.
+                            ret_h = inst_param_ty(a, s, astv, irt, itps, sargs)
+                        },
+                    }
+                    val rr0 = Arena.resolve(a, ret_h)
+                    match Arena.get(a, rr0) {
+                        TAsync(_) => { if asynchronous { ret_h = Arena.async_value(a, rr0) } }
+                        _ => {}
+                    }
+                    var ptys: u64[] = []
+                    var j: usize = 0
+                    while j < ph.len() {
+                        ptys = ptys ++ [llty_for_h(lib, ctx, cache, a, s, ph[j])?]
+                        j = j + 1
+                    }
+                    val ret_res = Arena.resolve(a, ret_h)
+                    val ret_llvm = if ty_kind(Arena.get(a, ret_res)) == 4 {
+                        Llvm.void_type(lib, ctx)?
+                    } else {
+                        llty_for_h(lib, ctx, cache, a, s, ret_res)?
+                    }
+                    if has_result_slot(a, ret_res) { ptys = ptys ++ [opaque_ptr(lib, ctx, cache)?] }
+                    val fnty = if ptys.len() == 0 {
+                        Llvm.function_type0(lib, ret_llvm, false)?
+                    } else {
+                        Llvm.function_type(lib, ret_llvm, ptys, false)?
+                    }
+                    val fref = Llvm.add_function(lib, module,
+                        "frond_g{inst.instance_id}_{inst.func_name}", fnty)?
+                    // Register the prototype here. The caller uses attach_instance_body to add the body and source to the same row.
+                    fn_names.push(inst.func_name)
+                    fn_llvm.push(fref)
+                    fn_lty.push(fnty)
+                    fn_params.push(ph)
+                    fn_async.push(asynchronous)
+                    fn_rets.push(ret_h)
+                    inst_rows.set("{inst.instance_id}", fn_names.len() as i64 - 1)
+                    s.current_module_name = saved_cmod
+                },
+                _ => throw FfiError(Other, "slice 6: instance decl is not a function"),
+            }
+        },
+    }
+    Ok(void)
+}
+
+// Register generic instances discovered while replaying function bodies. Recheck unresolved instances at later call sites.
+pub fun register_pending_instances(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, ftab: Mono.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>): Throw<void, FfiError> {
+    var ii: usize = 0
+    while ii < s.monomorph_instances.len() {
+        val inst = s.monomorph_instances.get(ii) ?? Data.Mono(0, "", "", [], 0, false, 0)
+        if inst.type_args.len() > 0 && inst_rows.get("{inst.instance_id}") == null
+            && args_resolvable(a, s, inst.type_args) {
+            var dmast: ModuleAst? = null
+            if inst.module_name == entry.name {
+                dmast = if true { entry } else { null }
+            }
+            var kmi: usize = 0
+            while kmi < dep_mods.len() {
+                val dm = dep_mods.get(kmi) ?? entry
+                if dm.name == inst.module_name {
+                    dmast = if true { dm } else { null }
+                }
+                kmi = kmi + 1
+            }
+            match dmast {
+                null => {}
+                dma => {
+                    match register_instance_fn(lib, ctx, module, a, s, cache, ftab, inst) {
+                        Error(_) => {}
+                        Ok(_) => {
+                            val key = "{inst.module_name}\u{0}{inst.func_name}"
+                            match Mono.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
+                                null => {}
+                                inst_decl => match (inst_decl ?? Mono.m_decls_dummy()).decl {
+                                FunDeclD(_, _, _, ips, _, ibody, _, _, _, _) => {
+                                    attach_instance_body(ips, ibody, inst.module_name, dma ?? entry, inst.instance_id)
+                                },
+                                _ => {},
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        ii = ii + 1
+    }
+    Ok(void)
+}
+
+// Register methods with bodies from non-generic declarations as standalone functions.
+// The first parameter is this with type Adt<canonical> and a pointer value. Resolve parameters and return type
+// from the AST annotations with no type arguments, using the same fallback as inst_param_ty.
+fun register_method_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, type_name: str, md: Md, key: str, ast: AstArena,
+    suffix: str, receiver: u32?): Throw<bool, FfiError> {
+    if md.body == null || md.tps.len() > 0 { return Ok(false) }
+    // A generic record needs a concrete receiver. Trait defaults already
+    // have one, while ordinary methods are registered on first use.
+    if receiver == null {
+        val td = Semares.declared_type(s, type_name)
+        if td != null && td!.type_params.len() > 0 { return Ok(false) }
+    }
+    val this_h = receiver ?? Arena.make_adt(a, type_name, [])
+    // The parser inserts this:TThis as the first parameter (Params[0]). Resolve TThis as the receiver
+    // type and resolve the remaining parameters normally.
+    var ph: u32[] = []
+    var pi: usize = 0
+    while pi < md.params.len() {
+        var one_h = inst_param_ty(a, s, ast, md.params[pi].ta, [], [])
+        if pi == 0 {
+            val ta0 = md.params[pi].ta
+            var is_this = false
+            match ta0 {
+                null => {}
+                t0 => {
+                    match ast.ty(t0 ?? 0).node {
+                        TThis => { is_this = true }
+                        TRef(inner) => {
+                            match ast.ty(inner).node {
+                                TThis => { is_this = true }
+                                _ => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+            }
+            if is_this {
+                one_h = this_h
+            }
+        }
+        ph = ph ++ [one_h]
+        pi = pi + 1
+    }
+    var ret_h = Arena.fresh_type_var(a)
+    match md.rt {
+        null => {}
+        r0 => { ret_h = inst_param_ty(a, s, ast, r0, [], []) }
+    }
+    val rr0 = Arena.resolve(a, ret_h)
+    match Arena.get(a, rr0) {
+        TAsync(_) => { if md.is_async { ret_h = Arena.async_value(a, rr0) } }
+        _ => {}
+    }
+    var ptys: u64[] = []
+    var j: usize = 0
+    while j < ph.len() {
+        match llty_for_h(lib, ctx, cache, a, s, ph[j]) {
+            Ok(pt) => { ptys = ptys ++ [pt] }
+            Error(e) => throw FfiError(Other,
+                "slice 6c: method '{type_name}.{md.name}' param {j} has type '{ty_key(a, s, ph[j])}' (kind {agg_kind(a, s, ph[j])}): {e}")
+        }
+        j = j + 1
+    }
+    val ret_res = Arena.resolve(a, ret_h)
+    val ret_llvm = if ty_kind(Arena.get(a, ret_res)) == 4 {
+        Llvm.void_type(lib, ctx)?
+    } else {
+        match llty_for_h(lib, ctx, cache, a, s, ret_res) {
+            Ok(rt) => rt
+            Error(e) => throw FfiError(Other,
+                "slice 6c: method '{type_name}.{md.name}' return has type '{ty_key(a, s, ret_res)}' (kind {agg_kind(a, s, ret_res)}): {e}")
+        }
+    }
+    if has_result_slot(a, ret_res) { ptys = ptys ++ [opaque_ptr(lib, ctx, cache)?] }
+    val fnty = Llvm.function_type(lib, ret_llvm, ptys, false)?
+    val mode_suffix = if md.is_async { "_async" } else { "_sync" }
+    val fref = Llvm.add_function(lib, module,
+        "frond_m_{type_name}_{md.name}{mode_suffix}{suffix}", fnty)?
+    fn_names.push("{type_name}.{md.name}")
+    fn_llvm.push(fref)
+    fn_lty.push(fnty)
+    fn_params.push(ph)
+    fn_async.push(md.is_async)
+    fn_rets.push(ret_h)
+    fn_inst_ids.push(-1)
+    fn_this.push(this_h)
+    method_rows.set(key, fn_names.len() as i64 - 1)
+    Ok(true)
+}
+
+// ── Generic type-method instances ─────────────────────────────────────────────
+
+// Method declaration lookup result: type parameters, Md node, and declaring module for a canonical type.
+pub type MFound = MFound(pub tps: str[], pub md: Md, pub mast: ModuleAst, pub mname: str)
+
+// Look up the declaration through the method-owner index. If the index misses, scan module type declarations and return null if absent.
+pub fun find_method_decl(s: SemaRes, canon: str, method: str): MFound? {
+    find_method_decl_mode(s, canon, method, false)
+}
+
+pub fun find_method_decl_mode(s: SemaRes, canon: str, method: str, asynchronous: bool): MFound? {
+    val mode = if asynchronous { "async" } else { "sync" }
+    val local = local_methods.get("{canon}\u{0}{method}\u{0}{mode}")
+    if local != null { return local }
+    var owner: str? = null
+    match gen_method_mods.get("{canon}\u{0}{method}") {
+        null => {}
+        o => { owner = if true { o } else { null } }
+    }
+    var mi: usize = 0
+    while mi < all_mods.len() {
+        val m = all_mods.get(mi) ?? (all_mods.get(0) ?? ModuleAst("", null, AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []))
+        if owner != null && m.name != (owner ?? "") {
+            mi = mi + 1
+            continue
+        }
+        var di: usize = 0
+        while di < m.decls.len() {
+            match m.decls[di].decl {
+                TypeDeclD(_, tname, tps, _, _, _, tmethods) => {
+                    val tcanon = Semares.resolve_type_key_in(s, m.name, tname)
+                    if tcanon == canon {
+                        var tnames: str[] = []
+                        var tk2: usize = 0
+                        while tk2 < tps.len() {
+                            tnames = tnames ++ [tps[tk2].name]
+                            tk2 = tk2 + 1
+                        }
+                        var ti: usize = 0
+                        while ti < tmethods.len() {
+                            if tmethods[ti].name == method && tmethods[ti].is_async == asynchronous {
+                                return if true { MFound(tnames, tmethods[ti], m, m.name) } else { null }
+                            }
+                            ti = ti + 1
+                        }
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1
+        }
+        if owner != null {
+            return null
+        }
+        mi = mi + 1
+    }
+    null
+}
+
+// Method instance key: canonical type, method, and receiver structure key. Different type arguments get separate keys.
+fun mkey_of(a: TypeArena, s: SemaRes, canon: str, method: str, recv_h: u32,
+    asynchronous: bool): str {
+    val mode = if asynchronous { "async" } else { "sync" }
+    "{canon}\u{0}{method}\u{0}{mode}\u{0}{ty_key(a, s, Arena.resolve(a, recv_h))}"
+}
+
+// Sema merges base fields in declaration order. Keep the source type
+// arguments as well, since a base can pin, permute or omit parameters.
+pub type BaseDecl = BaseDecl(pub owner: str, pub ast: AstArena, pub bases: Tb[])
+var base_decls: Map<str, BaseDecl> = Map.empty<str, BaseDecl>()
+var base_cache: Map<str, u32> = Map.empty<str, u32>()
+
+pub fun base_declaration(name: str): BaseDecl? { base_decls.get(name) }
+
+fun base_start(s: SemaRes, td: Data.TDef, index: usize): usize {
+    var start: usize = 0
+    var i: usize = 0
+    while i < index {
+        val def = Semares.declared_type(s, td.bases[i])!
+        start = start + def.constructors[0].field_types.len()
+        i = i + 1
+    }
+    start
+}
+
+fun compatible_layout(a: TypeArena, s: SemaRes, child: u32, h: u32, td: Data.TDef,
+    parent: Data.TDef, index: usize): bool {
+    if parent.constructors.len() != td.constructors.len() || td.constructors.len() == 0 { return false }
+    if td.constructors.len() == 1 {
+        val src = record_fields_h(a, s, child)
+        val dst = record_fields_h(a, s, h)
+        val start = base_start(s, td, index)
+        if start + dst.len() > src.len() { return false }
+        var i: usize = 0
+        while i < dst.len() {
+            val field = src[start + i]
+            if field.name != dst[i].name || !types_equal(a, field.ty, dst[i].ty) { return false }
+            i = i + 1
+        }
+        return true
+    }
+    // An inherited sum type reuses every constructor tag and payload.
+    var ci: usize = 0
+    while ci < td.constructors.len() {
+        if td.constructors[ci].name != parent.constructors[ci].name { return false }
+        val left = ctor_fields(a, s, child, ci as i64)
+        val right = ctor_fields(a, s, h, ci as i64)
+        if left.len() != right.len() { return false }
+        var i: usize = 0
+        while i < right.len() {
+            if !types_equal(a, left[i], right[i]) { return false }
+            i = i + 1
+        }
+        ci = ci + 1
+    }
+    true
+}
+
+fun concrete_base(a: TypeArena, s: SemaRes, child: u32, td: Data.TDef, index: usize): u32? {
+    val parts = Arena.adt_parts(a, child)
+    val decl = base_declaration(parts.a)
+    if decl == null || index >= decl!.bases.len() || td.type_params.len() != parts.b.len() { return null }
+    val key = "{ty_key(a, s, child)}#{index}"
+    val cached = base_cache.get(key)
+    if cached != null { return cached }
+    val parent = Semares.declared_type(s, td.bases[index])
+    val base = decl!.bases[index]
+    if parent == null || parent!.type_params.len() != base.type_args.len() { return null }
+    val saved = s.current_module_name
+    s.current_module_name = decl!.owner
+    var actual: u32[] = []
+    var i: usize = 0
+    while i < base.type_args.len() {
+        actual = actual ++ [inst_param_ty(a, s, decl!.ast, base.type_args[i], td.type_params, parts.b)]
+        i = i + 1
+    }
+    s.current_module_name = saved
+    val h = sanitize_arg(a, s, Arena.make_adt(a, parent!.name, actual))
+    if !compatible_layout(a, s, child, h, td, parent!, index) { return null }
+    base_cache.set(key, h)
+    h
+}
+
+pub fun method_base(a: TypeArena, s: SemaRes, child: u32, method: str): u32? {
+    method_base_mode(a, s, child, method, false)
+}
+
+pub fun method_base_mode(a: TypeArena, s: SemaRes, child: u32, method: str, asynchronous: bool): u32? {
+    val td = Semares.declared_type(s, record_name_of(a, child) ?? "")
+    if td == null { return null }
+    var i: usize = 0
+    while i < td!.bases.len() {
+        val parent = Semares.declared_type(s, td!.bases[i])
+        if parent != null {
+            var j: usize = 0
+            while j < parent!.methods.len() {
+                if parent!.methods[j].name == method && parent!.methods[j].is_async == asynchronous {
+                    return concrete_base(a, s, child, td!, i)
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    null
+}
+
+// The returned index is relative to the complete object, never an interior
+// pointer. A projected value must keep the original owner for GC and writes.
+pub fun base_projection(a: TypeArena, s: SemaRes, child: u32, target: u32): usize? {
+    val td = Semares.declared_type(s, record_name_of(a, child) ?? "")
+    if td == null { return null }
+    if td!.name != "Error" && record_name_of(a, target) == "Error" && error_field("Error") != null {
+        val message = error_field(td!.name)
+        if message != null { return message }
+    }
+    var i: usize = 0
+    while i < td!.bases.len() {
+        val base = concrete_base(a, s, child, td!, i)
+        if base != null {
+            if types_equal(a, base!, target) { return base_start(s, td!, i) }
+            val inner = base_projection(a, s, base!, target)
+            if inner != null { return base_start(s, td!, i) + inner! }
+        }
+        i = i + 1
+    }
+    null
+}
+
+pub fun record_upcast(a: TypeArena, s: SemaRes, child: u32, target: u32): bool {
+    base_projection(a, s, child, target) != null
+}
+
+// Register a generic type-method instance dynamically at its call site. The receiver is TAdt(canonical, args),
+// and this uses the receiver instance type. Substitute type_params with args for parameters and the return type
+// through inst_param_ty. Use the declaring Md body and mark fn_inst_id as -2 so emission can replay it with
+// Mono.replay_method_body, including the this binding.
+fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, recv_h: u32, method: str, eid: i64,
+    asynchronous: bool): Throw<i64, FfiError> {
+    val rh = Arena.resolve(a, recv_h)
+    match Arena.get(a, rh) {
+        TAdt(_) => {
+            val parts = Arena.adt_parts(a, rh)
+            val canon = parts.a
+            var args: u32[] = []
+            var sai: usize = 0
+            while sai < parts.b.len() {
+                args = args ++ [sanitize_arg(a, s, parts.b[sai])]
+                sai = sai + 1
+            }
+            // The normalized receiver handle is shared by the signature, this slot, and replay.
+            val srh = Arena.make_adt(a, canon, args)
+            if args.len() == 0 {
+                throw FfiError(Other, "slice 6e: method instance on non-generic receiver '{canon}' (expr {eid})")
+            }
+            match Semares.declared_type(s, canon) {
+                null => throw FfiError(Other, "slice 6e: unknown type '{canon}' for method instance (expr {eid})")
+                td0 => {
+                    val td = td0 ?? Data.TDef("", Data.TAlias, [], [], null, null, [], [])
+                    if td.type_params.len() != args.len() {
+                        throw FfiError(Other, "slice 6e: '{canon}' takes {td.type_params.len()} type arg(s), receiver has {args.len()} (expr {eid})")
+                    }
+                    val decl = find_method_decl_mode(s, canon, method, asynchronous)
+                    if decl == null || decl!.md.body == null {
+                        val origin = default_provider(s, canon, method, asynchronous)
+                        if origin != null {
+                            return default_method_row_mode(lib, ctx, a, s, cache, srh, origin!, method, asynchronous)
+                        }
+                    }
+                    match decl {
+                        null => {
+                            if td.bases.len() > 0 {
+                                val base = method_base_mode(a, s, srh, method, asynchronous)
+                                if base != null {
+                                    return receiver_method_row_mode(lib, ctx, a, s, cache, base!, method, eid, asynchronous)
+                                }
+                            }
+                            throw FfiError(Other, "slice 6e: no method '{method}' on generic type '{canon}' (expr {eid})")
+                        }
+                        f0 => {
+                            val f = f0 ?? MFound([], Md("", [], [], null, 0i64, false, null, Priv, false),
+                                all_mods.get(0) ?? ModuleAst("", null, AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []), "")
+                            // Resolve unqualified names in the declaring module context, including the canonical type name.
+                            val saved_cmod = s.current_module_name
+                            s.current_module_name = f.mname
+                            // Build the signature from this with the receiver instance type, followed by substituted parameters.
+                            var ph: u32[] = [srh]
+                            var pi: usize = 1
+                            while pi < f.md.params.len() {
+                                ph = ph ++ [inst_param_ty(a, s, f.mast.arena, f.md.params[pi].ta, f.tps, args)]
+                                pi = pi + 1
+                            }
+                            var ret_h = Arena.fresh_type_var(a)
+                            match f.md.rt {
+                                null => {}
+                                r0 => { ret_h = inst_param_ty(a, s, f.mast.arena, r0, f.tps, args) }
+                            }
+                            val rr0 = Arena.resolve(a, ret_h)
+                            match Arena.get(a, rr0) {
+                                TAsync(_) => { if f.md.is_async { ret_h = Arena.async_value(a, rr0) } }
+                                _ => {}
+                            }
+                            var ptys: u64[] = []
+                            var j: usize = 0
+                            while j < ph.len() {
+                                ptys = ptys ++ [llty_for_h(lib, ctx, cache, a, s, ph[j])?]
+                                j = j + 1
+                            }
+                            val ret_res = Arena.resolve(a, ret_h)
+                            val ret_llvm = if ty_kind(Arena.get(a, ret_res)) == 4 {
+                                Llvm.void_type(lib, ctx)?
+                            } else {
+                                llty_for_h(lib, ctx, cache, a, s, ret_res)?
+                            }
+                            if has_result_slot(a, ret_res) { ptys = ptys ++ [opaque_ptr(lib, ctx, cache)?] }
+                            val fnty = Llvm.function_type(lib, ret_llvm, ptys, false)?
+                            meth_seq = meth_seq + 1
+                            val llvm_name = "frond_tm{meth_seq}_{mangle(canon)}_{method}"
+                            val fref = Llvm.add_function(lib, module, llvm_name, fnty)?
+                            fn_names.push("{canon}.{method}")
+                            fn_llvm.push(fref)
+                            fn_lty.push(fnty)
+                            fn_params.push(ph)
+                            fn_async.push(f.md.is_async)
+                            fn_rets.push(ret_h)
+                            fn_ast_params.push(f.md.params)
+                            fn_bodies.push(f.md.body ?? 0)
+                            fn_mods.push(f.mname)
+                            fn_asts.push(f.mast)
+                            fn_inst_ids.push(-2)
+                            fn_this.push(srh)
+                            val row = fn_names.len() as i64 - 1
+                            meth_inst_rows.set(mkey_of(a, s, canon, method, rh, asynchronous), row)
+                            val mode = if asynchronous { "async" } else { "sync" }
+                            meth_row_keys.set("{row}", "{canon}\u{0}{method}\u{0}{mode}")
+                            s.current_module_name = saved_cmod
+                            Ok(row)
+                        },
+                    }
+                },
+            }
+        },
+        _ => throw FfiError(Other, "slice 6e: method instance on non-Adt receiver (expr {eid})"),
+    }
+}
+
+// Compile the same trait body separately for each concrete receiver.
+pub fun default_method_row(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    recv_h: u32, origin: str, method: str): Throw<i64, FfiError> {
+    default_method_row_mode(lib, ctx, a, s, cache, recv_h, origin, method, false)
+}
+
+pub fun default_method_row_mode(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    recv_h: u32, origin: str, method: str, asynchronous: bool): Throw<i64, FfiError> {
+    val name = record_name_of(a, recv_h) ?? ""
+    val member = Semares.trait_method_key(origin, method, asynchronous)
+    val key = mkey_of(a, s, name, member, recv_h, asynchronous)
+    val known = method_rows.get(key)
+    if known != null { return Ok(known!) }
+    val decl = s.trait_methods.get(member)
+    if decl == null || decl!.method.body == null {
+        throw FfiError(Other, "missing default body for '{origin}.{method}'")
+    }
+    val md = decl!.method
+    val saved = s.current_module_name
+    s.current_module_name = decl!.owner
+    val registered = register_method_fn(lib, ctx, current_module(), a, s, cache, name,
+        md, key, decl!.ast, "_d{fn_names.len()}", recv_h)
+    s.current_module_name = saved
+    if !(registered?) {
+        throw FfiError(Other, "cannot specialize default '{origin}.{method}' for '{name}'")
+    }
+    fn_ast_params.push(md.params)
+    fn_bodies.push(md.body!)
+    fn_mods.push(decl!.owner)
+    fn_asts.push(ModuleAst(decl!.owner, null, decl!.ast, []))
+    Ok(fn_names.len() as i64 - 1)
+}
+
+fun default_provider(s: SemaRes, name: str, method: str, asynchronous: bool): str? {
+    val traits = List.empty<str>()
+    var i: usize = 0
+    while i < s.witness_entries.len() {
+        val witness = s.witness_entries.get(i)!
+        if witness.type_name == name { traits.push(witness.trait_name) }
+        i = i + 1
+    }
+    match Semares.resolve_method_binding(s, traits, name, method, asynchronous) {
+        MBBound(origin, false) => origin
+        _ => null
+    }
+}
+
+// Both explicit receivers and calls bound to this by inference use the same method row.
+pub fun receiver_method_row(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    recv_h: u32, method: str, eid: i64): Throw<i64, FfiError> {
+    receiver_method_row_mode(lib, ctx, a, s, cache, recv_h, method, eid, false)
+}
+
+pub fun receiver_method_row_mode(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    recv_h: u32, method: str, eid: i64, asynchronous: bool): Throw<i64, FfiError> {
+    val resolved = Arena.resolve(a, recv_h)
+    val tn = record_name_of(a, resolved) ?? "?"
+    val canonical = if Semares.type_def_has(s, tn) { tn } else { Semares.resolve_type_key(s, tn) }
+    if Arena.adt_parts(a, resolved).b.len() > 0 {
+        val key = mkey_of(a, s, canonical, method, recv_h, asynchronous)
+        match meth_inst_rows.get(key) {
+            null => {
+                val row = register_method_instance(lib, ctx, current_module(), a, s, cache,
+                    recv_h, method, eid, asynchronous)?
+                meth_inst_rows.set(key, row)
+                Ok(row)
+            },
+            row => Ok(row ?? 0),
+        }
+    } else {
+        val mode_key = method_mode_key(canonical, method, asynchronous)
+        match method_rows.get(mode_key) {
+            null => {
+                val origin = default_provider(s, canonical, method, asynchronous)
+                if origin != null {
+                    val row = default_method_row_mode(lib, ctx, a, s, cache,
+                        resolved, origin!, method, asynchronous)?
+                    method_rows.set(mode_key, row)
+                    return Ok(row)
+                }
+                val base = method_base_mode(a, s, resolved, method, asynchronous)
+                if base != null {
+                    return receiver_method_row_mode(lib, ctx, a, s, cache, base!, method, eid, asynchronous)
+                }
+                throw FfiError(Other, "no method '{method}' on type '{tn}' (expr {eid})")
+            }
+            row => Ok(row ?? 0),
+        }
+    }
+}
+
+// Rows are dense indexes, and monomorphization may append more rows while emission is in progress.
+pub fun mark_reachable(ri: usize): void {
+    while work_marked.len() <= ri { work_marked.push(false) }
+    if !(work_marked.get(ri) ?? false) {
+        work_marked.set(ri, true)
+        work_rows.push(ri as i64)
+    }
+}
+
+// Keep each row’s LLVM prototype, parameters, declaration source, and instance ID aligned.
+pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    entry: ModuleAst, dep_mods: List<ModuleAst>, root_env: u32, declarations: Declarations, runtime: bool): Throw<Mono.FTabs, FfiError> {
+    reset_record_layouts(a, s)
+    base_decls = Map.empty<str, BaseDecl>()
+    base_cache = Map.empty<str, u32>()
+    fn_names = List.empty<str>()
+    fn_llvm = List.empty<u64>()
+    fn_lty = List.empty<u64>()
+    fn_params = List.empty<u32[]>()
+    fn_async = List.empty<bool>()
+    fn_rets = List.empty<u32>()
+    fn_ast_params = List.empty<Prm[]>()
+    fn_bodies = List.empty<i64>()
+    fn_mods = List.empty<str>()
+    fn_asts = List.empty<ModuleAst>()
+    fn_inst_ids = List.empty<i64>()
+    fn_this = List.empty<u32>()
+    method_rows = Map.empty<str, i64>()
+    local_methods = Map.empty<str, MFound>()
+    inst_rows = Map.empty<str, i64>()
+    fn_index = Map.empty<str, i64>()
+
+    val main_body = declarations.main_body
+    val main_params = declarations.main_params
+    val bodies = declarations.bodies
+    val ast_params = declarations.ast_params
+    val names = declarations.names
+    val mods = declarations.mods
+    val masts = declarations.masts
+    // Read user-module signatures from their module-specific environment. Use the root environment for builtin signatures.
+    val entry_env = env_of_module(s, entry.name, root_env)
+    if !runtime {
+        register_fn(lib, ctx, module, a, s, entry_env, cache, "main", true, entry.name, "main", false)?
+        fn_ast_params.push(main_params)
+        fn_bodies.push(main_body)
+        fn_mods.push(entry.name)
+        fn_asts.push(entry)
+        fn_inst_ids.push(-1)
+        fn_this.push(0u32)
+    }
+    var i: usize = 0
+    while i < names.len() {
+        val fmod = mods.get(i) ?? entry.name
+        val fmast = masts.get(i) ?? entry
+        val fenv = env_of_module(s, fmod, root_env)
+        val fname = names.get(i) ?? ""
+        // Skip unsupported builtin signatures during registration. If a reachable call has no prototype,
+        // report an error at the call site.
+        val asynchronous = declarations.asynchronous.get(i) == true
+        val paired_async = asynchronous && Semares.has_function_pair(s, fmod, fname)
+        val symbol_name = if paired_async { fname + "$async" } else { fname }
+        val symbol = if runtime { "frond.rt." + symbol_name } else { mangled_mod_fn(entry.name, fmod, symbol_name) }
+        match register_fn(lib, ctx, module, a, s, fenv, cache, fname, false, fmod, symbol, asynchronous) {
+            Ok(_) => {
+                fn_ast_params.push(ast_params.get(i) ?? [])
+                fn_bodies.push(bodies.get(i) ?? 0)
+                fn_mods.push(fmod)
+                fn_asts.push(fmast)
+                fn_inst_ids.push(-1)
+                fn_this.push(0u32)
+            },
+            Error(e) => { if runtime { throw e } }
+        }
+        i = i + 1
+    }
+    // Register generic instances collected by semantic analysis. inst_rows records which instances are already registered.
+    val ftab = Mono.ftabs_new()
+    Mono.ftabs_register(ftab, entry)
+    var tmi: usize = 0
+    while tmi < dep_mods.len() {
+        Mono.ftabs_register(ftab, dep_mods.get(tmi) ?? entry)
+        tmi = tmi + 1
+    }
+    register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)?
+    // Register concrete implementations first. Defaults are materialized
+    // on demand from the declaration selected by semantic analysis.
+    // Keep all_mods, the module-wide declaration lookup, in sync with gen_method_mods,
+    // which maps canonical type and method pairs to their declaring modules.
+    var mod_list = List.empty<ModuleAst>()
+    mod_list.push(entry)
+    var mli: usize = 0
+    while mli < dep_mods.len() {
+        mod_list.push(dep_mods.get(mli) ?? entry)
+        mli = mli + 1
+    }
+    all_mods = mod_list
+    // Create global slots for module-level var and val declarations, as in std/Rand. The frondc Back
+    // state section is the primary consumer.
+    collect_gvars(lib, ctx, module, a, s, cache, mod_list, runtime)?
+    gen_method_mods = Map.empty<str, str>()
+    meth_inst_rows = Map.empty<str, i64>()
+    meth_row_keys = Map.empty<str, str>()
+    meth_seq = 0
+    var gmli: usize = 0
+    while gmli < mod_list.len() {
+        val gmmod = mod_list.get(gmli) ?? entry
+        val saved_gmod = s.current_module_name
+        s.current_module_name = gmmod.name
+        var gdi: usize = 0
+        while gdi < gmmod.decls.len() {
+            match gmmod.decls[gdi].decl {
+                TypeDeclD(_, gtname, _, bases, _, _, gtmethods) => {
+                    val gtcanon = Semares.canonical_type_key(gmmod.name, gtname)
+                    if bases.len() != 0 { base_decls.set(gtcanon, BaseDecl(gmmod.name, gmmod.arena, bases)) }
+                    // A generic ADT handle may use an unqualified type name, so index both the canonical name and its final path component.
+                    // When short names collide, keep the module owner from the first registration.
+                    val gtbare = Semares.tail_seg(gtcanon)
+                    var gmi: usize = 0
+                    while gmi < gtmethods.len() {
+                        gen_method_mods.set("{gtcanon}\u{0}{gtmethods[gmi].name}", gmmod.name)
+                        if gtbare != gtcanon && !gen_method_mods.has("{gtbare}\u{0}{gtmethods[gmi].name}") {
+                            gen_method_mods.set("{gtbare}\u{0}{gtmethods[gmi].name}", gmmod.name)
+                        }
+                        gmi = gmi + 1
+                    }
+                },
+                _ => {},
+            }
+            gdi = gdi + 1
+        }
+        s.current_module_name = saved_gmod
+        gmli = gmli + 1
+    }
+    var mli2: usize = 0
+    while mli2 < mod_list.len() {
+        val mmod = mod_list.get(mli2) ?? entry
+        val saved_mmod = s.current_module_name
+        s.current_module_name = mmod.name
+        var di2: usize = 0
+        while di2 < mmod.decls.len() {
+            match mmod.decls[di2].decl {
+                TypeDeclD(_, tname, _, _, _, _, tmethods) => {
+                    val tcanon = Semares.resolve_type_key(s, tname) ?? tname
+                    var mi2: usize = 0
+                    while mi2 < tmethods.len() {
+                        val md = tmethods[mi2]
+                        match register_method_fn(lib, ctx, module, a, s, cache,
+                            tcanon, md, method_mode_key(tcanon, md.name, md.is_async), mmod.arena, "", null) {
+                            Error(_) => {}
+                            Ok(true) => {
+                                fn_ast_params.push(md.params)
+                                fn_bodies.push(md.body ?? 0)
+                                fn_mods.push(mmod.name)
+                                fn_asts.push(mmod)
+                            },
+                            Ok(false) => {}
+                        }
+                        mi2 = mi2 + 1
+                    }
+                },
+                _ => {},
+            }
+            di2 = di2 + 1
+        }
+        s.current_module_name = saved_mmod
+        mli2 = mli2 + 1
+    }
+    Ok(ftab)
+}
+
+pub fun function_row(key: str): i64? { fn_index.get(key) }
+
+pub fun function_row_mode(module: str, name: str, asynchronous: bool): i64? {
+    if asynchronous {
+        match fn_index.get(function_mode_key(module, name, true)) {
+            null => fn_index.get(fn_key(module, name))
+            row => row
+        }
+    } else {
+        fn_index.get(fn_key(module, name))
+    }
+}
+
+// Local methods share their enclosing module's arena. Keep the definition
+// for later generic instantiations, even after leaving the source block.
+pub fun register_local_type(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, owner: str, ast: AstArena, name: str, tps: Tp[], methods: Md[]): Throw<void, FfiError> {
+    val canon = Semares.resolve_type_key_in(s, owner, name)
+    val m = ModuleAst(owner, null, ast, [])
+    var names: str[] = []
+    var i: usize = 0
+    while i < tps.len() {
+        names = names ++ [tps[i].name]
+        i = i + 1
+    }
+    i = 0
+    while i < methods.len() {
+        val md = methods[i]
+        val key = method_mode_key(canon, md.name, md.is_async)
+        if !local_methods.has(key) && md.body != null {
+            local_methods.set(key, MFound(names, md, m, owner))
+            if tps.len() == 0 && register_method_fn(lib, ctx, current_module(), a, s, cache, canon, md, key, ast, "_local", null)? {
+                fn_ast_params.push(md.params)
+                fn_bodies.push(md.body!)
+                fn_mods.push(owner)
+                fn_asts.push(m)
+            }
+        }
+        i = i + 1
+    }
+    Ok(void)
+}
+pub fun instance_row(key: str): i64? { inst_rows.get(key) }
+pub fun row_async(row: usize): bool { fn_async.get(row) == true }
+pub fun row_result(row: usize): u32? { fn_rets.get(row) }
+pub fun row_params(row: usize): u32[] { fn_params.get(row) ?? [] }
+pub fun row_handle(row: usize): u64 { fn_llvm.get(row) ?? 0u64 }
+pub fun row_type(row: usize): u64 { fn_lty.get(row) ?? 0u64 }
+pub fun row_instance(row: usize): i64 { fn_inst_ids.get(row) ?? -1i64 }
+pub fun row_name(row: usize): str { fn_names.get(row) ?? "" }
+pub fun row_module(row: usize): str { fn_mods.get(row) ?? "" }
+pub fun row_receiver(row: usize): u32 { fn_this.get(row) ?? 0u32 }
+pub fun row_body(row: usize): i64 { fn_bodies.get(row) ?? 0i64 }
+pub fun row_args(row: usize): Prm[] { fn_ast_params.get(row) ?? [] }
+pub fun row_ast(row: usize, entry: ModuleAst): ModuleAst { fn_asts.get(row) ?? entry }
+pub fun row_method_key(row: usize): str? { meth_row_keys.get("{row}") }
+pub fun registered_modules(): List<ModuleAst> { all_mods }
+
+// Emitting a function can mark more rows reachable. Read the queue in discovery order until no rows remain.
+pub fun start_reachable(runtime: bool): void {
+    work_rows = List.empty<i64>()
+    work_marked = List.empty<bool>()
+    if !runtime { mark_reachable(0) }
+}
+
+pub fun reachable_count(): usize { work_rows.len() }
+pub fun reachable_row(i: usize): usize { (work_rows.get(i) ?? 0) as usize }
+pub fun registered_count(): usize { fn_names.len() }
+
+pub fun attach_instance_body(params: Prm[], body: i64, owner: str, ast: ModuleAst, id: i64): void {
+    fn_ast_params.push(params)
+    fn_bodies.push(body)
+    fn_mods.push(owner)
+    fn_asts.push(ast)
+    fn_inst_ids.push(id)
+    fn_this.push(0u32)
+}
+
+// Nested bodies use the ordinary worklist and get their own roots, return
+// target and defer stack. Their first argument is the lexical closure.
+pub fun register_closure(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    owner: str, ast: AstArena, body: i64, params: Prm[], ph: u32[], ret: u32, asynchronous: bool,
+    receiver: u32): Throw<usize, FfiError> {
+    val ri = fn_names.len()
+    val name = if params[0].name == "" { "lambda.{ri}" } else { "local.{ri}.{params[0].name}" }
+    var types: u64[] = []
+    var i: usize = 0
+    while i < ph.len() {
+        types = types ++ [llty_for_h(lib, ctx, cache, a, s, ph[i])?]
+        i = i + 1
+    }
+    val rt = Arena.resolve(a, ret)
+    val lt = if ty_kind(Arena.get(a, rt)) == 4 { Llvm.void_type(lib, ctx)? }
+        else { llty_for_h(lib, ctx, cache, a, s, rt)? }
+    if has_result_slot(a, rt) { types = types ++ [opaque_ptr(lib, ctx, cache)?] }
+    val ft = if types.len() == 0 { Llvm.function_type0(lib, lt, false)? }
+        else { Llvm.function_type(lib, lt, types, false)? }
+    val f = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, f)?
+    fn_names.push(name)
+    fn_llvm.push(f)
+    fn_lty.push(ft)
+    fn_params.push(ph)
+    fn_async.push(asynchronous)
+    fn_rets.push(rt)
+    attach_instance_body(params, body, owner, ModuleAst(owner, null, ast, []), -1)
+    fn_this.set(ri, receiver)
+    mark_reachable(ri)
+    Ok(ri)
+}

@@ -1,7 +1,7 @@
 //! Value.rs — Frond unified value system (merges 14 submodules)
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use super::Shared::{AtomicValue, ChannelValue, ReceiverValue, SenderValue};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
@@ -1087,37 +1087,74 @@ impl_float_ops!(F128, add_f128, sub_f128, mul_f128, div_f128, rem_f128, neg_f128
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub union ScalarValue {
-    pub bool_val: bool,
-    pub char_val: u32,
-    pub i8_val: i8,
-    pub i16_val: i16,
-    pub i32_val: i32,
-    pub i64_val: i64,
-    pub u8_val: u8,
-    pub u16_val: u16,
-    pub u32_val: u32,
-    pub u64_val: u64,
-    pub isize_val: isize,
-    pub usize_val: usize,
-    pub i128_val: [u64; 2],
-    pub u128_val: [u64; 2],
-    pub f16_val: u16,
-    pub f32_val: f32,
-    pub f64_val: f64,
-    pub f128_val: [u64; 2],
+    pub(crate) bool_val: bool,
+    pub(crate) char_val: u32,
+    pub(crate) i8_val: i8,
+    pub(crate) i16_val: i16,
+    pub(crate) i32_val: i32,
+    pub(crate) i64_val: i64,
+    pub(crate) u8_val: u8,
+    pub(crate) u16_val: u16,
+    pub(crate) u32_val: u32,
+    pub(crate) u64_val: u64,
+    pub(crate) isize_val: isize,
+    pub(crate) usize_val: usize,
+    pub(crate) i128_val: [u64; 2],
+    pub(crate) u128_val: [u64; 2],
+    pub(crate) f16_val: u16,
+    pub(crate) f32_val: f32,
+    pub(crate) f64_val: f64,
+    pub(crate) f128_val: [u64; 2],
+}
+
+/// A scalar together with its fixed type tag. The private fields prevent
+/// safe callers from pairing a scalar payload with an incompatible tag.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Scalar {
+    bits: ScalarValue,
+    tag: ValueTag,
+}
+
+impl Scalar {
+    fn new(bits: ScalarValue, tag: ValueTag) -> Self {
+        assert!(tag.is_scalar(), "non-scalar tag in Scalar");
+        Self { bits, tag }
+    }
+
+    pub fn tag(self) -> ValueTag {
+        self.tag
+    }
+}
+
+impl std::ops::Deref for Scalar {
+    type Target = ScalarValue;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bits
+    }
 }
 
 // ---- Value — Frond runtime unified value representation (spec §3.3) ----
 
 /// Frond runtime unified value representation (spec §3.3).
-/// `Value` is self-contained: scalars are inline; heap objects are shared across workers via `Arc`.
+/// `Value` is self-contained: scalars are inline; heap objects use `Arc` reference counting.
 #[derive(Clone)]
 pub enum Value {
     Null,
     Void,
-    /// Scalar value. The tag must be a scalar variant (Bool/Char/I8.../F128);
-    /// non-scalar tags (Null/Void/Ref) must not enter this path.
-    Scalar(ScalarValue, ValueTag),
+    /// Frond str: single-allocation UTF-8 (`Arc<str>`). Deliberately NOT a
+    /// HeapObj: strings are leaf values (no Value edges → can never join a
+    /// reference cycle) and the dominant heap allocation source, so they
+    /// skip the 104-byte HeapObj shell and the cycle registry entirely.
+    Str(std::sync::Arc<str>),
+    /// Record/Adt/Newtype: single-block storage (see RecordRef). NOT a
+    /// HeapObj — the former three enum variants paid 104B of enum shell
+    /// (72B padding from the largest variant) plus a separate fields Vec
+    /// per instance.
+    Record(RecordRef),
+    /// Inline scalar and its inseparable scalar tag.
+    Scalar(Scalar),
     Ref(Arc<HeapObj>),
 }
 
@@ -1125,12 +1162,10 @@ impl Value {
     /// Constructs a scalar value. The tag must be a scalar variant (guaranteed by each typed constructor; non-scalar tags must not enter this path).
     #[inline]
     fn scalar(sv: ScalarValue, tag: ValueTag) -> Self {
-        Value::Scalar(sv, tag)
+        Value::Scalar(Scalar::new(sv, tag))
     }
-}
 
-unsafe impl Send for Value {}
-unsafe impl Sync for Value {}
+}
 
 impl Value {
     // ---- Scalar constructors ----
@@ -1162,17 +1197,108 @@ impl Value {
         Self::scalar(ScalarValue { f128_val: unsafe { std::mem::transmute(v.0) } }, ValueTag::F128)
     }
 
+    // ---- Str constructors/accessors (single-layer: Arc<str> held inline) ----
+    pub fn str_val(s: &str) -> Self {
+        Value::Str(std::sync::Arc::from(s))
+    }
+    pub fn str_from_string(s: String) -> Self {
+        Value::Str(std::sync::Arc::from(s))
+    }
+    /// Builds an immutable string directly in its final reference-counted allocation.
+    ///
+    /// Concatenation and joins already know the complete string parts, so routing
+    /// them through `String` would allocate and copy the same bytes twice.
+    pub(crate) fn str_from_parts<'a>(
+        parts: impl Iterator<Item = &'a str>,
+        total_len: usize,
+    ) -> Self {
+        let mut bytes = std::sync::Arc::<[u8]>::new_uninit_slice(total_len);
+        let mut destination = std::sync::Arc::get_mut(&mut bytes)
+            .expect("new string allocation must be unique");
+        for part in parts {
+            let (target, remaining) = destination.split_at_mut(part.len());
+            target.write_copy_of_slice(part.as_bytes());
+            destination = remaining;
+        }
+        assert!(destination.is_empty(), "string parts changed between passes");
+
+        // SAFETY: the loop initialized exactly `total_len` bytes. Concatenating
+        // valid UTF-8 strings preserves UTF-8 validity.
+        let bytes = unsafe { bytes.assume_init() };
+        let raw = std::sync::Arc::into_raw(bytes) as *const str;
+        // SAFETY: `[u8]` and `str` have the same slice layout and length metadata.
+        // The allocation came from `Arc::into_raw`, and its bytes are valid UTF-8.
+        Value::Str(unsafe { std::sync::Arc::from_raw(raw) })
+    }
+    pub fn str_from_arc(a: std::sync::Arc<str>) -> Self {
+        Value::Str(a)
+    }
+    pub fn str_arc(&self) -> Option<&std::sync::Arc<str>> {
+        match self { Value::Str(a) => Some(a), _ => None }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self { Value::Str(s) => Some(s), _ => None }
+    }
+    pub fn is_str(&self) -> bool {
+        matches!(self, Value::Str(_))
+    }
+
+    // ---- Record accessors (single-block Record/Adt/Newtype) ----
+    pub fn as_record(&self) -> Option<&RecordRef> {
+        match self { Value::Record(r) => Some(r), _ => None }
+    }
+    pub fn as_record_mut(&mut self) -> Option<&mut RecordRef> {
+        match self { Value::Record(r) => Some(r), _ => None }
+    }
+    pub fn is_record(&self) -> bool {
+        matches!(self, Value::Record(_))
+    }
+    /// Record-shaped field get by name (Record/Adt share the shape lookup).
+    pub fn record_field_get(&self, name: &str) -> Option<Value> {
+        let r = self.as_record()?;
+        // Positional record patterns encode their field indices as decimal names
+        // in the AST. Resolve those names by field position so `(a, b)` works
+        // with named record declarations as it does in the native backend.
+        if let Ok(index) = name.parse::<usize>() {
+            return (index < r.field_count()).then(|| r.field(index));
+        }
+        r.shape().field_names.cached_position(name)
+            .map(|i| r.field(i))
+    }
+
+    /// Read a packed scalar field when its enclosing record was optimized away.
+    pub(crate) fn packed_field_value(&self, tag: ValueTag) -> Value {
+        if self.scalar_tag() == Some(tag) {
+            return self.clone();
+        }
+        assert!(tag.is_scalar());
+        let mut bytes = [0u8; 16];
+        // Every scalar pack occupies at most 16 bytes. Both packing functions
+        // copy scalar bytes, so the temporary needs no additional alignment.
+        unsafe {
+            pack_write(bytes.as_mut_ptr(), tag as u8, 0, self);
+            pack_read(bytes.as_ptr(), tag as u8, 0)
+        }
+    }
+
     // ---- Heap object constructors ----
     pub fn ref_val(obj: HeapObj) -> Self {
+        // Leaf kinds can never join a cycle — skip registry insertion (and
+        // the matching drop-side deregister is gated the same way).
+        let cyclable = super::Registry::can_cycle(&obj);
         let arc = Arc::new(obj);
-        super::Registry::register(Arc::as_ptr(&arc) as usize);
+        if cyclable {
+            super::Registry::register(Arc::as_ptr(&arc) as usize);
+        }
         Value::Ref(arc)
     }
 
     /// Arc<HeapObj> allocation funnel for sites that build the Arc directly
     /// (deep clone): registers the object in the cycle registry.
     pub fn register_arc(arc: std::sync::Arc<HeapObj>) -> std::sync::Arc<HeapObj> {
-        super::Registry::register(std::sync::Arc::as_ptr(&arc) as usize);
+        if super::Registry::can_cycle(arc.as_ref()) {
+            super::Registry::register(std::sync::Arc::as_ptr(&arc) as usize);
+        }
         arc
     }
     pub fn from_ref(r: HeapRef) -> Self { Value::Ref(r) }
@@ -1185,8 +1311,8 @@ impl Value {
     /// All as_iN/as_uN/as_isize/as_usize delegate to this method and then `as`-truncate, avoiding special-case matching.
     pub fn as_int_i128(&self) -> i128 {
         match self {
-            Value::Scalar(v, t) => unsafe {
-                match t {
+            Value::Scalar(v) => unsafe {
+                match v.tag() {
                     ValueTag::I8 => v.i8_val as i128,
                     ValueTag::I16 => v.i16_val as i128,
                     ValueTag::I32 => v.i32_val as i128,
@@ -1200,7 +1326,7 @@ impl Value {
                     ValueTag::Isize => v.isize_val as i128,
                     ValueTag::Usize => v.usize_val as i128,
                     ValueTag::Char => v.char_val as i128,
-                    ValueTag::Bool => if v.bool_val { 1 } else { 0 },
+                    ValueTag::Bool => if v.u8_val != 0 { 1 } else { 0 },
                     _ => 0,
                 }
             },
@@ -1210,9 +1336,17 @@ impl Value {
     /// Generic float read: covers F16/F32/F64/F128, uniformly converting to f64.
     /// All as_fN delegate to this method, avoiding special-case matching.
     pub fn as_float_f64(&self) -> f64 {
+        if let Value::Scalar(v) = self {
+            if v.tag == ValueTag::F64 {
+                return unsafe { v.bits.f64_val };
+            }
+            if v.tag == ValueTag::F32 {
+                return unsafe { v.bits.f32_val as f64 };
+            }
+        }
         match self {
-            Value::Scalar(v, t) => unsafe {
-                match t {
+            Value::Scalar(v) => unsafe {
+                match v.tag() {
                     ValueTag::F16 => F16(v.f16_val).to_f64(),
                     ValueTag::F32 => v.f32_val as f64,
                     ValueTag::F64 => v.f64_val,
@@ -1231,7 +1365,7 @@ impl Value {
                     ValueTag::Isize => v.isize_val as f64,
                     ValueTag::Usize => v.usize_val as f64,
                     ValueTag::Char => v.char_val as f64,
-                    ValueTag::Bool => if v.bool_val { 1.0 } else { 0.0 },
+                    ValueTag::Bool => if v.u8_val != 0 { 1.0 } else { 0.0 },
                     _ => 0.0,
                 }
             },
@@ -1239,18 +1373,82 @@ impl Value {
         }
     }
     // ---- Integer accessors: uniformly delegate to as_int_i128, supporting cross-reads between any integer types ----
-    pub fn as_i8(&self) -> i8 { self.as_int_i128() as i8 }
-    pub fn as_i16(&self) -> i16 { self.as_int_i128() as i16 }
-    pub fn as_i32(&self) -> i32 { self.as_int_i128() as i32 }
-    pub fn as_i64(&self) -> i64 { self.as_int_i128() as i64 }
-    pub fn as_i128(&self) -> i128 { self.as_int_i128() }
-    pub fn as_u8(&self) -> u8 { self.as_int_i128() as u8 }
-    pub fn as_u16(&self) -> u16 { self.as_int_i128() as u16 }
-    pub fn as_u32(&self) -> u32 { self.as_int_i128() as u32 }
-    pub fn as_u64(&self) -> u64 { self.as_int_i128() as u64 }
-    pub fn as_u128(&self) -> u128 { self.as_int_i128() as u128 }
-    pub fn as_isize(&self) -> isize { self.as_int_i128() as isize }
-    pub fn as_usize(&self) -> usize { self.as_int_i128() as usize }
+    pub fn as_i8(&self) -> i8 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::I8 => unsafe { v.bits.i8_val },
+            _ => self.as_int_i128() as i8,
+        }
+    }
+    pub fn as_i16(&self) -> i16 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::I16 => unsafe { v.bits.i16_val },
+            _ => self.as_int_i128() as i16,
+        }
+    }
+    pub fn as_i32(&self) -> i32 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::I32 => unsafe { v.bits.i32_val },
+            _ => self.as_int_i128() as i32,
+        }
+    }
+    pub fn as_i64(&self) -> i64 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::I64 => unsafe { v.bits.i64_val },
+            _ => self.as_int_i128() as i64,
+        }
+    }
+    pub fn as_i128(&self) -> i128 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::I128 => unsafe {
+                i128::from_ne_bytes(std::mem::transmute(v.bits.i128_val))
+            },
+            _ => self.as_int_i128(),
+        }
+    }
+    pub fn as_u8(&self) -> u8 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::U8 => unsafe { v.bits.u8_val },
+            _ => self.as_int_i128() as u8,
+        }
+    }
+    pub fn as_u16(&self) -> u16 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::U16 => unsafe { v.bits.u16_val },
+            _ => self.as_int_i128() as u16,
+        }
+    }
+    pub fn as_u32(&self) -> u32 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::U32 => unsafe { v.bits.u32_val },
+            _ => self.as_int_i128() as u32,
+        }
+    }
+    pub fn as_u64(&self) -> u64 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::U64 => unsafe { v.bits.u64_val },
+            _ => self.as_int_i128() as u64,
+        }
+    }
+    pub fn as_u128(&self) -> u128 {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::U128 => unsafe {
+                u128::from_ne_bytes(std::mem::transmute(v.bits.u128_val))
+            },
+            _ => self.as_int_i128() as u128,
+        }
+    }
+    pub fn as_isize(&self) -> isize {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::Isize => unsafe { v.bits.isize_val },
+            _ => self.as_int_i128() as isize,
+        }
+    }
+    pub fn as_usize(&self) -> usize {
+        match self {
+            Value::Scalar(v) if v.tag == ValueTag::Usize => unsafe { v.bits.usize_val },
+            _ => self.as_int_i128() as usize,
+        }
+    }
     // ---- Float accessors: uniformly delegate to as_float_f64, supporting cross-reads between any float types ----
     // F16/F32 via f64 intermediate incur no extra precision loss (f64 has a 52-bit mantissa, sufficient to exactly represent all integers rounding to F16/F32)
     pub fn as_f16(&self) -> F16 { F16::from_f64(self.as_float_f64()) }
@@ -1260,8 +1458,8 @@ impl Value {
     /// F128 has a 113-bit mantissa and can represent all i128/u128 values exactly.
     pub fn as_f128(&self) -> F128 {
         match self {
-            Value::Scalar(v, t) => unsafe {
-                match t {
+            Value::Scalar(v) => unsafe {
+                match v.tag() {
                     ValueTag::F16 => F128::from_f64(F16(v.f16_val).to_f64()),
                     ValueTag::F32 => F128::from_f64(v.f32_val as f64),
                     ValueTag::F64 => F128::from_f64(v.f64_val),
@@ -1280,7 +1478,7 @@ impl Value {
                     ValueTag::Isize => F128::from_i128(v.isize_val as i128),
                     ValueTag::Usize => F128::from_u128(v.usize_val as u128),
                     ValueTag::Char => F128::from_u128(v.char_val as u128),
-                    ValueTag::Bool => F128::from_f64(if v.bool_val { 1.0 } else { 0.0 }),
+                    ValueTag::Bool => F128::from_f64(if v.u8_val != 0 { 1.0 } else { 0.0 }),
                     _ => F128::from_f64(0.0),
                 }
             },
@@ -1288,8 +1486,18 @@ impl Value {
         }
     }
     // ---- Other scalar accessors ----
-    pub fn as_bool(&self) -> bool { match self { Value::Scalar(v, ValueTag::Bool) => unsafe { v.bool_val }, _ => false } }
-    pub fn as_char(&self) -> char { match self { Value::Scalar(v, ValueTag::Char) => unsafe { char::from_u32_unchecked(v.char_val) }, _ => '\0' } }
+    pub fn as_bool(&self) -> bool {
+        match self {
+            Value::Scalar(v) if v.tag() == ValueTag::Bool => unsafe { v.u8_val != 0 },
+            _ => false,
+        }
+    }
+    pub fn as_char(&self) -> char {
+        match self {
+            Value::Scalar(v) if v.tag() == ValueTag::Char => unsafe { char::from_u32(v.char_val).unwrap_or('\0') },
+            _ => '\0',
+        }
+    }
 
     // ---- Heap object accessors ----
     pub fn heap_obj(&self) -> Option<&HeapObj> { match self { Value::Ref(r) => Some(r.as_ref()), _ => None } }
@@ -1302,7 +1510,7 @@ impl Value {
 
     // ---- Scalar tag access (for Hash/Debug/reflection adaptation) ----
     pub fn scalar_tag(&self) -> Option<ValueTag> {
-        match self { Value::Scalar(_, t) => Some(*t), _ => None }
+        match self { Value::Scalar(v) => Some(v.tag()), _ => None }
     }
 
     // ---- Weak reference infrastructure (used to break Cell reference cycles) ----
@@ -1324,11 +1532,11 @@ impl fmt::Debug for Value {
         match self {
             Value::Null => write!(f, "null"),
             Value::Void => write!(f, "()"),
-            Value::Scalar(v, tag) => {
+            Value::Scalar(v) => {
                 // Reuse ValueHandle's scalar formatting logic: read the union field by tag
-                match tag {
-                    ValueTag::Bool => write!(f, "{}", unsafe { v.bool_val }),
-                    ValueTag::Char => write!(f, "'{}'", Char::from_codepoint_unchecked(unsafe { v.char_val })),
+                match v.tag() {
+                    ValueTag::Bool => write!(f, "{}", unsafe { v.u8_val != 0 }),
+                    ValueTag::Char => write!(f, "'{}'", char::from_u32(unsafe { v.char_val }).unwrap_or('\0')),
                     ValueTag::I8 => write!(f, "{}i8", unsafe { v.i8_val }),
                     ValueTag::I16 => write!(f, "{}i16", unsafe { v.i16_val }),
                     ValueTag::I32 => write!(f, "{}", unsafe { v.i32_val }),
@@ -1345,9 +1553,11 @@ impl fmt::Debug for Value {
                     ValueTag::F32 => write!(f, "{}f32", unsafe { v.f32_val }),
                     ValueTag::F64 => write!(f, "{}", unsafe { v.f64_val }),
                     ValueTag::F128 => write!(f, "{:?}", F128(unsafe { std::mem::transmute(v.f128_val) })),
-                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", tag),
+                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", v.tag()),
                 }
             }
+            Value::Str(s) => write!(f, "\"{}\"", s),
+            Value::Record(r) => fmt::Debug::fmt(r, f),
             Value::Ref(r) => fmt::Debug::fmt(r.as_ref(), f),
         }
     }
@@ -1358,11 +1568,11 @@ impl Hash for Value {
         std::mem::discriminant(self).hash(state);
         match self {
             Value::Null | Value::Void => {}
-            Value::Scalar(v, tag) => {
-                tag.hash(state);
+            Value::Scalar(v) => {
+                v.tag().hash(state);
                 // Hash the corresponding union field by tag
-                match tag {
-                    ValueTag::Bool => unsafe { v.bool_val }.hash(state),
+                match v.tag() {
+                    ValueTag::Bool => (unsafe { v.u8_val != 0 }).hash(state),
                     ValueTag::Char => unsafe { v.char_val }.hash(state),
                     ValueTag::I8 => unsafe { v.i8_val }.hash(state),
                     ValueTag::I16 => unsafe { v.i16_val }.hash(state),
@@ -1380,9 +1590,11 @@ impl Hash for Value {
                     ValueTag::F32 => unsafe { v.f32_val }.to_bits().hash(state),
                     ValueTag::F64 => unsafe { v.f64_val }.to_bits().hash(state),
                     ValueTag::F128 => unsafe { v.f128_val }.hash(state),
-                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", tag),
+                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", v.tag()),
                 }
             }
+            Value::Str(s) => (std::sync::Arc::as_ptr(s) as *const u8 as usize).hash(state),
+            Value::Record(r) => r.as_block_ptr().hash(state),
             Value::Ref(r) => (Arc::as_ptr(r) as usize).hash(state),
         }
     }
@@ -1597,82 +1809,206 @@ impl From<char> for Char {
 // Part 2: heap object types (merges 6 files)
 // =========================================================================
 
-// ---- str.rs → Str ----
-
-/// Frond string: a reference-counted immutable UTF-8 string
-#[derive(Debug, Clone)]
-pub struct Str {
-    inner: Arc<str>,
-}
-
-impl Str {
-    pub fn new(s: impl Into<String>) -> Self {
-        Self { inner: Arc::from(s.into().as_str()) }
-    }
-    pub fn from_rust_str(s: &str) -> Self {
-        Self { inner: Arc::from(s) }
-    }
-    pub fn bytes(&self) -> &str {
-        &self.inner
-    }
-    pub fn byte_len(&self) -> usize {
-        self.inner.len()
-    }
-    pub fn codepoint_count(&self) -> usize {
-        self.inner.chars().count()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-    pub fn concat(&self, other: &Self) -> Self {
-        let mut buf = String::with_capacity(self.byte_len() + other.byte_len());
-        buf.push_str(&self.inner);
-        buf.push_str(&other.inner);
-        Self::from_rust_str(&buf)
-    }
-    pub fn equals(&self, other: &Self) -> bool {
-        self.inner == other.inner
-    }
-    pub fn compare(&self, other: &Self) -> Ordering {
-        self.inner.cmp(&other.inner)
-    }
-
-    /// Returns the character at the given codepoint index (UTF-8 safe).
-    ///
-    /// Returns the `idx`-th Unicode codepoint, or None if out of bounds.
-    pub fn char_at(&self, idx: usize) -> Option<char> {
-        self.inner.chars().nth(idx)
-    }
-}
-
-impl PartialEq for Str {
-    fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
-    }
-}
-impl Eq for Str {}
-
-impl Hash for Str {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.inner.hash(state);
-    }
-}
-
-impl fmt::Display for Str {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.inner)
-    }
-}
-
 impl Drop for HeapObj {
     fn drop(&mut self) {
         // Normal (acyclic) reclamation leaves the cycle registry. Cyclic
         // garbage never runs this until a collection releases its edges.
-        super::Registry::deregister(self as *const HeapObj as usize);
+        // Leaf kinds never registered (see Registry::can_cycle), so their
+        // drops skip the lock entirely.
+        if super::Registry::can_cycle(self) {
+            super::Registry::deregister(self as *const HeapObj as usize);
+        }
     }
 }
 
 // ---- composite.rs → ArrayValue, RecordField, RecordValue, AdtField, AdtValue, NewtypeValue, Cell, Range, RangeIter ----
+
+#[cfg(test)]
+mod array_storage_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_sort_preserves_mirrors_and_compact_storage() {
+        let mut boxed = ArrayValue::new(vec![Value::i32(3), Value::i32(-2), Value::i32(3), Value::i32(0)]);
+        boxed.sort_scalars();
+        for (i, expected) in [-2, 0, 3, 3].into_iter().enumerate() {
+            assert_eq!(boxed.get(i).unwrap().as_i32(), expected);
+            assert_eq!(boxed.elements[i].as_i32(), expected);
+        }
+        let mut compact = ArrayValue::filled(Value::u64(u64::MAX), 4096);
+        compact.store(4095, &Value::u64(1));
+        compact.sort_scalars();
+        assert!(compact.elements.is_empty());
+        assert_eq!(compact.get(0).unwrap().as_u64(), 1);
+        assert_eq!(compact.get(1).unwrap().as_u64(), u64::MAX);
+        ArrayValue::new(vec![]).sort_scalars();
+    }
+
+    #[test]
+    fn string_parts_preserve_utf8_empty_parts_and_shared_ownership() {
+        for parts in [
+            vec![], vec![""], vec!["", "", ""], vec!["雪", "", "😀", "\0", "x"],
+            vec!["first", ",", "", ",", "last"],
+        ] {
+            let expected = parts.concat();
+            let value = Value::str_from_parts(parts.into_iter(), expected.len());
+            let shared = value.clone();
+            drop(value);
+            assert_eq!(shared.as_str(), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "string parts changed between passes")]
+    fn string_parts_reject_uninitialized_tail() {
+        Value::str_from_parts(std::iter::once("x"), 2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn string_parts_reject_overfull_input() {
+        Value::str_from_parts(std::iter::once("雪"), 1);
+    }
+
+    #[test]
+    fn scalar_fill_and_slice_preserve_all_tags_and_bits() {
+        let values = [
+            Value::i8(-3), Value::i16(-300), Value::i32(-70000),
+            Value::i64(i64::MIN), Value::i128(i128::MIN),
+            Value::u8(255), Value::u16(65000), Value::u32(u32::MAX),
+            Value::u64(u64::MAX), Value::u128(u128::MAX),
+            Value::isize_val(isize::MIN), Value::usize_val(usize::MAX),
+            Value::bool_val(true), Value::char_val('雪'),
+            Value::f16(F16(0x7c01)), Value::f32(-0.0), Value::f64(-0.0),
+            Value::f128(F128([0xff; 16])),
+        ];
+        for value in values {
+            let array = ArrayValue::filled(value.clone(), 5);
+            assert!(array.elements.is_empty());
+            assert_eq!(array.len(), 5);
+            let singleton = ArrayValue::new(vec![value]);
+            let (original, tag) = singleton.collect_scalar_bytes().unwrap();
+            assert_eq!(array.collect_scalar_bytes().unwrap(), (original.repeat(5), tag));
+            let expected = original.repeat(5);
+            assert_eq!(array.scalar_soa_bytes().unwrap(), (expected.as_slice(), tag));
+            let sliced = array.scalar_soa.as_ref().unwrap().slice(1, 4);
+            let slice = ArrayValue {
+                elements: Vec::new(), fixed_size: None,
+                elem_is_ref: false, scalar_soa: Some(sliced),
+            };
+            assert_eq!(slice.collect_scalar_bytes().unwrap(), (original.repeat(3), tag));
+        }
+    }
+
+    #[test]
+    fn stores_materialize_current_values_before_changing_storage() {
+        let mut array = ArrayValue::filled(Value::i32(1), 3);
+        array.store(3, &Value::i32(4));
+        assert!(array.elements.is_empty());
+        array.write_scalar_bytes(&9i32.to_ne_bytes(), ValueTag::I32);
+        array.store(1, &Value::str_val("mixed"));
+        assert_eq!(array.get(0).unwrap().as_i32(), 9);
+        assert_eq!(array.get(1).unwrap().as_str(), Some("mixed"));
+        assert_eq!(array.get(2).unwrap().as_i32(), 1);
+        assert_eq!(array.get(3).unwrap().as_i32(), 4);
+        assert!(array.scalar_soa.is_none());
+
+        let mut gaps = ArrayValue::filled(Value::u8(7), 2);
+        gaps.store(4, &Value::u8(8));
+        assert_eq!(gaps.len(), 5);
+        assert_eq!(gaps.get(0).unwrap().as_u8(), 7);
+        assert!(gaps.get(2).unwrap().is_void());
+        assert!(gaps.get(3).unwrap().is_void());
+        assert_eq!(gaps.get(4).unwrap().as_u8(), 8);
+    }
+
+    #[test]
+    fn equality_uses_logical_elements_across_storage_forms() {
+        let arena = crate::value::ValueArena::new();
+        let compact = HeapObj::Array(ArrayValue::filled(Value::i32(7), 3));
+        let mut generic = ArrayValue::new(vec![Value::i32(7); 3]);
+        generic.scalar_soa = None;
+        assert!(crate::value::heap_equals(&compact, &HeapObj::Array(generic.clone()), &arena));
+        generic.elements[1] = Value::i32(8);
+        assert!(!crate::value::heap_equals(&compact, &HeapObj::Array(generic), &arena));
+        let short = HeapObj::Array(ArrayValue::filled(Value::i32(7), 2));
+        assert!(!crate::value::heap_equals(&compact, &short, &arena));
+    }
+
+    #[test]
+    fn bool_writeback_normalizes_nonzero_bytes() {
+        let mut array = ArrayValue::filled(Value::bool_val(false), 3);
+        array.write_scalar_bytes(&[255, 0, 2], ValueTag::Bool);
+        assert_eq!(array.collect_scalar_bytes().unwrap().0, [1, 0, 1]);
+    }
+
+    #[test]
+    fn marshal_tags_match_homogeneous_and_mixed_integer_serialization() {
+        let mut homogeneous = ArrayValue::new(vec![Value::i32(0x1234), Value::i32(0x5678)]);
+        homogeneous.scalar_soa = None;
+        let (bytes, tag) = homogeneous.collect_scalar_bytes().unwrap();
+        assert_eq!(tag, ValueTag::I32);
+        assert_eq!(homogeneous.scalar_marshal_tag(), Some(tag));
+        assert_eq!(bytes.len(), 2 * std::mem::size_of::<i32>());
+
+        let mut mixed = ArrayValue::new(vec![Value::i16(0x1234), Value::u8(0x56)]);
+        mixed.scalar_soa = None;
+        let (bytes, tag) = mixed.collect_scalar_bytes().unwrap();
+        assert_eq!(tag, ValueTag::U8);
+        assert_eq!(mixed.scalar_marshal_tag(), Some(tag));
+        assert_eq!(bytes, [0x34, 0x56]);
+    }
+
+    #[test]
+    fn integer_column_casts_match_scalar_casts_at_boundaries() {
+        macro_rules! source {
+            ($variant:ident, $ty:ty) => {
+                ScalarSoA::$variant(vec![
+                    <$ty>::MIN, <$ty>::MIN + 1, 0, 1, (-1i8) as $ty,
+                    127 as $ty, 128u8 as $ty, 255u8 as $ty, 256u16 as $ty,
+                    <$ty>::MAX - 1, <$ty>::MAX,
+                ])
+            };
+        }
+        let sources = [
+            source!(I8, i8), source!(I16, i16), source!(I32, i32),
+            source!(I64, i64), source!(I128, i128),
+            source!(U8, u8), source!(U16, u16), source!(U32, u32),
+            source!(U64, u64), source!(U128, u128),
+            source!(Isize, isize), source!(Usize, usize),
+        ];
+        for source in &sources {
+            for target in sources.iter().map(ScalarSoA::tag) {
+                for input in [source.clone(), source.slice(0, 0)] {
+                    let converted = input.cast_integers(target).unwrap();
+                    assert_eq!(converted.tag(), target);
+                    assert_eq!(converted.soa_len(), input.soa_len());
+                    for i in 0..input.soa_len() {
+                        let value = input.get_value(i).unwrap();
+                        let expected = crate::ir::Compute::cast_scalar_value(&value, target);
+                        assert_eq!(
+                            converted.get_value(i).unwrap().as_int_i128(),
+                            expected.as_int_i128(),
+                            "{:?} to {target:?} at {i}", input.tag(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_column_casts_own_their_storage() {
+        let source = ScalarSoA::I32(vec![-1, 257]);
+        let mut converted = source.cast_integers(ValueTag::U8).unwrap();
+        assert!(converted.try_store(0, &Value::u8(7)));
+        assert_eq!(source.get_value(0).unwrap().as_i32(), -1);
+        assert_eq!(converted.get_value(0).unwrap().as_u8(), 7);
+        assert_eq!(converted.get_value(1).unwrap().as_u8(), 1);
+        assert!(source.cast_integers(ValueTag::F64).is_none());
+        assert!(ScalarSoA::F64(vec![1.5]).cast_integers(ValueTag::I32).is_none());
+    }
+}
 
 /// Array value: elements are mutable (supports push/pop); `fixed_size` of `Some` denotes a fixed-size array
 #[derive(Debug, Clone)]
@@ -1707,29 +2043,112 @@ pub enum ScalarSoA {
 }
 
 impl ScalarSoA {
+    /// Dispatch both integer types before walking the column. Native integer
+    /// casts use the same sign extension and truncation as scalar casts.
+    pub(crate) fn cast_integers(&self, target: ValueTag) -> Option<Self> {
+        macro_rules! cast_to {
+            ($variant:ident, $ty:ty, $($source:ident),+) => {
+                match self {
+                    $(Self::$source(values) => Self::$variant(values.iter().map(|&v| v as $ty).collect()),)+
+                    _ => return None,
+                }
+            };
+        }
+        macro_rules! column {
+            ($variant:ident, $ty:ty) => {
+                cast_to!($variant, $ty, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, Isize, Usize)
+            };
+        }
+        Some(match target {
+            ValueTag::I8 => column!(I8, i8),
+            ValueTag::I16 => column!(I16, i16),
+            ValueTag::I32 => column!(I32, i32),
+            ValueTag::I64 => column!(I64, i64),
+            ValueTag::I128 => column!(I128, i128),
+            ValueTag::U8 => column!(U8, u8),
+            ValueTag::U16 => column!(U16, u16),
+            ValueTag::U32 => column!(U32, u32),
+            ValueTag::U64 => column!(U64, u64),
+            ValueTag::U128 => column!(U128, u128),
+            ValueTag::Isize => column!(Isize, isize),
+            ValueTag::Usize => column!(Usize, usize),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn repeated(value: &Value, count: usize) -> Option<Self> {
+        let Value::Scalar(scalar) = value else {
+            return None;
+        };
+        Some(match scalar.tag() {
+            ValueTag::I8 => Self::I8(vec![value.as_i8(); count]),
+            ValueTag::I16 => Self::I16(vec![value.as_i16(); count]),
+            ValueTag::I32 => Self::I32(vec![value.as_i32(); count]),
+            ValueTag::I64 => Self::I64(vec![value.as_i64(); count]),
+            ValueTag::I128 => Self::I128(vec![value.as_i128(); count]),
+            ValueTag::U8 => Self::U8(vec![value.as_u8(); count]),
+            ValueTag::U16 => Self::U16(vec![value.as_u16(); count]),
+            ValueTag::U32 => Self::U32(vec![value.as_u32(); count]),
+            ValueTag::U64 => Self::U64(vec![value.as_u64(); count]),
+            ValueTag::U128 => Self::U128(vec![value.as_u128(); count]),
+            ValueTag::Isize => Self::Isize(vec![value.as_isize(); count]),
+            ValueTag::Usize => Self::Usize(vec![value.as_usize(); count]),
+            ValueTag::Bool => Self::Bool(vec![value.as_bool(); count]),
+            ValueTag::Char => Self::Char(vec![value.as_char() as u32; count]),
+            ValueTag::F16 => Self::F16(vec![unsafe { scalar.f16_val }; count]),
+            ValueTag::F32 => Self::F32(vec![unsafe { scalar.f32_val }; count]),
+            ValueTag::F64 => Self::F64(vec![unsafe { scalar.f64_val }; count]),
+            ValueTag::F128 => Self::F128(vec![F128(unsafe { std::mem::transmute(scalar.f128_val) }); count]),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn slice(&self, start: usize, end: usize) -> Self {
+        match self {
+            Self::I8(v) => Self::I8(v[start..end].to_vec()),
+            Self::I16(v) => Self::I16(v[start..end].to_vec()),
+            Self::I32(v) => Self::I32(v[start..end].to_vec()),
+            Self::I64(v) => Self::I64(v[start..end].to_vec()),
+            Self::I128(v) => Self::I128(v[start..end].to_vec()),
+            Self::U8(v) => Self::U8(v[start..end].to_vec()),
+            Self::U16(v) => Self::U16(v[start..end].to_vec()),
+            Self::U32(v) => Self::U32(v[start..end].to_vec()),
+            Self::U64(v) => Self::U64(v[start..end].to_vec()),
+            Self::U128(v) => Self::U128(v[start..end].to_vec()),
+            Self::Isize(v) => Self::Isize(v[start..end].to_vec()),
+            Self::Usize(v) => Self::Usize(v[start..end].to_vec()),
+            Self::Bool(v) => Self::Bool(v[start..end].to_vec()),
+            Self::Char(v) => Self::Char(v[start..end].to_vec()),
+            Self::F16(v) => Self::F16(v[start..end].to_vec()),
+            Self::F32(v) => Self::F32(v[start..end].to_vec()),
+            Self::F64(v) => Self::F64(v[start..end].to_vec()),
+            Self::F128(v) => Self::F128(v[start..end].to_vec()),
+        }
+    }
+
     /// Attempts to store a scalar value at the given index.
     /// Returns true if the type matched and the store succeeded; false if the type did not match (caller should invalidate SOA).
     /// Automatically grows (zero-filling) when the index is out of bounds.
     pub fn try_store(&mut self, idx: usize, val: &Value) -> bool {
         match (self, val) {
-            (ScalarSoA::I8(v), Value::Scalar(sv, crate::value::ValueTag::I8)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i8_val; } true }
-            (ScalarSoA::I16(v), Value::Scalar(sv, crate::value::ValueTag::I16)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i16_val; } true }
-            (ScalarSoA::I32(v), Value::Scalar(sv, crate::value::ValueTag::I32)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i32_val; } true }
-            (ScalarSoA::I64(v), Value::Scalar(sv, crate::value::ValueTag::I64)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i64_val; } true }
-            (ScalarSoA::U8(v), Value::Scalar(sv, crate::value::ValueTag::U8)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u8_val; } true }
-            (ScalarSoA::U16(v), Value::Scalar(sv, crate::value::ValueTag::U16)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u16_val; } true }
-            (ScalarSoA::U32(v), Value::Scalar(sv, crate::value::ValueTag::U32)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u32_val; } true }
-            (ScalarSoA::U64(v), Value::Scalar(sv, crate::value::ValueTag::U64)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u64_val; } true }
-            (ScalarSoA::Bool(v), Value::Scalar(sv, crate::value::ValueTag::Bool)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, false); } v[idx] = sv.bool_val; } true }
-            (ScalarSoA::Char(v), Value::Scalar(sv, crate::value::ValueTag::Char)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.char_val; } true }
-            (ScalarSoA::F32(v), Value::Scalar(sv, crate::value::ValueTag::F32)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0.0); } v[idx] = sv.f32_val; } true }
-            (ScalarSoA::F64(v), Value::Scalar(sv, crate::value::ValueTag::F64)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0.0); } v[idx] = sv.f64_val; } true }
-            (ScalarSoA::I128(v), Value::Scalar(sv, crate::value::ValueTag::I128)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = i128::from_ne_bytes(std::mem::transmute(sv.i128_val)); } true }
-            (ScalarSoA::U128(v), Value::Scalar(sv, crate::value::ValueTag::U128)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = u128::from_ne_bytes(std::mem::transmute(sv.u128_val)); } true }
-            (ScalarSoA::Isize(v), Value::Scalar(sv, crate::value::ValueTag::Isize)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.isize_val; } true }
-            (ScalarSoA::Usize(v), Value::Scalar(sv, crate::value::ValueTag::Usize)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.usize_val; } true }
-            (ScalarSoA::F16(v), Value::Scalar(sv, crate::value::ValueTag::F16)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.f16_val; } true }
-            (ScalarSoA::F128(v), Value::Scalar(sv, crate::value::ValueTag::F128)) => { unsafe { if idx >= v.len() { v.resize(idx + 1, F128([0; 16])); } v[idx] = F128(std::mem::transmute(sv.f128_val)); } true }
+            (ScalarSoA::I8(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I8 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i8_val; } true }
+            (ScalarSoA::I16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I16 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i16_val; } true }
+            (ScalarSoA::I32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I32 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i32_val; } true }
+            (ScalarSoA::I64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I64 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i64_val; } true }
+            (ScalarSoA::U8(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U8 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u8_val; } true }
+            (ScalarSoA::U16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U16 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u16_val; } true }
+            (ScalarSoA::U32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U32 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u32_val; } true }
+            (ScalarSoA::U64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U64 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u64_val; } true }
+            (ScalarSoA::Bool(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Bool => { if idx >= v.len() { v.resize(idx + 1, false); } v[idx] = val.as_bool(); true }
+            (ScalarSoA::Char(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Char => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.char_val; } true }
+            (ScalarSoA::F32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F32 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0.0); } v[idx] = sv.f32_val; } true }
+            (ScalarSoA::F64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F64 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0.0); } v[idx] = sv.f64_val; } true }
+            (ScalarSoA::I128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I128 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = i128::from_ne_bytes(std::mem::transmute(sv.i128_val)); } true }
+            (ScalarSoA::U128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U128 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = u128::from_ne_bytes(std::mem::transmute(sv.u128_val)); } true }
+            (ScalarSoA::Isize(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Isize => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.isize_val; } true }
+            (ScalarSoA::Usize(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Usize => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.usize_val; } true }
+            (ScalarSoA::F16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F16 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.f16_val; } true }
+            (ScalarSoA::F128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F128 => { unsafe { if idx >= v.len() { v.resize(idx + 1, F128([0; 16])); } v[idx] = F128(std::mem::transmute(sv.f128_val)); } true }
             _ => false, // type mismatch
         }
     }
@@ -1815,6 +2234,88 @@ impl ScalarSoA {
 }
 
 impl ArrayValue {
+    /// Runtime arrays retain one authoritative scalar buffer. The public
+    /// constructors also retain their element vector for existing Rust callers.
+    pub(crate) fn new_runtime(elements: Vec<Value>) -> Self {
+        let mut array = Self::new(elements);
+        if array.scalar_soa.is_some() {
+            array.elements = Vec::new();
+        }
+        array
+    }
+
+    pub(crate) fn filled(value: Value, count: usize) -> Self {
+        if count > 0 {
+            if let Some(soa) = ScalarSoA::repeated(&value, count) {
+                return Self {
+                    elements: Vec::new(),
+                    fixed_size: None,
+                    elem_is_ref: false,
+                    scalar_soa: Some(soa),
+                };
+            }
+        }
+        Self::new_runtime(vec![value; count])
+    }
+
+    /// Sort the authoritative scalar column in place, including compact
+    /// arrays whose boxed element vector is empty. Keep existing mirrors live.
+    pub(crate) fn sort_scalars(&mut self) {
+        if self.len() < 2 { return; }
+        if self.scalar_soa.is_none() { self.optimize_soa(); }
+        use ScalarSoA::*;
+        let column = self.scalar_soa.as_mut().expect("sort<T> requires a homogeneous scalar array");
+        match column {
+            I8(v) => v.sort_unstable(),
+            I16(v) => v.sort_unstable(),
+            I32(v) => v.sort_unstable(),
+            I64(v) => v.sort_unstable(),
+            I128(v) => v.sort_unstable(),
+            Isize(v) => v.sort_unstable(),
+            U8(v) => v.sort_unstable(),
+            U16(v) => v.sort_unstable(),
+            U32(v) | Char(v) => v.sort_unstable(),
+            U64(v) => v.sort_unstable(),
+            U128(v) => v.sort_unstable(),
+            Usize(v) => v.sort_unstable(),
+            Bool(v) => v.sort_unstable(),
+            F16(v) => v.sort_unstable_by_key(|&bits| if bits >> 15 != 0 { !bits } else { bits | 0x8000 }),
+            F32(v) => v.sort_unstable_by(f32::total_cmp),
+            F64(v) => v.sort_unstable_by(f64::total_cmp),
+            F128(v) => v.sort_unstable(),
+        }
+        for (i, slot) in self.elements.iter_mut().enumerate() {
+            *slot = column.get_value(i).expect("scalar array length mismatch");
+        }
+    }
+
+    pub(crate) fn store(&mut self, index: usize, value: &Value) {
+        // Append in place for compact arrays. Arrays with a public element
+        // vector materialize on growth so callers can still index that vector.
+        let len = self.len();
+        if index < len || (index == len && self.elements.is_empty()) {
+            if let Some(soa) = &mut self.scalar_soa {
+                if soa.try_store(index, value) {
+                    if let Some(element) = self.elements.get_mut(index) {
+                        *element = value.clone();
+                    }
+                    return;
+                }
+            }
+        }
+        // Materialize current values before discarding scalar storage,
+        // including any writes made through FFI since construction.
+        if let Some(soa) = self.scalar_soa.take() {
+            self.elements = (0..soa.soa_len())
+                .map(|i| soa.get_value(i).unwrap())
+                .collect();
+        }
+        if index >= self.elements.len() {
+            self.elements.resize(index + 1, Value::VOID);
+        }
+        self.elements[index] = value.clone();
+    }
+
     pub fn new(elements: Vec<Value>) -> Self {
         let mut s = Self { elements, fixed_size: None, elem_is_ref: false, scalar_soa: None };
         s.optimize_soa();
@@ -1879,11 +2380,11 @@ impl ArrayValue {
             // intermediate, no numeric accessor — as_u16 truncated f16 values
             // into denormal garbage and as_f128 dropped NaN payloads).
             ValueTag::F16 => ScalarSoA::F16(self.elements.iter().map(|h| match h {
-                Value::Scalar(sv, ValueTag::F16) => unsafe { sv.f16_val },
+                Value::Scalar(sv) if sv.tag() == ValueTag::F16 => unsafe { sv.f16_val },
                 _ => 0,
             }).collect()),
             ValueTag::F128 => ScalarSoA::F128(self.elements.iter().map(|h| match h {
-                Value::Scalar(sv, ValueTag::F128) => unsafe {
+                Value::Scalar(sv) if sv.tag() == ValueTag::F128 => unsafe {
                     crate::value::F128(std::mem::transmute::<_, [u8; 16]>(sv.f128_val))
                 },
                 _ => crate::value::F128([0u8; 16]),
@@ -1901,56 +2402,27 @@ impl ArrayValue {
     /// scalar element width marshals (1..16 bytes; 128-bit elements as
     /// native 16-byte blocks, f16 as raw bits).
     /// The byte length is always `elements * width_of(tag)`.
+    /// SoA callers that can consume a borrow should use `scalar_soa_bytes` to
+    /// avoid allocating an intermediate byte vector.
     pub fn collect_scalar_bytes(&self) -> Option<(Vec<u8>, ValueTag)> {
-        use crate::value::ScalarSoA;
-        if let Some(soa) = &self.scalar_soa {
-            // The column is contiguous plain scalars — its raw bytes ARE the
-            // native-endian serialization, so this is one block copy (a
-            // per-element to_ne_bytes loop costs ~40ns/element in debug
-            // builds — 1M-element fills would spend the whole budget there).
-            let (bytes, tag) = match soa {
-                ScalarSoA::I8(v) => (scalar_column_bytes(v), ValueTag::I8),
-                ScalarSoA::I16(v) => (scalar_column_bytes(v), ValueTag::I16),
-                ScalarSoA::I32(v) => (scalar_column_bytes(v), ValueTag::I32),
-                ScalarSoA::I64(v) => (scalar_column_bytes(v), ValueTag::I64),
-                ScalarSoA::U8(v) => (scalar_column_bytes(v), ValueTag::U8),
-                ScalarSoA::U16(v) => (scalar_column_bytes(v), ValueTag::U16),
-                ScalarSoA::U32(v) => (scalar_column_bytes(v), ValueTag::U32),
-                ScalarSoA::U64(v) => (scalar_column_bytes(v), ValueTag::U64),
-                ScalarSoA::Isize(v) => (scalar_column_bytes(v), ValueTag::Isize),
-                ScalarSoA::Usize(v) => (scalar_column_bytes(v), ValueTag::Usize),
-                ScalarSoA::F32(v) => (scalar_column_bytes(v), ValueTag::F32),
-                ScalarSoA::F64(v) => (scalar_column_bytes(v), ValueTag::F64),
-                ScalarSoA::Bool(v) => (scalar_column_bytes(v), ValueTag::Bool),
-                ScalarSoA::Char(v) => (scalar_column_bytes(v), ValueTag::Char),
-                // 128-bit elements serialize as native 16-byte blocks (the C
-                // side views them as uint64 pairs); f16 as its 2 raw bits.
-                // Fill VALUES cross FFI via a single-element pattern array, so
-                // no 128-bit scalar param convention is needed.
-                ScalarSoA::I128(v) => (scalar_column_bytes(v), ValueTag::I128),
-                ScalarSoA::U128(v) => (scalar_column_bytes(v), ValueTag::U128),
-                ScalarSoA::F16(v) => (scalar_column_bytes(v), ValueTag::F16),
-                ScalarSoA::F128(v) => (scalar_column_bytes(v), ValueTag::F128),
-            };
-            return Some((bytes, tag));
+        if let Some((bytes, tag)) = self.scalar_soa_bytes() {
+            return Some((bytes.to_vec(), tag));
         }
-        // AoS fallback. Two shapes reach here (no SoA column):
-        // 1. The legacy u8-blob idiom: `blob ++ args[i].bytes() ++ [0]` — the
-        //    `[0]` literal is i32-tagged, so a u8[]-typed array can carry MIXED
-        //    integer tags. Those serialize per-element to single bytes (exact
-        //    legacy `collect_u8_bytes` semantics; writeback rewrites every
-        //    element to u8, normalizing the tags).
-        // 2. A homogeneous scalar array whose SoA was invalidated by a soft
-        //    store — serialize natively by that tag.
-        let first = self.elements.first()?.scalar_tag()?;
-        if self.elements.iter().all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag)) {
-            return Some((self.elements.iter().map(|e| e.as_u8()).collect(), ValueTag::U8));
-        }
-        let tag = first;
-        if !self.elements.iter().all(|e| e.scalar_tag() == Some(tag)) {
-            return None;
-        }
-        let bytes: Vec<u8> = match tag {
+                // AoS fallback (no SoA column). ORDER MATTERS:
+        // 1. Homogeneous column (e.g. an i64 slice copied out as elements, or a
+        //    SoA column invalidated by a soft store) — serialize natively by
+        //    that tag, matching scalar_marshal_tag and the paired Int slot's
+        //    element count. Must run FIRST: with the u8-blob arm first, a 3×i64
+        //    slice serialized to 3 BYTES while the Int slot kept 3 elements —
+        //    the C side then read count*esize from an undersized words buffer
+        //    (heap-buffer-overflow under ASAN, silent garbage or SIGSEGV
+        //    otherwise depending on heap layout).
+        // 2. Legacy u8-blob idiom (`blob ++ args[i].bytes() ++ [0]`): mixed
+        //    INTEGER tags serialize per-element to single bytes; writeback
+        //    rewrites every element to u8, normalizing the tags.
+        let tag = self.elements.first()?.scalar_tag()?;
+        if self.elements.iter().all(|e| e.scalar_tag() == Some(tag)) {
+            let bytes: Vec<u8> = match tag {
             ValueTag::I8 => self.elements.iter().flat_map(|e| e.as_i8().to_ne_bytes()).collect(),
             ValueTag::I16 => self.elements.iter().flat_map(|e| e.as_i16().to_ne_bytes()).collect(),
             ValueTag::I32 => self.elements.iter().flat_map(|e| e.as_i32().to_ne_bytes()).collect(),
@@ -1970,52 +2442,69 @@ impl ArrayValue {
             // f16/f128 read the union bit pattern directly (no f64 intermediate
             // — NaN payloads must survive the round-trip), mirroring optimize_soa.
             ValueTag::F16 => self.elements.iter().flat_map(|e| match e {
-                Value::Scalar(sv, ValueTag::F16) => unsafe { sv.f16_val }.to_ne_bytes(),
+                Value::Scalar(sv) if sv.tag() == ValueTag::F16 => unsafe { sv.f16_val }.to_ne_bytes(),
                 _ => 0u16.to_ne_bytes(),
             }).collect(),
             ValueTag::F128 => self.elements.iter().flat_map(|e| match e {
-                Value::Scalar(sv, ValueTag::F128) => unsafe { std::mem::transmute::<_, [u8; 16]>(sv.f128_val) },
+                Value::Scalar(sv) if sv.tag() == ValueTag::F128 => unsafe { std::mem::transmute::<_, [u8; 16]>(sv.f128_val) },
                 _ => [0u8; 16],
             }).collect(),
             _ => return None,
         };
-        Some((bytes, tag))
+            return Some((bytes, tag));
+        }
+        if self.elements.iter().all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag)) {
+            return Some((self.elements.iter().map(|e| e.as_u8()).collect(), ValueTag::U8));
+        }
+        None
+    }
+
+    /// Borrow the native-endian bytes of a contiguous scalar column.
+    ///
+    /// The borrowed view lets FFI marshal directly into its aligned keepalive
+    /// buffer without first allocating a temporary `Vec<u8>`.
+    pub(crate) fn scalar_soa_bytes(&self) -> Option<(&[u8], ValueTag)> {
+        use crate::value::ScalarSoA;
+        let soa = self.scalar_soa.as_ref()?;
+        // The column is contiguous plain scalars, so its raw bytes are already
+        // the native-endian serialization.
+        Some(match soa {
+            ScalarSoA::I8(v) => (scalar_column_byte_slice(v), ValueTag::I8),
+            ScalarSoA::I16(v) => (scalar_column_byte_slice(v), ValueTag::I16),
+            ScalarSoA::I32(v) => (scalar_column_byte_slice(v), ValueTag::I32),
+            ScalarSoA::I64(v) => (scalar_column_byte_slice(v), ValueTag::I64),
+            ScalarSoA::U8(v) => (scalar_column_byte_slice(v), ValueTag::U8),
+            ScalarSoA::U16(v) => (scalar_column_byte_slice(v), ValueTag::U16),
+            ScalarSoA::U32(v) => (scalar_column_byte_slice(v), ValueTag::U32),
+            ScalarSoA::U64(v) => (scalar_column_byte_slice(v), ValueTag::U64),
+            ScalarSoA::Isize(v) => (scalar_column_byte_slice(v), ValueTag::Isize),
+            ScalarSoA::Usize(v) => (scalar_column_byte_slice(v), ValueTag::Usize),
+            ScalarSoA::F32(v) => (scalar_column_byte_slice(v), ValueTag::F32),
+            ScalarSoA::F64(v) => (scalar_column_byte_slice(v), ValueTag::F64),
+            ScalarSoA::Bool(v) => (scalar_column_byte_slice(v), ValueTag::Bool),
+            ScalarSoA::Char(v) => (scalar_column_byte_slice(v), ValueTag::Char),
+            // 128-bit and reduced-width floats retain their original bit patterns.
+            ScalarSoA::I128(v) => (scalar_column_byte_slice(v), ValueTag::I128),
+            ScalarSoA::U128(v) => (scalar_column_byte_slice(v), ValueTag::U128),
+            ScalarSoA::F16(v) => (scalar_column_byte_slice(v), ValueTag::F16),
+            ScalarSoA::F128(v) => (scalar_column_byte_slice(v), ValueTag::F128),
+        })
     }
 
     /// The element tag `collect_scalar_bytes` will serialize this array with
-    /// (single decision table: SoA column tag; all-integer AoS → U8; else the
-    /// homogeneous scalar tag; `None` = not marshalable). Marshal uses this for
+    /// (SoA column tag, homogeneous AoS tag, then mixed-integer AoS as U8).
+    /// `None` means the array cannot be marshaled. Marshal uses this for
     /// writeback decoding so it can never disagree with the serialization.
     pub fn scalar_marshal_tag(&self) -> Option<ValueTag> {
-        use crate::value::ScalarSoA;
         if let Some(soa) = &self.scalar_soa {
-            return match soa {
-                ScalarSoA::I8(_) => Some(ValueTag::I8),
-                ScalarSoA::I16(_) => Some(ValueTag::I16),
-                ScalarSoA::I32(_) => Some(ValueTag::I32),
-                ScalarSoA::I64(_) => Some(ValueTag::I64),
-                ScalarSoA::U8(_) => Some(ValueTag::U8),
-                ScalarSoA::U16(_) => Some(ValueTag::U16),
-                ScalarSoA::U32(_) => Some(ValueTag::U32),
-                ScalarSoA::U64(_) => Some(ValueTag::U64),
-                ScalarSoA::Isize(_) => Some(ValueTag::Isize),
-                ScalarSoA::Usize(_) => Some(ValueTag::Usize),
-                ScalarSoA::F32(_) => Some(ValueTag::F32),
-                ScalarSoA::F64(_) => Some(ValueTag::F64),
-                ScalarSoA::Bool(_) => Some(ValueTag::Bool),
-                ScalarSoA::Char(_) => Some(ValueTag::Char),
-                ScalarSoA::I128(_) => Some(ValueTag::I128),
-                ScalarSoA::U128(_) => Some(ValueTag::U128),
-                ScalarSoA::F16(_) => Some(ValueTag::F16),
-                ScalarSoA::F128(_) => Some(ValueTag::F128),
-            };
+            return Some(soa.tag());
         }
         let first = self.elements.first()?.scalar_tag()?;
-        if self.elements.iter().all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag)) {
-            return Some(ValueTag::U8);
-        }
         if self.elements.iter().all(|e| e.scalar_tag() == Some(first)) {
             return Some(first);
+        }
+        if self.elements.iter().all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag)) {
+            return Some(ValueTag::U8);
         }
         None
     }
@@ -2121,11 +2610,12 @@ fn is_int_scalar_tag(tag: ValueTag) -> bool {
 /// SAFETY: only valid for plain scalar element types (i8..u64, isize/usize,
 /// f32/f64, bool, char-as-u32) — no padding, so the slice's raw bytes are
 /// exactly `len * size_of::<T>()` and native-endian by construction.
-fn scalar_column_bytes<T>(v: &[T]) -> Vec<u8> {
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)).to_vec() }
+fn scalar_column_byte_slice<T>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
-/// Whether the SoA variant matches the tag the bytes were serialized with.
+/// Whether this column accepts arbitrary FFI bytes by block copy. Bool uses
+/// element-wise decoding so every stored Rust bool is either zero or one.
 fn soa_matches_tag(soa: &crate::value::ScalarSoA, tag: ValueTag) -> bool {
     use crate::value::ScalarSoA;
     matches!(
@@ -2142,7 +2632,6 @@ fn soa_matches_tag(soa: &crate::value::ScalarSoA, tag: ValueTag) -> bool {
             | (ScalarSoA::Usize(_), ValueTag::Usize)
             | (ScalarSoA::F32(_), ValueTag::F32)
             | (ScalarSoA::F64(_), ValueTag::F64)
-            | (ScalarSoA::Bool(_), ValueTag::Bool)
             | (ScalarSoA::Char(_), ValueTag::Char)
             | (ScalarSoA::I128(_), ValueTag::I128)
             | (ScalarSoA::U128(_), ValueTag::U128)
@@ -2177,7 +2666,7 @@ fn soa_len(soa: &crate::value::ScalarSoA) -> usize {
 
 /// Mutable byte view of a SoA column's storage.
 ///
-/// SAFETY: same plain-scalar precondition as `scalar_column_bytes`.
+/// SAFETY: same plain-scalar precondition as `scalar_column_byte_slice`.
 fn soa_as_byte_ptr(soa: &mut crate::value::ScalarSoA) -> *mut u8 {
     use crate::value::ScalarSoA;
     match soa {
@@ -2209,75 +2698,753 @@ pub struct RecordField {
     pub value: ValueHandle,
 }
 
-/// Record value: structured data of a named type
-#[derive(Debug, Clone)]
-pub struct RecordValue {
-    pub type_name: String,
-    pub fields: Vec<Value>,
-    pub field_names: Vec<Option<String>>,
-    pub field_ref_bits: u64,
+/// Shared, immutable per-construction-site shape: type name + constructor
+/// name + field-name table. Materialized once per construct node at engine
+/// start (graph-side `record_shapes` table, same derived-data pattern as
+/// `const_cache`) and cloned as an `Arc` by every instance — replacing the
+/// former per-instance `type_name: String` + `field_names:
+/// Vec<Option<String>>` (one String alloc per named field) with a single
+/// pointer. Dynamic-shape sites (record `{...spread}` extends) build shapes
+/// through the same Arc and cache them by (base shape, node).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShapeKind {
+    Record = 0,
+    Adt = 1,
+    Newtype = 2,
 }
 
-impl RecordValue {
-    pub fn new(type_name: String, fields: Vec<Value>, field_names: Vec<Option<String>>) -> Self {
-        Self { type_name, fields, field_names, field_ref_bits: 0 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordFieldNames {
+    names: Box<[Option<Box<str>>]>,
+    // Original positions sorted by name. Shared by all instances. Small
+    // records keep their linear lookup and allocate no index.
+    sorted: Box<[u32]>,
+}
+
+#[derive(Clone, Copy)]
+struct FieldIndexCacheEntry {
+    shape: usize,
+    name: usize,
+    len: usize,
+    index: u32,
+}
+
+impl FieldIndexCacheEntry {
+    const EMPTY: Self = Self {
+        shape: 0,
+        name: 0,
+        len: 0,
+        index: 0,
+    };
+}
+
+thread_local! {
+    static FIELD_INDEX_CACHE: std::cell::RefCell<[FieldIndexCacheEntry; 64]> =
+        const { std::cell::RefCell::new([FieldIndexCacheEntry::EMPTY; 64]) };
+}
+
+impl From<Vec<Option<Box<str>>>> for RecordFieldNames {
+    fn from(names: Vec<Option<Box<str>>>) -> Self {
+        let mut sorted = Vec::new();
+        if names.len() >= 16 {
+            sorted.extend(names.iter().enumerate().filter_map(|(i, name)| {
+                name.as_ref().map(|_| u32::try_from(i).expect("too many record fields"))
+            }));
+            // Keep the first declared position for duplicate names.
+            sorted.sort_unstable_by(|&a, &b| {
+                names[a as usize].cmp(&names[b as usize]).then(a.cmp(&b))
+            });
+            sorted.dedup_by(|a, b| names[*a as usize] == names[*b as usize]);
+        }
+        Self {
+            names: names.into_boxed_slice(),
+            sorted: sorted.into_boxed_slice(),
+        }
     }
-    pub fn get_field(&self, index: usize) -> Option<&Value> {
-        self.fields.get(index)
+}
+
+impl std::ops::Deref for RecordFieldNames {
+    type Target = [Option<Box<str>>];
+    fn deref(&self) -> &Self::Target {
+        &self.names
     }
-    pub fn find_field(&self, name: &str) -> Option<&Value> {
-        for (i, field_name) in self.field_names.iter().enumerate() {
-            if let Some(n) = field_name {
-                if n == name {
-                    return self.fields.get(i);
-                }
+}
+
+impl RecordFieldNames {
+    pub fn position(&self, name: &str) -> Option<usize> {
+        if self.sorted.is_empty() {
+            return self.names.iter().position(|n| n.as_deref() == Some(name));
+        }
+        let index = self.sorted.binary_search_by(|&position| {
+            self.names[position as usize].as_deref().unwrap().cmp(name)
+        }).ok()?;
+        Some(self.sorted[index] as usize)
+    }
+
+    /// Looks up a graph-owned field name with a small thread-local cache.
+    /// The shape and field-name buffers remain stable while the graph runs.
+    pub(crate) fn cached_position(&self, name: &str) -> Option<usize> {
+        if self.names.len() < 16 || name.is_empty() {
+            return self.position(name);
+        }
+
+        let shape = self as *const Self as usize;
+        let name_ptr = name.as_ptr() as usize;
+        let bucket = ((shape >> 4) ^ (name_ptr >> 3) ^ (name.len() << 2)) & 63;
+        FIELD_INDEX_CACHE.with(|cache| {
+            let mut entries = cache.borrow_mut();
+            let entry = entries[bucket];
+            if entry.shape == shape
+                && entry.name == name_ptr
+                && entry.len == name.len()
+                && self.names.get(entry.index as usize).and_then(Option::as_deref) == Some(name)
+            {
+                return Some(entry.index as usize);
+            }
+
+            let index = self.position(name)?;
+            entries[bucket] = FieldIndexCacheEntry {
+                shape,
+                name: name_ptr,
+                len: name.len(),
+                index: u32::try_from(index).ok()?,
+            };
+            Some(index)
+        })
+    }
+}
+
+impl FromIterator<Option<Box<str>>> for RecordFieldNames {
+    fn from_iter<I: IntoIterator<Item = Option<Box<str>>>>(fields: I) -> Self {
+        Vec::from_iter(fields).into()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordShape {
+    pub type_name: Box<str>,
+    /// Constructor name; empty for plain Records and Newtypes.
+    pub constructor: Box<str>,
+    pub field_names: RecordFieldNames,
+    /// Observable kind (Record/Adt/Newtype) — preserves reflect `kind()`
+    /// distinctions after the three HeapObj variants merged into one
+    /// single-block representation.
+    pub kind: ShapeKind,
+    /// Packed field layout (乙②): per-field storage tag (ValueTag byte for
+    /// scalars at native width; 0xFF = generic 24B Value slot) and the
+    /// field's byte offset within the record block tail. The tail is
+    /// `[packed scalar region][value-slot region]` — scalar fields are
+    /// packed at their native width, everything else occupies a Value slot.
+    pub field_packs: Vec<u8>,
+    pub pack_offsets: Vec<u32>,
+    /// Total bytes of the value-slot region (multiple of 24).
+    pub value_region_bytes: u32,
+    /// Constructor discriminant (M1): stable id of (type_name, constructor).
+    /// Match arms compare this u32 instead of strings.
+    pub disc: u32,
+}
+
+pub const PACK_VALUE_SLOT: u8 = 0xFF;
+
+// ---- Constructor discriminant interner (M1) ----
+// Global stable id per (type_name, constructor). Match arms precompute the
+// acceptable disc set; runtime ctor tests become a u32 compare instead of
+// string compares + an inheritance walk. Only hit at shape/materialize time
+// (compile + engine start); execution compares plain u32s.
+
+fn ctor_disc_interner() -> &'static std::sync::Mutex<rustc_hash::FxHashMap<(Box<str>, Box<str>), u32>> {
+    static INNER: std::sync::OnceLock<
+        std::sync::Mutex<rustc_hash::FxHashMap<(Box<str>, Box<str>), u32>>,
+    > = std::sync::OnceLock::new();
+    INNER.get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
+}
+
+/// Assigns-or-gets the stable discriminant for a (type_name, constructor)
+/// pair. 0 is reserved (no disc); ids start at 1.
+pub fn ctor_disc(type_name: &str, constructor: &str) -> u32 {
+    let mut map = ctor_disc_interner().lock().unwrap();
+    let key: (Box<str>, Box<str>) = (type_name.into(), constructor.into());
+    if let Some(&d) = map.get(&key) {
+        return d;
+    }
+    let d = (map.len() + 1) as u32;
+    map.insert(key, d);
+    d
+}
+
+impl RecordShape {
+    /// Computes the packed layout for a field-tag list (0xFF = Value slot).
+    pub fn compute_layout(field_tags: &[u8]) -> (Vec<u8>, Vec<u32>, u32) {
+        let mut packs = Vec::with_capacity(field_tags.len());
+        let mut offsets = Vec::with_capacity(field_tags.len());
+        let mut scalar_cursor: u32 = 0;
+        let mut value_slots: u32 = 0;
+        for &t in field_tags {
+            if t == PACK_VALUE_SLOT {
+                offsets.push(scalar_cursor); // patched to value region below
+                value_slots += 1;
+            } else {
+                let w = crate::value::tag_byte_width(t) as u32;
+                // natural alignment within the packed region
+                let aligned = (scalar_cursor + w - 1) & !(w - 1);
+                offsets.push(aligned);
+                scalar_cursor = aligned + w;
+            }
+            packs.push(t);
+        }
+        // value-slot fields live AFTER the packed region; fix up offsets
+        let packed_bytes = (scalar_cursor + 7) & !7; // 8-align the regions
+        let mut vslot = 0u32;
+        for (i, &t) in packs.iter().enumerate() {
+            if t == PACK_VALUE_SLOT {
+                offsets[i] = packed_bytes + vslot * (std::mem::size_of::<Value>() as u32);
+                vslot += 1;
             }
         }
-        None
+        (packs, offsets, value_slots * std::mem::size_of::<Value>() as u32)
+    }
+
+    /// Total tail bytes (packed region + value slots).
+    #[inline]
+    pub fn tail_bytes(&self) -> u32 {
+        // Value slots occupy the final, contiguous region. Its first offset
+        // already includes the packed scalars and their alignment padding.
+        if self.value_region_bytes != 0 {
+            let first = self.field_packs.iter().position(|&t| t == PACK_VALUE_SLOT)
+                .expect("record value region has no Value slots");
+            return self.pack_offsets[first] + self.value_region_bytes;
+        }
+        // Scalar offsets increase in field order, so the final field gives
+        // the allocation size without scanning every field on every construct.
+        match self.pack_offsets.last().zip(self.field_packs.last()) {
+            Some((&offset, &tag)) => (offset + tag_byte_width(tag) as u32 + 7) & !7,
+            None => 0,
+        }
     }
 }
 
-/// ADT field: a constructor argument
-#[derive(Debug, Clone)]
-pub struct AdtField {
-    pub name: Option<String>,
-    pub value: Value,
+/// Single-block record storage (MEM_OPT_PLAN_60 甲): one allocation holds
+/// `[strong][shape Arc][field_count][tail_bytes][packed fields][optional links]`, replacing
+/// the former Arc<HeapObj> enum shell (104B, of which 72B padding from the
+/// largest variant) plus the separate fields Vec. Thin pointer with manual
+/// refcounting — Arc<DST-with-custom-tail> would need a fat pointer (Value
+/// would grow to 32B) and sized-layout dealloc.
+pub struct RecordRef(std::ptr::NonNull<RecordBlock>);
+
+#[repr(C)]
+struct RecordBlock {
+    strong: std::sync::atomic::AtomicUsize,
+    shape: std::sync::Arc<RecordShape>,
+    field_count: u32,
+    tail_bytes: u32,
+    // Packed fields follow. Only records with Value slots need registry links,
+    // stored after the field region so scalar-only records save two words.
 }
 
-/// ADT value: an algebraic data type instance
-#[derive(Debug, Clone)]
-pub struct AdtValue {
-    pub type_name: String,
-    pub constructor: String,
-    pub fields: Vec<AdtField>,
-    pub field_ref_bits: u64,
+#[repr(C)]
+struct RecordLinks {
+    reg_next: std::sync::atomic::AtomicUsize,
+    reg_prev: std::sync::atomic::AtomicUsize,
 }
 
-impl AdtValue {
-    pub fn new(type_name: String, constructor: String, fields: Vec<AdtField>) -> Self {
-        Self { type_name, constructor, fields, field_ref_bits: 0 }
+/// Owns a partially initialized allocation until every field has been written.
+struct RecordInitGuard {
+    block: *mut RecordBlock,
+    layout: std::alloc::Layout,
+    values: *mut Value,
+    initialized_values: usize,
+}
+
+impl Drop for RecordInitGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let slots = std::ptr::slice_from_raw_parts_mut(self.values, self.initialized_values);
+            std::ptr::drop_in_place(slots);
+            std::alloc::dealloc(self.block as *mut u8, self.layout);
+        }
     }
-    pub fn get_field(&self, index: usize) -> Option<&Value> {
-        self.fields.get(index).map(|f| &f.value)
+}
+
+// RecordRef is thread-confined. Keep the intrusive list in the same
+// collection domain as Registry's HeapObj set. These cells have no TLS
+// destructor, so late drops from the thread's arena can still unlink.
+thread_local! {
+    static REC_LIST_HEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REC_LIST_TAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REC_LIST_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe fn record_links(block: *mut RecordBlock) -> *mut RecordLinks {
+    (block as *mut u8)
+        .add(std::mem::size_of::<RecordBlock>() + (*block).tail_bytes as usize)
+        as *mut RecordLinks
+}
+
+fn rec_block_next_ptr(block: *mut RecordBlock) -> *mut std::sync::atomic::AtomicUsize {
+    unsafe { std::ptr::addr_of_mut!((*record_links(block)).reg_next) }
+}
+fn rec_block_prev_ptr(block: *mut RecordBlock) -> *mut std::sync::atomic::AtomicUsize {
+    unsafe { std::ptr::addr_of_mut!((*record_links(block)).reg_prev) }
+}
+
+/// Threads a freshly allocated record block into the registry list.
+/// Called only for records whose shape includes Value slots.
+fn record_list_thread(ptr: *mut RecordBlock) {
+    let tail = REC_LIST_TAIL.get();
+    unsafe {
+        record_links(ptr).write(RecordLinks {
+            reg_next: std::sync::atomic::AtomicUsize::new(0),
+            reg_prev: std::sync::atomic::AtomicUsize::new(tail),
+        });
     }
-    pub fn find_field(&self, name: &str) -> Option<&Value> {
-        for field in &self.fields {
-            if let Some(n) = &field.name {
-                if n == name {
-                    return Some(&field.value);
+    if tail != 0 {
+        unsafe {
+            (*rec_block_next_ptr(tail as *mut RecordBlock)).store(
+                ptr as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    } else {
+        REC_LIST_HEAD.set(ptr as usize);
+    }
+    REC_LIST_TAIL.set(ptr as usize);
+    REC_LIST_COUNT.set(REC_LIST_COUNT.get() + 1);
+}
+
+/// Unthreads a block whose last reference is gone (before the free).
+fn record_list_unthread(ptr: *mut RecordBlock) {
+    let (prev, next) = unsafe {
+        (
+            (*rec_block_prev_ptr(ptr)).load(std::sync::atomic::Ordering::Relaxed),
+            (*rec_block_next_ptr(ptr)).load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
+    if prev != 0 {
+        unsafe {
+            (*rec_block_next_ptr(prev as *mut RecordBlock)).store(
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    } else {
+        REC_LIST_HEAD.set(next);
+    }
+    if next != 0 {
+        unsafe {
+            (*rec_block_prev_ptr(next as *mut RecordBlock)).store(
+                prev,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    } else {
+        REC_LIST_TAIL.set(prev);
+    }
+    REC_LIST_COUNT.set(REC_LIST_COUNT.get() - 1);
+}
+
+/// Number of live registered record blocks (O(1)).
+pub fn record_list_count() -> usize {
+    REC_LIST_COUNT.get()
+}
+
+/// Walks every live registered record block (collector mark/sweep input).
+///
+/// # Safety
+/// Stop-the-world quiescent point: no concurrent thread/unthread runs while
+/// the caller holds the walk snapshot (the engine valve is the only caller
+/// and runs between frames).
+pub unsafe fn record_list_walk(f: &mut dyn FnMut(usize)) {
+    let mut cur = REC_LIST_HEAD.get();
+    while cur != 0 {
+        f(cur | 1); // collector tag bit (same convention as the mixed heap)
+        let block = (cur & !1) as *mut RecordBlock;
+        cur = (*rec_block_next_ptr(block)).load(std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl RecordRef {
+    /// Allocates the single block and packs `fields` into the inline tail
+    /// (乙②: scalar fields at native width per the shape's pack layout,
+    /// everything else in 24B Value slots).
+    pub fn new(shape: std::sync::Arc<RecordShape>, fields: Vec<Value>) -> RecordRef {
+        Self::new_from_iter(shape, fields)
+    }
+
+    /// Adopts a raw block pointer as a +1 reference (cycle-collector cushion).
+    ///
+    /// # Safety
+    /// `ptr` must point to a live RecordBlock allocated by `new`.
+    unsafe fn from_raw_borrowed(ptr: *mut RecordBlock) -> RecordRef {
+        (*ptr).strong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RecordRef(std::ptr::NonNull::new(ptr).unwrap())
+    }
+
+    /// Raw block pointer (registry identity; no count change).
+    fn as_block_ptr(&self) -> *mut RecordBlock {
+        self.0.as_ptr()
+    }
+
+    #[inline]
+    pub fn shape(&self) -> &std::sync::Arc<RecordShape> {
+        unsafe { &self.0.as_ref().shape }
+    }
+
+    #[inline]
+    pub fn field_count(&self) -> usize {
+        unsafe { self.0.as_ref().field_count as usize }
+    }
+
+    /// Reads field `i`, reconstructing a scalar Value from its packed
+    /// bytes (zero heap allocation; the returned Value is inline).
+    #[inline]
+    pub fn field(&self, i: usize) -> Value {
+        unsafe {
+            let b = self.0.as_ref();
+            debug_assert!(i < b.field_count as usize);
+            let shape = &b.shape;
+            if i < shape.field_packs.len() {
+                let tail = (b as *const RecordBlock as *const u8)
+                    .add(std::mem::size_of::<RecordBlock>());
+                return pack_read(tail, shape.field_packs[i], shape.pack_offsets[i]);
+            }
+            Value::VOID
+        }
+    }
+
+    /// Iterator construction: writes each field straight into the block
+    /// tail — no intermediate `Vec<Value>` heap round-trip (the hot
+    /// construct path previously paid a 48B alloc+free per record).
+    pub fn new_from_iter<I>(shape: std::sync::Arc<RecordShape>, fields: I) -> RecordRef
+    where
+        I: IntoIterator<Item = Value>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let mut it = fields.into_iter();
+        let n = it.len();
+        let tail = shape.tail_bytes() as usize;
+        assert_eq!(
+            shape.field_packs.len(),
+            n,
+            "record shape pack arity mismatch ({} packs vs {n} fields)",
+            shape.field_packs.len()
+        );
+        let cyclable = shape.value_region_bytes != 0;
+        let layout = Self::layout_of_bytes(tail, cyclable);
+        let ptr = unsafe { std::alloc::alloc(layout) } as *mut RecordBlock;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let tail_base = unsafe { (ptr as *mut u8).add(std::mem::size_of::<RecordBlock>()) };
+        let mut guard = RecordInitGuard {
+            block: ptr,
+            layout,
+            values: unsafe { tail_base.add(tail - shape.value_region_bytes as usize) as *mut Value },
+            initialized_values: 0,
+        };
+        unsafe {
+            std::ptr::addr_of_mut!((*ptr).strong)
+                .write(std::sync::atomic::AtomicUsize::new(1));
+            std::ptr::addr_of_mut!((*ptr).field_count).write(n as u32);
+            std::ptr::addr_of_mut!((*ptr).tail_bytes).write(tail as u32);
+            for (&pack, &offset) in shape.field_packs.iter().zip(&shape.pack_offsets) {
+                let field = it.next().expect("record iterator yielded too few fields");
+                if pack == PACK_VALUE_SLOT {
+                    (tail_base.add(offset as usize) as *mut Value).write(field);
+                    guard.initialized_values += 1;
+                } else {
+                    pack_write(tail_base, pack, offset, &field);
                 }
             }
+            assert!(it.next().is_none(), "record iterator yielded too many fields");
+            std::ptr::addr_of_mut!((*ptr).shape).write(shape);
         }
-        None
+        std::mem::forget(guard);
+        if cyclable {
+            record_list_thread(ptr);
+        }
+        RecordRef(std::ptr::NonNull::new(ptr).unwrap())
+    }
+
+    /// In-place single-field write WITHOUT clone/COW (place-model store).
+    /// Packed scalar fields store their native-width bytes; Value slots
+    /// replace the slot (dropping the old Value).
+    ///
+    /// # Safety
+    /// Caller must hold the sole live reference (engine single-writer
+    /// discipline — the same argument as the previous in-place HeapObj
+    /// mutation via Arc::as_ptr).
+    pub unsafe fn set_field(&self, idx: usize, v: Value) {
+        let b = self.0.as_ref();
+        debug_assert!(idx < b.field_count as usize);
+        let shape = &b.shape;
+        if idx >= shape.field_packs.len() {
+            return;
+        }
+        let tail = (b as *const RecordBlock as *const u8)
+            .add(std::mem::size_of::<RecordBlock>());
+        if shape.field_packs[idx] == PACK_VALUE_SLOT {
+            let slot = tail.add(shape.pack_offsets[idx] as usize) as *mut Value;
+            // Drop the OLD slot value before overwriting — ptr::write alone
+            // overwrites without destructing, leaking the previous field
+            // value's refcount (rec.f = v in a loop leaked every old value:
+            // the mirror's string-builder loop accumulated O(n²) bytes and
+            // OOM-killed the process on large dumps).
+            std::ptr::drop_in_place(slot);
+            std::ptr::write(slot, v);
+        } else {
+            pack_write(tail as *mut u8, shape.field_packs[idx], shape.pack_offsets[idx], &v);
+        }
+    }
+
+    fn layout_of_bytes(tail_bytes: usize, cyclable: bool) -> std::alloc::Layout {
+        let links_bytes = if cyclable { std::mem::size_of::<RecordLinks>() } else { 0 };
+        let size = std::mem::size_of::<RecordBlock>() + tail_bytes + links_bytes;
+        std::alloc::Layout::from_size_align(size, std::mem::align_of::<RecordBlock>())
+            .expect("record block layout overflow")
+    }
+
+    unsafe fn drop_slow(&mut self) {
+        let ptr = self.0.as_ptr();
+        let b = &mut *ptr;
+        let layout = Self::layout_of_bytes(b.tail_bytes as usize, b.shape.value_region_bytes != 0);
+        drop_value_slots(b);
+        std::ptr::drop_in_place(&mut b.shape);
+        std::alloc::dealloc(ptr as *mut u8, layout);
     }
 }
 
-/// Newtype value: a named type wrapping a single inner value
-#[derive(Debug, Clone)]
-pub struct NewtypeValue {
-    pub type_name: String,
-    pub inner: ValueHandle,
+/// Drops every Value slot in the block tail (packed bytes have no Drop).
+///
+/// # Safety
+/// `b` must point at a live, not-yet-released RecordBlock.
+unsafe fn drop_value_slots(b: &mut RecordBlock) {
+    if b.field_count == 0 || b.shape.value_region_bytes == 0 {
+        return;
+    }
+    let value_bytes = b.shape.value_region_bytes as usize;
+    let start = std::mem::size_of::<RecordBlock>() + b.tail_bytes as usize - value_bytes;
+    let values = (b as *mut RecordBlock as *mut u8).add(start) as *mut Value;
+    let slots = std::ptr::slice_from_raw_parts_mut(values, value_bytes / std::mem::size_of::<Value>());
+    std::ptr::drop_in_place(slots);
 }
+
+/// Width of a packed scalar field by ValueTag byte.
+pub fn tag_byte_width(tag: u8) -> usize {
+    use crate::value::ValueTag;
+    match tag {
+        t if t == ValueTag::Bool as u8 || t == ValueTag::I8 as u8 || t == ValueTag::U8 as u8 => 1,
+        t if t == ValueTag::I16 as u8 || t == ValueTag::U16 as u8 || t == ValueTag::F16 as u8 => 2,
+        t if t == ValueTag::Char as u8
+            || t == ValueTag::I32 as u8
+            || t == ValueTag::U32 as u8
+            || t == ValueTag::F32 as u8 => 4,
+        t if t == ValueTag::I64 as u8
+            || t == ValueTag::U64 as u8
+            || t == ValueTag::F64 as u8
+            || t == ValueTag::Isize as u8
+            || t == ValueTag::Usize as u8 => 8,
+        t if t == ValueTag::I128 as u8
+            || t == ValueTag::U128 as u8
+            || t == ValueTag::F128 as u8 => 16,
+        _ => 8, // PACK_VALUE_SLOT handled separately; unknown → slot-sized
+    }
+}
+
+/// Writes a field into the tail at its packed offset.
+///
+/// # Safety (internal)
+/// `tail` must have the shape-computed layout; packed fields must carry a
+/// Scalar Value of the matching tag (sema guarantee — a mismatch is a loud
+/// engine bug, never silently stored).
+unsafe fn pack_write(tail: *mut u8, pack: u8, offset: u32, v: &Value) {
+    use crate::value::ValueTag;
+    debug_assert_ne!(pack, PACK_VALUE_SLOT);
+    let Value::Scalar(sv) = v else {
+        panic!("packed record field got non-scalar value (tag {pack})");
+    };
+    let t = sv.tag();
+    let dst = tail.add(offset as usize);
+    let w = tag_byte_width(pack);
+    // Numeric tolerance: the static field type (pack) may differ from the
+    // runtime scalar tag — e.g. `Instant(nanos: i128)` fed an i64 from an
+    // extern C fn; sema inserts no widening cast at construct sites. Convert
+    // through the pack family's lane so the written bytes are exact.
+    let sv_storage: ScalarValue;
+    let src = if t as u8 == pack {
+        &sv.bits
+    } else {
+        sv_storage = match pack {
+            b if b == ValueTag::I8 as u8
+                || b == ValueTag::I16 as u8
+                || b == ValueTag::I32 as u8
+                || b == ValueTag::I64 as u8
+                || b == ValueTag::I128 as u8
+                || b == ValueTag::Isize as u8 =>
+            {
+                let x = v.as_int_i128();
+                ScalarValue { i128_val: unsafe {
+                    std::mem::transmute::<[u8; 16], [u64; 2]>(x.to_ne_bytes())
+                } }
+            }
+            b if b == ValueTag::U8 as u8
+                || b == ValueTag::U16 as u8
+                || b == ValueTag::U32 as u8
+                || b == ValueTag::U64 as u8
+                || b == ValueTag::U128 as u8
+                || b == ValueTag::Usize as u8 =>
+            {
+                let x = v.as_u128();
+                ScalarValue { u128_val: unsafe {
+                    std::mem::transmute::<[u8; 16], [u64; 2]>(x.to_ne_bytes())
+                } }
+            }
+            b if b == ValueTag::F16 as u8 => {
+                let f = crate::value::F16::from_f32(v.as_float_f64() as f32);
+                ScalarValue { f16_val: f.to_bits() }
+            }
+            b if b == ValueTag::F32 as u8 => {
+                ScalarValue { f32_val: v.as_float_f64() as f32 }
+            }
+            b if b == ValueTag::F64 as u8 => {
+                ScalarValue { f64_val: v.as_float_f64() }
+            }
+            b if b == ValueTag::F128 as u8 => {
+                let f = v.as_f128();
+                ScalarValue { f128_val: unsafe {
+                    std::mem::transmute::<[u8; 16], [u64; 2]>(f.0)
+                } }
+            }
+            b if b == ValueTag::Char as u8 => {
+                ScalarValue { char_val: v.as_char() as u32 }
+            }
+            b if b == ValueTag::Bool as u8 => {
+                ScalarValue { bool_val: v.as_bool() }
+            }
+            _ => **sv,
+        };
+        &sv_storage
+    };
+    // ScalarValue is #[repr(C)] with every lane at offset 0 — copy the low
+    // `w` bytes of the union (little-endian target).
+    std::ptr::copy_nonoverlapping(
+        (src as *const ScalarValue) as *const u8,
+        dst,
+        w,
+    );
+}
+
+/// Reads a field from the tail at its packed offset into an inline Value.
+///
+/// # Safety (internal)
+unsafe fn pack_read(tail: *const u8, pack: u8, offset: u32) -> Value {
+    use crate::value::ValueTag;
+    if pack == PACK_VALUE_SLOT {
+        let slot = tail.add(offset as usize) as *const Value;
+        return (*slot).clone();
+    }
+    let w = tag_byte_width(pack);
+    let mut sv = ScalarValue { i128_val: [0, 0] };
+    std::ptr::copy_nonoverlapping(
+        tail.add(offset as usize),
+        (&mut sv as *mut ScalarValue) as *mut u8,
+        w,
+    );
+    let tag: ValueTag = num_enum::TryFromPrimitive::try_from_primitive(pack)
+        .unwrap_or(ValueTag::I64);
+    Value::scalar(sv, tag)
+}
+
+impl Clone for RecordRef {
+    fn clone(&self) -> Self {
+        unsafe {
+            self.0.as_ref().strong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        RecordRef(self.0)
+    }
+}
+
+impl Drop for RecordRef {
+    fn drop(&mut self) {
+        if unsafe { self.0.as_ref().strong.fetch_sub(1, std::sync::atomic::Ordering::Release) } == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            // (乙①: unthread BEFORE freeing so the registry never holds a
+            // dangling pointer.)
+            if self.shape().value_region_bytes != 0 {
+                record_list_unthread(self.0.as_ptr());
+            }
+            unsafe { self.drop_slow() }
+        }
+    }
+}
+
+// Safety: record blocks cross threads exactly like Arc<HeapObj> did —
+// reference-counted, no location mutation except under the engine's
+// single-writer discipline (see set_field).
+unsafe impl Send for RecordRef {}
+unsafe impl Sync for RecordRef {}
+
+// ---- Mixed-heap collector hooks (Registry walks records through these) ----
+
+pub fn record_tagged_ptr(r: &RecordRef) -> usize {
+    r.as_block_ptr() as usize
+}
+
+/// Walks a tagged record pointer's field edges.
+///
+/// # Safety (caller: Registry, stop-the-world quiescent point; the record is
+/// held alive by the edge that pushed it).
+pub unsafe fn record_walk_tagged(p: usize, f: &mut dyn FnMut(&Value)) {
+    let block = &*((p & !super::Registry::RECORD_TAG) as *const RecordBlock);
+    if block.field_count == 0 || block.shape.value_region_bytes == 0 {
+        return;
+    }
+    let value_bytes = block.shape.value_region_bytes as usize;
+    let start = std::mem::size_of::<RecordBlock>() + block.tail_bytes as usize - value_bytes;
+    let values = (block as *const RecordBlock as *const u8).add(start) as *const Value;
+    for value in std::slice::from_raw_parts(values, value_bytes / std::mem::size_of::<Value>()) {
+        f(value);
+    }
+}
+
+/// +1 borrowed reference keeping a (possibly dead) record block alive while
+/// the collector releases other dead sources' edges.
+///
+/// # Safety (caller: Registry; p must be a live tagged record pointer).
+pub unsafe fn record_cushion_tagged(p: usize) -> RecordRef {
+    record_from_tagged(p)
+}
+
+/// Drops the record's inline tail IN PLACE (children decref); the block
+/// itself stays alive under its cushions.
+///
+/// # Safety (caller: Registry; stop-the-world quiescent point).
+pub unsafe fn record_release_edges_tagged(p: usize) {
+    let ptr = (p & !super::Registry::RECORD_TAG) as *mut RecordBlock;
+    drop_value_slots(&mut *ptr);
+    // Tail dropped: make the count zero so a later accidental field() walk
+    // returns nothing for this dead block.
+    (*ptr).field_count = 0;
+}
+
+unsafe fn record_from_tagged(p: usize) -> RecordRef {
+    let ptr = (p & !super::Registry::RECORD_TAG) as *mut RecordBlock;
+    RecordRef::from_raw_borrowed(ptr)
+}
+
+impl std::fmt::Debug for RecordRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Record")
+            .field("type", &self.shape().type_name)
+            .field("arity", &self.field_count())
+            .finish_non_exhaustive()
+    }
+}
+
+
+
+
+
 
 /// Cell: a mutable reference cell (runtime carrier of `&T` reference semantics).
 ///
@@ -2289,16 +3456,14 @@ pub struct Cell {
     inner: std::cell::UnsafeCell<Value>,
 }
 
-// Safety: the engine executes user graphs single-threaded (the same argument
+// Safety: each thread has its own graph and cells. Thread.spawn copies
+// captured cells into the new heap. Each graph has one mutator (the same argument
 // as the `Arc::as_ptr` in-place mutation in compute_record_field_set /
 // compute_array_store — frames are suspended while callees run; async is
 // cooperative; rayon only parallelizes arena construction, never graph
 // execution). Cell get/set therefore need no lock; the previous
 // parking_lot::Mutex cost an uncontended lock per scalar `var` store, which
 // the all-vars place model made per-iteration in hot loops.
-unsafe impl Send for Cell {}
-unsafe impl Sync for Cell {}
-
 impl Clone for Cell {
     fn clone(&self) -> Self {
         Self { inner: std::cell::UnsafeCell::new(self.get()) }
@@ -2404,6 +3569,8 @@ pub struct Closure {
     pub self_upvalue_idx: i32,
     pub upvalue_ref_bits: u8,
     pub cell_upvalues: u8,
+    /// A transferred closure owns its captures independently of the caller.
+    pub detached: bool,
 }
 
 /// Partial application value: a callable produced by binding leading arguments to a function/closure.
@@ -2423,6 +3590,7 @@ pub struct PartialApplication {
     pub remaining_arity: u8,
     /// Recursive closure self-reference upvalue index (-1 means no self-reference)
     pub self_upvalue_idx: i32,
+    pub detached: bool,
 }
 
 /// Trait value
@@ -2499,205 +3667,126 @@ pub struct ThrowValue {
 // ---- iterator.rs → fully migrated to Frond builtin (Iterator.frond) ----
 // Note: ArrayIterator / StringIterator / RangeIterator have all been migrated to the Frond builtin.
 
-// ---- concurrent.rs → AtomicValue, AsyncStatus, AsyncHandle, ChannelValue, SenderValue, ReceiverValue ----
-
-/// Atomic value
-#[derive(Debug)]
-pub struct AtomicValue {
-    data: Mutex<Value>,
-}
-
-impl AtomicValue {
-    pub fn new(val: Value) -> Self {
-        Self { data: Mutex::new(val) }
-    }
-    pub fn load(&self) -> Value {
-        self.data.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-    pub fn store(&self, val: Value) {
-        *self.data.lock().unwrap_or_else(|e| e.into_inner()) = val;
-    }
-    pub fn swap(&self, val: Value) -> Value {
-        std::mem::replace(&mut *self.data.lock().unwrap_or_else(|e| e.into_inner()), val)
-    }
-    /// Compare-and-exchange: if the current value equals `expected`, replace it with
-    /// `new` and return true; otherwise return false (leaving the value unchanged).
-    ///
-    /// Uses semantic value equality (`value_equals`) rather than reference equality,
-    /// so atomic semantics apply to the logical value, not the heap identity.
-    pub fn compare_exchange(&self, expected: &Value, new: Value) -> bool {
-        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::value::value_equals(&*guard, expected) {
-            *guard = new;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Clone for AtomicValue {
-    fn clone(&self) -> Self {
-        Self::new(self.load())
-    }
-}
+// Thread-shared channel and atomic storage lives in Shared.rs.
 
 /// Async task status
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AsyncStatus {
+    #[default]
     Pending,
     Running,
+    /// Awaiters still wait for registered cleanup.
+    Cancelling,
     Completed,
     Cancelled,
     Failed,
 }
 
-/// Async handle
-#[derive(Debug)]
+/// A task belongs to one interpreter heap. Copies share a single outcome,
+/// even when a value is deep-cloned by the arena.
+#[derive(Debug, Clone, Default)]
 pub struct AsyncHandle {
-    status: Mutex<AsyncStatus>,
-    result: Mutex<Option<ValueHandle>>,
+    state: std::rc::Rc<AsyncState>,
+}
+
+#[derive(Debug, Default)]
+struct AsyncState {
+    status: std::cell::Cell<AsyncStatus>,
+    task_id: std::cell::Cell<Option<u32>>,
+    pending_call: std::cell::RefCell<Option<(u32, Vec<Value>)>>,
+    cancel_on_no_waiters: std::cell::Cell<bool>,
+    waiters: std::cell::Cell<usize>,
+    // The legacy arena API stores an index. Interpreter tasks own a Value
+    // directly so the collector can trace the result for the handle's lifetime.
+    arena_result: std::cell::Cell<Option<ValueHandle>>,
+    value: std::cell::OnceCell<Value>,
 }
 
 impl AsyncHandle {
     pub fn new() -> Self {
-        Self { status: Mutex::new(AsyncStatus::Pending), result: Mutex::new(None) }
+        Self::default()
     }
+
+    pub(crate) fn cold(subgraph_id: u32, args: Vec<Value>, cancel_on_no_waiters: bool) -> Self {
+        let handle = Self::default();
+        *handle.state.pending_call.borrow_mut() = Some((subgraph_id, args));
+        handle.state.cancel_on_no_waiters.set(cancel_on_no_waiters);
+        handle
+    }
+
+    pub(crate) fn add_waiter(&self) {
+        self.state.waiters.set(self.state.waiters.get().saturating_add(1));
+    }
+
+    /// Returns true when the last waiter left a task with this policy.
+    pub(crate) fn remove_waiter(&self) -> bool {
+        let waiters = self.state.waiters.get();
+        if waiters == 0 {
+            return false;
+        }
+        let remaining = waiters - 1;
+        self.state.waiters.set(remaining);
+        remaining == 0 && self.state.cancel_on_no_waiters.get()
+    }
+
+    pub(crate) fn task_id(&self) -> Option<u32> {
+        self.state.task_id.get()
+    }
+
+    pub(crate) fn set_task_id(&self, id: u32) {
+        self.state.task_id.set(Some(id));
+    }
+
+    pub(crate) fn take_pending_call(&self) -> Option<(u32, Vec<Value>)> {
+        self.state.pending_call.borrow_mut().take()
+    }
+
+    pub(crate) fn cancel_if_cold(&self) -> bool {
+        if self.state.task_id.get().is_some() {
+            return false;
+        }
+        if self.state.pending_call.borrow_mut().take().is_some() {
+            self.set_status(AsyncStatus::Cancelled);
+            return true;
+        }
+        false
+    }
+
     pub fn status(&self) -> AsyncStatus {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.status.get()
     }
+
     pub fn set_status(&self, status: AsyncStatus) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+        self.state.status.set(status);
     }
+
     pub fn result(&self) -> Option<ValueHandle> {
-        *self.result.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.arena_result.get()
     }
+
     pub fn set_result(&self, val: ValueHandle) {
-        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        self.state.arena_result.set(Some(val));
     }
-}
 
-impl Default for AsyncHandle {
-    fn default() -> Self {
-        Self::new()
+    pub(crate) fn value(&self) -> Option<&Value> {
+        self.state.value.get()
     }
-}
 
-impl Clone for AsyncHandle {
-    fn clone(&self) -> Self {
-        let status = self.status();
-        let result = self.result();
-        Self { status: Mutex::new(status), result: Mutex::new(result) }
-    }
-}
-
-/// Global channel id counter (thread-safe; shared by single/multi-worker)
-static CHANNEL_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Channel value
-///
-/// Uniformly stores the Engine's Value (not ValueHandle), consistent with the async runtime.
-/// The id is used to identify RuntimeEvent::ChannelReady events (inline-triggered on_event_arrived after send).
-#[derive(Debug)]
-pub struct ChannelValue {
-    id: u64,
-    buffer: Mutex<VecDeque<Value>>,
-    capacity: usize,
-    closed: Mutex<bool>,
-}
-
-/// channel send failure reason (runtime condition, not a programmer error).
-#[derive(Debug, Clone, Copy)]
-pub enum ChannelSendError {
-    /// channel is closed
-    Closed,
-    /// bounded channel is full
-    Full { capacity: usize },
-}
-
-impl ChannelSendError {
-    pub fn message(&self) -> &'static str {
-        match self {
-            ChannelSendError::Closed => "send on closed channel",
-            ChannelSendError::Full { .. } => "channel full",
+    pub(crate) fn for_each_child(&self, f: &mut dyn FnMut(&Value)) {
+        if let Some((_, args)) = self.state.pending_call.borrow().as_ref() {
+            for arg in args {
+                f(arg);
+            }
         }
-    }
-}
-
-impl ChannelValue {
-    /// Cycle-collector edge enumeration: visits every buffered Value.
-    pub(crate) fn each_buffered(&self, f: &mut dyn FnMut(&Value)) {
-        for v in self.buffer.lock().unwrap().iter() {
-            f(v);
+        if let Some(value) = self.value() {
+            f(value);
         }
     }
 
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            id: CHANNEL_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            buffer: Mutex::new(VecDeque::new()),
-            capacity,
-            closed: Mutex::new(false),
-        }
+    pub(crate) fn complete(&self, value: Value) {
+        self.state.value.set(value).expect("task completed twice");
+        self.set_status(AsyncStatus::Completed);
     }
-    /// Returns the channel's unique id (used to identify RuntimeEvent::ChannelReady events)
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-    /// Non-blocking send: pushes to the buffer. Returns Err when full or closed (runtime condition, not a programmer error).
-    pub fn send(&self, val: Value) -> Result<(), ChannelSendError> {
-        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        // [V-5] check closed while holding the buffer lock; this mutexes with close (which also holds the buffer lock), eliminating TOCTOU
-        if *self.closed.lock().unwrap_or_else(|e| e.into_inner()) {
-            return Err(ChannelSendError::Closed);
-        }
-        if self.capacity > 0 && buf.len() >= self.capacity {
-            return Err(ChannelSendError::Full { capacity: self.capacity });
-        }
-        buf.push_back(val);
-        Ok(())
-    }
-    /// Receive: pops from the front of the buffer; returns None when empty (the await path handles suspension in resolve_and_check_await)
-    pub fn recv(&self) -> Option<Value> {
-        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        buf.pop_front()
-    }
-    /// Whether there is data available to read
-    pub fn has_data(&self) -> bool {
-        !self.buffer.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-    }
-    pub fn close(&self) {
-        // [V-5] set closed while holding the buffer lock; this mutexes with send's locked check (lock order buffer→closed is consistent, no deadlock)
-        let _buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    }
-    pub fn is_closed(&self) -> bool {
-        *self.closed.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl Clone for ChannelValue {
-    fn clone(&self) -> Self {
-        let buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Self {
-            id: self.id,
-            buffer: Mutex::new(buf),
-            capacity: self.capacity,
-            closed: Mutex::new(*self.closed.lock().unwrap_or_else(|e| e.into_inner())),
-        }
-    }
-}
-
-/// Sender end value
-#[derive(Debug, Clone)]
-pub struct SenderValue {
-    pub channel: Arc<ChannelValue>,
-}
-
-/// Receiver end value
-#[derive(Debug, Clone)]
-pub struct ReceiverValue {
-    pub channel: Arc<ChannelValue>,
 }
 
 // ---- heap.rs → HeapObj enum + HeapRef + RefKind + impl ----
@@ -2810,11 +3899,7 @@ pub struct ForeignFnValue {
 /// Heap object: unified representation of all heap-allocated value types (24 kinds)
 #[derive(Debug, Clone)]
 pub enum HeapObj {
-    Str(Str),
     Array(ArrayValue),
-    Record(RecordValue),
-    Adt(AdtValue),
-    Newtype(NewtypeValue),
     Cell(Cell),
     /// Place reference (place model B-stage): handle to a mutable storage
     /// location. `&arr[i]` creates this; `*r` reads the element LIVE (SoA
@@ -2839,6 +3924,7 @@ pub enum HeapObj {
     SenderVal(SenderValue),
     ReceiverVal(ReceiverValue),
     CoroutineFrame,
+    ThreadHandle(crate::engine::Thread::Handle),
     /// FFI opaque pointer (@extern("C") #{ }# calls). Wraps a raw `*mut c_void`.
     OpaquePtr(OpaquePointer),
     /// `Lib` value: handle over a dlopen/LoadLibrary-loaded native library.
@@ -2853,13 +3939,21 @@ pub type HeapRef = Arc<HeapObj>;
 /// Reference kind enum
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefKind {
-    Str, Array, Record, Adt, Newtype, Cell, Range, Closure, Partial, Builtin,
+    Array, Cell, Range, Closure, Partial, Builtin,
     TraitVal, LazyVal, ErrorVal, ThrowVal, ArrayElemRef, RecordFieldRef, GlobalSlotRef,
-    AtomicVal, AsyncVal, ChannelVal, SenderVal, ReceiverVal, CoroutineFrame,
+    AtomicVal, AsyncVal, ChannelVal, SenderVal, ReceiverVal, CoroutineFrame, ThreadHandle,
     OpaquePtr, LibVal, ForeignFnVal,
 }
 
 impl HeapObj {
+    pub(crate) fn is_detached_closure(&self) -> bool {
+        match self {
+            Self::Closure(c) => c.detached,
+            Self::Partial(p) => p.detached,
+            _ => false,
+        }
+    }
+
     /// Uniformly extracts the underlying channel: ChannelVal/SenderVal/ReceiverVal all share the same Arc<ChannelValue>.
     /// Eliminates repeated dispatch over the three types; send/close/await/select all call this method.
     pub fn channel(&self) -> Option<&Arc<ChannelValue>> {
@@ -2872,12 +3966,13 @@ impl HeapObj {
     }
 
     /// Uniform field access: Record/Adt look up a field value by name;
-    /// ChannelVal derives by channel protocol fields (sender/receiver).
+    /// runtime ErrorVal exposes its message, and ChannelVal derives sender/receiver.
     /// Eliminates hardcoded dispatch over field names and types in compute_record_field_get.
     pub fn field_get(&self, name: &str) -> Option<Value> {
         match self {
-            HeapObj::Record(r) => r.find_field(name).cloned(),
-            HeapObj::Adt(a) => a.find_field(name).cloned(),
+            HeapObj::ErrorVal(error) if name == "message" => {
+                Some(Value::str_from_string(error.message.clone()))
+            }
             HeapObj::ChannelVal(ch) => match name {
                 "sender" => Some(Value::ref_val(HeapObj::SenderVal(SenderValue { channel: ch.clone() }))),
                 "receiver" => Some(Value::ref_val(HeapObj::ReceiverVal(ReceiverValue { channel: ch.clone() }))),
@@ -2889,11 +3984,7 @@ impl HeapObj {
 
     pub fn ref_kind(&self) -> RefKind {
         match self {
-            HeapObj::Str(_) => RefKind::Str,
             HeapObj::Array(_) => RefKind::Array,
-            HeapObj::Record(_) => RefKind::Record,
-            HeapObj::Adt(_) => RefKind::Adt,
-            HeapObj::Newtype(_) => RefKind::Newtype,
             HeapObj::Cell(_) => RefKind::Cell,
             HeapObj::ArrayElemRef { .. } => RefKind::ArrayElemRef,
             HeapObj::RecordFieldRef { .. } => RefKind::RecordFieldRef,
@@ -2912,6 +4003,7 @@ impl HeapObj {
             HeapObj::SenderVal(_) => RefKind::SenderVal,
             HeapObj::ReceiverVal(_) => RefKind::ReceiverVal,
             HeapObj::CoroutineFrame => RefKind::CoroutineFrame,
+            HeapObj::ThreadHandle(_) => RefKind::ThreadHandle,
             HeapObj::OpaquePtr(_) => RefKind::OpaquePtr,
             HeapObj::LibVal(_) => RefKind::LibVal,
             HeapObj::ForeignFnVal(_) => RefKind::ForeignFnVal,
@@ -2920,11 +4012,7 @@ impl HeapObj {
 
     pub fn type_name(&self) -> &'static str {
         match self {
-            HeapObj::Str(_) => "str",
             HeapObj::Array(_) => "array",
-            HeapObj::Record(_) => "record",
-            HeapObj::Adt(_) => "adt",
-            HeapObj::Newtype(_) => "newtype",
             HeapObj::Cell(_) => "cell",
             HeapObj::ArrayElemRef { .. } => "array_elem_ref",
             HeapObj::RecordFieldRef { .. } => "record_field_ref",
@@ -2943,6 +4031,7 @@ impl HeapObj {
             HeapObj::SenderVal(_) => "sender",
             HeapObj::ReceiverVal(_) => "receiver",
             HeapObj::CoroutineFrame => "coroutine",
+            HeapObj::ThreadHandle(_) => "JoinHandle",
             HeapObj::OpaquePtr(op) => op.type_name,
             HeapObj::LibVal(_) => "Lib",
             HeapObj::ForeignFnVal(_) => "ForeignFn",
@@ -2951,11 +4040,7 @@ impl HeapObj {
 
     pub fn display_name(&self) -> &'static str {
         match self {
-            HeapObj::Str(_) => "str",
             HeapObj::Array(_) => "[...]",
-            HeapObj::Record(_) => "record",
-            HeapObj::Adt(_) => "adt",
-            HeapObj::Newtype(_) => "newtype",
             HeapObj::Cell(_) => "cell",
             HeapObj::ArrayElemRef { .. } => "array_elem_ref",
             HeapObj::RecordFieldRef { .. } => "record_field_ref",
@@ -2974,6 +4059,7 @@ impl HeapObj {
             HeapObj::SenderVal(_) => "<sender>",
             HeapObj::ReceiverVal(_) => "<receiver>",
             HeapObj::CoroutineFrame => "<coroutine>",
+            HeapObj::ThreadHandle(_) => "<JoinHandle>",
             HeapObj::OpaquePtr(op) => op.type_name,
             HeapObj::LibVal(_) => "<lib>",
             HeapObj::ForeignFnVal(_) => "<foreignfn>",
@@ -2983,8 +4069,7 @@ impl HeapObj {
     pub fn is_memoizable(&self) -> bool {
         matches!(
             self,
-            HeapObj::Str(_) | HeapObj::Array(_) | HeapObj::Record(_) | HeapObj::Adt(_)
-                | HeapObj::Newtype(_) | HeapObj::Range(_) | HeapObj::ErrorVal(_) | HeapObj::ThrowVal(_)
+            HeapObj::Array(_) | HeapObj::Range(_) | HeapObj::ErrorVal(_) | HeapObj::ThrowVal(_)
         )
     }
 }
@@ -2993,7 +4078,6 @@ impl Hash for HeapObj {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
-            HeapObj::Str(s) => s.hash(state),
             HeapObj::Array(a) => {
                 a.len().hash(state);
                 // SoA SIMD fast path: batch-hash scalars
@@ -3005,26 +4089,6 @@ impl Hash for HeapObj {
                     }
                 }
                 a.fixed_size.hash(state);
-            }
-            HeapObj::Record(r) => {
-                r.type_name.hash(state);
-                r.fields.len().hash(state);
-                for f in &r.fields {
-                    f.hash(state);
-                }
-                r.field_names.hash(state);
-            }
-            HeapObj::Adt(a) => {
-                a.type_name.hash(state);
-                a.constructor.hash(state);
-                a.fields.len().hash(state);
-                for f in &a.fields {
-                    f.value.hash(state);
-                }
-            }
-            HeapObj::Newtype(n) => {
-                n.type_name.hash(state);
-                n.inner.hash(state);
             }
             HeapObj::Cell(c) => {
                 c.get().hash(state);
@@ -3069,7 +4133,7 @@ impl Hash for HeapObj {
             }
             HeapObj::Partial(_) | HeapObj::TraitVal(_) | HeapObj::LazyVal(_)
             | HeapObj::AtomicVal(_) | HeapObj::AsyncVal(_) | HeapObj::ChannelVal(_)
-            | HeapObj::SenderVal(_) | HeapObj::ReceiverVal(_) | HeapObj::CoroutineFrame
+            | HeapObj::SenderVal(_) | HeapObj::ReceiverVal(_) | HeapObj::CoroutineFrame | HeapObj::ThreadHandle(_)
             | HeapObj::OpaquePtr(_) | HeapObj::LibVal(_) | HeapObj::ForeignFnVal(_) => {}
         }
     }

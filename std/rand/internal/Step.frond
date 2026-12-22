@@ -1,0 +1,8 @@
+// Same wrapping xorshift64* transition as the host. Rand owns the stream.
+fun rt_rand_step(state: u64): u64 {
+    var x = state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    x * 0x2545F4914F6CDD1Du64
+}

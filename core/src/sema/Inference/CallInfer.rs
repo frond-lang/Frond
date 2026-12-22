@@ -2,7 +2,57 @@
 
 use super::*;
 
+fn select_trait_method<'a>(
+    methods: impl Iterator<Item = &'a crate::types::TraitMethodSig>,
+    method: &str,
+    prefer_async: bool,
+) -> Option<&'a crate::types::TraitMethodSig> {
+    let candidates: Vec<_> = methods.filter(|sig| sig.name.as_ref() == method).collect();
+    if candidates.len() <= 1 {
+        candidates.first().copied()
+    } else {
+        candidates.into_iter().find(|sig| sig.is_async == prefer_async)
+    }
+}
+
 impl<'a> InferContext<'a> {
+    fn select_function_pair(&mut self, expr: ExprId, scheme: TypeHandle) -> TypeHandle {
+        let Some((async_ty, target)) = self.sema_result.function_pairs.get(&scheme).cloned() else {
+            return scheme;
+        };
+        let key = module_expr_key(&self.current_module_name, expr.0 as u64);
+        if self.async_call_target == Some(expr) {
+            self.sema_result.paired_call_targets.insert(key, target);
+            async_ty
+        } else {
+            let sync_target = target.strip_suffix("$async").unwrap_or(&target).to_owned().into_boxed_str();
+            self.sema_result.paired_call_targets.insert(key, sync_target);
+            scheme
+        }
+    }
+
+    /// Arity-mismatch diagnostic (Bug #160): call sites used to silently skip
+    /// (`==` guards) or min()-truncate their argument unification, so
+    /// wrong-arity calls compiled and the runtime garbage-filled the missing
+    /// parameter slots (the "async bare-call null" family). `desc` is a
+    /// preformatted callee description, e.g. "function 'two'".
+    fn arity_error(&mut self, desc: &str, expected: usize, got: usize, line: u32, column: u32) {
+        self.add_error_at(
+            &format!("{desc} expects {expected} argument(s) but got {got}"),
+            line,
+            column,
+        );
+    }
+
+    /// Diagnostic description for a call callee: bare identifiers name the
+    /// function; anything else stays anonymous.
+    fn call_callee_desc(&self, callee: ExprId, ast: &AstArena<'_>) -> String {
+        match &ast.expr(callee).node {
+            Expr::Ident(name) => format!("function '{name}'"),
+            _ => "function".to_string(),
+        }
+    }
+
     /// Infer an `Expr::Call` expression (extracted from `infer_expr_inner`).
     pub(super) fn infer_call_expr(
         &mut self,
@@ -12,7 +62,7 @@ impl<'a> InferContext<'a> {
         expected: Option<TypeHandle>,
     ) -> TypeHandle {
         match &ast.expr(expr).node {
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { callee, args, type_args } => {
                 // Scalar type name used as a constructor call (e.g. `u64(x)`): scalar types
                 // have no constructors — the correct spelling is a cast. This must run
                 // FIRST: a scalar type name otherwise infers as a builtin conversion
@@ -39,13 +89,49 @@ impl<'a> InferContext<'a> {
                         }
                     }
                 }
+                // ── S2b+ 调用位专属诊断:callee 裸名在环境/函数表/构造器
+                // 表/模块尾段全 miss 时,报 undefined function(值引用位仍
+                // undefined variable);命中任一注册表则放行,归属导引文案
+                // 由 infer_ident 的升级诊断负责 ──
+                if let Expr::Ident(name) = &ast.expr(*callee).node {
+                    let in_env = self.sema_result.env.lookup(env, name).is_some();
+                    let in_fns = self.sema_result.func_sig_owners.get(&**name)
+                        .is_some_and(|o| !o.is_empty());
+                    let in_ctors = !self.sema_result.get_ctor_defs(&**name).is_empty();
+                    let in_mods = self.sema_result.module_envs.keys().any(|k| {
+                        k.rsplit('.').next() == Some(name.as_ref())
+                    });
+                    // 方法体内放行:裸调可能是隐式 this 方法(方法糖的自由
+                    // 函数回落形态,/),由后续分派路径
+                    // 处理;真未知名由 Ident 位诊断兜底(traits 家族实证)。
+                    let in_method = self.current_this_type().is_some();
+                    if !in_env && !in_fns && !in_ctors && !in_mods && !in_method {
+                        let span = ast.expr(expr).span;
+                        self.add_error_at(
+                            &format!("undefined function '{}'", name),
+                            span.line,
+                            span.column,
+                        );
+                        for &a in args.iter() {
+                            let _ = self.infer_expr(a, ast, env, None);
+                        }
+                        return self.arena.make(Type::Unknown);
+                    }
+                }
                 // ── Constructor multi-mapping disambiguation ──
                 // When callee is an Ident that maps to multiple same-named constructors, disambiguate by priority:
                 //   1. Type-oriented: when expected_ty is an Adt, select by type_name
                 //   2. Arity: when type-oriented disambiguation fails (expected is a TypeVar or not provided),
                 //      select the unique constructor matching by arity
                 let callee_ty = if let Expr::Ident(name) = &ast.expr(*callee).node {
-                    let ctors = self.sema_result.get_ctor_defs(name);
+                    // owned 克隆:S2 的 Some 臂需要 &mut sema_result 记录裁决,
+                    // 借用必须在本语句后终止(引用版本活到整条 if-let 链尾)。
+                    let ctors: Vec<crate::sema::Sema::CtorDefInfo> = self
+                        .sema_result
+                        .get_ctor_defs(name)
+                        .into_iter()
+                        .cloned()
+                        .collect();
                     // Privacy gate for BARE constructor calls (same-module calls
                     // pass naturally inside ctor_privacy_error): cross-module
                     // construction through a constructor with any private field
@@ -87,8 +173,21 @@ impl<'a> InferContext<'a> {
                             }
                             found.map(|c| (c.type_name.clone(), c.field_type_reprs.clone()))
                         };
+                        // 预收集错误文案(owned),让 `ctors` 的不可变借用在本行
+                        // 之后结束——Some 臂里的 S2 记录需要 &mut sema_result。
+                        let ctor_type_names: Vec<String> = ctors
+                            .iter()
+                            .map(|c| c.type_name.as_ref().to_string())
+                            .collect();
                         match selected {
                             Some((type_name, field_type_reprs)) => {
+                                let rec_mod = self
+                                    .instantiation_ctx
+                                    .as_ref()
+                                    .map(|i| i.module_name.clone())
+                                    .unwrap_or_else(|| self.current_module_name.clone());
+                                self.sema_result
+                                    .record_ctor_resolution(&rec_mod, expr.0 as u64, &type_name);
                                 // Privacy gate: ambiguous mapping resolved to a
                                 // cross-module constructor with private fields.
                                 if let Some(msg) = self.ctor_privacy_error(&type_name, name) {
@@ -109,8 +208,9 @@ impl<'a> InferContext<'a> {
                             }
                             None => {
                                 let span = ast.expr(expr).span;
-                                let type_names: Vec<&str> = ctors.iter()
-                                    .map(|c| c.type_name.as_ref())
+                                let type_names: Vec<&str> = ctor_type_names
+                                    .iter()
+                                    .map(|s| s.as_str())
                                     .collect();
                                 self.add_error_at(
                                     &format!(
@@ -132,6 +232,16 @@ impl<'a> InferContext<'a> {
                         // Bug #69: Zero-arg constructor called with `()` syntax.
                         // Zero-arg constructors are registered as values (ADT type), not
                         // function types, so `Unit()` is equivalent to the bare value `Unit`.
+                        let rec_mod = self
+                            .instantiation_ctx
+                            .as_ref()
+                            .map(|i| i.module_name.clone())
+                            .unwrap_or_else(|| self.current_module_name.clone());
+                        self.sema_result.record_ctor_resolution(
+                            &rec_mod,
+                            expr.0 as u64,
+                            ctors[0].type_name.as_ref(),
+                        );
                         let ret_ty = self.arena.make_adt(
                             ctors[0].type_name.clone(),
                             Box::new([]),
@@ -145,7 +255,10 @@ impl<'a> InferContext<'a> {
                         // falling through to infer_expr (which would report undefined).
                         if let Some(this_ty) = self.current_this_type() {
                             let call_span = ast.expr(expr).span;
+                            let old_prefer_async = self.prefer_async_method;
+                            self.prefer_async_method = self.async_call_target == Some(expr);
                             if let Some(fn_ty) = self.lookup_method_type(this_ty, name, call_span.line, call_span.column) {
+                                self.prefer_async_method = old_prefer_async;
                                 let inst_fn = self.instantiate_fn_type(fn_ty);
                                 if let Type::Fn(_) = self.arena.get(inst_fn) {
                                     let (params, return_type) = self.arena.fn_parts(inst_fn);
@@ -162,18 +275,180 @@ impl<'a> InferContext<'a> {
                                     // Without this, the marker is lost because we bypass
                                     // infer_expr(callee) on this fast path.
                                     self.store_expr_info(*callee, fn_ty);
+                                    let selected_async = matches!(self.arena.get(self.arena.resolve(return_type)), Type::Async(_));
+                                    let method_key = crate::sema::Sema::module_expr_key(&self.current_module_name, expr.0 as u64);
+                                    self.sema_result.method_async_calls.insert(method_key, selected_async);
                                     self.pending_implicit_this = Some((
                                         *callee,
                                         crate::sema::Sema::ImplicitThisAccess::Method((*name).to_string().into_boxed_str()),
                                     ));
+                                    // S2: implicit-this 捕获分支也会吃掉"构造器名"的
+                                    // 裸调用(lookup_method_type 对 ctor 的 predeclared
+                                    // 绑定回退命中)——同名构造在此提前 return,后面
+                                    // 的记录点走不到。返回类型落在用户 Adt 时同样记录。
+                                    if self.sema_result.ctor_def_has(name) {
+                                        let rr = self.arena.resolve(return_type);
+                                        if let Type::Adt(_) = self.arena.get(rr) {
+                                            let adt_name = self.arena.adt_parts(rr).0;
+                                            let rec_mod = self
+                                                .instantiation_ctx
+                                                .as_ref()
+                                                .map(|i| i.module_name.clone())
+                                                .unwrap_or_else(|| self.current_module_name.clone());
+                                            self.sema_result
+                                                .record_ctor_resolution(&rec_mod, expr.0 as u64, adt_name);
+                                        }
+                                    }
+                                    // S4: 隐式 this 兄弟方法调用——this_ty 的
+                                    // (type_def_idx, method_idx) 即分派裁决。
+                                    if let Type::Adt(_) = self.arena.get(self.arena.resolve(this_ty)) {
+                                        let (tn, _) = self.arena.adt_parts(self.arena.resolve(this_ty));
+                                        if let Some(tidx) = self.sema_result.type_def_idx(tn) {
+                                            if let Some(def) = self.sema_result.type_defs.get(&tidx) {
+                                                let candidates: Vec<_> = def.methods.iter().enumerate()
+                                                    .filter(|(_, m)| m.name.as_ref() == *name)
+                                                    .collect();
+                                                let selected = if candidates.len() <= 1 {
+                                                    candidates.first().map(|(i, _)| *i)
+                                                } else {
+                                                    candidates.iter()
+                                                        .find(|(_, m)| m.is_async == self.prefer_async_method)
+                                                        .map(|(i, _)| *i)
+                                                };
+                                                if let Some(midx) = selected {
+                                                    let rec_mod = self
+                                                        .instantiation_ctx
+                                                        .as_ref()
+                                                        .map(|i| i.module_name.clone())
+                                                        .unwrap_or_else(|| self.current_module_name.clone());
+                                                    self.sema_result.record_dispatch_target(
+                                                        &rec_mod,
+                                                        expr.0 as u64,
+                                                        tidx,
+                                                        midx as u16,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                     return return_type;
                                 }
                             }
+                            self.prefer_async_method = old_prefer_async;
                         }
-                        let t = self.infer_expr(*callee, ast, env, None);
-                        if std::env::var("FROND_TRACE_CTOR").is_ok() {
-                            if let Expr::Ident(n) = &ast.expr(*callee).node {
-                                eprintln!("[ctor-infer] callee {} -> {:?}", n, self.arena.get(self.arena.resolve(t)));
+                        // ── S2c: bare free-function call precedence ──
+                        // (a) selective-import item (explicit binding) is
+                        //     authoritative over the std predeclare level:
+                        //     record the ruling for the IR binding layer —
+                        //     bare keys are globally contested by std names
+                        //     (`get` ×3) and the collision tripwire would
+                        //     veto the call even though sema adjudicated it
+                        //     through the import binding.
+                        // (b) zero-silence: a bare name resolved from the
+                        //     ROOT (std predeclare) level with multiple
+                        //     global owners has no single correct answer —
+                        //     error at the call site (previously silent env
+                        //     last-writer-wins, starving downstream inference
+                        //     and surfacing as a pattern-position ambiguity
+                        //     far from the cause).
+                        {
+                            let cur_mod: &str = self
+                                .instantiation_ctx
+                                .as_ref()
+                                .map(|i| i.module_name.as_ref())
+                                .unwrap_or(&self.current_module_name);
+                            let alias_owned_here = self
+                                .sema_result
+                                .module_ownership
+                                .alias_keys
+                                .get(cur_mod)
+                                .is_some_and(|s| s.contains(&**name));
+                            if alias_owned_here {
+                                if let Some(crate::sema::Sema::AliasTarget::Symbol(mangled)) =
+                                    self.sema_result.get_import_alias(name)
+                                {
+                                    if let Some((mp, _)) = mangled.rsplit_once('.') {
+                                        let key = crate::sema::Sema::module_expr_key(
+                                            cur_mod,
+                                            expr.0 as u64,
+                                        );
+                                        self.sema_result
+                                            .bare_call_targets
+                                            .insert(key, mp.to_string().into_boxed_str());
+                                    }
+                                }
+                            } else if self.sema_result.env.lookup_at_root(env, name).is_some() {
+                                if let Some(owners) = self.sema_result.func_sig_owners.get(&**name) {
+                                    if owners.len() >= 2 {
+                                        let span = ast.expr(expr).span;
+                                        self.add_error_at(
+                                            &format!(
+                                                "ambiguous call '{}': [{}] — qualify the call or bind it with a selective import",
+                                                name,
+                                                owners.join(", ")
+                                            ),
+                                            span.line,
+                                            span.column,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let t = if let Expr::Ident(name) = &ast.expr(*callee).node {
+                            match self.sema_result.env.lookup(env, name)
+                                .filter(|ty| self.sema_result.function_pairs.contains_key(ty))
+                            {
+                                Some(scheme) => self.select_function_pair(expr, scheme),
+                                None => self.infer_expr(*callee, ast, env, None),
+                            }
+                        } else {
+                            self.infer_expr(*callee, ast, env, None)
+                        };
+                        self.store_expr_info(*callee, t);
+                        // S2: 单构造器带参调用经 predeclared 绑定推理——callee 类型
+                        // 是 Fn(参)->Adt(或零字段值绑定直接是 Adt);名字确是
+                        // 构造器时,取其 Adt 目标记录规范类型名(唯一裁决点)。
+                        if self.sema_result.ctor_def_has(name) {
+                            let resolved_callee = self.arena.resolve(t);
+                            let adt_name: Option<String> = match self.arena.get(resolved_callee) {
+                                Type::Adt(_) => {
+                                    Some(self.arena.adt_parts(resolved_callee).0.to_string())
+                                }
+                                Type::Fn(_) => {
+                                    let (_, ret) = self.arena.fn_parts(resolved_callee);
+                                    let ret_resolved = self.arena.resolve(ret);
+                                    if let Type::Adt(_) = self.arena.get(ret_resolved) {
+                                        Some(self.arena.adt_parts(ret_resolved).0.to_string())
+                                    } else {
+                                        None
+                                    }
+                                }
+                                // 裸"模块别名(...)"形态(std 兄弟模块的 Module.Ctor 调用):
+                                // callee 解析为 ModuleRef——构造器表唯一条目即裁决。
+                                Type::ModuleRef(_) => self
+                                    .sema_result
+                                    .ctor_def_list(name)
+                                    .and_then(|l| l.first().map(|&packed| {
+                                        let tidx = (packed >> 16) as u16;
+                                        let cidx = (packed & 0xFFFF) as usize;
+                                        self.sema_result
+                                            .type_defs
+                                            .get(&tidx)
+                                            .and_then(|d| d.constructors.get(cidx))
+                                            .map(|cc| cc.type_name.to_string())
+                                            .unwrap_or_default()
+                                    }))
+                                    .filter(|s| !s.is_empty()),
+                                _ => None,
+                            };
+                            if let Some(adt_name) = adt_name.as_deref() {
+                                let rec_mod = self
+                                    .instantiation_ctx
+                                    .as_ref()
+                                    .map(|i| i.module_name.clone())
+                                    .unwrap_or_else(|| self.current_module_name.clone());
+                                self.sema_result
+                                    .record_ctor_resolution(&rec_mod, expr.0 as u64, adt_name);
                             }
                         }
                         t
@@ -189,12 +464,26 @@ impl<'a> InferContext<'a> {
                     // ModuleRef call: look up the function signature from the module env.
                     if let Type::ModuleRef(_) = self.arena.get(resolved_callee) {
                         let (path, module_env) = self.arena.module_ref_parts(resolved_callee);
+                        // Own the diagnostic name up front (see the normal-stage site).
+                        let fn_desc = format!("function '{path}'");
                         if let Some(func_name) = path.rsplit('.').next() {
                             if let Some(fn_ty) = self.sema_result.env.lookup_local(module_env, func_name) {
                                 let inst_fn = self.instantiate_fn_type(fn_ty);
                                 if let Type::Fn(_) = self.arena.get(inst_fn) {
                                     let (params, return_type) = self.arena.fn_parts(inst_fn);
                                     let params: Vec<TypeHandle> = params.to_vec();
+                                    if params.len() != args.len() {
+                                        // Mirror of the normal-stage guard (Bug #160):
+                                        // module-qualified calls never partially apply.
+                                        let sp = ast.expr(expr).span;
+                                        self.arity_error(
+                                            &fn_desc,
+                                            params.len(),
+                                            args.len(),
+                                            sp.line,
+                                            sp.column,
+                                        );
+                                    }
                                     for (&param_ty, &arg) in params.iter().zip(args.iter()) {
                                         let _ = self.infer_expr(arg, ast, env, Some(param_ty));
                                     }
@@ -208,6 +497,33 @@ impl<'a> InferContext<'a> {
                     if let Type::Fn(_) = self.arena.get(inst_callee) {
                         let (params, return_type) = self.arena.fn_parts(inst_callee);
                         let params: Vec<TypeHandle> = params.to_vec();
+                        // Constructor callee: under-arity is legacy default
+                        // construction (see the normal-stage site) — never a
+                        // partial application.
+                        let callee_is_ctor = match &ast.expr(*callee).node {
+                            Expr::Ident(name) => {
+                                self.sema_result.ctor_def_has(name)
+                                    && matches!(
+                                        self.arena.get(self.arena.resolve(return_type)),
+                                        Type::Adt(_)
+                                    )
+                            }
+                            _ => false,
+                        };
+                        if params.len() != args.len() && !callee_is_ctor {
+                            // Arity mismatch, both directions (Bug #160 rev.2):
+                            // under-arity used to take a "default currying"
+                            // partial-application typing here, but no layer ever
+                            // implemented partials — cross-module bare calls
+                            // produced a Partial value in expression position
+                            // and locals eager-called with garbage-filled slots
+                            // (the "async bare-call null" family). Hard error,
+                            // matching module-qualified semantics; constructors
+                            // keep the legacy zero-fill default construction.
+                            let sp = ast.expr(expr).span;
+                            let desc = self.call_callee_desc(*callee, ast);
+                            self.arity_error(&desc, params.len(), args.len(), sp.line, sp.column);
+                        }
                         for (&param_ty, &arg) in params.iter().zip(args.iter()) {
                             let _ = self.infer_expr(arg, ast, env, Some(param_ty));
                         }
@@ -215,13 +531,9 @@ impl<'a> InferContext<'a> {
                     }
                     // Non-Fn callee: report an error and return Unknown.
                     let span = ast.expr(expr).span;
-                    let callee_name = self
-                        .arena
-                        .type_name(resolved_callee)
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("{:?}", self.arena.get(resolved_callee)));
+                    let callee_name = self.arena.display(resolved_callee);
                     self.add_error_at(
-                        &format!("cannot call non-function value of type '{}'", callee_name),
+                        &format!("cannot call non-function value of type '{callee_name}'"),
                         span.line,
                         span.column,
                     );
@@ -235,6 +547,8 @@ impl<'a> InferContext<'a> {
                 // look up the function signature by its trailing bare name directly in the module env carried by the ModuleRef (no parent-env traversal).
                 if let Type::ModuleRef(_) = self.arena.get(resolved_callee) {
                     let (path, module_env) = self.arena.module_ref_parts(resolved_callee);
+                    // Own the diagnostic name up front (see the instantiation-mode site).
+                    let fn_desc = format!("function '{path}'");
                     // The trailing segment is the function name (e.g. "std.reflect.Reflect.format" → "format").
                     if let Some(func_name) = path.rsplit('.').next() {
                         if let Some(fn_ty) = self.sema_result.env.lookup_local(module_env, func_name) {
@@ -243,24 +557,40 @@ impl<'a> InferContext<'a> {
                             if let Type::Fn(_) = self.arena.get(inst_fn) {
                                 let (params, return_type) = self.arena.fn_parts(inst_fn);
                                 let params: Vec<TypeHandle> = params.to_vec();
-                                if params.len() == args.len() {
+                                if params.len() != args.len() {
+                                    // Module-qualified calls have no partial-application
+                                    // semantics (Bug #160): wrong arity is a hard error, never
+                                    // a silent fallthrough that garbage-fills the missing
+                                    // parameter slots at runtime.
+                                    let sp = ast.expr(expr).span;
+                                    self.arity_error(
+                                        &fn_desc,
+                                        params.len(),
+                                        args.len(),
+                                        sp.line,
+                                        sp.column,
+                                    );
                                     for (&param_ty, &arg) in params.iter().zip(args.iter()) {
-                                        let arg_ty = self.infer_expr(arg, ast, env, Some(param_ty));
-                                        if let Some(kind) = self
-                                            .unwrap_leak_kind(param_ty, arg_ty)
-                                            .filter(|_| !matches!(&ast.expr(arg).node, crate::ast::Ast::Expr::NullLit))
-                                        {
-                                            self.add_error(&format!(
-                                                "argument type incompatible with parameter type: cannot pass a {} value where '{}' is expected — unwrap explicitly ('?? default', '!', '?', or an '!= null' narrowed branch)",
-                                                kind,
-                                                self.arena.display(self.arena.resolve(param_ty))
-                                            ));
-                                        } else if let Err(e) = self.try_widen_unify(param_ty, arg_ty) {
-                                            self.add_error(&format!("argument type incompatible with parameter type: {}", e));
-                                        }
+                                        let _ = self.infer_expr(arg, ast, env, Some(param_ty));
                                     }
                                     return return_type;
                                 }
+                                for (&param_ty, &arg) in params.iter().zip(args.iter()) {
+                                    let arg_ty = self.infer_expr(arg, ast, env, Some(param_ty));
+                                    if let Some(kind) = self
+                                        .unwrap_leak_kind(param_ty, arg_ty)
+                                        .filter(|_| !matches!(&ast.expr(arg).node, crate::ast::Ast::Expr::NullLit))
+                                    {
+                                        self.add_error(&format!(
+                                            "argument type incompatible with parameter type: cannot pass a {} value where '{}' is expected — unwrap explicitly ('?? default', '!', '?', or an '!= null' narrowed branch)",
+                                            kind,
+                                            self.arena.display(self.arena.resolve(param_ty))
+                                        ));
+                                    } else if let Err(e) = self.try_widen_unify(param_ty, arg_ty) {
+                                        self.add_error(&format!("argument type incompatible with parameter type: {}", e));
+                                    }
+                                }
+                                return return_type;
                             }
                         }
                     }
@@ -268,18 +598,60 @@ impl<'a> InferContext<'a> {
 
                 // Instantiate the polymorphic function type (replace rigid vars / unbound TypeVars with fresh non-rigid vars)
                 // so each call has its own type variables, avoiding type-constraint clashes across calls.
-                let inst_callee = self.instantiate_fn_type(resolved_callee);
+                // Turbofish: explicit type args bind the first unbound vars
+                // positionally (silent-void locals case — see
+                // instantiate_fn_type_with_hints).
+                let call_hints: &[AstTypeRef] = type_args.as_deref().unwrap_or(&[]);
+                let inst_callee = if call_hints.is_empty() {
+                    self.instantiate_fn_type(resolved_callee)
+                } else {
+                    self.instantiate_fn_type_with_hints(resolved_callee, call_hints, ast)
+                };
                 if let Type::Fn(_) = self.arena.get(inst_callee) {
                     let (params, return_type) = self.arena.fn_parts(inst_callee);
                     let params: Vec<TypeHandle> = params.to_vec();
-                    if params.len() == args.len() {
-                        for (&param_ty, &arg) in params.iter().zip(args.iter()) {
-                            let arg_ty = self.infer_expr(arg, ast, env, Some(param_ty));
-                            // Hard-concrete mismatch fails now; TypeVars keep the
-                            // constraint path (see unify_call_arg).
-                            let sp = ast.expr(arg).span;
-                            self.unify_call_arg(param_ty, arg_ty, sp.line, sp.column, matches!(&ast.expr(arg).node, crate::ast::Ast::Expr::NullLit));
+                    // Constructor callee (bare `Ctor(..)` form): under-arity is
+                    // legacy default construction — IR zero-fills the missing
+                    // fields (edge_traits: `MutCheck()` for MutCheck(dummy: i32)).
+                    // Constructors never partially apply; Bug #160 currying is
+                    // for plain functions only.
+                    let callee_is_ctor = match &ast.expr(*callee).node {
+                        Expr::Ident(name) => {
+                            self.sema_result.ctor_def_has(name)
+                                && matches!(
+                                    self.arena.get(self.arena.resolve(return_type)),
+                                    Type::Adt(_)
+                                )
                         }
+                        _ => false,
+                    };
+                    if params.len() != args.len() && !callee_is_ctor {
+                        // Arity mismatch, both directions (Bug #160 rev.2):
+                        // under-arity used to be typed as a "default currying"
+                        // partial application Fn(remaining) -> ret — a promise no
+                        // layer kept: IR eager-calls locals with garbage-filled
+                        // slots and hands cross-module bare calls a Partial value
+                        // that dies in match scrutinees (the "async bare-call
+                        // null" family). Hard error now, same as module-qualified
+                        // and over-arity; constructors keep zero-fill defaults.
+                        let sp = ast.expr(expr).span;
+                        let desc = self.call_callee_desc(*callee, ast);
+                        self.arity_error(&desc, params.len(), args.len(), sp.line, sp.column);
+                        for (i, &arg) in args.iter().enumerate() {
+                            let hint = params.get(i).copied();
+                            let _ = self.infer_expr(arg, ast, env, hint);
+                        }
+                        if let Some(exp) = expected {
+                            self.unify_or_constrain(return_type, exp);
+                        }
+                        return return_type;
+                    }
+                    for (&param_ty, &arg) in params.iter().zip(args.iter()) {
+                        let arg_ty = self.infer_expr(arg, ast, env, Some(param_ty));
+                        // Hard-concrete mismatch fails now; TypeVars keep the
+                        // constraint path (see unify_call_arg).
+                        let sp = ast.expr(arg).span;
+                        self.unify_call_arg(param_ty, arg_ty, sp.line, sp.column, matches!(&ast.expr(arg).node, crate::ast::Ast::Expr::NullLit));
                     }
                     // Always return the declared return type, to avoid cascading type loss from argument mismatches.
                     // If there is an expected type, unify the return type with it to solve pending TypeVars in the return type
@@ -288,6 +660,46 @@ impl<'a> InferContext<'a> {
                         self.unify_or_constrain(return_type, exp);
                     }
                     return return_type;
+                }
+                // Concrete non-Fn callee (array/record/str/… value in call
+                // position): the generic fallback below only *constrains*
+                // callee_ty toward a fresh Fn and stays silent on concrete
+                // mismatches, so calling a value used to compile and panic at
+                // runtime ("input is not callable"). Mirror the
+                // instantiation-mode site: hard error. Exemptions: unresolved
+                // var / Never keep the constraint fallback (generic
+                // higher-order calls, dead-code paths); ModuleRef keeps it too
+                // — the module-qualified branch above owns that case, and a
+                // bare tail-matched ctor callee resolves here (Sdump's
+                // `Mono(...)` shape) with IR-side ctor tables doing the real
+                // dispatch. Adt-typed Ident callees are the Bug #69 family:
+                // zero-field ctors are registered as VALUES (Adt-typed, not
+                // Fn), and function-local types never reach the global ctor
+                // table — `Marker()`/`Leaf()` must stay equivalent to the
+                // bare value.
+                let callee_is_adt_ident = match &ast.expr(*callee).node {
+                    Expr::Ident(_) => {
+                        matches!(self.arena.get(resolved_callee), Type::Adt(_))
+                    }
+                    _ => false,
+                };
+                if !callee_is_adt_ident
+                    && !matches!(
+                        self.arena.get(resolved_callee),
+                        Type::TypeVar(_) | Type::Unknown | Type::Never | Type::ModuleRef(_)
+                    )
+                {
+                    let span = ast.expr(expr).span;
+                    let callee_name = self.arena.display(resolved_callee);
+                    self.add_error_at(
+                        &format!("cannot call non-function value of type '{callee_name}'"),
+                        span.line,
+                        span.column,
+                    );
+                    for &a in args.iter() {
+                        let _ = self.infer_expr(a, ast, env, None);
+                    }
+                    return self.arena.make(Type::Unknown);
                 }
                 // Fallback: infer all arguments and unify the callee with (args -> ret).
                 // (Scalar-name constructors are rejected at the top of this arm.)
@@ -316,8 +728,8 @@ impl<'a> InferContext<'a> {
         expected: Option<TypeHandle>,
     ) -> TypeHandle {
         match &ast.expr(expr).node {
-            Expr::MethodCall { recv, method, args, .. }
-            | Expr::SafeMethodCall { recv, method, args, .. } => {
+            Expr::MethodCall { recv, method, args, type_args }
+            | Expr::SafeMethodCall { recv, method, args, type_args } => {
                 // super.method(args): static dispatch to the bound trait-default
                 // layer of the enclosing type. Must be handled before anything
                 // that infers the receiver (`super` is not a value and resolves
@@ -377,6 +789,8 @@ impl<'a> InferContext<'a> {
                                 .iter()
                                 .map(|r| self.type_repr_to_handle(r))
                                 .collect();
+                            // Capture the diagnostic name before `make_adt` moves it.
+                            let ctor_desc = format!("constructor '{method}' of type '{ctor_type_name}'");
                             let ret_ty = self.arena.make_adt(ctor_type_name, Box::new([]));
                             let fn_ty = self.arena.make_fn(
                                 param_types.into_boxed_slice(),
@@ -384,11 +798,23 @@ impl<'a> InferContext<'a> {
                             );
                             let (params, return_type) = self.arena.fn_parts(fn_ty);
                             let params: Vec<TypeHandle> = params.to_vec();
-                            if params.len() == args.len() {
-                                for (&param_ty, &arg) in params.iter().zip(args.iter()) {
-                                    let arg_ty = self.infer_expr(arg, ast, env, Some(param_ty));
-                                    self.unify_or_constrain(param_ty, arg_ty);
-                                }
+                            if args.len() > params.len() {
+                                // Constructors never partially apply (Bug #160): over-
+                                // arity is a hard error — the extra arguments would be
+                                // silently dropped. Under-arity stays legacy default
+                                // construction (IR zero-fills the missing fields).
+                                let sp = ast.expr(expr).span;
+                                self.arity_error(
+                                    &ctor_desc,
+                                    params.len(),
+                                    args.len(),
+                                    sp.line,
+                                    sp.column,
+                                );
+                            }
+                            for (&param_ty, &arg) in params.iter().zip(args.iter()) {
+                                let arg_ty = self.infer_expr(arg, ast, env, Some(param_ty));
+                                self.unify_or_constrain(param_ty, arg_ty);
                             }
                             if let Some(exp) = expected {
                                 self.unify_or_constrain(return_type, exp);
@@ -415,15 +841,30 @@ impl<'a> InferContext<'a> {
                     }
                 }
 
+                let saved_recv_pos = self.in_recv_position;
+                self.in_recv_position = true;
+                let saved_async_target = self.async_call_target;
+                if *method == "await" && args.is_empty() {
+                    self.async_call_target = Some(*recv);
+                }
                 let recv_ty = self.infer_expr(*recv, ast, env, None);
-                if std::env::var("FROND_TRACE_CTOR").is_ok() && *method == "empty" {
-                    if let crate::ast::Ast::Expr::Ident(rn) = &ast.expr(*recv).node {
-                        eprintln!(
-                            "[method-sugar] recv {} -> {:?}",
-                            rn,
-                            self.arena.get(self.arena.resolve(recv_ty))
-                        );
-                    }
+                self.async_call_target = saved_async_target;
+                self.in_recv_position = saved_recv_pos;
+                // Case #1 root cure (deferred method dispatch): a bare
+                // TypeVar/Unknown receiver supports no type-driven dispatch,
+                // and the Path-0 free-fn fallback below MUST NOT eagerly unify
+                // it with the first same-named candidate (a pending
+                // w.method_slots chain got hijacked by types.Arena.get(a, h)
+                // this way). Record the call; the post-solver retry pass
+                // (check_module_with_env step 9.2) re-infers it once the
+                // receiver is bound.
+                let bare_var_recv = self.instantiation_ctx.is_none()
+                    && matches!(
+                        self.arena.get(self.arena.resolve(recv_ty)),
+                        Type::TypeVar(_) | Type::Unknown
+                    );
+                if bare_var_recv {
+                    self.deferred_method_calls.push((expr, env));
                 }
 
                 // Path 0a: ModuleRef recv → module-path function call.
@@ -432,6 +873,15 @@ impl<'a> InferContext<'a> {
                 let recv_resolved_0a = self.arena.resolve(recv_ty);
                 if let Type::ModuleRef(_) = self.arena.get(recv_resolved_0a) {
                     let (mod_path, module_env) = self.arena.module_ref_parts(recv_resolved_0a);
+                    // Own the path up front: the module_func_call_targets
+                    // insert below outlives the mutable calls (instantiate/
+                    // infer) that end the arena borrow.
+                    if self.private_std_function(module_env, method) {
+                        let sp = ast.expr(expr).span;
+                        self.private_function_error(method, sp.line, sp.column);
+                        return self.arena.make(Type::Void);
+                    }
+                    let mod_path_owned: Box<str> = mod_path.into();
                     let found = self.sema_result.env.lookup_local(module_env, method);
                     // Directory-module semantics: when lookup_local misses in the current module env,
                     // search sibling modules in the same directory (e.g. Math.sqrt where sqrt lives in Power.frond,
@@ -440,15 +890,57 @@ impl<'a> InferContext<'a> {
                         self.lookup_sibling_module_fn(mod_path, module_env, method)
                     });
                     if let Some(fn_ty) = found {
-                        let inst_fn = self.instantiate_fn_type(fn_ty);
+                        let fn_ty = self.select_function_pair(expr, fn_ty);
+                        let inst_fn = self.consume_turbofish_hints(fn_ty, type_args, ast);
                         if let Type::Fn(_) = self.arena.get(inst_fn) {
                             let (params, return_type) = self.arena.fn_parts(inst_fn);
                             let params: Vec<TypeHandle> = params.to_vec();
+                            if params.len() != args.len() {
+                                // Module-qualified calls have no partial-application
+                                // semantics (Bug #160): wrong arity is a hard error, never
+                                // a min()-truncated launch that garbage-fills the missing
+                                // parameter slots at runtime (the "async bare-call null").
+                                let sp = ast.expr(expr).span;
+                                    self.arity_error(
+                                        &format!("function '{mod_path_owned}.{method}'"),
+                                        params.len(),
+                                        args.len(),
+                                        sp.line,
+                                        sp.column,
+                                    );
+                            }
                             let n = params.len().min(args.len());
                             for i in 0..n {
                                 let arg_ty = self.infer_expr(args[i], ast, env, Some(params[i]));
                                 let sp = ast.expr(args[i]).span;
                                 self.unify_call_arg(params[i], arg_ty, sp.line, sp.column, matches!(&ast.expr(args[i]).node, crate::ast::Ast::Expr::NullLit));
+                            }
+                            // Qualified-constructor adjudication (S2 doctrine):
+                            // when the module binding is the constructor Fn
+                            // (its return Adt owns a constructor of this name),
+                            // record the canonical type so IR's ID path builds
+                            // the right record — the bare-name string fallback
+                            // there mis-picks when several modules declare
+                            // same-named types.
+                            let ret_resolved = self.arena.resolve(return_type);
+                            if let Type::Adt(_) = self.arena.get(ret_resolved) {
+                                let (adt_name, _) = self.arena.adt_parts(ret_resolved);
+                                let is_module_ctor = self
+                                    .sema_result
+                                    .get_ctor_defs(method)
+                                    .iter()
+                                    .any(|c| c.type_name.as_ref() == adt_name);
+                                if is_module_ctor {
+                                    let rec_mod = self
+                                        .instantiation_ctx
+                                        .as_ref()
+                                        .map(|i| i.module_name.clone())
+                                        .unwrap_or_else(|| self.current_module_name.clone());
+                                    let call_expr = expr.0 as u64;
+                                    let adt_owned = adt_name.to_string();
+                                    self.sema_result
+                                        .record_ctor_resolution(&rec_mod, call_expr, &adt_owned);
+                                }
                             }
                             // Mark recv as a module-function-call receiver so IR compilation does not pass recv.
                             // (Consistent with path 0b: ModuleRef recv has Module.fun(args) semantics.)
@@ -457,7 +949,50 @@ impl<'a> InferContext<'a> {
                                 recv.0 as u64,
                             );
                             self.sema_result.module_func_recv_exprs.insert(recv_key);
+                            // Root fix for module short-name collisions: record
+                            // the import-resolved module path so IR binds this
+                            // call by the full mangled key ("sub.Parse.parse")
+                            // instead of the contested short key ("Parse.parse"
+                            // vs "std.json.Parse.parse").
+                            self.sema_result
+                                .module_func_call_targets
+                                .insert(recv_key, mod_path_owned.clone());
                             return return_type;
+                        }
+                    }
+                    // Zero-arg constructor with '()' syntax (`A.TEf()`): the
+                    // module binding is the constructor VALUE (Adt), not a
+                    // Fn — mirror the bare `Unit()` form (Bug #69 family).
+                    // Record the ctor resolution so IR builds the nullary
+                    // record-construct on the ID path.
+                    if let Some(binding) = found {
+                        if args.is_empty() {
+                            let v_resolved = self.arena.resolve(binding);
+                            if let Type::Adt(_) = self.arena.get(v_resolved) {
+                                let (adt_name, _) = self.arena.adt_parts(v_resolved);
+                                let is_module_ctor = self
+                                    .sema_result
+                                    .get_ctor_defs(method)
+                                    .iter()
+                                    .any(|c| c.type_name.as_ref() == adt_name);
+                                if is_module_ctor {
+                                    let rec_mod = self
+                                        .instantiation_ctx
+                                        .as_ref()
+                                        .map(|i| i.module_name.clone())
+                                        .unwrap_or_else(|| self.current_module_name.clone());
+                                    let call_expr = expr.0 as u64;
+                                    let adt_owned = adt_name.to_string();
+                                    self.sema_result
+                                        .record_ctor_resolution(&rec_mod, call_expr, &adt_owned);
+                                    let recv_key = module_expr_key(
+                                        &self.current_module_name,
+                                        recv.0 as u64,
+                                    );
+                                    self.sema_result.module_func_recv_exprs.insert(recv_key);
+                                    return binding;
+                                }
+                            }
                         }
                     }
                 }
@@ -468,16 +1003,19 @@ impl<'a> InferContext<'a> {
                 // Typical scenario: after `import std.time.Duration`, Duration.from_millis(100),
                 // where Duration is both a type and a module (file with the same name; predefine redefine overwrote the ModuleRef).
                 if let Type::Fn(_) = self.arena.get(recv_resolved_0a) {
+                    // Turbofish on the ctor-fn recv () binds the
+                    // CTOR's own params; the callee below gets its own hint
+                    // consumption (see inst_fn below).
                     let (_, ret_ty) = self.arena.fn_parts(recv_resolved_0a);
                     let ret_resolved = self.arena.resolve(ret_ty);
                     if let Type::Adt(_) = self.arena.get(ret_resolved) {
-                        let (type_name, _) = self.arena.adt_parts(ret_resolved);
+                        let type_name = self.arena.adt_parts(ret_resolved).0.to_string();
                         // ctor_module_envs is keyed by the BARE ctor name —
                         // a canonical (module-qualified) type name matches by
                         // tail segment.
                         let mod_env = self
                             .ctor_module_envs
-                            .get(type_name)
+                            .get(&type_name)
                             .or_else(|| {
                                 type_name
                                     .rsplit('.')
@@ -486,6 +1024,7 @@ impl<'a> InferContext<'a> {
                             });
                         if let Some(&mod_env) = mod_env {
                             if let Some(fn_ty) = self.sema_result.env.lookup_local(mod_env, method) {
+                                let fn_ty = self.select_function_pair(expr, fn_ty);
                                 // Guard: `TypeName.method(args)` must not dispatch to a TYPE
                                 // method. Type methods carry an implicit `this` at param slot 0
                                 // while this call site passes no receiver, so the IR would land
@@ -493,21 +1032,21 @@ impl<'a> InferContext<'a> {
                                 // Type methods are callable via an instance `x.m(args)` or the
                                 // bare form `m(recv, args)`; factories belong at module level
                                 // (e.g. Instant.now()).
-                                let is_type_method = self.sema_result.get_type_def(type_name)
+                                let is_type_method = self.sema_result.get_type_def(&type_name)
                                     .map(|def| def.methods.iter().any(|m| m.name.as_ref() == *method))
                                     .unwrap_or(false);                                if is_type_method {
                                     let span = ast.expr(expr).span;
                                     self.add_error_at(
                                         &format!(
                                             "method '{}.{}' cannot be called through the type name; call it on an instance (x.{}(..)) or via the bare form {}(instance, ..), or move the factory to module level",
-                                            display_type_name(type_name), method, method, method
+                                            display_type_name(&type_name), method, method, method
                                         ),
                                         span.line,
                                         span.column,
                                     );
                                     return self.arena.fresh_type_var();
                                 }
-                                let inst_fn = self.instantiate_fn_type(fn_ty);
+                                let inst_fn = self.consume_turbofish_hints(fn_ty, type_args, ast);
                                 if let Type::Fn(_) = self.arena.get(inst_fn) {
                                     let (params, return_type) = self.arena.fn_parts(inst_fn);
                                     let params: Vec<TypeHandle> = params.to_vec();
@@ -532,7 +1071,26 @@ impl<'a> InferContext<'a> {
 
                 // Language-level intrinsic tagging: await/recv are recognized uniformly by sema
                 // and registered into method_dispatches for IR consumption (eliminates IR-side string guards).
-                // await is a general suspend semantic (for all types); recv is tagged only for Channel/Receiver types.
+                // Await accepts async results and the event sources supported by the runtime.
+                if *method == "await" && args.is_empty() {
+                    let nominal_timer = self
+                        .arena
+                        .type_name_concrete(recv_resolved_0a)
+                        .is_some_and(|name| name.rsplit('.').next() == Some("Timer"));
+                    let awaitable = nominal_timer || matches!(
+                        self.arena.get(recv_resolved_0a),
+                        Type::Async(_) | Type::Channel(_) | Type::Receiver(_) | Type::Timer(_)
+                    );
+                    if !awaitable {
+                        let span = ast.expr(expr).span;
+                        self.add_error_at(
+                            "await() requires an Async<T>, Timer, Channel<T>, or Receiver<T> value",
+                            span.line,
+                            span.column,
+                        );
+                        return self.make_builtin(Type::Void);
+                    }
+                }
                 {
                     let intrinsic = if *method == "await" && args.is_empty() {
                         Some(crate::sema::Sema::IntrinsicKind::Await)
@@ -567,15 +1125,80 @@ impl<'a> InferContext<'a> {
                 // Path 1 (preferred): type-aware method lookup.
                 // lookup_method_type looks up the receiver's type against witness_table / func_sigs / builtin methods,
                 // ensuring same-named methods (e.g. Instant.add_duration vs DateTime.add_duration) dispatch to the correct signature.
+                let prefer_async_method = self.async_call_target == Some(expr);
+                let old_prefer_async = self.prefer_async_method;
+                self.prefer_async_method = prefer_async_method;
                 let method_fn_ty = {
                     let call_span = ast.expr(expr).span;
                     self.lookup_method_type(recv_ty, method, call_span.line, call_span.column)
                 };
+                self.prefer_async_method = old_prefer_async;
                 if let Some(fn_ty) = method_fn_ty {
                     let inst_fn = self.instantiate_fn_type(fn_ty);
                     if let Type::Fn(_) = self.arena.get(inst_fn) {
+                        if let Type::Trait(_) | Type::TraitObject(_) = self.arena.get(self.arena.resolve(recv_ty)) {
+                            let trait_name = match self.arena.get(self.arena.resolve(recv_ty)) {
+                                Type::Trait(_) => self.arena.trait_parts(self.arena.resolve(recv_ty)).0.to_string(),
+                                _ => self.arena.trait_object_parts(self.arena.resolve(recv_ty)).0.to_string(),
+                            };
+                            if let (Some(trait_idx), Some(method_idx)) = (
+                                self.sema_result.trait_def_idx(&trait_name),
+                                self.sema_result.get_trait_def(&trait_name).and_then(|td| {
+                                    td.methods.iter().position(|m| m.name.as_ref() == *method && m.is_async == prefer_async_method)
+                                }),
+                            ) {
+                                let key = crate::sema::Sema::module_expr_key(&self.current_module_name, expr.0 as u64);
+                                self.sema_result.trait_dispatch_targets.insert(key, (trait_idx, method_idx as u16));
+                            }
+                        }
+                        // S4: record the resolved dispatch target — the recv's
+                        // Adt name → type_def_idx, then the method's position
+                        // in its method table. IR path-2 consumes this first.
+                        let recv_resolved = self.arena.resolve(recv_ty);
+                        if let Type::Adt(_) = self.arena.get(recv_resolved) {
+                            let (recv_type_name, _) = self.arena.adt_parts(recv_resolved);
+                            if let Some(tidx) = self.sema_result.type_def_idx(recv_type_name) {
+                                if let Some(def) = self.sema_result.type_defs.get(&tidx) {
+                                    let candidates: Vec<_> = def.methods.iter().enumerate()
+                                        .filter(|(_, m)| m.name.as_ref() == *method)
+                                        .collect();
+                                    let selected = if candidates.len() <= 1 {
+                                        candidates.first().map(|(i, _)| *i)
+                                    } else {
+                                        candidates.iter()
+                                            .find(|(_, m)| m.is_async == prefer_async_method)
+                                            .map(|(i, _)| *i)
+                                    };
+                                    if let Some(midx) = selected {
+                                        let rec_mod = self
+                                            .instantiation_ctx
+                                            .as_ref()
+                                            .map(|i| i.module_name.clone())
+                                            .unwrap_or_else(|| self.current_module_name.clone());
+                                        self.sema_result.record_dispatch_target(
+                                            &rec_mod,
+                                            expr.0 as u64,
+                                            tidx,
+                                            midx as u16,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let (params, return_type) = self.arena.fn_parts(inst_fn);
+                        let selected_async = matches!(self.arena.get(self.arena.resolve(return_type)), Type::Async(_));
+                        let method_key = crate::sema::Sema::module_expr_key(&self.current_module_name, expr.0 as u64);
+                        self.sema_result.method_async_calls.insert(method_key, selected_async);
                         let params: Vec<TypeHandle> = params.to_vec();
+                        // Bind the signature's type parameters from the RECEIVER
+                        // (this occupies param slot 0). Without this, wits.get(i)
+                        // on List<WEnt> left T pending (the args pin nothing about
+                        // it), coalesce/field chains kept pending vars alive, and
+                        // downstream method calls on them fell into the poisoned
+                        // Path-0 free-fn fallback (case #1).
+                        if !params.is_empty() {
+                            let _ = self.arena.unify(params[0], recv_ty);
+                        }
                         // The first parameter is self; skip it.
                         let n = params.len().min(args.len() + 1);
                         for i in 1..n {
@@ -590,11 +1213,16 @@ impl<'a> InferContext<'a> {
                 // Path 0 (fallback): look up a binding named after the method as an Fn type in env (free function with a self parameter).
                 // Use lookup_with_pred to skip same-named non-function bindings (e.g. a local variable shadowing a free function).
                 // In Frond `recv.method(args)` is sugar for `method(recv, args)`.
+                // SKIPPED for bare-var receivers (case #1): the eager
+                // unify(params[0], var) below is the hijack vector; the
+                // deferred retry pass resolves these after solving.
+                if !bare_var_recv {
                 if let Some(fn_ty) = self.sema_result.env.lookup_with_pred(env, method, |ty| {
                     let r = self.arena.resolve(ty);
                     matches!(self.arena.get(r), Type::Fn(_))
                 }) {
-                    let inst_fn = self.instantiate_fn_type(fn_ty);
+                    let fn_ty = self.select_function_pair(expr, fn_ty);
+                    let inst_fn = self.consume_turbofish_hints(fn_ty, type_args, ast);
                     if let Type::Fn(_) = self.arena.get(inst_fn) {
                         let (params, return_type) = self.arena.fn_parts(inst_fn);
                         let params: Vec<TypeHandle> = params.to_vec();
@@ -650,6 +1278,7 @@ impl<'a> InferContext<'a> {
                         }
                         // Not a candidate: fall through to the paths below.
                     }
+                }
                 }
 
                 // await is a general suspend semantic: it produces no value; it only suspends the frame waiting for an event.
@@ -741,6 +1370,23 @@ impl<'a> InferContext<'a> {
         }
     }
 
+
+    /// HM turbofish consumption for method-sugar calls (instantiation-time
+    /// binding; see instantiate_fn_type_with_hints). Returns the instantiated
+    /// signature: plain when no hints, hint-bound otherwise.
+    pub(super) fn consume_turbofish_hints(
+        &mut self,
+        fn_ty: TypeHandle,
+        type_args: &Option<std::vec::Vec<AstTypeRef>>,
+        ast: &AstArena<'_>,
+    ) -> TypeHandle {
+        let hints: &[AstTypeRef] = type_args.as_deref().unwrap_or(&[]);
+        if hints.is_empty() {
+            return self.instantiate_fn_type(fn_ty);
+        }
+        self.instantiate_fn_type_with_hints(fn_ty, hints, ast)
+    }
+
     /// Builds a Type::Fn type from the owned data of a MethodSigInfo.
     /// Both parameters and the return type are fully resolved from TypeRepr via type_repr_to_handle,
     /// correctly handling nested generics (e.g. Async<Throw<T, E>>), arrays, Nullable, and other compound types,
@@ -788,7 +1434,7 @@ impl<'a> InferContext<'a> {
                     return self.make_builtin_generic(name.clone(), args_box);
                 }
                 // trait definition → Trait type (module-scoped canonical).
-                if self.sema_result.get_trait_def(name).is_some() {
+                if self.sema_result.is_trait_annotation(name) {
                     let canonical = self.sema_result.resolve_trait_key(name);
                     return self.arena.make_trait(canonical.into(), args_box);
                 }
@@ -822,9 +1468,9 @@ impl<'a> InferContext<'a> {
                 let r = self.type_repr_to_handle(return_type);
                 self.arena.make_fn(p.into_boxed_slice(), r)
             }
-            TypeRepr::Array(elem, _) => {
+            TypeRepr::Array(elem, size) => {
                 let elem_ty = self.type_repr_to_handle(elem);
-                self.arena.make_array(elem_ty, None)
+                self.arena.make_fixed_array(elem_ty, *size)
             }
         }
     }
@@ -851,6 +1497,7 @@ impl<'a> InferContext<'a> {
     ) -> TypeHandle {
         use crate::sema::Sema::MethodBinding;
         let span = ast.expr(expr).span;
+        let is_async = self.async_call_target == Some(expr);
 
         // ── Base-type super (inheritance): when the enclosing type has
         // concrete bases and the method lives on one of them, super.m targets
@@ -878,7 +1525,7 @@ impl<'a> InferContext<'a> {
                     .unwrap_or_default();
                 let mut hits: Vec<(&Box<str>, u16)> = Vec::new();
                 for b in &bases {
-                    if let Some(mi) = self.sema_result.lookup_method_idx(b.as_ref(), method) {
+                    if let Some(mi) = self.sema_result.lookup_method_idx_mode(b.as_ref(), method, is_async) {
                         hits.push((b, mi));
                     }
                 }
@@ -929,7 +1576,7 @@ impl<'a> InferContext<'a> {
                             let key = module_expr_key(&self.current_module_name, expr.0 as u64);
                             self.sema_result
                                 .super_base_dispatches
-                                .insert(key, (b.clone(), method.into()));
+                                .insert(key, (b.clone(), method.into(), is_async));
                             return return_type;
                         }
                     }
@@ -951,7 +1598,7 @@ impl<'a> InferContext<'a> {
                     self.sema_result
                         .get_trait_def(p.as_ref())
                         .map(|td| {
-                            td.methods.iter().any(|m| m.name.as_ref() == method && m.has_body)
+                            td.methods.iter().any(|m| m.name.as_ref() == method && m.is_async == is_async && m.has_body)
                         })
                         .unwrap_or(false)
                 })
@@ -997,7 +1644,7 @@ impl<'a> InferContext<'a> {
                         td.methods
                             .iter()
                             .enumerate()
-                            .find(|(_, m)| m.name.as_ref() == method)
+                            .find(|(_, m)| m.name.as_ref() == method && m.is_async == is_async)
                             .map(|(i, m)| (i as u16, m.param_count, m.return_type, m.has_body))
                     });
                     let Some((method_idx, param_count, return_type, has_body)) = sig else {
@@ -1020,11 +1667,7 @@ impl<'a> InferContext<'a> {
                         );
                         return self.arena.fresh_type_var();
                     }
-                    let trait_idx = self
-                        .sema_result
-                        .trait_def_index
-                        .get(parent.as_ref())
-                        .copied();
+                    let trait_idx = self.sema_result.trait_def_idx(parent.as_ref());
                     let Some(trait_idx) = trait_idx else {
                         self.add_error_at(
                             &format!("super: parent trait '{parent}' index missing"),
@@ -1087,7 +1730,7 @@ impl<'a> InferContext<'a> {
 
         let binding = self
             .sema_result
-            .resolve_method_binding(&traits, &type_name, method);
+            .resolve_method_binding(&traits, &type_name, method, is_async);
         let trait_name: Box<str> = match binding {
             MethodBinding::Bound { trait_name, .. } => trait_name,
             MethodBinding::Ambiguous(list) => {
@@ -1117,12 +1760,12 @@ impl<'a> InferContext<'a> {
         };
 
         // Trait method signature (position + shape) for type-checking the call.
-        let trait_idx = self.sema_result.trait_def_index.get(trait_name.as_ref()).copied();
+        let trait_idx = self.sema_result.trait_def_idx(trait_name.as_ref());
         let sig = self.sema_result.get_trait_def(trait_name.as_ref()).and_then(|td| {
             td.methods
                 .iter()
                 .enumerate()
-                .find(|(_, m)| m.name.as_ref() == method)
+                .find(|(_, m)| m.name.as_ref() == method && m.is_async == is_async)
                 .map(|(i, m)| (i as u16, m.param_count, m.return_type, m.has_body))
         });
         let (trait_idx, method_idx, param_count, return_type, has_body) =
@@ -1180,6 +1823,7 @@ impl<'a> InferContext<'a> {
                 type_name.clone(),
                 trait_name.clone(),
                 method.into(),
+                is_async,
             ));
             return ret_ty;
         }
@@ -1232,9 +1876,8 @@ impl<'a> InferContext<'a> {
                     self.sema_result.get_type_def(tn)
                 } else {
                     self.sema_result
-                        .type_def_index
-                        .get(tn)
-                        .and_then(|&i| self.sema_result.type_defs.get(&i))
+                        .type_def_idx(tn)
+                        .and_then(|i| self.sema_result.type_defs.get(&i))
                 };
                 def.and_then(|d| d.constructors.first().map(|c| c.def_module.clone()))
             });
@@ -1317,7 +1960,7 @@ impl<'a> InferContext<'a> {
             }
         }
 
-        let result = self.lookup_method_type_inner(resolved, method);
+                let result = self.lookup_method_type_inner(resolved, method);
         if pushed_bindings {
             self.pop_type_bindings();
         }
@@ -1336,7 +1979,11 @@ impl<'a> InferContext<'a> {
                 // For a trait type (e.g. l: Logger), look up trait_def.methods directly to restore the method signature;
                 // parameters use fresh_type_var (a trait method's exact parameter types are determined by the implementing type).
                 if let Some(td) = self.sema_result.get_trait_def(name) {
-                    if let Some(sig) = td.methods.iter().find(|m| m.name.as_ref() == method) {
+                    if let Some(sig) = select_trait_method(
+                        td.methods.iter(),
+                        method,
+                        self.prefer_async_method,
+                    ) {
                         // params[0] is self, bound to the receiver type (resolved) to avoid producing an orphan TypeVar;
                         // the remaining parameters still use fresh_type_var (exact types are determined by the implementing type).
                         let params: Vec<TypeHandle> = (0..sig.param_count)
@@ -1360,13 +2007,18 @@ impl<'a> InferContext<'a> {
                         let sig = self
                             .sema_result
                             .get_trait_def(trait_name)
-                            .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == method))
+                            .and_then(|td| select_trait_method(
+                                td.methods.iter(),
+                                method,
+                                self.prefer_async_method,
+                            ))
                             .or_else(|| {
-                                self.sema_result
-                                    .trait_effective_methods(trait_name)
-                                    .into_iter()
-                                    .find(|(_, m)| m.name.as_ref() == method)
-                                    .map(|(_, m)| m)
+                                let methods = self.sema_result.trait_effective_methods(trait_name);
+                                select_trait_method(
+                                    methods.into_iter().map(|(_, sig)| sig),
+                                    method,
+                                    self.prefer_async_method,
+                                )
                             });
                         if let Some(sig) = sig {
                             let params: Vec<TypeHandle> = (0..sig.param_count)
@@ -1394,25 +2046,26 @@ impl<'a> InferContext<'a> {
 
         // v2 convergence: path 1 — query witness_table (trait method dispatch, indexed by type_id).
         if let Some(ref name) = type_name {
-            let type_id = self
-                .sema_result
-                .type_def_index
-                .get(name.as_str())
-                .map(|&idx| dynamic_type_id(idx));
+            let type_id = self.sema_result.type_def_idx(name.as_str())
+                .map(|idx| dynamic_type_id(idx));
             if let Some(tid) = type_id {
-                for entry in self.witness_table.entries() {
+                for entry in self.sema_result.witness_table.entries() {
                     if entry.type_id != tid {
                         continue;
                     }
                     // Get the signature from TypeDefInfo.methods (looked up by method_name).
                     // Extract owned data to release the sema_result borrow.
                     let sig_data: Option<(Vec<TypeRepr>, Option<TypeRepr>)> =
-                        if let Some(&type_idx) = self.sema_result.type_def_index.get(name.as_str()) {
-                            self.sema_result.type_defs[&type_idx]
-                                .methods
-                                .iter()
-                                .find(|m| m.name.as_ref() == method)
-                                .map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
+                        if let Some(type_idx) = self.sema_result.type_def_idx(name.as_str()) {
+                                    let candidates: Vec<_> = self.sema_result.type_defs[&type_idx]
+                                        .methods.iter().filter(|m| m.name.as_ref() == method).collect();
+                            let selected = if candidates.len() <= 1 {
+                                candidates.first().copied()
+                            } else {
+                                candidates.iter().copied()
+                                    .find(|sig| sig.is_async == self.prefer_async_method)
+                            };
+                            selected.map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
                         } else {
                             None
                         };
@@ -1425,12 +2078,12 @@ impl<'a> InferContext<'a> {
                     let trait_sig_data: Option<(u8, TypeHandle)> =
                         self.sema_result
                             .get_trait_def(entry.trait_name.as_ref())
-                            .and_then(|td| {
-                                td.methods
-                                    .iter()
-                                    .find(|m| m.name.as_ref() == method)
-                                    .map(|m| (m.param_count, m.return_type))
-                            });
+                            .and_then(|td| select_trait_method(
+                                td.methods.iter(),
+                                method,
+                                self.prefer_async_method,
+                            ))
+                            .map(|m| (m.param_count, m.return_type));
                     if let Some((param_count, return_type)) = trait_sig_data {
                         // params[0] is self, bound to the receiver type (resolved) to avoid producing an orphan TypeVar;
                         // the remaining parameters use fresh_type_var (exact types are determined by the implementing type).
@@ -1450,10 +2103,12 @@ impl<'a> InferContext<'a> {
         let trait_sig_data: Option<(u8, TypeHandle)> =
             if let Type::TraitObject(_) = self.arena.get(resolved) {
                 let (_, method_sigs) = self.arena.trait_object_parts(resolved);
-                method_sigs
-                    .iter()
-                    .find(|m| m.name.as_ref() == method)
-                    .map(|sig| (sig.param_count, sig.return_type))
+                select_trait_method(
+                    method_sigs.iter(),
+                    method,
+                    self.prefer_async_method,
+                )
+                .map(|sig| (sig.param_count, sig.return_type))
             } else {
                 None
             };
@@ -1469,12 +2124,16 @@ impl<'a> InferContext<'a> {
         // v2 convergence: path 2 — query TypeDefInfo.methods (the type's own methods, indexed by method_idx).
         if let Some(ref name) = type_name {
             let sig_data: Option<(Vec<TypeRepr>, Option<TypeRepr>)> =
-                if let Some(&type_idx) = self.sema_result.type_def_index.get(name.as_str()) {
-                    self.sema_result.type_defs[&type_idx]
-                        .methods
-                        .iter()
-                        .find(|m| m.name.as_ref() == method)
-                        .map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
+                if let Some(type_idx) = self.sema_result.type_def_idx(name.as_str()) {
+                    let candidates: Vec<_> = self.sema_result.type_defs[&type_idx]
+                        .methods.iter().filter(|m| m.name.as_ref() == method).collect();
+                    let selected = if candidates.len() <= 1 {
+                        candidates.first().copied()
+                    } else {
+                        candidates.iter().copied()
+                            .find(|sig| sig.is_async == self.prefer_async_method)
+                    };
+                    selected.map(|sig| (sig.param_type_reprs.to_vec(), sig.return_type_repr.clone()))
                 } else {
                     None
                 };
@@ -1528,6 +2187,34 @@ impl<'a> InferContext<'a> {
         Some(self.type_repr_to_handle(&repr))
     }
 
+    // Resolve composite field types against the receiver, even when the
+    // receiver is itself an expression (for example, cells[i].value).
+    pub(super) fn receiver_field_type(
+        &mut self,
+        receiver: TypeHandle,
+        repr: &TypeRepr,
+        params: &[Box<str>],
+    ) -> TypeHandle {
+        if params.is_empty() {
+            return self.type_repr_to_handle(repr);
+        }
+        let args = match self.arena.get(receiver) {
+            Type::Adt(_) => self.arena.adt_parts(receiver).1,
+            Type::Generic(_) => self.arena.generic_parts(receiver).1,
+            _ => return self.type_repr_to_handle(repr),
+        };
+        if args.len() != params.len() {
+            return self.type_repr_to_handle(repr);
+        }
+        self.type_binding_stack.push();
+        for (param, &arg) in params.iter().zip(args.iter()) {
+            self.type_binding_stack.insert_top(param, arg);
+        }
+        let ty = self.type_repr_to_handle(repr);
+        self.pop_type_bindings();
+        ty
+    }
+
     /// Looks up the field type for an object type.
     /// line/column are used to locate errors when the field does not exist (passed in by the caller from the AST span).
     pub(super) fn lookup_field_type(&mut self, recv_ty: TypeHandle, field: &str, line: u32, column: u32) -> TypeHandle {
@@ -1549,6 +2236,10 @@ impl<'a> InferContext<'a> {
         // On miss, report an error; no string concatenation or prefix check is needed.
         if let Type::ModuleRef(_) = self.arena.get(resolved) {
             let (path, module_env) = self.arena.module_ref_parts(resolved);
+            if self.private_std_function(module_env, field) {
+                self.private_function_error(field, line, column);
+                return self.arena.make(Type::Unknown);
+            }
             if let Some(sym_ty) = self.sema_result.env.lookup_local(module_env, field) {
                 return sym_ty;
             }
@@ -1583,7 +2274,8 @@ impl<'a> InferContext<'a> {
                         .find(|c| c.field_names.iter().any(|fname| fname.as_deref() == Some(field)))
                         .and_then(|ctor| ctor.field_type_reprs.get(idx).cloned())
                     {
-                        return self.type_repr_to_handle(&repr);
+                        let params = def.type_params.clone();
+                        return self.receiver_field_type(resolved, &repr, &params);
                     }
                     return self.arena.fresh_type_var();
                 }

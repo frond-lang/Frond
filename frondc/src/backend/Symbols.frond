@@ -1,0 +1,53 @@
+import sema.Semares
+import sema.Data
+import std.core.types.Str
+
+pub fun mangle(name: str): str {
+    if name == "main" {
+        return "main"
+    }
+    "frond_" + name
+}
+
+// ── Cross-module lookup ───────────────────────────────────────────────
+
+// Return the module-specific signature environment, falling back to the root environment when none exists.
+pub fun env_of_module(s: SemaRes, mod_name: str, root_env: u32): u32 {
+    match Semares.module_logical_path(mod_name) {
+        null => root_env
+        el => {
+            match s.module_envs.get(el ?? "") {
+                null => root_env
+                me => me ?? root_env
+            }
+        }
+    }
+}
+
+// Keep the entry module’s mangle-generated symbol names for ABI compatibility.
+// Include the module path in dependency symbols to prevent same-named functions in different modules from colliding.
+pub fun mangled_mod_fn(entry_name: str, mod_name: str, fname: str): str {
+    if mod_name == entry_name {
+        return mangle(fname)
+    }
+    var mp = mod_name
+    if Str.ends_with(mp, ".frond") {
+        mp = Str.substring(mp, 0, mp.len() - (6 as usize))
+    }
+    mp = Str.replace(mp, "/", "_")
+    mp = Str.replace(mp, ".", "_")
+    "frond_u_" + mp + "_" + fname
+}
+
+// Function-table key, scoped by module so same-named functions do not collide across modules.
+pub fun fn_key(mod_name: str, fname: str): str {
+    mod_name + "\u{0}" + fname
+}
+
+// The current module’s functions have already been queried at the call site. Selective imports resolve duplicate names and aliases explicitly.
+pub fun resolve_cross_module(s: SemaRes, cur_mod: str, name: str): FSig? {
+    match Semares.imported_func_sig(s, cur_mod, name) {
+        null => if s.restricted { null } else { Semares.get_func_sig(s, name) }
+        target => target
+    }
+}

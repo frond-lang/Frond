@@ -1,0 +1,212 @@
+// An owned snapshot never contains pointers into another mutator's heap.
+// Nodes hold [next, source, restored, cursor, parent, hash link], an Immix
+// header and payload, then one relocation per traced field. Unmanaged
+// references are program constants and are valid for the process lifetime.
+import builtin.address.Raw.{raw_copy, raw_load, raw_os_free, raw_store}
+import std.core.mem.internal.Storage.{zeroed}
+import std.core.mem.internal.WordBuffer.{buffer_free, buffer_get, buffer_len, buffer_new, buffer_push}
+import memory.target.heap.Immix.{extent, owner, publish_blocks, rt_frond_gc_alloc}
+import memory.target.lxr.Trace.{edge, edges}
+import memory.target.Resources.{foreign_holder, watch}
+import memory.target.concurrent.Shared.{retain_shared, drop_shared, set_transfer_error}
+import memory.target.concurrent.Threads.{retain_join, drop_join}
+
+fun transfer_kind(obj: u64): u64 {
+    val desc = raw_load(obj - 16)
+    if desc == 0 || raw_load(desc) == 0xffffffffffffffffu64 { return 0u64 }
+    raw_load(desc + 8 + raw_load(desc) * 8)
+}
+
+// An in-heap clone shares runtime identities and program constants. No
+// safepoint runs until the new graph is connected. The forwarding table
+// belongs to this call, so no mark bits on the source objects are disturbed.
+fun clone_slot(table: u64, capacity: u64, key: u64): u64 {
+    var i = ((key >> 4) ^ (key >> 13)) & (capacity - 1)
+    while raw_load(table + i * 16) != 0 && raw_load(table + i * 16) != key {
+        i = (i + 1) & (capacity - 1)
+    }
+    table + i * 16
+}
+
+fun clone_payload(obj: u64): u64 {
+    val bytes = extent(obj) - 16
+    val copy = rt_frond_gc_alloc(bytes, raw_load(obj - 16))
+    raw_copy(copy, obj, bytes)
+    copy
+}
+
+fun shared_leaf(obj: u64): bool {
+    owner(obj) == 0 || transfer_kind(obj) != 0 || foreign_holder(obj)
+}
+
+fun rt_frond_gc_clone(root: u64): u64 {
+    publish_blocks()
+    if shared_leaf(root) { return root }
+    val result = clone_payload(root)
+    if edges(root) == 0 { return result }
+    val work = buffer_new()
+    var capacity = 32u64
+    var table = zeroed(capacity * 16)
+    val first = clone_slot(table, capacity, root)
+    raw_store(first, root)
+    raw_store(first + 8, result)
+    buffer_push(work, result)
+    var count = 1u64
+    var cursor = 0u64
+    while cursor < buffer_len(work) {
+        val obj = buffer_get(work, cursor)
+        cursor = cursor + 1
+        var i = 0u64
+        while i < edges(obj) {
+            val field = edge(obj, i)
+            val child = raw_load(field)
+            if !shared_leaf(child) {
+                var slot = clone_slot(table, capacity, child)
+                if raw_load(slot) == 0 {
+                    if count * 2 >= capacity {
+                        val grown = zeroed(capacity * 32)
+                        var j = 0u64
+                        while j < capacity {
+                            val old = table + j * 16
+                            val key = raw_load(old)
+                            if key != 0 { raw_copy(clone_slot(grown, capacity * 2, key), old, 16) }
+                            j = j + 1
+                        }
+                        raw_os_free(table)
+                        table = grown
+                        capacity = capacity * 2
+                        slot = clone_slot(table, capacity, child)
+                    }
+                    val copy = clone_payload(child)
+                    raw_store(slot, child)
+                    raw_store(slot + 8, copy)
+                    count = count + 1
+                    if edges(copy) != 0 { buffer_push(work, copy) }
+                }
+                raw_store(field, raw_load(slot + 8))
+            }
+            i = i + 1
+        }
+    }
+    raw_os_free(table)
+    buffer_free(work)
+    result
+}
+
+fun free_packet(packet: u64): void {
+    var node = packet
+    while node != 0 {
+        val next = raw_load(node)
+        val kind = transfer_kind(node + 64)
+        if kind == 2 { drop_join(raw_load(node + 64)) }
+        else if kind == 3 { drop_shared(raw_load(node + 64)) }
+        raw_os_free(node)
+        node = next
+    }
+}
+
+fun bucket_for(table: u64, obj: u64): u64 {
+    table + (((obj >> 4) ^ (obj >> 13)) & 255) * 8
+}
+
+fun new_node(table: u64, parent: u64, obj: u64): u64 {
+    val size = extent(obj)
+    val node = zeroed(48 + size + edges(obj) * 8)
+    val bucket = bucket_for(table, obj)
+    raw_store(node + 8, obj)
+    raw_store(node + 32, parent)
+    raw_store(node + 40, raw_load(bucket))
+    raw_store(bucket, node)
+    raw_copy(node + 48, obj - 16, size)
+    if transfer_kind(obj) == 2 { retain_join(raw_load(obj)) }
+    else if transfer_kind(obj) == 3 { retain_shared(raw_load(obj)) }
+    node
+}
+
+fun transferable(obj: u64): bool {
+    val kind = transfer_kind(obj)
+    kind != 1 && kind != 5 && !foreign_holder(obj)
+}
+
+fun report_untransferable(obj: u64): void {
+    if transfer_kind(obj) == 1 { set_transfer_error(3) }
+    else if transfer_kind(obj) == 5 || foreign_holder(obj) { set_transfer_error(5) }
+    else { set_transfer_error(1) }
+}
+
+// An explicit DFS stack preserves aliases and cycles, and works for deep
+// lists without consuming the caller's native call stack.
+fun copy_graph(root: u64): u64 {
+    publish_blocks()
+    if root == 0 || owner(root) == 0 { return 0u64 }
+    if !transferable(root) {
+        report_untransferable(root)
+        return 0u64
+    }
+    val table = zeroed(2048)
+    defer raw_os_free(table)
+    val first = new_node(table, 0, root)
+    var tail = first
+    var node = first
+    while node != 0 {
+        val obj = raw_load(node + 8)
+        val index = raw_load(node + 24)
+        if index >= edges(obj) {
+            raw_store(node + 24, 0xffffffffffffffffu64)
+            node = raw_load(node + 32)
+        } else {
+            raw_store(node + 24, index + 1)
+            val child = raw_load(edge(obj, index))
+            if child != 0 && owner(child) != 0 {
+                var target = raw_load(bucket_for(table, child))
+                while target != 0 && raw_load(target + 8) != child { target = raw_load(target + 40) }
+                val relocation = node + 48 + extent(obj) + index * 8
+                if target == 0 {
+                    if !transferable(child) {
+                        report_untransferable(child)
+                        free_packet(first)
+                        return 0u64
+                    }
+                    target = new_node(table, node, child)
+                    raw_store(tail, target)
+                    tail = target
+                    node = target
+                }
+                raw_store(relocation, target)
+            }
+        }
+    }
+    first
+}
+
+// No collection point occurs until all references have been fixed up.
+fun thaw(packet: u64): u64 {
+    if packet == 0 { return 0u64 }
+    var node = packet
+    while node != 0 {
+        val size = extent(node + 64) - 16
+        val obj = rt_frond_gc_alloc(size, raw_load(node + 48))
+        raw_copy(obj, node + 64, size)
+        if transfer_kind(obj) == 2 {
+            retain_join(raw_load(obj))
+            watch(obj, raw_load(obj), 2)
+        } else if transfer_kind(obj) == 3 {
+            retain_shared(raw_load(obj))
+            watch(obj, raw_load(obj), 3)
+        }
+        raw_store(node + 16, obj)
+        node = raw_load(node)
+    }
+    node = packet
+    while node != 0 {
+        val obj = raw_load(node + 16)
+        var i = 0u64
+        while i < edges(obj) {
+            val target = raw_load(node + 48 + extent(obj) + i * 8)
+            if target != 0 { raw_store(edge(obj, i), raw_load(target + 16)) }
+            i = i + 1
+        }
+        node = raw_load(node)
+    }
+    raw_load(packet + 16)
+}

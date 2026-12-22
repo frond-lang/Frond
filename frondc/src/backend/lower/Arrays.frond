@@ -1,0 +1,103 @@
+import backend.Llvm
+import sema.Semares
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.Target.{array_length}
+import backend.layout.Scalar.{is_agg_kind, llty_for, tmp, ty_bits, ty_kind, ty_signed}
+import backend.layout.Types.{agg_kind, llty_for_h}
+import backend.lower.Convert.{conv_value, copy_elements}
+import backend.runtime.Alloc.{agg_size, alloc_array, alloc_text_slice, check_count, emit_trap}
+import std.ffi.FfiError
+
+pub fun arr_concat(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    fref: u64, a: TypeArena, s: SemaRes, ap: u64, bp: u64,
+    left_h: u32, right_h: u32, result_h: u32): Throw<u64, FfiError> {
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val la = Llvm.build_load(lib, builder, i64ty, ap, "left.len")?
+    val lb = Llvm.build_load(lib, builder, i64ty, bp, "right.len")?
+    val n = Llvm.build_add(lib, builder, la, lb, "len")?
+    val header = Llvm.const_int(lib, i64ty, 16u64, false)?
+    val width = agg_size(lib, ctx, cache, a, s, result_h)?
+    check_count(lib, ctx, cache, builder, fref, n, width, 16u64)?
+    val stride = Llvm.const_int(lib, i64ty, width, false)?
+    val bytes = Llvm.build_mul(lib, builder, n, stride, "bytes")?
+    val p = alloc_array(lib, builder, cache, Llvm.build_add(lib, builder, header, bytes, "size")?, is_agg_kind(agg_kind(a, s, result_h)))?
+    Llvm.build_store(lib, builder, n, p)?
+    val left = Llvm.build_inbounds_gep2(lib, builder, i8ty, ap, [header], "left.data")?
+    val right = Llvm.build_inbounds_gep2(lib, builder, i8ty, bp, [header], "right.data")?
+    val dst = Llvm.build_inbounds_gep2(lib, builder, i8ty, p, [header], "result.data")?
+    val result_ty = llty_for_h(lib, ctx, cache, a, s, result_h)?
+    val tail = Llvm.build_inbounds_gep2(lib, builder, result_ty, dst, [la], "result.tail")?
+    copy_elements(lib, ctx, builder, cache, fref, a, s, left, p, dst, la, left_h, result_h)?
+    copy_elements(lib, ctx, builder, cache, fref, a, s, right, p, tail, lb, right_h, result_h)?
+    Ok(p)
+}
+
+pub fun arr_slice(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, ap: u64, lo: u64, hi: u64, elem_h: u32, as_text: bool): Throw<u64, FfiError> {
+    val size = llty_for(lib, ctx, cache, TI64)?
+    val byte_ty = llty_for(lib, ctx, cache, TI8)?
+    val stride = Llvm.const_int(lib, size, agg_size(lib, ctx, cache, a, s, elem_h)?, false)?
+    val header = Llvm.const_int(lib, size, 16u64, false)?
+    val out_header = if as_text { Llvm.const_int(lib, size, 8u64, false)? } else { header }
+    val n = Llvm.build_sub(lib, builder, hi, lo, "len")?
+    val bytes = Llvm.build_mul(lib, builder, n, stride, "bytes")?
+    val total = Llvm.build_add(lib, builder, out_header, bytes, "size")?
+    val p = if as_text { alloc_text_slice(lib, ctx, builder, cache, total)? } else { alloc_array(lib, builder, cache, total, is_agg_kind(agg_kind(a, s, elem_h)))? }
+    Llvm.build_store(lib, builder, n, p)?
+    val start = Llvm.build_add(lib, builder, header, Llvm.build_mul(lib, builder, lo, stride, "offset")?, "start")?
+    val src = Llvm.build_inbounds_gep2(lib, builder, byte_ty, ap, [start], "source")?
+    val dst = Llvm.build_inbounds_gep2(lib, builder, byte_ty, p, [out_header], "dest")?
+    Llvm.build_memcpy(lib, builder, dst, src, bytes)?
+    Ok(p)
+}
+
+// Convert the index to i64 and compare it as unsigned to check for negative values and the upper bound. For 128-bit indexes,
+// compare against the full length before truncation so discarded high bits cannot create a valid-looking index. Trap on out-of-bounds access.
+// text.bytes()[i] reads bytes directly after the string header, at offset 8.
+// Writes use a separate array whose data region starts at offset 16.
+pub fun indexed_address(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, fref: u64,
+    a: TypeArena, s: SemaRes, arr_ptr: u64, arr_h: u32,
+    idx_v: u64, idx_h: u32, text: bool): Throw<u64, FfiError> {
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val i64_h = Arena.from_scalar_name(a, "i64")
+    val idx = conv_value(lib, ctx, builder, cache, a, s, idx_v, idx_h, i64_h, tmp())?
+    val len = array_length(lib, builder, i64ty, arr_ptr)?
+    var oob = Llvm.build_icmp(lib, builder, idx, len, 35u32, "oob")?
+    val idx_raw = Arena.get(a, Arena.resolve(a, idx_h))
+    if ty_kind(idx_raw) == 0 && ty_bits(idx_raw) > 64 {
+        // Preserve the high bits before narrowing to the native array index.
+        // Otherwise a large i128/u128 can wrap to an in-bounds i64 index.
+        val wide_type = llty_for(lib, ctx, cache, idx_raw)?
+        val wide_len = conv_value(lib, ctx, builder, cache, a, s, len, i64_h, idx_h, tmp())?
+        var wide_oob = Llvm.build_icmp(lib, builder, idx_v, wide_len, 35u32, "wide.oob")?
+        if ty_signed(idx_raw) {
+            val negative = Llvm.build_icmp(lib, builder, idx_v,
+                Llvm.const_null(lib, wide_type)?, 40u32, "wide.negative")?
+            wide_oob = Llvm.build_or(lib, builder, wide_oob, negative, "wide.invalid")?
+        }
+        oob = Llvm.build_or(lib, builder, oob, wide_oob, "index.invalid")?
+    }
+    val ok_blk = Llvm.append_block(lib, ctx, fref, "idx.ok")?
+    val trap_blk = Llvm.append_block(lib, ctx, fref, "idx.oob")?
+    Llvm.build_cond_br(lib, builder, oob, trap_blk, ok_blk)?
+    Llvm.position_builder_at_end(lib, builder, trap_blk)?
+    emit_trap(lib, builder)?
+    Llvm.build_unreachable(lib, builder)?
+    Llvm.position_builder_at_end(lib, builder, ok_blk)?
+    if text {
+        val offset = Llvm.build_add(lib, builder, idx, Llvm.const_int(lib, i64ty, 8u64, false)?, "byte.offset")?
+        return Llvm.build_inbounds_gep2(lib, builder, i8ty, arr_ptr, [offset], "byte.ptr")
+    }
+    val elem_h = Arena.resolve(a, (Arena.array_parts(a, arr_h)).a)
+    val esz = agg_size(lib, ctx, cache, a, s, elem_h)?
+    val off = Llvm.build_mul(lib, builder, idx,
+        Llvm.const_int(lib, i64ty, esz, false)?, "off")?
+    val c16 = Llvm.const_int(lib, i64ty, 16u64, false)?
+    // The i8 base type supports one index only. Add the header and index offsets before the GEP.
+    val eoff = Llvm.build_add(lib, builder, c16, off, "eoff")?
+    Llvm.build_inbounds_gep2(lib, builder, i8ty, arr_ptr, [eoff], "ep")
+}

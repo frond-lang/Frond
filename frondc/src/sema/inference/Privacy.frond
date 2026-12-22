@@ -1,0 +1,123 @@
+import std.core.types.Str
+import sema.Data
+import sema.Semares.{SemaRes, get_type_def}
+import sema.Ictx.{ICtx}
+
+// Shared by a qualified call, a function value and sibling lookups.
+// A local declaration with the same spelling belongs to its own module.
+pub fun private_std_function(ctx: ICtx, s: SemaRes, path: str, name: str): bool {
+    if s.restricted || ctx.inst != null || Str.starts_with(ctx.current_module_name, "std/") {
+        return false
+    }
+    Str.starts_with(path, "builtin.") || (Str.starts_with(path, "std.") &&
+        s.private_functions.has(Str.replace(path, ".", "/") + ".frond\u{0}" + name))
+}
+
+// Fields are private to their module by default. Cross-module constructors require every field to be pub; methods are private by default.
+pub fun field_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, field: str): str? {
+    val def = get_type_def(s, type_name)
+    if def == null {
+        return null
+    }
+    var target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+    var ci: usize = 0
+    while ci < target.constructors.len() {
+        val ctor = target.constructors[ci]
+        var fi: usize = 0
+        while fi < ctor.field_names.len() {
+            match ctor.field_names[fi] {
+                null => {}
+                fname => {
+                    if fname == field {
+                        if ctor.def_module == ctx.current_module_name {
+                            return null
+                        }
+                        var is_pub = true
+                        if fi < ctor.field_is_pub.len() {
+                            is_pub = ctor.field_is_pub[fi]
+                        }
+                        if is_pub {
+                            return null
+                        }
+                        return "field '{type_name}.{field}' is private (module-scoped): mark it pub or use an accessor"
+                    }
+                },
+            }
+            fi = fi + 1
+        }
+        ci = ci + 1
+    }
+    null
+}
+
+pub fun ctor_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: str): str? {
+    val def = get_type_def(s, type_name)
+    if def == null {
+        return null
+    }
+    var target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+    var ci: usize = 0
+    while ci < target.constructors.len() {
+        val ctor = target.constructors[ci]
+        if ctor.name == ctor_name {
+            if ctor.def_module == ctx.current_module_name {
+                return null
+            }
+            var any_private = false
+            var fi: usize = 0
+            while fi < ctor.field_names.len() && !any_private {
+                match ctor.field_names[fi] {
+                    null => {}
+                    _ => {
+                        if fi < ctor.field_is_pub.len() {
+                            if !ctor.field_is_pub[fi] {
+                                any_private = true
+                            }
+                        }
+                    },
+                }
+                fi = fi + 1
+            }
+            if any_private {
+                return "constructor '{type_name}.{ctor_name}' has private fields: cannot be constructed outside module '{ctor.def_module}'"
+            }
+            return null
+        }
+        ci = ci + 1
+    }
+    null
+}
+
+pub fun method_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, method: str,
+    prefer_async: bool): str? {
+    val def = get_type_def(s, type_name)
+    if def == null {
+        return null
+    }
+    var target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+    var def_module = ""
+    if target.constructors.len() > 0 {
+        def_module = target.constructors[0].def_module
+    }
+    if def_module == ctx.current_module_name {
+        return null
+    }
+    var first: usize? = null
+    var selected: usize? = null
+    var count: usize = 0
+    var mi: usize = 0
+    while mi < target.methods.len() {
+        if target.methods[mi].name == method {
+            if first == null { first = if true { mi } else { null } }
+            count = count + 1
+            if target.methods[mi].is_async == prefer_async { selected = if true { mi } else { null } }
+        }
+        mi = mi + 1
+    }
+    val chosen = if count <= 1 { first } else { selected }
+    if chosen != null {
+        if target.methods[chosen!].is_pub { return null }
+        return "method '{type_name}.{method}' is private (module-scoped): mark it pub to call outside module '{def_module}'"
+    }
+    null
+}

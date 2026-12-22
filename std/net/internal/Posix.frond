@@ -1,0 +1,56 @@
+import builtin.socket.Raw.{raw_os_setsockopt}
+import builtin.socket.Raw.{raw_os_errno_location, raw_os_poll, raw_os_getsockopt}
+import builtin.process.Raw.{raw_os_close, raw_os_fcntl}
+import builtin.address.Raw.{raw_load, raw_load32, raw_store, raw_store32}
+import builtin.thread.Raw.{raw_darwin}
+
+fun net_start(): bool { true }
+fun net_end(): void {}
+fun net_close(fd: i64): i32 { raw_os_close(fd as i32) }
+fun net_error(): i32 { raw_load32(raw_os_errno_location()) as i32 }
+fun interrupted(code: i32): bool { code == 4 }
+fun would_block(code: i32): bool {
+    if interrupted(code) { return true }
+    if raw_darwin() != 0 { return code == 35 || code == 36 }
+    code == 11 || code == 115
+}
+fun set_nonblocking(fd: i64, buf: u64): bool {
+    val flags = raw_os_fcntl(fd as i32, 3, 0)
+    if flags < 0 { return false }
+    val bit = if raw_darwin() != 0 { 4 } else { 2048 }
+    raw_os_fcntl(fd as i32, 4, flags | bit) >= 0
+}
+fun poll_native(buf: u64, count: u64, ms: i32): i32 { raw_os_poll(buf, count, ms) }
+fun poll_stride(): u64 { 8u64 }
+fun poll_descriptor(fd: i64, writing: bool, buf: u64): void {
+    raw_store32(buf, fd as u32)
+    raw_store32(buf + 4, if writing { 4u32 } else { 1u32 })
+}
+fun poll_ready(buf: u64): bool { (raw_load32(buf + 4) >> 16) != 0 }
+fun connected(fd: i64, buf: u64): bool {
+    raw_store32(buf + 4, 4u32)
+    val option = if raw_darwin() != 0 { 4103 } else { 4 }
+    raw_os_getsockopt(fd as i64, socket_level(), option, buf, buf + 4) == 0 && raw_load32(buf) == 0
+}
+fun timeout_ns(fd: i64, writing: bool, buf: u64): i64 {
+    raw_store32(buf + 16, 16u32)
+    val rx = if raw_darwin() != 0 { 4102 } else { 20 }
+    val tx = if raw_darwin() != 0 { 4101 } else { 21 }
+    if raw_os_getsockopt(fd, socket_level(), if writing { tx } else { rx }, buf, buf + 16) != 0 { return -1i64 }
+    (raw_load(buf) as i64) * 1000000000 + (raw_load32(buf + 8) as i64) * 1000
+}
+fun inet6(): i32 { if raw_darwin() != 0 { 30 } else { 10 } }
+fun socket_level(): i32 { if raw_darwin() != 0 { 65535 } else { 1 } }
+fun reuse_option(): i32 { if raw_darwin() != 0 { 4 } else { 2 } }
+fun send_flags(): i32 { if raw_darwin() != 0 { 524288 } else { 16384 } }
+fun address_offset(): u64 { if raw_darwin() != 0 { 32u64 } else { 24u64 } }
+
+fun timeouts(fd: i64, ns: i64, buf: u64): bool {
+    if ns <= 0 { return true }
+    val us = 1u64 + ((ns as u64) - 1) / 1000
+    raw_store(buf, us / 1000000)
+    raw_store(buf + 8, us % 1000000)
+    val rx = if raw_darwin() != 0 { 4102 } else { 20 }
+    val tx = if raw_darwin() != 0 { 4101 } else { 21 }
+    raw_os_setsockopt(fd, socket_level(), rx, buf, 16) == 0 && raw_os_setsockopt(fd, socket_level(), tx, buf, 16) == 0
+}

@@ -1,0 +1,44 @@
+// Target-only declarations. The native backend verifies the ABI before lowering.
+fun raw_worker_entry(): u64 { 0u64 }
+fun raw_task_io(timeout_ms: i32): void {}
+fun raw_task_wait_io(signal: u64, deadline: u64): i64 { 0i64 }
+fun raw_os_CreateThread(sa: u64, stack: u64, entry: u64, arg: u64, flags: i32, tid: u64): u64 { 0u64 }
+fun raw_os_CreateEventW(sa: u64, manual: i32, signalled: i32, name: u64): u64 { 0u64 }
+fun raw_os_SetEvent(handle: u64): i32 { 0 }
+fun raw_os_pthread_create(token: u64, attr: u64, entry: u64, arg: u64): i32 { 0 }
+fun raw_os_pthread_join(token: u64, result: u64): i32 { 0 }
+fun raw_os_pthread_mutex_init(mutex: u64, attr: u64): i32 { 0 }
+fun raw_os_pthread_mutex_destroy(mutex: u64): i32 { 0 }
+fun raw_os_pthread_mutex_lock(mutex: u64): i32 { 0 }
+fun raw_os_pthread_mutex_unlock(mutex: u64): i32 { 0 }
+fun raw_os_pthread_cond_init(cond: u64, attr: u64): i32 { 0 }
+fun raw_os_pthread_cond_destroy(cond: u64): i32 { 0 }
+fun raw_os_pthread_cond_wait(cond: u64, mutex: u64): i32 { 0 }
+fun raw_os_pthread_cond_signal(cond: u64): i32 { 0 }
+
+// Target callback bridges have a fixed ABI. No address is exposed to applications.
+fun raw_task_entry(): u64 { 0u64 }
+fun raw_invoke(entry: u64, args: u64): u64 { 0u64 }
+fun raw_os_ConvertThreadToFiber(data: u64): u64 { 0u64 }
+fun raw_os_ConvertFiberToThread(): i32 { 0 }
+fun raw_os_CreateFiberEx(commit: u64, reserve: u64, flags: i32, entry: u64, data: u64): u64 { 0u64 }
+fun raw_os_SwitchToFiber(fiber: u64): void { void }
+fun raw_os_DeleteFiber(fiber: u64): void { void }
+fun raw_os_Sleep(ms: i32): void { void }
+fun raw_os_GetCurrentThreadId(): i32 { 0 }
+fun raw_os_SwitchToThread(): i32 { 0 }
+fun raw_os_getcontext(context: u64): i32 { 0 }
+fun raw_os_makecontext(context: u64, callback: u64, count: i32): void { void }
+fun raw_os_swapcontext(old: u64, dest: u64): i32 { 0 }
+fun raw_os_pthread_self(): u64 { 0u64 }
+fun raw_os_pthread_detach(thread: u64): i32 { 0 }
+fun raw_os_sched_yield(): i32 { 0 }
+fun raw_os_nanosleep(interval: u64, remaining: u64): i32 { 0 }
+fun raw_darwin(): u64 { 0u64 }
+
+fun raw_thread_entry(): u64 { 0u64 }
+
+fun raw_shared_guard(): u64 { 0u64 }
+
+fun raw_os_pthread_cond_timedwait(cond: u64, mutex: u64, deadline: u64): i32 { 0 }
+fun raw_os_clock_gettime(id: i32, ts: u64): i32 { 0 }

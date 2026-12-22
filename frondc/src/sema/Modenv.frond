@@ -1,0 +1,839 @@
+// Build module scopes, register builtin names, resolve imports, and predeclare symbols.
+// Construct trait witnesses and async return types in this module as well.
+
+import module.StdPaths.{is_primitive_module, is_prelude_module}
+import module.Strings.{sort_strings}
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{fresh_rigid_var, fresh_type_var, get, make, make_adt, make_array, make_fixed_array, make_async, make_channel, make_fn, make_module_ref, make_nullable, make_ref, make_throw, resolve}
+import types.Ty
+
+import sema.Data.{new_err}
+import sema.Envs.{define, lookup, lookup_local, redefine, snapshot_names}
+import sema.Semares.{cached_tail_seg, dynamic_type_id, find_last_sub, get_trait_def, get_type_def, list_has_str, module_logical_path, record_module_import, resolve_trait_key, resolve_type_key, tail_seg, trait_parent_closure, type_def_idx, witness_register}
+import sema.Ictx.{is_builtin_generic_type, is_this_param, lookup_type_binding, make_builtin_generic, numeric_builtin_names, numeric_ty_of, pop_frame, push_type_bindings}
+import sema.Populate.{collect_module_trait_names, collect_module_type_names, from_type_name_full, type_node_to_repr}
+import sema.Typeast.{type_from_ast}
+
+fun same_kind(left: Kind?, right: Kind?): bool {
+    match left {
+        null => match right { null => true, _ => false }
+        KStar => match right { KStar => true, _ => false }
+        KArrow(ll, lr) => match right {
+            KArrow(rl, rr) => same_kind(ll, rl) && same_kind(lr, rr)
+            _ => false
+        }
+    }
+}
+
+fun function_pair_signature_matches(left_tps: Tp[], left_params: Prm[],
+    right_tps: Tp[], right_params: Prm[], ast: AstArena): bool {
+    if left_tps.len() != right_tps.len() || left_params.len() != right_params.len() {
+        return false
+    }
+    var i: usize = 0
+    while i < left_tps.len() {
+        val left = left_tps[i]
+        val right = right_tps[i]
+        if left.name != right.name || !same_kind(left.kind, right.kind) || left.bounds.len() != right.bounds.len() {
+            return false
+        }
+        var bi: usize = 0
+        while bi < left.bounds.len() {
+            val lb = left.bounds[bi]
+            val rb = right.bounds[bi]
+            if lb.trait_name != rb.trait_name || lb.type_args.len() != rb.type_args.len() {
+                return false
+            }
+            var ai: usize = 0
+            while ai < lb.type_args.len() {
+                val lr = type_node_to_repr(ast, ast.ty(lb.type_args[ai]).node)
+                val rr = type_node_to_repr(ast, ast.ty(rb.type_args[ai]).node)
+                if lr != rr { return false }
+                ai = ai + 1
+            }
+            bi = bi + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < left_params.len() {
+        match left_params[i].ta {
+            null => match right_params[i].ta { null => {}, _ => { return false } }
+            lt => match right_params[i].ta {
+                null => { return false }
+                rt => {
+                    if type_node_to_repr(ast, ast.ty(lt ?? 0).node) !=
+                        type_node_to_repr(ast, ast.ty(rt ?? 0).node) { return false }
+                }
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+// ─── register_builtins ────────────────────────────────────────────
+
+pub fun register_builtins(ctx: ICtx, a: TypeArena, s: SemaRes, env: u32): void {
+    // Panic: (str) -> void。
+    val str_ty = make(a, TStr)
+    val void_ty = make(a, TVoid)
+    val panic_fn = make_fn(a, [str_ty], void_ty)
+    define(s.env, env, "Panic", panic_fn)
+
+    // Builtin Ok: ∀T,E. (T) -> Throw<T, E>. Keep the parameters rigid in the signature and instantiate them at each call site.
+    val val_ty = fresh_rigid_var(a)
+    val err_ty = fresh_rigid_var(a)
+    val throw_ty = make_throw(a, val_ty, err_ty)
+    val ok_fn = make_fn(a, [val_ty], throw_ty)
+    define(s.env, env, "Ok", ok_fn)
+
+    // Numeric constructors from i8 through f64: ∀T. (T) -> Self.
+    val names = numeric_builtin_names()
+    var i: usize = 0
+    while i < names.len() {
+        val param = fresh_rigid_var(a)
+        val ret_ty = make(a, numeric_ty_of(names[i]))
+        val fn_ty = make_fn(a, [param], ret_ty)
+        define(s.env, env, names[i], fn_ty)
+        i = i + 1
+    }
+
+    // channel<T>(capacity: usize) -> Channel<T>。
+    val usize_ty = make(a, TUsize)
+    val t_var3 = fresh_rigid_var(a)
+    val chan_ret = make_channel(a, t_var3)
+    val chan_fn = make_fn(a, [usize_ty], chan_ret)
+    define(s.env, env, "channel", chan_fn)
+}
+
+// ── Module environment hierarchy ─────────────────────────────────────────────
+
+// Create one environment per path segment, for example std, std.io, and std.io.File. Register each child segment’s
+// short name as a ModuleRef in its parent without replacing existing bindings. This operation is idempotent.
+pub fun ensure_module_env(ctx: ICtx, a: TypeArena, s: SemaRes, full_path: str, root_env: u32): u32 {
+    match s.module_envs.get(full_path) {
+        null => {}
+        eid => { return eid }
+    }
+    val segments = Str.split(full_path, ".")
+    var current_path = ""
+    var parent_env = root_env
+    var i: usize = 0
+    while i < segments.len() {
+        if i > 0 {
+            current_path = current_path + "."
+        }
+        current_path = current_path + segments[i]
+        var env_id: u32 = 0
+        match s.module_envs.get(current_path) {
+            null => {
+                env_id = Envs.child(s.env, parent_env)
+                s.module_envs.set(current_path, env_id)
+            },
+            eid => { env_id = eid },
+        }
+        val mod_ref_ty = make_module_ref(a, current_path, env_id)
+        define(s.env, parent_env, segments[i], mod_ref_ty)
+        parent_env = env_id
+        i = i + 1
+    }
+    parent_env
+}
+
+// Register a ModuleRef under the final path component. Attach std to std_env and user modules to root_env; preserve existing bindings.
+pub fun register_module_aliases(ctx: ICtx, a: TypeArena, s: SemaRes,
+    root_env: u32, std_env: u32, module_paths: List<str>): void {
+    var i: usize = 0
+    while i < module_paths.len() {
+        val path = module_paths.get(i) ?? ""
+        if path.len() > 0 {
+            val is_std = path == "std" || Str.starts_with(path, "std.") || Str.starts_with(path, "builtin.")
+            val anchor = if is_std { std_env } else { root_env }
+            val module_env = ensure_module_env(ctx, a, s, path, anchor)
+            val last_seg = Semares.cached_tail_seg(s, path)
+            if last_seg.len() > 0 && Str.contains(path, ".") {
+                if lookup(s.env, anchor, last_seg) == null {
+                    val mod_ref_ty = make_module_ref(a, path, module_env)
+                    define(s.env, anchor, last_seg, mod_ref_ty)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// ── Process import declarations and re-export the std layer ─────────────────
+
+
+fun last_dot_index(s: str): i64 {
+    find_last_sub(s, ".")
+}
+
+
+
+// Build the module tree and same-directory index for standard-library imports. Sort and deduplicate lookup results by name.
+
+fun origin_index_build(s: SemaRes): void {
+    val keys = s.std_binding_origins.keys()
+    var ki: usize = 0
+    while ki < keys.len() {
+        val binding = keys[ki]
+        match s.std_binding_origins.get(binding) {
+            null => {}
+            joined => {
+                val parts = Str.split(joined, ",")
+                var pi: usize = 0
+                while pi < parts.len() {
+                    val origin = parts[pi]
+                    var acc = ""
+                    val segs = Str.split(origin, ".")
+                    var si: usize = 0
+                    while si < segs.len() {
+                        if acc.len() == 0 {
+                            acc = segs[si]
+                        } else {
+                            acc = acc + "." + segs[si]
+                        }
+                        match s.origin_subtree.get(acc) {
+                            null => {
+                                val l = List.empty<str>()
+                                l.push(origin)
+                                s.origin_subtree.set(acc, l)
+                            },
+                            l => { l.push(origin) },
+                        }
+                        si = si + 1
+                    }
+                    val odot = last_dot_index(origin)
+                    if odot >= 0 {
+                        val parent = Str.substring(origin, 0, odot as usize)
+                        match s.origin_direct.get(parent) {
+                            null => {
+                                val l = List.empty<str>()
+                                l.push(origin)
+                                s.origin_direct.set(parent, l)
+                            },
+                            l => { l.push(origin) },
+                        }
+                    }
+                    pi = pi + 1
+                }
+            },
+        }
+        ki = ki + 1
+    }
+    s.origin_index_built = true
+}
+
+fun origins_for_import(s: SemaRes, full_path: str, import_parent: str): List<str> {
+    if !s.origin_index_built {
+        origin_index_build(s)
+    }
+    val origins = List.empty<str>()
+    match s.origin_subtree.get(full_path) {
+        null => {}
+        l => {
+            var i: usize = 0
+            while i < l.len() {
+                origins.push(l.get(i) ?? "")
+                i = i + 1
+            }
+        },
+    }
+    if import_parent.len() > 0 {
+        match s.origin_direct.get(import_parent) {
+            null => {}
+            l => {
+                var i: usize = 0
+                while i < l.len() {
+                    val o = l.get(i) ?? ""
+                    if !list_has_str(origins, o) {
+                        origins.push(o)
+                    }
+                    i = i + 1
+                }
+            },
+        }
+    }
+    str_list_sort(origins)
+    origins
+}
+
+pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, env: u32): void {
+    // The target pass has already bound exactly the requested local names.
+    if s.restricted { return }
+    val application = !Str.starts_with(m.name, "std/") && !is_primitive_module(m.name)
+    // Prefix for the current module path, used to resolve references to the module itself.
+    match module_logical_path(m.name) {
+        null => {}
+        logical_path => {
+            ensure_module_env(ctx, a, s, logical_path, env)
+        },
+    }
+    var di: usize = 0
+    while di < m.decls.len() {
+        match m.decls[di].decl {
+            ImportDeclD(module_path, items, _) => {
+                if module_path.len() == 0 {
+                    di = di + 1
+                    continue
+                }
+                val full_path = Semares.str_join(module_path, ".")
+                record_module_import(s, m.name, full_path)
+                val module_env = ensure_module_env(ctx, a, s, full_path, env)
+                // Register explicitly imported user-module members in the current module environment.
+                match s.module_envs.get(full_path) {
+                    null => {}
+                    target_env => {
+                        if (target_env ?? 0) != env {
+                            val source = Str.join(module_path, "/") + ".frond\u{0}"
+                            val names = Envs.snapshot_names(s.env, target_env ?? 0)
+                            var ni: usize = 0
+                            while ni < names.len() {
+                                val nm = names.get(ni) ?? ""
+                                match Envs.lookup_local(s.env, target_env ?? 0, nm) {
+                                    null => {}
+                                    sym_ty => {
+                                        if !application || !s.private_functions.has(source + nm) {
+                                            Envs.define(s.env, env, nm, sym_ty ?? 0)
+                                        }
+                                    }
+                                }
+                                ni = ni + 1
+                            }
+                        }
+                    },
+                }
+                // ── Re-export the std layer. Importing it grants explicit visibility. ──
+                val dot = last_dot_index(full_path)
+                var import_parent = ""
+                if dot >= 0 {
+                    import_parent = Str.substring(full_path, 0, dot as usize)
+                }
+                // Collect sources from the imported module’s subtree and sibling modules in the same directory. A prebuilt index avoids
+                // rescanning every source path for each import; results are still sorted and deduplicated by name.
+                val origins = origins_for_import(s, full_path, import_parent)
+                // Sort and deduplicate lexically so imported members are processed in a stable order.
+                str_list_sort(origins)
+                // Register the first ModuleRef segment in a qualified std path in the importing environment.
+                val first = Str.split(full_path, ".")[0]
+                match s.module_envs.get(first) {
+                    null => {}
+                    first_env => {
+                        if lookup(s.env, env, first) == null {
+                            val mod_ref = make_module_ref(a, first, first_env)
+                            define(s.env, env, first, mod_ref)
+                        }
+                    },
+                }
+                var ii: usize = 0
+                while ii < origins.len() {
+                    val origin = origins.get(ii) ?? ""
+                    match s.module_envs.get(origin) {
+                        null => {}
+                        origin_env => {
+                            // Re-export every binding from the origin module environment, including functions and constructors.
+                            val source = Str.replace(origin, ".", "/") + ".frond\u{0}"
+                            val names = snapshot_names(s.env, origin_env)
+                            str_list_sort(names)
+                            var ni: usize = 0
+                            while ni < names.len() {
+                                val name = names.get(ni) ?? ""
+                                match lookup_local(s.env, origin_env, name) {
+                                    null => {}
+                                    sym_ty => {
+                                        if !application || !s.private_functions.has(source + name) {
+                                            // A directory-package short name may match an exported member. Preserve the member import as a callable binding.
+                                            if !define(s.env, env, name, sym_ty) {
+                                                match lookup_local(s.env, env, name) {
+                                                    null => {}
+                                                    old_ty => {
+                                                        match get(a, old_ty ?? 0) {
+                                                            TModuleRef(_) => { redefine(s.env, env, name, sym_ty) }
+                                                            _ => {}
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                ni = ni + 1
+                            }
+                            // Register a ModuleRef for the final path component used in short qualified paths.
+                            val short = Semares.cached_tail_seg(s, origin)
+                            if lookup(s.env, env, short) == null {
+                                val mod_ref_ty = make_module_ref(a, origin, origin_env)
+                                define(s.env, env, short, mod_ref_ty)
+                            }
+                        },
+                    }
+                    ii = ii + 1
+                }
+                // ── Selective import: copy a bare-name symbol from the target module environment under its local alias ──
+                match items {
+                    NoItems => {}
+                    Items(iis) => {
+                        var ki: usize = 0
+                        while ki < iis.len() {
+                            val item = iis[ki]
+                            val declaration = Str.join(module_path, "/") + ".frond\u{0}" + item.name
+                            if application && s.private_functions.has(declaration) {
+                                val sp = m.decls[di].span
+                                Semares.add_error(s, new_err("'{item.name}' is @internal (a stdlib implementation primitive)", sp.line, sp.column))
+                                ki = ki + 1
+                                continue
+                            }
+                            match lookup_local(s.env, module_env, item.name) {
+                                null => {}
+                                sym_ty => {
+                                    var local = item.name
+                                    match item.alias {
+                                        null => {}
+                                        al => { local = al }
+                                    }
+                                    // An explicit import takes precedence over an existing same-named binding in the module environment.
+                                    if !define(s.env, env, local, sym_ty) {
+                                        redefine(s.env, env, local, sym_ty)
+                                    }
+                                    val owner = Semares.str_join(module_path, "/") + ".frond"
+                                    s.import_alias_targets.set(m.name + "\u{0}" + local,
+                                        Semares.func_sig_binding_key(s, owner, item.name))
+                                },
+                            }
+                            ki = ki + 1
+                        }
+                    },
+                }
+            },
+            _ => {}
+        }
+        di = di + 1
+    }
+}
+
+// Sort names by their UTF-8 byte order.
+pub fun str_list_sort(items: List<str>): void {
+    if items.len() < 2 { return }
+    val sorted = items.as_array()
+    sort_strings(sorted)
+    var i: usize = 0
+    while i < sorted.len() {
+        items.set(i, sorted[i])
+        i = i + 1
+    }
+}
+
+pub fun str_bytes_lt(x: str, y: str): bool {
+    std.core.types.Str.bytes_cmp(x, y) < 0
+}
+
+// ─── predeclare ───────────────────────────────────────────────────
+
+// Origin-aware form. After predeclaration, record newly defined names in std_binding_origins.
+pub fun predeclare_declarations_with_origin(ctx: ICtx, a: TypeArena, s: SemaRes,
+    m: ModuleAst, root_env: u32, origin_prefix: str?): void {
+    var module_env: u32 = root_env
+    var before = List.empty<str>()
+    var has_origin = false
+    match origin_prefix {
+        null => {}
+        lp => {
+            module_env = ensure_module_env(ctx, a, s, lp, root_env)
+            before = snapshot_names(s.env, module_env)
+            has_origin = true
+        },
+    }
+    predeclare_declarations(ctx, a, s, m, root_env)
+    if has_origin {
+        match origin_prefix {
+            null => {}
+            lp => {
+                val after = snapshot_names(s.env, module_env)
+                var i: usize = 0
+                while i < after.len() {
+                    val name = after.get(i) ?? ""
+                    if !list_has_str(before, name) {
+                        match s.std_binding_origins.get(name) {
+                            null => { s.std_binding_origins.set(name, lp) }
+                            prev => {
+                                if !Str.contains(prev, lp) {
+                                    s.std_binding_origins.set(name, prev + ",{lp}")
+                                }
+                            },
+                        }
+                    }
+                    i = i + 1
+                }
+            },
+        }
+    }
+}
+
+pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, root_env: u32): void {
+    // Set the current module so type names resolve in its module scope.
+    s.current_module_name = m.name
+    Semares.set_pending_own_names(s, collect_module_type_names(m), collect_module_trait_names(m))
+    var di: usize = 0
+    while di < m.decls.len() {
+        match m.decls[di].decl {
+            ImportDeclD(path, _, _) => {
+                if path.len() > 0 {
+                    record_module_import(s, m.name, Semares.str_join(path, "."))
+                }
+            },
+            _ => {}
+        }
+        di = di + 1
+    }
+    val module_path = module_logical_path(m.name)
+    val module_env = match module_path {
+        null => { root_env }
+        mp => { ensure_module_env(ctx, a, s, mp, root_env) }
+    }
+    ctx.current_module_env = module_env
+    // Same-named synchronous and asynchronous top-level functions form a pair. Functions with the same execution mode
+    // must still have unique names, and paired functions must have identical parameters, generic kinds, and constraints.
+    val seen_sync = Map.empty<str, i64>()
+    val seen_async = Map.empty<str, i64>()
+    val paired_names = List.empty<str>()
+    di = 0
+    while di < m.decls.len() {
+        val decl = m.decls[di]
+        match decl.decl {
+            FunDeclD(_, name, tps, params, _, _, is_async, _, _, _) => {
+                val same = if is_async { seen_async.get(name) } else { seen_sync.get(name) }
+                if same != null {
+                    Semares.add_error(s, new_err(
+                        "duplicate definition of function '{name}' in this module", decl.span.line, decl.span.column))
+                } else {
+                    val other = if is_async { seen_sync.get(name) } else { seen_async.get(name) }
+                    if other != null {
+                        match m.decls[(other ?? 0) as usize].decl {
+                            FunDeclD(_, _, other_tps, other_params, _, _, _, _, _, _) => {
+                                if !function_pair_signature_matches(tps, params, other_tps, other_params, m.arena) {
+                                    Semares.add_error(s, new_err(
+                                        "sync and async overloads of function '{name}' must have matching parameter and generic signatures",
+                                        decl.span.line, decl.span.column))
+                                }
+                            },
+                            _ => {}
+                        }
+                        if name == "main" {
+                            Semares.add_error(s, new_err(
+                                "entry function 'main' cannot have sync and async overloads", decl.span.line, decl.span.column))
+                        }
+                        if !list_has_str(paired_names, name) { paired_names.push(name) }
+                    }
+                    if is_async { seen_async.set(name, di as i64) }
+                    else { seen_sync.set(name, di as i64) }
+                }
+            },
+            _ => {}
+        }
+        di = di + 1
+    }
+    // Rechecking a module may reuse its old schemes. Remove their pair entries
+    // before rebuilding the current overload set.
+    var pi: usize = 0
+    while pi < m.decls.len() {
+        match m.decls[pi].decl {
+            FunDeclD(_, name, _, _, _, _, _, _, _, _) => match lookup_local(s.env, module_env, name) {
+                null => {}
+                old => { s.function_pairs.remove("{old ?? 0}") }
+            },
+            _ => {}
+        }
+        pi = pi + 1
+    }
+    val paired_async_types = Map.empty<str, u32>()
+    di = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        match sd.decl {
+            FunDeclD(vis, name, tps, params, rt, _, is_async, _, attrs, _) => {
+                if !s.restricted && vis == Priv && Str.starts_with(m.name, "std/") {
+                    s.private_functions.set(m.name + "\u{0}" + name, true)
+                }
+                val is_pair = seen_sync.has(name) && seen_async.has(name)
+                // Disallow this parameters on top-level functions. Check for a ThisType annotation.
+                if params.len() > 0 && is_this_param(params[0].ta, m.arena) {
+                    Semares.add_error(s, new_err(
+                        "this parameter is not allowed in top-level function", sd.span.line, sd.span.column))
+                }
+                // Push generic function bindings so type_from_ast resolves parameters as rigid variables.
+                if tps.len() > 0 {
+                    push_type_bindings(ctx, a, tps)
+                }
+                var param_types: u32[] = []
+                var pi: usize = 0
+                while pi < params.len() {
+                    match params[pi].ta {
+                        null => { param_types = param_types ++ [fresh_type_var(a)] }
+                        ta => { param_types = param_types ++ [type_from_ast(ctx, a, s, ta, m.arena)] }
+                    }
+                    pi = pi + 1
+                }
+                val ret_ty_raw = match rt {
+                    null => { fresh_type_var(a) }
+                    r0 => { type_from_ast(ctx, a, s, r0, m.arena) }
+                }
+                val ret_ty = wrap_async_return(a, ret_ty_raw, is_async)
+                val fn_ty = make_fn(a, param_types, ret_ty)
+                if is_pair && is_async {
+                    paired_async_types.set(name, fn_ty)
+                } else {
+                    define(s.env, module_env, name, fn_ty)
+                }
+                // Raw is reserved for standard-library use. Public prelude declarations enter the application root environment.
+                var exported = false
+                var xi: usize = 0
+                while xi < attrs.len() {
+                    if attrs[xi].name == "export" {
+                        exported = true
+                    }
+                    xi = xi + 1
+                }
+                if exported && is_primitive_module(m.name) && !(is_pair && is_async) {
+                    define(s.env, s.module_envs.get("std.layer") ?? root_env, name, fn_ty)
+                    s.raw_owners.set(name, m.name)
+                } else if exported && is_prelude_module(m.name) && !(is_pair && is_async) {
+                    define(s.env, root_env, name, fn_ty)
+                }
+                if tps.len() > 0 {
+                    pop_frame(ctx)
+                }
+            },
+            TypeDeclD(_, name, tps, base_types, _, def, _) => {
+                // Prebind type constructors under canonical names with generic parameter bindings.
+                val canonical = resolve_type_key(s, name)
+                if tps.len() > 0 {
+                    push_type_bindings(ctx, a, tps)
+                }
+                var self_ty: u32 = 0
+                if tps.len() == 0 {
+                    self_ty = make_adt(a, canonical, [])
+                } else {
+                    var type_args: u32[] = []
+                    var ti: usize = 0
+                    while ti < tps.len() {
+                        match lookup_type_binding(ctx, tps[ti].name) {
+                            null => { type_args = type_args ++ [fresh_rigid_var(a)] }
+                            h => { type_args = type_args ++ [h] }
+                        }
+                        ti = ti + 1
+                    }
+                    self_ty = make_adt(a, canonical, type_args)
+                }
+                // For inheritance, bind the merged semantic view of base fields and fields declared here.
+                var merged_reprs: List<TR> = List.empty<TR>()
+                if base_types.len() > 0 {
+                    match get_type_def(s, name) {
+                        null => {}
+                        d => {
+                            if d.constructors.len() > 0 {
+                                val c = d.constructors[0]
+                                var fi: usize = 0
+                                while fi < c.field_type_reprs.len() {
+                                    merged_reprs.push(c.field_type_reprs[fi])
+                                    fi = fi + 1
+                                }
+                            }
+                        },
+                    }
+                }
+                val is_stdlib_mod = Str.starts_with(m.name, "std/") || Str.starts_with(m.name, "builtin/")
+                match def {
+                    AdtD(ctors) => {
+                        var ci: usize = 0
+                        while ci < ctors.len() {
+                            val ctor = ctors[ci]
+                            var ctor_fn_ty: u32 = 0
+                            if merged_reprs.len() > 0 {
+                                // Merged view of inherited and own fields, exposed as the child’s bare ADT type.
+                                val child_adt = make_adt(a, canonical, [])
+                                var param_types: u32[] = []
+                                var ri: usize = 0
+                                while ri < merged_reprs.len() {
+                                param_types = param_types ++ [type_repr_to_handle(a, s, merged_reprs.get(ri) ?? TRNamed(""))]
+                                    ri = ri + 1
+                                }
+                                if param_types.len() == 0 {
+                                    ctor_fn_ty = child_adt
+                                } else {
+                                    ctor_fn_ty = make_fn(a, param_types, child_adt)
+                                }
+                            } else {
+                                var param_types: u32[] = []
+                                var fi: usize = 0
+                                while fi < ctor.fields.len() {
+                                    param_types = param_types ++ [type_from_ast(ctx, a, s, ctor.fields[fi].ty, m.arena)]
+                                    fi = fi + 1
+                                }
+                                if param_types.len() == 0 {
+                                    ctor_fn_ty = self_ty
+                                } else {
+                                    ctor_fn_ty = make_fn(a, param_types, self_ty)
+                                }
+                            }
+                            if is_stdlib_mod {
+                                redefine(s.env, module_env, ctor.name, ctor_fn_ty)
+                                redefine(s.env, root_env, ctor.name, ctor_fn_ty)
+                            } else {
+                                define(s.env, module_env, ctor.name, ctor_fn_ty)
+                                define(s.env, root_env, ctor.name, ctor_fn_ty)
+                            }
+                            ctx.ctor_module_envs.set(ctor.name, module_env)
+                            ci = ci + 1
+                        }
+                    },
+                    NewtypeD(ctor_name, inner) => {
+                        val inner_ty = type_from_ast(ctx, a, s, inner, m.arena)
+                        val ctor_fn_ty = make_fn(a, [inner_ty], self_ty)
+                        if is_stdlib_mod {
+                            redefine(s.env, module_env, ctor_name, ctor_fn_ty)
+                            redefine(s.env, root_env, ctor_name, ctor_fn_ty)
+                        } else {
+                            define(s.env, module_env, ctor_name, ctor_fn_ty)
+                            define(s.env, root_env, ctor_name, ctor_fn_ty)
+                        }
+                        ctx.ctor_module_envs.set(ctor_name, module_env)
+                    },
+                    _ => {}
+                }
+                if tps.len() > 0 {
+                    pop_frame(ctx)
+                }
+            },
+            _ => {}
+        }
+        di = di + 1
+    }
+    pi = 0
+    while pi < paired_names.len() {
+        val name = paired_names.get(pi) ?? ""
+        match lookup_local(s.env, module_env, name) {
+            null => {}
+            sync_ty => match paired_async_types.get(name) {
+                null => {}
+                async_ty => { s.function_pairs.set("{sync_ty ?? 0}", async_ty ?? 0) }
+            }
+        }
+        pi = pi + 1
+    }
+}
+
+// ─── wrap_async_return ────────────────────────────────────────────
+
+pub fun wrap_async_return(a: TypeArena, ret_ty: u32, is_async: bool): u32 {
+    if !is_async {
+        return ret_ty
+    }
+    val resolved = resolve(a, ret_ty)
+    var already = false
+    match Arena.get(a, resolved) {
+        TAsync(_) => { already = true }
+        _ => {}
+    }
+    if already {
+        ret_ty
+    } else {
+        make_async(a, ret_ty)
+    }
+}
+
+// ── Convert TypeRepr to TypeHandle for lookup_method_type ──
+
+pub fun type_repr_to_handle(a: TypeArena, s: SemaRes, r: TR): u32 {
+    match r {
+        TRNamed(n) => {
+            match from_type_name_full(n) {
+                null => { make_adt(a, resolve_type_key(s, n), []) }
+                t => { make(a, t) }
+            }
+        },
+        TRThis => { make_adt(a, "This", []) }
+        TRGeneric(n, args) => {
+            var hs: u32[] = []
+            var i: usize = 0
+            while i < args.len() {
+                hs = hs ++ [type_repr_to_handle(a, s, args[i])]
+                i = i + 1
+            }
+            if is_builtin_generic_type(n) {
+                make_builtin_generic(a, n, hs)
+            } else {
+                make_adt(a, resolve_type_key(s, n), hs)
+            }
+        },
+        TRNullable(i0) => { make_nullable(a, type_repr_to_handle(a, s, i0)) }
+        TRRef(i0) => { make_ref(a, type_repr_to_handle(a, s, i0), false) }
+        TRRaw(i0) => { make_ref(a, type_repr_to_handle(a, s, i0), true) }
+        TRFun(ps, r0) => {
+            var hs: u32[] = []
+            var i: usize = 0
+            while i < ps.len() {
+            hs = hs ++ [type_repr_to_handle(a, s, ps[i])]
+                i = i + 1
+            }
+            make_fn(a, hs, type_repr_to_handle(a, s, r0))
+        },
+        TRArray(e, sz) => { make_fixed_array(a, type_repr_to_handle(a, s, e), sz) }
+    }
+}
+
+// ─── populate_witness_table ───────────────────────────────────────
+
+pub fun populate_witness_table(ctx: ICtx, s: SemaRes, m: ModuleAst): void {
+    var di: usize = 0
+    while di < m.decls.len() {
+        val sd = m.decls[di]
+        match sd.decl {
+            TypeDeclD(_, name, _, _, traits, _, methods) => {
+                val canonical = resolve_type_key(s, name)
+                match type_def_idx(s, canonical) {
+                    null => {}
+                    idx => {
+                        val type_id = dynamic_type_id(idx)
+                        var ti: usize = 0
+                        while ti < traits.len() {
+                            val impl_trait = traits[ti]
+                            val trait_name = resolve_trait_key(s, impl_trait.trait_name)
+                            if get_trait_def(s, trait_name) == null {
+                                Semares.add_error(s, new_err(
+                                    "type '{name}' implements unknown trait '{trait_name}' (declared before use? traits must exist)",
+                                    sd.span.line, sd.span.column))
+                                ti = ti + 1
+                                continue
+                            }
+                            val slots = Map.empty<str, i64>()
+                            var mi: usize = 0
+                            while mi < methods.len() {
+                                val method = methods[mi]
+                                val mode = if method.is_async { "async" } else { "sync" }
+                                slots.set("{method.name}\u{0}{mode}", mi as i64)
+                                mi = mi + 1
+                            }
+                            witness_register(s, trait_name, type_id, canonical, slots)
+                            // A trait implementation witnesses all transitive parent traits.
+                            val closure = trait_parent_closure(s, trait_name)
+                            var ci: usize = 0
+                            while ci < closure.len() {
+                                val pt = closure.get(ci) ?? ""
+                                witness_register(s, pt, type_id, canonical, slots)
+                                ci = ci + 1
+                            }
+                            ti = ti + 1
+                        }
+                    },
+                }
+            },
+            _ => {}
+        }
+        di = di + 1
+    }
+}

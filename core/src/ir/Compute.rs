@@ -14,29 +14,6 @@
 use super::Ir::*;
 use crate::engine::{notify_downstream, prepare_defer_frame_sync, prepare_frame_nodes, switch_subgraph};
 use crate::value::Value;
-use std::sync::OnceLock;
-
-/// Caches environment-variable boolean flags so hot paths do not call `std::env::var`
-/// (a `getenv` syscall plus a `String` allocation) on every invocation. The first call
-/// reads the env var; subsequent calls return the cached `bool`.
-#[inline]
-fn env_flag(name: &str) -> bool {
-    static FLAG_CALL: OnceLock<bool> = OnceLock::new();
-    static FLAG_GATE: OnceLock<bool> = OnceLock::new();
-    static FLAG_STALL: OnceLock<bool> = OnceLock::new();
-    static FLAG_WB: OnceLock<bool> = OnceLock::new();
-    static FLAG_SYNC: OnceLock<bool> = OnceLock::new();
-    static FLAG_MEMO: OnceLock<bool> = OnceLock::new();
-    match name {
-        "FROND_DEBUG_CALL" => *FLAG_CALL.get_or_init(|| std::env::var("FROND_DEBUG_CALL").is_ok()),
-        "FROND_DEBUG_GATE" => *FLAG_GATE.get_or_init(|| std::env::var("FROND_DEBUG_GATE").is_ok()),
-        "FROND_DEBUG_STALL" => *FLAG_STALL.get_or_init(|| std::env::var("FROND_DEBUG_STALL").is_ok()),
-        "FROND_DEBUG_WB" => *FLAG_WB.get_or_init(|| std::env::var("FROND_DEBUG_WB").is_ok()),
-        "FROND_DEBUG_SYNC" => *FLAG_SYNC.get_or_init(|| std::env::var("FROND_DEBUG_SYNC").is_ok()),
-        "FROND_DEBUG_MEMO" => *FLAG_MEMO.get_or_init(|| std::env::var("FROND_DEBUG_MEMO").is_ok()),
-        _ => std::env::var(name).is_ok(),
-    }
-}
 
 // =========================================================================
 // Sentinel constants — centralized to avoid scattered magic numbers.
@@ -63,6 +40,37 @@ pub(crate) const CTOR_OK: &str = "Ok";
 pub(crate) const CTOR_ERR: &str = "Error";
 pub(crate) const CTOR_ERR_ALT: &str = "Err";
 
+fn error_val_matches_ctor(
+    error: &crate::value::ErrorValue,
+    ctor_name: &str,
+    type_name: Option<&str>,
+) -> bool {
+    if ctor_name == CTOR_ERR {
+        return error.type_name == CTOR_ERR
+            || error.is_error_subtype
+                && type_name.map_or(true, |name| name == CTOR_ERR || name == error.type_name);
+    }
+    if ctor_name == CTOR_ERR_ALT {
+        // Err is a Throw variant. An ErrorVal is the payload of that variant,
+        // rather than a Throw value itself.
+        return false;
+    }
+    error.type_name == ctor_name
+        && type_name.map_or(true, |name| {
+            name == error.type_name
+                || name == CTOR_ERR
+                || name.rsplit('.').next() == Some(error.type_name.as_str())
+        })
+}
+
+fn error_val_pattern_field(error: &crate::value::ErrorValue, index: usize) -> Value {
+    if index == 0 {
+        Value::str_from_string(error.message.clone())
+    } else {
+        Value::VOID
+    }
+}
+
 /// reflect type-name constants (single source of truth, shared by
 /// `reflect_type_name` / `compute_cast_to_str`).
 const TYPE_NAME_NULL: &str = "null";
@@ -80,7 +88,7 @@ const TYPE_NAME_ARRAY: &str = "array";
 /// Uses the same `HeapObj::ErrorVal` representation as `ValueArena::alloc_error_val`,
 /// eliminating the repeated hand-rolled `RecordValue` pattern across compute_fns.
 /// compute_fns have no Arena access, so they construct `Value::ref_val` directly.
-fn make_error_throw(type_name: &str, msg: &str) -> Value {
+pub fn make_error_throw(type_name: &str, msg: &str) -> Value {
     use crate::value::{ErrorValue, HeapObj, ThrowPayload, ThrowValue};
     let err_val = Value::ref_val(HeapObj::ErrorVal(ErrorValue {
         type_name: type_name.to_string(),
@@ -95,7 +103,7 @@ fn make_error_throw(type_name: &str, msg: &str) -> Value {
 /// The returned ThrowVal(Err) flows downstream as a NodeResult::Value:
 ///   - If captured by the user with the `?` operator, compute_propagate triggers a NodeResult::Return early return
 ///   - If it directly participates in subsequent computation, the semantics match the throw expression (error value propagation)
-fn make_arith_throw(kind: &str, msg: &str) -> Value {
+pub(crate) fn make_arith_throw(kind: &str, msg: &str) -> Value {
     let full_msg = format!("{kind}: {msg}");
     make_error_throw("ArithmeticError", &full_msg)
 }
@@ -111,13 +119,15 @@ fn reflect_kind(v: &Value) -> u8 {
     match v {
         Value::Null => k::NULL,
         Value::Void => k::VOID,
-        Value::Scalar(_, _) => k::PRIMITIVE,
+        Value::Str(_) => k::STR,
+        Value::Scalar(_) => k::PRIMITIVE,
+        Value::Record(r) => match r.shape().kind {
+            crate::value::ShapeKind::Record => k::RECORD,
+            crate::value::ShapeKind::Adt => k::ADT,
+            crate::value::ShapeKind::Newtype => k::NEWTYPE,
+        },
         Value::Ref(r) => match &**r {
-            crate::value::HeapObj::Str(_) => k::STR,
             crate::value::HeapObj::Array(_) => k::ARRAY,
-            crate::value::HeapObj::Record(_) => k::RECORD,
-            crate::value::HeapObj::Adt(_) => k::ADT,
-            crate::value::HeapObj::Newtype(_) => k::NEWTYPE,
             crate::value::HeapObj::Cell(_) => k::CELL,
             crate::value::HeapObj::ArrayElemRef { .. }
             | crate::value::HeapObj::RecordFieldRef { .. }
@@ -136,6 +146,7 @@ fn reflect_kind(v: &Value) -> u8 {
             crate::value::HeapObj::SenderVal(_) => k::SENDER,
             crate::value::HeapObj::ReceiverVal(_) => k::RECEIVER,
             crate::value::HeapObj::CoroutineFrame => k::COROUTINE,
+            crate::value::HeapObj::ThreadHandle(_) => k::BUILTIN,
             crate::value::HeapObj::OpaquePtr(_) => k::PTR,
             crate::value::HeapObj::LibVal(_) | crate::value::HeapObj::ForeignFnVal(_) => k::BUILTIN,
         },
@@ -148,13 +159,15 @@ fn reflect_kind_str(v: &Value) -> &'static str {
     match v {
         Value::Null => "Null",
         Value::Void => "Void",
-        Value::Scalar(_, _) => "Primitive",
+        Value::Str(_) => "Str",
+        Value::Scalar(_) => "Primitive",
+        Value::Record(r) => match r.shape().kind {
+            crate::value::ShapeKind::Record => "Record",
+            crate::value::ShapeKind::Adt => "Adt",
+            crate::value::ShapeKind::Newtype => "Newtype",
+        },
         Value::Ref(r) => match &**r {
-            crate::value::HeapObj::Str(_) => "Str",
             crate::value::HeapObj::Array(_) => "Array",
-            crate::value::HeapObj::Record(_) => "Record",
-            crate::value::HeapObj::Adt(_) => "Adt",
-            crate::value::HeapObj::Newtype(_) => "Newtype",
             crate::value::HeapObj::Cell(_) => "Cell",
             crate::value::HeapObj::ArrayElemRef { .. }
             | crate::value::HeapObj::RecordFieldRef { .. }
@@ -173,6 +186,7 @@ fn reflect_kind_str(v: &Value) -> &'static str {
             crate::value::HeapObj::SenderVal(_) => "Sender",
             crate::value::HeapObj::ReceiverVal(_) => "Receiver",
             crate::value::HeapObj::CoroutineFrame => "Coroutine",
+            crate::value::HeapObj::ThreadHandle(_) => "Builtin",
             crate::value::HeapObj::OpaquePtr(_) => "Ptr",
             crate::value::HeapObj::LibVal(_) => "Lib",
             crate::value::HeapObj::ForeignFnVal(_) => "ForeignFn",
@@ -184,8 +198,7 @@ fn reflect_kind_str(v: &Value) -> &'static str {
 /// `"Point[]"`, nested `"u8[][]"`, ... Falls back to `"array"` when there
 /// are no elements to inspect (empty) or they are not uniform — type_name
 /// is reflect metadata, not a static type, so the element type is derived
-/// from the values (SoA stays parallel to `elements`, which is
-/// authoritative).
+/// from the values in the current array storage.
 fn array_type_name(arr: &crate::value::ArrayValue) -> String {
     // SoA presence implies uniform scalar elements — O(1) instead of an
     // O(n) per-element reflect walk (1M-element buffers spent ~20ms there).
@@ -211,13 +224,11 @@ fn reflect_type_name(v: &Value) -> String {
     match v {
         Value::Null => TYPE_NAME_NULL.to_string(),
         Value::Void => TYPE_NAME_VOID.to_string(),
-        Value::Scalar(_, tag) => tag.type_name().to_string(),
+        Value::Str(_) => TYPE_NAME_STR.to_string(),
+        Value::Scalar(value) => value.tag().type_name().to_string(),
+        Value::Record(rec) => crate::sema::Sema::display_type_name(&rec.shape().type_name).to_string(),
         Value::Ref(r) => match &**r {
-            crate::value::HeapObj::Str(_) => TYPE_NAME_STR.to_string(),
             crate::value::HeapObj::Array(arr) => array_type_name(arr),
-            crate::value::HeapObj::Record(rec) => crate::sema::Sema::display_type_name(&rec.type_name),
-            crate::value::HeapObj::Adt(a) => crate::sema::Sema::display_type_name(&a.type_name),
-            crate::value::HeapObj::Newtype(n) => crate::sema::Sema::display_type_name(&n.type_name),
             crate::value::HeapObj::LazyVal(_) => "Lazy".to_string(),
             crate::value::HeapObj::ErrorVal(_) => "Error".to_string(),
             crate::value::HeapObj::ThrowVal(_) => "Throw".to_string(),
@@ -227,6 +238,7 @@ fn reflect_type_name(v: &Value) -> String {
             crate::value::HeapObj::SenderVal(_) => "Sender".to_string(),
             crate::value::HeapObj::ReceiverVal(_) => "Receiver".to_string(),
             crate::value::HeapObj::CoroutineFrame => "Coroutine".to_string(),
+            crate::value::HeapObj::ThreadHandle(_) => "JoinHandle".to_string(),
             crate::value::HeapObj::Cell(_) => "Cell".to_string(),
             crate::value::HeapObj::ArrayElemRef { .. }
             | crate::value::HeapObj::RecordFieldRef { .. }
@@ -258,7 +270,7 @@ fn reflect_type_name(v: &Value) -> String {
 /// ```ignore
 /// pub fn compute_foo(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
 ///     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-///     let a = force_input(frame, inputs[0]).as_i32();
+///     let a = with_forced_input(frame, inputs[0], Value::as_i32);
 ///     ...
 /// }
 /// ```
@@ -267,7 +279,7 @@ fn reflect_type_name(v: &Value) -> String {
 macro_rules! read_node_inputs {
     ($frame:ident, $node:ident, $ctx:ident, $graph:ident, $n:ident, $inputs:ident) => {
         let $graph = $ctx.graph;
-        let $n = $graph.node($node.0 as usize);
+        let $n = $frame.node_for_compute($node, $graph);
         let $inputs = $graph.inputs($n.inputs_offset, $n.input_count);
     };
 }
@@ -295,14 +307,26 @@ pub fn force_input(frame: &mut Frame, global_node: NodeId) -> Value {
     }
 }
 
+/// Applies a read-only scalar accessor directly to an input slot. Most input
+/// values are already forced, so cloning them would only add an `Arc` counter
+/// update for heap-backed values. Lazy inputs retain the existing force path.
+#[inline]
+fn with_forced_input<T>(frame: &mut Frame, global_node: NodeId, read: impl FnOnce(&Value) -> T) -> T {
+    let value = frame.get_value_by_global_ref(global_node);
+    if matches!(value, Value::Ref(r) if matches!(&**r, crate::value::HeapObj::LazyVal(_))) {
+        return read(&force_input(frame, global_node));
+    }
+    read(value)
+}
+
 /// Batch-generates comparison compute_fns (returns `bool`).
 macro_rules! impl_cmp_compute {
     ($($name:ident: $op:tt for $acc:ident);* $(;)?) => {
         $(
             pub fn $name(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 read_node_inputs!(frame, node, ctx, graph, n, inputs);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::bool_val(a $op b)
             }
         )*
@@ -314,7 +338,7 @@ macro_rules! impl_cmp_compute {
 // autonomously by the EvalContext).
 // =========================================================================
 
-/// Batch-extracts binary-op inputs → SIMD/rayon batch eval → returns a list of
+/// Batch-extracts binary-op inputs → SIMD batch eval → returns a list of
 /// `(local NodeId, Value)`. Does not write `frame.value_table` and does not
 /// notify downstream — the engine hot loop handles these via `NodeResult::Batch`.
 macro_rules! compute_bin_batch_results {
@@ -326,8 +350,8 @@ macro_rules! compute_bin_batch_results {
             let gid = NodeId(lid.0 + $ns);
             let node = $graph.node(gid.0 as usize);
             let inp = $graph.inputs(node.inputs_offset, node.input_count);
-            a.push($frame.get_value_by_global(inp[0]).$acc());
-            b.push($frame.get_value_by_global(inp[1]).$acc());
+            a.push($frame.get_value_by_global_ref(inp[0]).$acc());
+            b.push($frame.get_value_by_global_ref(inp[1]).$acc());
         }
         let mut dst = vec![0 as $rust; n];
         crate::value::$batch_fn(&mut dst, &a, &b, $op);
@@ -337,7 +361,7 @@ macro_rules! compute_bin_batch_results {
     }};
 }
 
-/// Batch-extracts comparison-op inputs → SIMD/rayon batch eval → returns a list
+/// Batch-extracts comparison-op inputs → SIMD batch eval → returns a list
 /// of `(local NodeId, bool Value)`. Does not write `frame.value_table` and does
 /// not notify downstream — the engine hot loop handles these via `NodeResult::Batch`.
 macro_rules! compute_cmp_batch_results {
@@ -349,8 +373,8 @@ macro_rules! compute_cmp_batch_results {
             let gid = NodeId(lid.0 + $ns);
             let node = $graph.node(gid.0 as usize);
             let inp = $graph.inputs(node.inputs_offset, node.input_count);
-            a.push($frame.get_value_by_global(inp[0]).$acc());
-            b.push($frame.get_value_by_global(inp[1]).$acc());
+            a.push($frame.get_value_by_global_ref(inp[0]).$acc());
+            b.push($frame.get_value_by_global_ref(inp[1]).$acc());
         }
         let mut mask = vec![0u8; n];
         crate::value::$batch_fn(&mut mask, &a, &b, $op);
@@ -360,7 +384,7 @@ macro_rules! compute_cmp_batch_results {
     }};
 }
 
-/// Batch-extracts unary-op inputs → SIMD/rayon batch eval → returns a list of
+/// Batch-extracts unary-op inputs → SIMD batch eval → returns a list of
 /// `(local NodeId, Value)`. Does not write `frame.value_table` and does not
 /// notify downstream — the engine hot loop handles these via `NodeResult::Batch`.
 macro_rules! compute_unary_batch_results {
@@ -371,7 +395,7 @@ macro_rules! compute_unary_batch_results {
             let gid = NodeId(lid.0 + $ns);
             let node = $graph.node(gid.0 as usize);
             let inp = $graph.inputs(node.inputs_offset, node.input_count);
-            a.push($frame.get_value_by_global(inp[0]).$acc());
+            a.push($frame.get_value_by_global_ref(inp[0]).$acc());
         }
         let mut dst = vec![0 as $rust; n];
         crate::value::batch_unaryop(&mut dst, &a, $op);
@@ -466,8 +490,8 @@ pub fn do_simd_batch(
 /// compute_fn: i32 less-than-or-equal comparison (`<=`).
 pub fn compute_le_i32(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let a = force_input(frame, inputs[0]).as_i32();
-    let b = force_input(frame, inputs[1]).as_i32();
+    let a = with_forced_input(frame, inputs[0], Value::as_i32);
+    let b = with_forced_input(frame, inputs[1], Value::as_i32);
     Value::bool_val(a <= b)
 }
 
@@ -548,34 +572,34 @@ macro_rules! impl_int_ops {
         pastey::paste! {
             pub fn [<compute_add_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_add_$ty>](a, b))
             }
             pub fn [<compute_sub_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_sub_$ty>](a, b))
             }
             pub fn [<compute_mul_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_mul_$ty>](a, b))
             }
             pub fn [<compute_div_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 match crate::value::[<arith_div_$ty>](a, b) {
                     Some(v) => Value::$ctor(v),
                     None => make_arith_throw("DivideByZero", "integer divide by zero"),
@@ -583,10 +607,10 @@ macro_rules! impl_int_ops {
             }
             pub fn [<compute_mod_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 match crate::value::[<arith_mod_$ty>](a, b) {
                     Some(v) => Value::$ctor(v),
                     None => make_arith_throw("DivideByZero", "integer modulo by zero"),
@@ -594,34 +618,34 @@ macro_rules! impl_int_ops {
             }
             pub fn [<compute_bitand_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_bitand_$ty>](a, b))
             }
             pub fn [<compute_bitor_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_bitor_$ty>](a, b))
             }
             pub fn [<compute_bitxor_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_bitxor_$ty>](a, b))
             }
             pub fn [<compute_shl_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let shift = force_input(frame, inputs[1]).as_i32();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let shift = with_forced_input(frame, inputs[1], Value::as_i32);
                 match crate::value::[<arith_shl_$ty>](a, shift) {
                     Some(v) => Value::$ctor(v),
                     None => make_arith_throw("ShiftOutOfRange", "shift amount out of range"),
@@ -629,10 +653,10 @@ macro_rules! impl_int_ops {
             }
             pub fn [<compute_shr_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let shift = force_input(frame, inputs[1]).as_i32();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let shift = with_forced_input(frame, inputs[1], Value::as_i32);
                 match crate::value::[<arith_shr_$ty>](a, shift) {
                     Some(v) => Value::$ctor(v),
                     None => make_arith_throw("ShiftOutOfRange", "shift amount out of range"),
@@ -640,16 +664,16 @@ macro_rules! impl_int_ops {
             }
             pub fn [<compute_neg_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
                 Value::$ctor(crate::value::[<arith_neg_$ty>](a))
             }
             pub fn [<compute_bitnot_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
                 Value::$ctor(crate::value::[<arith_bitnot_$ty>](a))
             }
         }
@@ -664,49 +688,49 @@ macro_rules! impl_float_ops {
         pastey::paste! {
             pub fn [<compute_add_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_add_$ty>](a, b))
             }
             pub fn [<compute_sub_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_sub_$ty>](a, b))
             }
             pub fn [<compute_mul_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_mul_$ty>](a, b))
             }
             pub fn [<compute_div_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_div_$ty>](a, b))
             }
             pub fn [<compute_mod_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
-                let b = force_input(frame, inputs[1]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
+                let b = with_forced_input(frame, inputs[1], Value::$acc);
                 Value::$ctor(crate::value::[<arith_mod_$ty>](a, b))
             }
             pub fn [<compute_neg_$ty>](frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
                 let graph = ctx.graph;
-                let n = graph.node(node.0 as usize);
+                let n = frame.node_for_compute(node, graph);
                 let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                let a = force_input(frame, inputs[0]).$acc();
+                let a = with_forced_input(frame, inputs[0], Value::$acc);
                 Value::$ctor(crate::value::[<arith_neg_$ty>](a))
             }
         }
@@ -776,8 +800,8 @@ fn f128_cmp_with<F>(frame: &mut Frame, node: NodeId, ctx: &EvalContext, nan_resu
 where F: FnOnce(u128, u128) -> bool
 {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let a = force_input(frame, inputs[0]).as_f128();
-    let b = force_input(frame, inputs[1]).as_f128();
+    let a = with_forced_input(frame, inputs[0], Value::as_f128);
+    let b = with_forced_input(frame, inputs[1], Value::as_f128);
     let ab = u128::from_le_bytes(a.0);
     let bb = u128::from_le_bytes(b.0);
     let result = if f128_is_nan(ab) || f128_is_nan(bb) {
@@ -788,31 +812,72 @@ where F: FnOnce(u128, u128) -> bool
     Value::bool_val(result)
 }
 
+// Shared F128 comparison kernels (bit-pattern operands). Single source of
+// truth for both the compute_fns and the scalar fast path — the two
+// must never diverge (NaN and ±0 semantics are deliberate here).
+// BUGFIX (2026-09-03): le/ge used strict </> — equal operands returned false.
+
+// NaN handling lives INSIDE the kernels (comparisons false, ne true) so both
+// the compute_fns and the scalar fast path share identical semantics.
+
+/// eq: bit-equal (non-NaN), or both operands zero (any sign); NaN → false.
+pub(crate) fn f128_eq_bits(ab: u128, bb: u128) -> bool {
+    if f128_is_nan(ab) || f128_is_nan(bb) {
+        return false;
+    }
+    ab == bb || (ab | bb) & F128_NONZERO_MASK == 0
+}
+/// ne: complement of eq; NaN → true.
+pub(crate) fn f128_ne_bits(ab: u128, bb: u128) -> bool {
+    if f128_is_nan(ab) || f128_is_nan(bb) {
+        return true;
+    }
+    ab != bb && (ab | bb) & F128_NONZERO_MASK != 0
+}
+/// lt: strict totalOrder; equal/both-zero/NaN → false.
+pub(crate) fn f128_lt_bits(ab: u128, bb: u128) -> bool {
+    !f128_is_nan(ab) && !f128_is_nan(bb)
+        && (ab | bb) & F128_NONZERO_MASK != 0
+        && f128_sort_key(ab) < f128_sort_key(bb)
+}
+/// gt: strict totalOrder; equal/both-zero/NaN → false.
+pub(crate) fn f128_gt_bits(ab: u128, bb: u128) -> bool {
+    !f128_is_nan(ab) && !f128_is_nan(bb)
+        && (ab | bb) & F128_NONZERO_MASK != 0
+        && f128_sort_key(ab) > f128_sort_key(bb)
+}
+/// le: both-zero true; otherwise key(ab) <= key(bb); NaN → false.
+pub(crate) fn f128_le_bits(ab: u128, bb: u128) -> bool {
+    if f128_is_nan(ab) || f128_is_nan(bb) {
+        return false;
+    }
+    (ab | bb) & F128_NONZERO_MASK == 0 || f128_sort_key(ab) <= f128_sort_key(bb)
+}
+/// ge: both-zero true; otherwise key(ab) >= key(bb); NaN → false.
+pub(crate) fn f128_ge_bits(ab: u128, bb: u128) -> bool {
+    if f128_is_nan(ab) || f128_is_nan(bb) {
+        return false;
+    }
+    (ab | bb) & F128_NONZERO_MASK == 0 || f128_sort_key(ab) >= f128_sort_key(bb)
+}
+
 pub fn compute_eq_f128(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    f128_cmp_with(frame, node, ctx, false, |ab, bb| ab == bb || (ab | bb) & F128_NONZERO_MASK == 0)
+    f128_cmp_with(frame, node, ctx, false, f128_eq_bits)
 }
 pub fn compute_ne_f128(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    f128_cmp_with(frame, node, ctx, true, |ab, bb| ab != bb && (ab | bb) & F128_NONZERO_MASK != 0)
+    f128_cmp_with(frame, node, ctx, true, f128_ne_bits)
 }
 pub fn compute_lt_f128(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    f128_cmp_with(frame, node, ctx, false, |ab, bb| {
-        if (ab | bb) & F128_NONZERO_MASK == 0 { false } else { f128_sort_key(ab) < f128_sort_key(bb) }
-    })
+    f128_cmp_with(frame, node, ctx, false, f128_lt_bits)
 }
 pub fn compute_gt_f128(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    f128_cmp_with(frame, node, ctx, false, |ab, bb| {
-        if (ab | bb) & F128_NONZERO_MASK == 0 { false } else { f128_sort_key(ab) > f128_sort_key(bb) }
-    })
+    f128_cmp_with(frame, node, ctx, false, f128_gt_bits)
 }
 pub fn compute_le_f128(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    f128_cmp_with(frame, node, ctx, false, |ab, bb| {
-        (ab | bb) & F128_NONZERO_MASK == 0 || f128_sort_key(ab) < f128_sort_key(bb)
-    })
+    f128_cmp_with(frame, node, ctx, false, f128_le_bits)
 }
 pub fn compute_ge_f128(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    f128_cmp_with(frame, node, ctx, false, |ab, bb| {
-        (ab | bb) & F128_NONZERO_MASK == 0 || f128_sort_key(ab) > f128_sort_key(bb)
-    })
+    f128_cmp_with(frame, node, ctx, false, f128_ge_bits)
 }
 
 // ---- bool logic (indices 22–24, 27) ----
@@ -820,39 +885,39 @@ pub fn compute_ge_f128(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Va
 /// compute_fn: bool AND (reuses the pure arithmetic core).
 pub fn compute_and_bool(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let a = force_input(frame, inputs[0]).as_bool();
-    let b = force_input(frame, inputs[1]).as_bool();
+    let a = with_forced_input(frame, inputs[0], Value::as_bool);
+    let b = with_forced_input(frame, inputs[1], Value::as_bool);
     Value::bool_val(crate::value::arith_and_bool(a, b))
 }
 
 /// compute_fn: bool OR (reuses the pure arithmetic core).
 pub fn compute_or_bool(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let a = force_input(frame, inputs[0]).as_bool();
-    let b = force_input(frame, inputs[1]).as_bool();
+    let a = with_forced_input(frame, inputs[0], Value::as_bool);
+    let b = with_forced_input(frame, inputs[1], Value::as_bool);
     Value::bool_val(crate::value::arith_or_bool(a, b))
 }
 
 /// compute_fn: bool NOT (unary, reuses the pure arithmetic core).
 pub fn compute_not_bool(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let a = force_input(frame, inputs[0]).as_bool();
+    let a = with_forced_input(frame, inputs[0], Value::as_bool);
     Value::bool_val(crate::value::arith_not_bool(a))
 }
 
 /// compute_fn: bool equality.
 pub fn compute_eq_bool(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let a = force_input(frame, inputs[0]).as_bool();
-    let b = force_input(frame, inputs[1]).as_bool();
+    let a = with_forced_input(frame, inputs[0], Value::as_bool);
+    let b = with_forced_input(frame, inputs[1], Value::as_bool);
     Value::bool_val(a == b)
 }
 
 /// compute_fn: bool inequality (symmetric with `eq_bool`).
 pub fn compute_ne_bool(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let a = force_input(frame, inputs[0]).as_bool();
-    let b = force_input(frame, inputs[1]).as_bool();
+    let a = with_forced_input(frame, inputs[0], Value::as_bool);
+    let b = with_forced_input(frame, inputs[1], Value::as_bool);
     Value::bool_val(a != b)
 }
 
@@ -946,7 +1011,7 @@ pub fn compute_propagate(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> 
 /// table is needed.
 pub fn compute_dyn_ffi_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let info = graph.dyn_ffi_info(node.0 as usize)
+    let info = graph.dyn_ffi_info_ref(node.0 as usize)
         .expect("compute_dyn_ffi_call: no dyn_ffi_info");
 
     // Use the recorded arg_count to separate real args from the trailing effect dependency.
@@ -960,10 +1025,6 @@ pub fn compute_dyn_ffi_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
     let mut marshaled = match crate::ffi::Marshal::encode_args(&info.sig, &args) {
         Ok(m) => m,
         Err(e) => {
-            if env_flag("FROND_DEBUG_FFI") {
-                eprintln!("[FFI-ENCODE-ERR] symbol={} frame.sg={} err={} args={:?}",
-                    info.symbol, frame.subgraph_id.0, e, args);
-            }
             return make_error_throw("FfiError", &e);
         }
     };
@@ -977,11 +1038,6 @@ pub fn compute_dyn_ffi_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
         ),
     };
 
-    if env_flag("FROND_DEBUG_FFI") {
-        eprintln!("[FFI] symbol={} frame.sg={} frame.offset={} arg_count={} slots={}",
-            info.symbol, frame.subgraph_id.0, frame.node_offset, info.arg_count,
-            marshaled.slots.len());
-    }
     // ABI dynamic call (marshaled must outlive this call for str NULL buffers)
     let result = match crate::ffi::Abi::CallDynamic::call_dynamic(&info.sig, fn_ptr, &marshaled.slots) {
         Ok(ret) => {
@@ -1011,6 +1067,58 @@ pub fn compute_dyn_ffi_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
 fn make_ok_throw(val: Value) -> Value {
     use crate::value::{HeapObj, ThrowPayload, ThrowValue};
     Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Ok(val) }))
+}
+
+fn thread_result(result: Result<Value, String>) -> Value {
+    use crate::value::{HeapObj, RecordRef, RecordShape, ShapeKind, ThrowPayload, ThrowValue};
+    match result {
+        Ok(value) => make_ok_throw(value),
+        Err(message) => {
+            // Use a normal named-field ADT so both err.message and
+            // ThreadError(message) patterns see the declared payload.
+            let (field_packs, pack_offsets, value_region_bytes) =
+                RecordShape::compute_layout(&[crate::value::PACK_VALUE_SLOT]);
+            let shape = std::sync::Arc::new(RecordShape {
+                type_name: "ThreadError".into(),
+                constructor: "ThreadError".into(),
+                field_names: vec![Some("message".into())].into(),
+                kind: ShapeKind::Adt,
+                field_packs,
+                pack_offsets,
+                value_region_bytes,
+                disc: crate::value::ctor_disc("ThreadError", "ThreadError"),
+            });
+            let error = Value::Record(RecordRef::new(shape, vec![Value::str_from_string(message)]));
+            Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Err(error) }))
+        }
+    }
+}
+
+pub fn compute_thread_spawn(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
+    read_node_inputs!(frame, node, ctx, graph, n, inputs);
+    let task = force_input(frame, inputs[0]);
+    thread_result(crate::engine::Thread::spawn(graph, &task))
+}
+
+pub fn compute_thread_join(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
+    read_node_inputs!(frame, node, ctx, graph, n, inputs);
+    let handle = force_input(frame, inputs[0]);
+    thread_result(crate::engine::Thread::join(&handle))
+}
+
+pub fn compute_thread_current_id(_: &mut Frame, _: NodeId, _: &EvalContext) -> Value {
+    Value::u64(crate::engine::Thread::current_id())
+}
+
+pub fn compute_thread_yield_now(_: &mut Frame, _: NodeId, _: &EvalContext) -> Value {
+    std::thread::yield_now();
+    Value::VOID
+}
+
+pub fn compute_thread_is_finished(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
+    read_node_inputs!(frame, node, ctx, graph, n, inputs);
+    let handle = force_input(frame, inputs[0]);
+    thread_result(crate::engine::Thread::is_finished(&handle))
 }
 
 /// lib_ret_kinds tag ↔ AbiType. The tag is the single-source encoding of the
@@ -1049,10 +1157,7 @@ pub fn abi_name_to_lib_ret_kind(name: &str) -> u8 {
 
 /// Extracts a `&str` from a forced input value (None when not a str heap obj).
 fn input_str(v: &Value) -> Option<&str> {
-    match v.heap_obj() {
-        Some(crate::value::HeapObj::Str(s)) => Some(s.bytes()),
-        _ => None,
-    }
+    v.as_str()
 }
 
 /// FNV-1a 64 over the resource bytes — collision-safe filename component for
@@ -1308,7 +1413,7 @@ pub fn compute_reflect_format(frame: &mut Frame, node: NodeId, ctx: &EvalContext
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
     let s = crate::value::format_value(&v, 0);
-    Value::ref_val(crate::value::HeapObj::Str(crate::value::Str::from_rust_str(&s)))
+    Value::str_val(&s)
 }
 
 /// compute_fn (idx 289): scalar value → str.
@@ -1321,7 +1426,7 @@ pub fn compute_reflect_scalar_to_str(frame: &mut Frame, node: NodeId, ctx: &Eval
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
     let s = crate::value::format_value(&v, 0);
-    Value::ref_val(crate::value::HeapObj::Str(crate::value::Str::from_rust_str(&s)))
+    Value::str_val(&s)
 }
 
 // =========================================================================
@@ -1346,7 +1451,7 @@ pub fn compute_reflect_type_name(frame: &mut Frame, node: NodeId, ctx: &EvalCont
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
     let name = reflect_type_name(&v);
-    Value::ref_val(crate::value::HeapObj::Str(crate::value::Str::from_rust_str(&name)))
+    Value::str_val(&name)
 }
 
 /// compute_fn (328): `v.kind()` → str ("Record"/"Adt"/"Primitive"/...).
@@ -1355,7 +1460,7 @@ pub fn compute_reflect_kind_str(frame: &mut Frame, node: NodeId, ctx: &EvalConte
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
     let s = reflect_kind_str(&v);
-    Value::ref_val(crate::value::HeapObj::Str(crate::value::Str::from_rust_str(s)))
+    Value::str_val(s)
 }
 
 /// compute_fn (329): `v.size()` → u8 (scalar byte width; 0 for heap objects).
@@ -1364,7 +1469,7 @@ pub fn compute_reflect_size(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
     let size: u8 = match &v {
-        Value::Scalar(_, tag) => tag.byte_width() as u8,
+        Value::Scalar(value) => value.tag().byte_width() as u8,
         _ => 0,
     };
     Value::u8(size)
@@ -1391,12 +1496,13 @@ pub fn compute_reflect_field_count(frame: &mut Frame, node: NodeId, ctx: &EvalCo
     read_node_inputs!(frame, node, ctx, graph, _n, inputs);
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
-    let count: u16 = match v.heap_obj() {
-        Some(crate::value::HeapObj::Record(rec)) => rec.fields.len().min(u16::MAX as usize) as u16,
-        Some(crate::value::HeapObj::Adt(a)) => a.fields.len().min(u16::MAX as usize) as u16,
-        Some(crate::value::HeapObj::Newtype(_)) => 1,
-        Some(crate::value::HeapObj::Array(a)) => a.len().min(u16::MAX as usize) as u16,
-        _ => 0,
+    let count: u16 = if let Some(rec) = v.as_record() {
+        rec.field_count().min(u16::MAX as usize) as u16
+    } else {
+        match v.heap_obj() {
+            Some(crate::value::HeapObj::Array(a)) => a.len().min(u16::MAX as usize) as u16,
+            _ => 0,
+        }
     };
     Value::u16(count)
 }
@@ -1406,22 +1512,17 @@ pub fn compute_reflect_field_name(frame: &mut Frame, node: NodeId, ctx: &EvalCon
     read_node_inputs!(frame, node, ctx, graph, _n, inputs);
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
-    let i = force_input(frame, inputs[1]).as_u16();
-    let name = match v.heap_obj() {
-        Some(crate::value::HeapObj::Record(rec)) => {
-            rec.field_names.get(i as usize)
-                .and_then(|n| n.as_ref())
-                .cloned()
-                .unwrap_or_default()
-        }
-        Some(crate::value::HeapObj::Adt(a)) => {
-            a.fields.get(i as usize)
-                .and_then(|f| f.name.as_ref().cloned())
-                .unwrap_or_default()
-        }
-        _ => String::new(),
+    let i = with_forced_input(frame, inputs[1], Value::as_u16);
+    let name = match v.as_record() {
+        Some(rec) => rec
+            .shape()
+            .field_names
+            .get(i as usize)
+            .and_then(|n| n.as_ref().map(|s| s.to_string()))
+            .unwrap_or_default(),
+        None => String::new(),
     };
-    Value::ref_val(crate::value::HeapObj::Str(crate::value::Str::from_rust_str(&name)))
+    Value::str_val(&name)
 }
 
 /// compute_fn (334): `v.field_value(i)` → Value (child value for recursive reflection).
@@ -1429,16 +1530,17 @@ pub fn compute_reflect_field_value(frame: &mut Frame, node: NodeId, ctx: &EvalCo
     read_node_inputs!(frame, node, ctx, graph, _n, inputs);
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
-    let i = force_input(frame, inputs[1]).as_u16();
+    let i = with_forced_input(frame, inputs[1], Value::as_u16);
+    if let Some(rec) = v.as_record() {
+        return if (i as usize) < rec.field_count() {
+            rec.field(i as usize)
+        } else {
+            Value::NULL
+        };
+    }
     match v.heap_obj() {
-        Some(crate::value::HeapObj::Record(rec)) => {
-            rec.fields.get(i as usize).cloned().unwrap_or(Value::NULL)
-        }
-        Some(crate::value::HeapObj::Adt(a)) => {
-            a.fields.get(i as usize).map(|f| f.value.clone()).unwrap_or(Value::NULL)
-        }
         Some(crate::value::HeapObj::Array(a)) => {
-            a.elements.get(i as usize).cloned().unwrap_or(Value::NULL)
+            a.get(i as usize).unwrap_or(Value::NULL)
         }
         _ => Value::NULL,
     }
@@ -1461,27 +1563,24 @@ pub fn compute_reflect_adt_ctor(frame: &mut Frame, node: NodeId, ctx: &EvalConte
     read_node_inputs!(frame, node, ctx, graph, _n, inputs);
     let v = force_input(frame, inputs[0]);
     let v = force_lazy_value_sync(frame, &v);
-    let ctor = match v.heap_obj() {
-        Some(crate::value::HeapObj::Adt(a)) => a.constructor.clone(),
-        _ => String::new(),
+    let ctor = match v.as_record() {
+        Some(r) => r.shape().constructor.to_string(),
+        None => String::new(),
     };
-    Value::ref_val(crate::value::HeapObj::Str(crate::value::Str::from_rust_str(&ctor)))
+    Value::str_val(&ctor)
 }
 
 /// compute_fn: type construction (collects field values from inputs and builds
 /// a Record/Adt/Newtype HeapObj based on `kind`).
 pub fn compute_record_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::ir::Ir::{RecordLitInfo, RecordLitKind};
-    use crate::value::{AdtField, AdtValue, HeapObj, NewtypeValue, RecordValue, ValueArena};
+    use crate::value::RecordRef;
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let fields: Vec<Value> = inputs
+    // Iterator writes fields straight into the block tail (no intermediate
+    // Vec<Value> heap round-trip on the construct hot path).
+    let fields_iter = inputs
         .iter()
-        .map(|&input_node| frame.get_value_by_global(input_node))
-        .collect();
-    let info = graph.record_lit_info_at(node.0 as usize);
-    let info: &RecordLitInfo = info
-        .as_ref()
-        .expect("record construct node has no RecordLitInfo");
+        .map(|&input_node| frame.get_value_by_global(input_node));
+    let arity = inputs.len();
     // E8 nullary cache: a 0-input construct's value is metadata-determined —
     // build once per node, Arc-clone thereafter.
     if inputs.is_empty() {
@@ -1489,41 +1588,19 @@ pub fn compute_record_construct(frame: &mut Frame, node: NodeId, ctx: &EvalConte
             return v.clone();
         }
     }
-    let built = match info.kind {
-        RecordLitKind::Record => {
-            Value::ref_val(HeapObj::Record(RecordValue {
-                type_name: info.type_name.clone(),
-                fields,
-                field_names: info.field_names.clone(),
-                field_ref_bits: 0,
-            }))
-        }
-        RecordLitKind::Adt => {
-            let adt_fields: Vec<AdtField> = fields
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| AdtField {
-                    name: info.field_names.get(i).and_then(|n| n.clone()),
-                    value: v,
-                })
-                .collect();
-            Value::ref_val(HeapObj::Adt(AdtValue {
-                type_name: info.type_name.clone(),
-                constructor: info.constructor.clone(),
-                fields: adt_fields,
-                field_ref_bits: 0,
-            }))
-        }
-        RecordLitKind::Newtype => {
-            // Newtype: single field; store the inner Value in the global arena to obtain a ValueHandle.
-            let inner_val = fields.into_iter().next().unwrap_or(Value::VOID);
-            let inner = ValueArena::with_global_mut(|a| a.alloc_value(&inner_val));
-            Value::ref_val(HeapObj::Newtype(NewtypeValue {
-                type_name: info.type_name.clone(),
-                inner,
-            }))
-        }
-    };
+    // Per-node shared shape (materialized at engine start): the instance
+    // clones one Arc instead of allocating type_name + field_names (+ one
+    // String per named field) on every construction.
+    let shape = graph
+        .record_shapes
+        .get(node.0 as usize)
+        .and_then(Option::as_ref)
+        .expect("record construct node has no materialized shape")
+        .clone();
+    // All three kinds share the single-block representation; shape.kind
+    // (materialized from RecordLitKind) preserves the observable kind.
+    let _ = arity;
+    let built = Value::Record(RecordRef::new_from_iter(shape, fields_iter));
     if inputs.is_empty() {
         frame.construct_cache.push((node.0, built.clone()));
     }
@@ -1540,15 +1617,16 @@ pub fn compute_record_field_get(frame: &mut Frame, node: NodeId, ctx: &EvalConte
     let record_val = force_input(frame, inputs[0]);
     let name = graph.field_set_name(node.0 as usize);
     let make_err = |msg: &str| make_error_throw("FieldError", msg);
-    let Some(h) = record_val.heap_obj() else {
-        return make_err("field access on non-record value");
-    };
     let Some(name) = name else {
         return make_err("field_get node has no field name");
     };
-    h.field_get(name).unwrap_or_else(|| {
-        make_err(&format!("no such field '{}' on record", name))
-    })
+    if let Some(v) = record_val.record_field_get(name) {
+        return v;
+    }
+    match record_val.heap_obj().and_then(|h| h.field_get(name)) {
+        Some(v) => v,
+        None => make_err(&format!("no such field '{}' on record", name)),
+    }
 }
 
 /// compute_fn: array construction (collects elements from inputs and builds an ArrayValue).
@@ -1559,7 +1637,7 @@ pub fn compute_array_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContex
         .iter()
         .map(|&input_node| frame.get_value_by_global(input_node))
         .collect();
-    Value::ref_val(HeapObj::Array(ArrayValue::new(elements)))
+    Value::ref_val(HeapObj::Array(ArrayValue::new_runtime(elements)))
 }
 
 /// compute_fn: array fill `[value, ..count]` (321).
@@ -1574,8 +1652,7 @@ pub fn compute_array_fill(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
         return Value::ref_val(HeapObj::Array(ArrayValue::new(Vec::new())));
     }
     let count = count_raw as usize;
-    let elements: Vec<Value> = (0..count).map(|_| value.clone()).collect();
-    Value::ref_val(HeapObj::Array(ArrayValue::new(elements)))
+    Value::ref_val(HeapObj::Array(ArrayValue::filled(value, count)))
 }
 
 /// compute_fn: stack-allocated record construction (288).
@@ -1603,20 +1680,20 @@ pub fn compute_array_construct_stack(frame: &mut Frame, node: NodeId, ctx: &Eval
 pub fn compute_array_index(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let recv_val = force_input(frame, inputs[0]);
-    let idx_raw = force_input(frame, inputs[1]).as_i32();
+    let idx_raw = with_forced_input(frame, inputs[1], Value::as_i32);
     if idx_raw < 0 {
         panic!("index {} out of bounds (negative index)", idx_raw);
     }
     let idx = idx_raw as usize;
+    if let Some(s) = recv_val.as_str() {
+        return s.chars().nth(idx).map(|c| Value::char_val(c)).unwrap_or_else(|| {
+            panic!("index {} out of bounds (len {})", idx, s.chars().count())
+        });
+    }
     match recv_val.heap_obj() {
         Some(crate::value::HeapObj::Array(arr)) => {
             arr.get(idx).unwrap_or_else(|| {
                 panic!("index {} out of bounds (len {})", idx, arr.len())
-            })
-        }
-        Some(crate::value::HeapObj::Str(s)) => {
-            s.char_at(idx).map(|c| Value::char_val(c)).unwrap_or_else(|| {
-                panic!("index {} out of bounds (len {})", idx, s.codepoint_count())
             })
         }
         _ => panic!("index on non-indexable type"),
@@ -1632,16 +1709,53 @@ pub fn compute_array_index(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 /// Out-of-bounds indices are clamped to `[0, len]`, matching Rust slice
 /// semantics (no panic).
 pub fn compute_slice(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::value::{ArrayValue, HeapObj, Str};
+    use crate::value::{ArrayValue, HeapObj};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let recv_val = force_input(frame, inputs[0]);
-    let start = force_input(frame, inputs[1]).as_usize();
-    let mut end = force_input(frame, inputs[2]).as_usize();
+    let start = with_forced_input(frame, inputs[1], Value::as_usize);
+    let mut end = with_forced_input(frame, inputs[2], Value::as_usize);
     let inclusive = graph.slice_inclusive(node.0 as usize);
     if inclusive {
         end = end.saturating_add(1);
     }
     let make_err = |msg: &str| make_error_throw("SliceError", msg);
+    if let Some(s) = recv_val.as_str() {
+        if s.is_ascii() {
+            let clamped_start = start.min(s.len());
+            let clamped_end = end.min(s.len());
+            if clamped_start > clamped_end {
+                return make_err(&format!(
+                    "slice start {clamped_start} > end {clamped_end}"
+                ));
+            }
+            return Value::str_val(&s[clamped_start..clamped_end]);
+        }
+        if start > end {
+            let clamped_start = start.min(s.chars().count());
+            if clamped_start > end {
+                return make_err(&format!("slice start {clamped_start} > end {end}"));
+            }
+            // Both bounds clamped to the end of the string.
+            return Value::str_val("");
+        }
+        if start == end {
+            return Value::str_val("");
+        }
+        let byte_offset = |text: &str, index: usize| {
+            if index == 0 {
+                return 0;
+            }
+            if index >= text.len() {
+                return text.len();
+            }
+            let mut chars = text.chars();
+            chars.nth(index - 1);
+            text.len() - chars.as_str().len()
+        };
+        let tail = &s[byte_offset(s, start)..];
+        let byte_end = byte_offset(tail, end - start);
+        return Value::str_val(&tail[..byte_end]);
+    }
     match recv_val.heap_obj() {
         Some(crate::value::HeapObj::Array(arr)) => {
             let len = arr.len();
@@ -1651,32 +1765,19 @@ pub fn compute_slice(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Valu
                 return make_err(&format!("slice start {} > end {}", s, e));
             }
             // SoA is truth after marshal writebacks; slice from it when present.
-            let sliced: Vec<Value> = if let Some(soa) = &arr.scalar_soa {
-                (s..e).map(|i| soa.get_value(i).unwrap_or(Value::VOID)).collect()
+            let (elements, scalar_soa) = if s == e {
+                (Vec::new(), None)
+            } else if let Some(soa) = &arr.scalar_soa {
+                (Vec::new(), Some(soa.slice(s, e)))
             } else {
-                arr.elements[s..e].to_vec()
+                (arr.elements[s..e].to_vec(), None)
             };
             Value::ref_val(HeapObj::Array(ArrayValue {
-                elements: sliced,
+                elements,
                 fixed_size: None,
                 elem_is_ref: arr.elem_is_ref,
-                scalar_soa: None,
+                scalar_soa,
             }))
-        }
-        Some(crate::value::HeapObj::Str(s)) => {
-            // Slice by codepoint index: collect chars in [start, end) and reassemble into a str.
-            let chars: Vec<char> = s.bytes().chars().collect();
-            let len = chars.len();
-            let st = start.min(len);
-            let en = end.min(len);
-            if st > en {
-                return make_err(&format!("slice start {} > end {}", st, en));
-            }
-            let mut buf = String::with_capacity(en - st);
-            for c in &chars[st..en] {
-                buf.push(*c);
-            }
-            Value::ref_val(HeapObj::Str(Str::new(buf)))
         }
         _ => make_err("slice on non-sliceable type"),
     }
@@ -1686,14 +1787,14 @@ pub fn compute_slice(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Valu
 ///
 /// Two inputs: lhs, rhs. Returns an error value if either side is not a str.
 pub fn compute_str_concat(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::value::HeapObj;
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let lhs = force_input(frame, inputs[0]);
     let rhs = force_input(frame, inputs[1]);
     let make_err = |msg: &str| make_error_throw("TypeError", msg);
-    match (lhs.heap_obj(), rhs.heap_obj()) {
-        (Some(HeapObj::Str(a)), Some(HeapObj::Str(b))) => {
-            Value::ref_val(HeapObj::Str(a.concat(b)))
+    match (lhs.as_str(), rhs.as_str()) {
+        (Some(a), Some(b)) => {
+            let total_len = a.len().checked_add(b.len()).expect("string length overflow");
+            Value::str_from_parts([a, b].into_iter(), total_len)
         }
         _ => make_err("str concat on non-str operand"),
     }
@@ -1705,12 +1806,11 @@ pub fn compute_str_concat(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
 /// Used for the compile-time lowering of string interpolation `"a{b}c{d}e"`, replacing the chained `compute_str_concat` which is O(n^2).
 /// Inputs have already been converted to str via `compute_reflect_format` in the Builder; here they are concatenated directly.
 pub fn compute_str_multi_concat(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::value::{HeapObj, Str};
     let graph = ctx.graph;
-    let n = graph.node(node.0 as usize);
+    let n = frame.node_for_compute(node, graph);
     let inputs = graph.inputs(n.inputs_offset, n.input_count);
     if inputs.is_empty() {
-        return Value::ref_val(HeapObj::Str(Str::from_rust_str("")));
+        return Value::str_val("");
     }
     // First force-evaluate all inputs and collect Values (to avoid temporary Values being dropped during the loop, which would invalidate references)
     let mut vals: Vec<Value> = Vec::with_capacity(inputs.len());
@@ -1720,19 +1820,14 @@ pub fn compute_str_multi_concat(frame: &mut Frame, node: NodeId, ctx: &EvalConte
     // First pass: compute total length
     let mut total_len: usize = 0;
     for v in &vals {
-        match v.heap_obj() {
-            Some(HeapObj::Str(s)) => total_len += s.byte_len(),
-            _ => return make_error_throw("TypeError", "str_multi_concat on non-str operand"),
+        match v.as_str() {
+            Some(s) => {
+                total_len = total_len.checked_add(s.len()).expect("string length overflow");
+            }
+            None => return make_error_throw("TypeError", "str_multi_concat on non-str operand"),
         }
     }
-    // Second pass: one-shot allocation + copy
-    let mut buf = String::with_capacity(total_len);
-    for v in &vals {
-        if let Some(HeapObj::Str(s)) = v.heap_obj() {
-            buf.push_str(s.bytes());
-        }
-    }
-    Value::ref_val(HeapObj::Str(Str::from_rust_str(&buf)))
+    Value::str_from_parts(vals.iter().map(|v| v.as_str().unwrap()), total_len)
 }
 
 /// compute_fn (idx 317): string array join — `str[] + sep → str`.
@@ -1740,46 +1835,35 @@ pub fn compute_str_multi_concat(frame: &mut Frame, node: NodeId, ctx: &EvalConte
 /// One-shot O(n) concat, replacing the stdlib loop `result = result + seg` (O(n^2)).
 /// inputs[0] = str[] array, inputs[1] = sep separator.
 pub fn compute_str_array_join(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::value::{HeapObj, Str};
+    use crate::value::HeapObj;
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let arr_val = force_input(frame, inputs[0]);
     let sep_val = force_input(frame, inputs[1]);
-    let sep = match sep_val.heap_obj() {
-        Some(HeapObj::Str(s)) => s,
-        _ => return make_error_throw("TypeError", "str_array_join: separator is not str"),
+    let sep = match sep_val.as_str() {
+        Some(s) => s,
+        None => return make_error_throw("TypeError", "str_array_join: separator is not str"),
     };
-    let elements = match arr_val.heap_obj() {
-        Some(HeapObj::Array(a)) => &a.elements,
+    let array = match arr_val.heap_obj() {
+        Some(HeapObj::Array(a)) => a,
         _ => return make_error_throw("TypeError", "str_array_join: first operand is not array"),
     };
-    if elements.is_empty() {
-        return Value::ref_val(HeapObj::Str(Str::from_rust_str("")));
+    if array.is_empty() {
+        return Value::str_val("");
     }
-    // First pass: compute total length
-    let sep_bytes = sep.byte_len();
-    let mut total_len: usize = 0;
-    let mut strs: Vec<&str> = Vec::with_capacity(elements.len());
-    for (i, e) in elements.iter().enumerate() {
-        match e.heap_obj() {
-            Some(HeapObj::Str(s)) => {
-                total_len += s.byte_len();
-                if i > 0 {
-                    total_len += sep_bytes;
-                }
-                strs.push(s.bytes());
-            }
-            _ => return make_error_throw("TypeError", "str_array_join: array element is not str"),
-        }
+    if array.scalar_soa.is_some() {
+        return make_error_throw("TypeError", "str_array_join: array element is not str");
     }
-    // Second pass: one-shot allocation + copy
-    let mut buf = String::with_capacity(total_len);
-    for (i, s) in strs.iter().enumerate() {
-        if i > 0 {
-            buf.push_str(sep.bytes());
-        }
-        buf.push_str(s);
+    let elements = &array.elements;
+    let mut total_len = sep.len().checked_mul(elements.len() - 1).expect("string length overflow");
+    for element in elements {
+        let Some(s) = element.as_str() else {
+            return make_error_throw("TypeError", "str_array_join: array element is not str");
+        };
+        total_len = total_len.checked_add(s.len()).expect("string length overflow");
     }
-    Value::ref_val(HeapObj::Str(Str::from_rust_str(&buf)))
+    let first = elements[0].as_str().unwrap();
+    let rest = elements[1..].iter().flat_map(|v| [sep, v.as_str().unwrap()]);
+    Value::str_from_parts(std::iter::once(first).chain(rest), total_len)
 }
 
 /// compute_fn (idx 340): `s.is_empty()` / `arr.is_empty()`.
@@ -1791,8 +1875,10 @@ pub fn compute_is_empty(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> V
     use crate::value::HeapObj;
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let v = force_input(frame, inputs[0]);
+    if let Some(s) = v.as_str() {
+        return Value::bool_val(s.is_empty());
+    }
     match v.heap_obj() {
-        Some(HeapObj::Str(s)) => Value::bool_val(s.byte_len() == 0),
         Some(HeapObj::Array(a)) => Value::bool_val(a.is_empty()),
         _ => make_error_throw("TypeError", "is_empty on non-str/non-array operand"),
     }
@@ -1836,7 +1922,6 @@ pub fn compute_global_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
 /// - hit: `hit=true`, `value=cached value`
 /// - miss: `hit=false`, `value=Void`
 pub fn compute_memo_check(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::value::{HeapObj, RecordValue};
     use std::hash::{Hash, Hasher};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let info = graph.memo_info(node.0 as usize)
@@ -1847,9 +1932,6 @@ pub fn compute_memo_check(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
     let param_vals: Vec<Value> = inputs[..param_count].iter()
         .map(|&inp| frame.get_value_by_global(inp))
         .collect();
-    if env_flag("FROND_DEBUG_MEMO") {
-        eprintln!("[MEMO_CHECK] table={} params={:?}", info.table_index, param_vals);
-    }
     for val in &param_vals {
         val.hash(&mut hasher);
     }
@@ -1860,27 +1942,38 @@ pub fn compute_memo_check(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
         let guard = table[info.table_index as usize].lock().unwrap();
         guard.get(&key).cloned()
     };
-    if env_flag("FROND_DEBUG_MEMO") {
-        eprintln!("[MEMO_CHECK] key={} hit={}", key, hit_val.is_some());
-    }
+    static MEMO_SHAPE: std::sync::OnceLock<std::sync::Arc<crate::value::RecordShape>> =
+        std::sync::OnceLock::new();
+    let shape = MEMO_SHAPE.get_or_init(|| {
+        {
+            let (fp, po, vr) = crate::value::RecordShape::compute_layout(&[0xFF, 0xFF]);
+            std::sync::Arc::new(crate::value::RecordShape {
+                type_name: "".into(),
+                constructor: "".into(),
+                field_names: vec![Some("hit".into()), Some("value".into())].into(),
+                kind: crate::value::ShapeKind::Record,
+                field_packs: fp,
+                pack_offsets: po,
+                value_region_bytes: vr,
+                disc: 0,
+            })
+        }
+    })
+    .clone();
     match hit_val {
         Some(cached) => {
             // Hit: return record(hit=true, value=cached).
-            Value::ref_val(HeapObj::Record(RecordValue {
-                type_name: String::new(),
-                fields: vec![Value::bool_val(true), cached],
-                field_names: vec![Some("hit".into()), Some("value".into())],
-                field_ref_bits: 0,
-            }))
+            Value::Record(crate::value::RecordRef::new(
+                shape,
+                vec![Value::bool_val(true), cached],
+            ))
         }
         None => {
             // Miss: return record(hit=false, value=void).
-            Value::ref_val(HeapObj::Record(RecordValue {
-                type_name: String::new(),
-                fields: vec![Value::bool_val(false), Value::VOID],
-                field_names: vec![Some("hit".into()), Some("value".into())],
-                field_ref_bits: 0,
-            }))
+            Value::Record(crate::value::RecordRef::new(
+                shape,
+                vec![Value::bool_val(false), Value::VOID],
+            ))
         }
     }
 }
@@ -1906,10 +1999,6 @@ pub fn compute_memo_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
         val.hash(&mut hasher);
     }
     let key = hasher.finish();
-    if env_flag("FROND_DEBUG_MEMO") {
-        eprintln!("[MEMO_STORE] table={} key={} params={:?} result={:?}",
-            info.table_index, key, param_vals, result_val);
-    }
     // Write to the cache table.
     let table = &frame.graph.memo_tables;
     {
@@ -1927,7 +2016,6 @@ pub fn compute_memo_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
 /// replaces same-named fields or appends new ones per `update_names`, building a
 /// new RecordValue (preserving the base's `type_name`).
 pub fn compute_record_extend(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::value::{HeapObj, RecordValue};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let info = graph.record_extend_info_at(node.0 as usize);
     let info = info
@@ -1936,11 +2024,23 @@ pub fn compute_record_extend(frame: &mut Frame, node: NodeId, ctx: &EvalContext)
 
     // Take the base RecordValue.
     let base_val = force_input(frame, inputs[0]);
-    let base_record: RecordValue = match base_val.heap_obj() {
-        Some(HeapObj::Record(r)) => r.clone(),
+    let base_shape: std::sync::Arc<crate::value::RecordShape> = match base_val.as_record() {
+        Some(r) => r.shape().clone(),
         _ => {
             // base not a record: degrade to an empty record; all update fields are appended as new fields.
-            RecordValue::new(String::new(), Vec::new(), Vec::new())
+            {
+                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&[]);
+                std::sync::Arc::new(crate::value::RecordShape {
+                    type_name: "".into(),
+                    constructor: "".into(),
+                    field_names: Vec::new().into(),
+                    kind: crate::value::ShapeKind::Record,
+                    field_packs: fp,
+                    pack_offsets: po,
+                    value_region_bytes: vr,
+                    disc: 0,
+                })
+            }
         }
     };
 
@@ -1950,39 +2050,84 @@ pub fn compute_record_extend(frame: &mut Frame, node: NodeId, ctx: &EvalContext)
         .map(|&in_node| frame.get_value_by_global(in_node))
         .collect();
 
-    // Clone the base fields and field names, then replace/append per `update_names`.
-    let mut fields: Vec<Value> = base_record.fields.clone();
-    let mut field_names: Vec<Option<String>> = base_record.field_names.clone();
+    // Result shape = base names with updates applied (replace keeps names;
+    // append extends them). The (base shape, node) pair is stable in steady
+    // state, so derived shapes are cached by pointer key — zero allocation
+    // after the first iteration.
+    static EXTEND_SHAPES: std::sync::OnceLock<
+        std::sync::Mutex<rustc_hash::FxHashMap<(usize, u32), std::sync::Arc<crate::value::RecordShape>>>,
+    > = std::sync::OnceLock::new();
+    let cache_key = (
+        std::sync::Arc::as_ptr(&base_shape) as usize,
+        node.0 as u32,
+    );
+    let shape = {
+        let mut guard = EXTEND_SHAPES
+            .get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
+            .lock()
+            .unwrap();
+        if let Some(s) = guard.get(&cache_key) {
+            s.clone()
+        } else {
+            let mut names: Vec<Option<Box<str>>> =
+                base_shape.field_names.iter().map(|n| n.clone()).collect();
+            for update_name in info.update_names.iter() {
+                if !names.iter().any(|n| n.as_deref() == Some(update_name.as_str())) {
+                    names.push(Some(update_name.as_str().into()));
+                }
+            }
+            // Derive packs: base packs for base fields; appended fields
+            // (beyond the base pack arity) become generic Value slots.
+            let base_pack_len = base_shape.field_packs.len();
+            let mut tags: Vec<u8> = base_shape.field_packs.clone();
+            tags.extend(std::iter::repeat(0xFF).take(names.len().saturating_sub(base_pack_len)));
+            let (fp, po, vr) = crate::value::RecordShape::compute_layout(&tags);
+            let s = std::sync::Arc::new(crate::value::RecordShape {
+                type_name: base_shape.type_name.clone(),
+                constructor: base_shape.constructor.clone(),
+                field_names: names.into(),
+                kind: base_shape.kind,
+                field_packs: fp,
+                pack_offsets: po,
+                value_region_bytes: vr,
+                disc: base_shape.disc,
+            });
+            guard.insert(cache_key, s.clone());
+            s
+        }
+    };
+
+    // Clone the base fields, then replace/append per `update_names`.
+    let base_fields: Vec<Value> = match base_val.as_record() {
+        Some(r) => (0..r.field_count()).map(|i| r.field(i)).collect(),
+        None => Vec::new(),
+    };
+    let mut fields: Vec<Value> = base_fields;
     for (i, update_name) in info.update_names.iter().enumerate() {
         let update_val = update_values[i].clone();
         // Find the position of a same-named field.
-        let pos = field_names.iter().position(|n| n.as_deref() == Some(update_name));
+        let pos = shape.field_names.position(update_name);
         match pos {
             Some(idx) => {
-                // Replace the existing field value.
-                fields[idx] = update_val;
+                if idx < fields.len() {
+                    // Replace the existing field value.
+                    fields[idx] = update_val;
+                } else {
+                    // Appended name beyond the base arity.
+                    fields.push(update_val);
+                }
             }
-            None => {
-                // Append a new field.
-                fields.push(update_val);
-                field_names.push(Some(update_name.clone()));
-            }
+            None => unreachable!("extend shape pre-appended every update name"),
         }
     }
 
-    Value::ref_val(HeapObj::Record(RecordValue {
-        type_name: base_record.type_name.clone(),
-        fields,
-        field_names,
-        field_ref_bits: 0,
-    }))
+    Value::Record(crate::value::RecordRef::new(shape, fields))
 }
 
 /// compute_fn (idx 271): atomic construction.
 ///
 /// `inputs[0]` is the initial-value node; it is wrapped in an `AtomicValue`
-/// (an atomic container sharing the underlying memory). `AtomicValue.data` is a
-/// Value, so this compute_fn can construct it without an arena.
+/// that promotes its local state when first shared with another thread.
 pub fn compute_atomic_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use crate::value::{AtomicValue, HeapObj};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
@@ -2010,9 +2155,11 @@ pub fn compute_atomic_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
     let recv = force_input(frame, inputs[0]);
     let new_val = force_input(frame, inputs[1]);
     if let Some(crate::value::HeapObj::AtomicVal(a)) = recv.heap_obj() {
-        a.store(new_val);
+        if let Err(message) = a.try_store(new_val) {
+            return make_error_throw("AtomicError", &message);
+        }
     }
-    Value::VOID
+    make_ok_throw(Value::VOID)
 }
 
 /// compute_fn (idx 314): atomic swap.
@@ -2024,8 +2171,10 @@ pub fn compute_atomic_swap(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
     let recv = force_input(frame, inputs[0]);
     let new_val = force_input(frame, inputs[1]);
     match recv.heap_obj() {
-        Some(crate::value::HeapObj::AtomicVal(a)) => a.swap(new_val),
-        _ => Value::VOID,
+        Some(crate::value::HeapObj::AtomicVal(a)) => a.try_swap(new_val)
+            .map(make_ok_throw)
+            .unwrap_or_else(|message| make_error_throw("AtomicError", &message)),
+        _ => make_ok_throw(Value::VOID),
     }
 }
 
@@ -2038,11 +2187,13 @@ pub fn compute_atomic_compare_exchange(frame: &mut Frame, node: NodeId, ctx: &Ev
     let recv = force_input(frame, inputs[0]);
     let expected = force_input(frame, inputs[1]);
     let new_val = force_input(frame, inputs[2]);
-    let ok = match recv.heap_obj() {
-        Some(crate::value::HeapObj::AtomicVal(a)) => a.compare_exchange(&expected, new_val),
-        _ => false,
-    };
-    Value::bool_val(ok)
+    match recv.heap_obj() {
+        Some(crate::value::HeapObj::AtomicVal(a)) => a.try_compare_exchange(&expected, new_val)
+            .map(Value::bool_val)
+            .map(make_ok_throw)
+            .unwrap_or_else(|message| make_error_throw("AtomicError", &message)),
+        _ => make_ok_throw(Value::bool_val(false)),
+    }
 }
 
 /// compute_fn: pattern match — constructor name discrimination (idx 274).
@@ -2068,31 +2219,57 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
     };
     let ctor_name = graph.pattern_ctor_name(node.0 as usize)
         .expect("pattern ctor match node has no ctor name");
+    if val.is_null() {
+        // Null gate (Builder attaches inputs[1] when the scrutinee's static
+        // nullability is known): a statically NON-NULL scrutinee never reaches
+        // here — its nonnull_assert scheduling input panics first; a NULLABLE
+        // (T?) scrutinee discriminates Null to false quietly via the is_null
+        // probe marker. input_count == 1 means unknown nullability (soft
+        // typevar / untyped field) — keep the warning as fallback diagnostics.
+        if n.input_count < 2 {
+            let tn = graph.pattern_type_name(node.0 as usize);
+            eprintln!("[ctor-match-null] node={:?} local={:?} ctor={} type={:?}",
+                node, node.0 - frame.node_offset, ctor_name, tn);
+        }
+        return Value::bool_val(false);
+    }
     let type_name = graph.pattern_type_name(node.0 as usize);
-    let matched = match val.heap_obj() {
-        // ADT: check both constructor name and owning type name (when available) to
-        // disambiguate same-named constructors across different types.
-        Some(crate::value::HeapObj::Adt(a)) => {
-            a.constructor == ctor_name
-                && type_name.map_or(true, |tn| {
-                    a.type_name == tn || type_inherits(graph, &a.type_name, tn)
-                })
+    let matched = match val.as_record() {
+        Some(r) if ctor_name == CTOR_ERR && type_name == Some(CTOR_ERR) => {
+            type_inherits(graph, &r.shape().type_name, CTOR_ERR)
+        }
+        // ADT: constructor name + owning type name (disambiguates
+        // same-named constructors across types). M1 fast path: the engine
+        // precomputed the acceptable discriminant set (the disc equivalent
+        // of ctor+type+inheritance) — one u32 scan instead of string
+        // compares and an inheritance walk per arm.
+        Some(r) if r.shape().kind == crate::value::ShapeKind::Adt => {
+            let shape = r.shape();
+            let set = graph.pattern_disc_sets.get(node.0 as usize).map_or(&[][..], Box::as_ref);
+            if !set.is_empty() {
+                set.contains(&shape.disc)
+            } else {
+                shape.constructor.as_ref() == ctor_name
+                    && type_name.map_or(true, |tn| {
+                        shape.type_name.as_ref() == tn
+                            || type_inherits(graph, shape.type_name.as_ref(), tn)
+                    })
+            }
         }
         // Record/Newtype patterns key on the TYPE name (ctor name == type
-        // name for these kinds). Canonical identity: prefer the pattern's
-        // type-name metadata (module-qualified); the ctor-name slot is the
-        // legacy bare fallback.
-        Some(crate::value::HeapObj::Record(r)) => match type_name {
-            Some(tn) => r.type_name == tn,
-            None => r.type_name == ctor_name,
-        },
-        // Newtype: constructor name == type name; match `NewtypeValue.type_name`.
-        Some(crate::value::HeapObj::Newtype(n)) => match type_name {
-            Some(tn) => n.type_name == tn,
-            None => n.type_name == ctor_name,
-        },
-        Some(crate::value::HeapObj::ThrowVal(tv)) => match &tv.payload {
-            crate::value::ThrowPayload::Ok(_) => ctor_name == CTOR_OK,
+        // name for these kinds).
+        Some(r) => {
+            let tn = r.shape().type_name.as_ref();
+            match type_name {
+                Some(want) => tn == want,
+                None => tn == ctor_name,
+            }
+        }
+        None => match val.heap_obj() {
+            Some(crate::value::HeapObj::ErrorVal(error)) =>
+                error_val_matches_ctor(error, ctor_name, type_name),
+            Some(crate::value::HeapObj::ThrowVal(tv)) => match &tv.payload {
+                crate::value::ThrowPayload::Ok(_) => ctor_name == CTOR_OK,
             crate::value::ThrowPayload::Err(payload) => {
                 if ctor_name == CTOR_ERR || ctor_name == CTOR_ERR_ALT {
                     true
@@ -2102,25 +2279,30 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
                     // (consistent with `Error(v)` arms, whose sub-patterns bind the
                     // payload). Without this, any error arm not spelled Error/Err
                     // could never match at runtime and fell into the fallback panic.
-                    match payload.heap_obj() {
-                        Some(crate::value::HeapObj::Adt(a)) => {
-                            a.constructor == ctor_name
-                                && type_name.map_or(true, |tn| a.type_name == tn)
+                    match payload.as_record() {
+                        // User error-type constructor payload (e.g. a
+                        // `MyErr(e)` arm on Throw<T, MyErr>): match the
+                        // payload record's constructor/type via its shape.
+                        Some(r) => {
+                            let shape = r.shape();
+                            if shape.kind == crate::value::ShapeKind::Adt {
+                                shape.constructor.as_ref() == ctor_name
+                                    && type_name.map_or(true, |tn| shape.type_name.as_ref() == tn)
+                            } else {
+                                let tn = shape.type_name.as_ref();
+                                match type_name {
+                                    Some(want) => tn == want,
+                                    None => tn == ctor_name,
+                                }
+                            }
                         }
-                        Some(crate::value::HeapObj::Newtype(n)) => match type_name {
-                            Some(tn) => n.type_name == tn,
-                            None => n.type_name == ctor_name,
-                        },
-                        Some(crate::value::HeapObj::Record(r)) => match type_name {
-                            Some(tn) => r.type_name == tn,
-                            None => r.type_name == ctor_name,
-                        },
-                        _ => false,
+                        None => false,
                     }
                 }
             }
         },
-        _ => false,
+            _ => false,
+        },
     };
     Value::bool_val(matched)
 }
@@ -2137,21 +2319,16 @@ pub fn compute_pattern_adt_field_get(frame: &mut Frame, node: NodeId, ctx: &Eval
     let idx = graph.pattern_field_index(node.0 as usize)
         .expect("pattern adt field get node has no field index")
         as usize;
+    if let Some(r) = val.as_record() {
+        if idx == 0 && graph.pattern_type_name(node.0 as usize) == Some(CTOR_ERR) {
+            return val.record_field_get("message").unwrap_or(Value::VOID);
+        }
+        // Records/Adts/Newtypes share the single-block tail; Newtype's
+        // single field is fields()[0].
+        return if idx < r.field_count() { r.field(idx) } else { Value::VOID };
+    }
     match val.heap_obj() {
-        Some(crate::value::HeapObj::Adt(a)) => {
-            a.fields.get(idx).map(|f| f.value.clone()).unwrap_or(Value::VOID)
-        }
-        Some(crate::value::HeapObj::Record(r)) => {
-            r.fields.get(idx).cloned().unwrap_or(Value::VOID)
-        }
-        // Newtype: single field; idx 0 fetches the inner value (via the ValueArena global handle dereference).
-        Some(crate::value::HeapObj::Newtype(n)) => {
-            if idx == 0 {
-                crate::value::ValueArena::with_global(|a| a.get_value(n.inner))
-            } else {
-                Value::VOID
-            }
-        }
+        Some(crate::value::HeapObj::ErrorVal(error)) => error_val_pattern_field(error, idx),
         Some(crate::value::HeapObj::ThrowVal(tv)) => {
             if idx == 0 {
                 match &tv.payload {
@@ -2169,6 +2346,44 @@ pub fn compute_pattern_adt_field_get(frame: &mut Frame, node: NodeId, ctx: &Eval
     }
 }
 
+#[cfg(test)]
+mod runtime_error_pattern_tests {
+    use super::{error_val_matches_ctor, error_val_pattern_field, CTOR_ERR, CTOR_ERR_ALT};
+    use crate::value::ErrorValue;
+
+    fn arithmetic_error() -> ErrorValue {
+        ErrorValue {
+            type_name: "ArithmeticError".to_string(),
+            message: "integer divide by zero".to_string(),
+            is_error_subtype: true,
+        }
+    }
+
+    #[test]
+    fn runtime_error_matches_its_concrete_type_and_error_base() {
+        let error = arithmetic_error();
+        assert!(error_val_matches_ctor(&error, CTOR_ERR, Some(CTOR_ERR)));
+        assert!(error_val_matches_ctor(&error, "ArithmeticError", Some("ArithmeticError")));
+        assert!(error_val_matches_ctor(
+            &error,
+            "ArithmeticError",
+            Some("std.core.error.Error.ArithmeticError"),
+        ));
+        assert!(!error_val_matches_ctor(&error, "FieldError", Some("FieldError")));
+        assert!(!error_val_matches_ctor(&error, CTOR_ERR_ALT, Some(CTOR_ERR_ALT)));
+    }
+
+    #[test]
+    fn runtime_error_patterns_extract_the_message_only() {
+        let error = arithmetic_error();
+        assert_eq!(error_val_pattern_field(&error, 0).as_str(), Some("integer divide by zero"));
+        assert!(error_val_pattern_field(&error, 1).is_void());
+        let value = crate::value::HeapObj::ErrorVal(error).field_get("message").unwrap();
+        assert_eq!(value.as_str(), Some("integer divide by zero"));
+        assert!(crate::value::HeapObj::ErrorVal(arithmetic_error()).field_get("unknown").is_none());
+    }
+}
+
 /// compute_fn: pattern match — string equality discrimination (idx 276).
 ///
 /// Inputs: scrutinee, str_const. Compares whether the two values are equal strings.
@@ -2177,15 +2392,10 @@ pub fn compute_pattern_str_eq(frame: &mut Frame, node: NodeId, ctx: &EvalContext
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let lhs = force_input(frame, inputs[0]);
     let rhs = force_input(frame, inputs[1]);
-    let lhs_str = match lhs.heap_obj() {
-        Some(crate::value::HeapObj::Str(s)) => s.bytes().to_string(),
-        _ => return Value::bool_val(false),
-    };
-    let rhs_str = match rhs.heap_obj() {
-        Some(crate::value::HeapObj::Str(s)) => s.bytes().to_string(),
-        _ => return Value::bool_val(false),
-    };
-    Value::bool_val(lhs_str == rhs_str)
+    match (lhs.as_str(), rhs.as_str()) {
+        (Some(a), Some(b)) => Value::bool_val(a == b),
+        _ => Value::bool_val(false),
+    }
 }
 
 /// compute_fn: str comparisons (292–297).
@@ -2199,10 +2409,8 @@ fn str_compare_operands(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> O
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let lhs = force_input(frame, inputs[0]);
     let rhs = force_input(frame, inputs[1]);
-    match (lhs.heap_obj(), rhs.heap_obj()) {
-        (Some(crate::value::HeapObj::Str(a)), Some(crate::value::HeapObj::Str(b))) => {
-            Some(a.compare(b))
-        }
+    match (lhs.as_str(), rhs.as_str()) {
+        (Some(a), Some(b)) => Some(a.cmp(b)),
         _ => None,
     }
 }
@@ -2235,7 +2443,7 @@ pub fn compute_ge_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Val
 ///
 /// Input: source-value node. Dispatches formatting per `Value` variant to
 /// produce a Str:
-///   - scalar integer → `as_int_i128().to_string()`
+///   - scalar integer → decimal text using the source type's signedness
 ///   - scalar float → `as_float_f64().to_string()`
 ///   - bool → "true"/"false"
 ///   - char → `String::from(char)`
@@ -2244,14 +2452,21 @@ pub fn compute_ge_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Val
 ///   - Void → "void"
 ///   - other Ref → "<non-scalar>"
 pub fn compute_cast_to_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    use crate::value::{HeapObj, Str, ValueTag};
+    use crate::value::{HeapObj, ValueTag};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let val = force_input(frame, inputs[0]);
+    // Str input: identity — share the Arc instead of formatting a copy.
+    if val.is_str() {
+        return val;
+    }
 
     let s: String = match &val {
+        Value::Str(_) => unreachable!("str identity handled above"),
+        Value::Record(r) => crate::value::format_record_value(r),
         Value::Null => TYPE_NAME_NULL.to_string(),
         Value::Void => TYPE_NAME_VOID.to_string(),
-        Value::Scalar(_, tag) => {
+        Value::Scalar(value) => {
+            let tag = value.tag();
             match tag {
                 ValueTag::Bool => val.as_bool().to_string(),
                 ValueTag::Char => {
@@ -2262,12 +2477,11 @@ pub fn compute_cast_to_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
                 ValueTag::F16 | ValueTag::F32 | ValueTag::F64 | ValueTag::F128 => {
                     val.as_float_f64().to_string()
                 }
-                // All integer types.
+                ValueTag::U128 => val.as_u128().to_string(),
                 _ => val.as_int_i128().to_string(),
             }
         }
         Value::Ref(r) => match r.as_ref() {
-            HeapObj::Str(frond_str) => frond_str.bytes().to_string(),
             HeapObj::Array(arr) => {
                 // u8[] → str: lossless when the bytes are valid UTF-8; str is
                 // UTF-8 by construction (Arc<str>), so invalid bytes are a
@@ -2275,15 +2489,17 @@ pub fn compute_cast_to_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
                 // silently replaced with U+FFFD, corrupting binary data).
                 use crate::value::ScalarSoA;
                 if let Some(ScalarSoA::U8(bytes)) = &arr.scalar_soa {
-                    match String::from_utf8(bytes.clone()) {
-                        Ok(s) => s,
+                    return match std::str::from_utf8(bytes) {
+                        Ok(s) => Value::str_val(s),
                         Err(e) => panic!(
                             "u8[] as str: invalid UTF-8 at byte {} — bytes are not text, keep them as u8[]",
-                            e.utf8_error().valid_up_to()
+                            e.valid_up_to()
                         ),
-                    }
+                    };
                 } else if !arr.elem_is_ref {
-                    let bytes: Vec<u8> = arr.elements.iter().map(|v| v.as_int_i128() as u8).collect();
+                    let bytes: Vec<u8> = (0..arr.len())
+                        .map(|i| arr.get(i).unwrap().as_int_i128() as u8)
+                        .collect();
                     match String::from_utf8(bytes) {
                         Ok(s) => s,
                         Err(e) => panic!(
@@ -2298,17 +2514,18 @@ pub fn compute_cast_to_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
             _ => "<non-scalar>".to_string(),
         },
     };
-    Value::ref_val(HeapObj::Str(Str::new(s)))
+    Value::str_from_string(s)
 }
 
 /// Convert one scalar `Value` to the target tag (shared by the scalar and
 /// array casters: int↔int truncate/extend, int↔float, float↔float).
-fn cast_scalar_value(val: &Value, target_tag: crate::value::ValueTag) -> Value {
+#[inline]
+pub(crate) fn cast_scalar_value(val: &Value, target_tag: crate::value::ValueTag) -> Value {
     use crate::value::ValueTag;
     // Whether the source value is a float.
     let src_is_float = matches!(
         val,
-        Value::Scalar(_, ValueTag::F16 | ValueTag::F32 | ValueTag::F64 | ValueTag::F128)
+        Value::Scalar(value) if matches!(value.tag(), ValueTag::F16 | ValueTag::F32 | ValueTag::F64 | ValueTag::F128)
     );
     // Read the source value uniformly as f64: floats use `as_float_f64`, integers use `as_int_i128 as f64`.
     let src_f64 = if src_is_float { val.as_float_f64() } else { val.as_int_i128() as f64 };
@@ -2341,7 +2558,7 @@ fn cast_scalar_value(val: &Value, target_tag: crate::value::ValueTag) -> Value {
 ///
 /// Carries the array through: same-tag scalar elements pass the whole value
 /// untouched (SoA kept); different scalar element tags convert element-wise
-/// through the shared scalar caster; non-scalar element targets (str[],
+/// into a new column; non-scalar element targets (str[],
 /// records, ...) are reference casts (passthrough). Null passes through.
 /// The previous lowering never reached a cast like this — array targets were
 /// misread as "i64" and the optimistic scalar cast destroyed the value.
@@ -2357,9 +2574,9 @@ pub fn compute_cast_array(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
         .expect("cast_array node has no target type");
     let elem_name = target_ty.strip_suffix("[]").unwrap_or(&target_ty);
     let target_tag = match ValueTag::from_name(elem_name) {
-        Some(tag) => tag,
+        Some(tag) if tag.is_scalar() => tag,
         // Non-scalar element target (str[], record arrays): reference cast.
-        None => return val.clone(),
+        _ => return val,
     };
     let arr = match &val {
         Value::Ref(r) => match r.as_ref() {
@@ -2372,29 +2589,57 @@ pub fn compute_cast_array(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
         _ => return val.clone(),
     };
     // Same-tag fast path (also covers empty arrays): value passes through.
-    let same_tag = arr
-        .elements
-        .first()
-        .map(|e| e.scalar_tag() == Some(target_tag))
-        .unwrap_or(true);
-    if same_tag {
-        return val.clone();
-    }
-    let src_elems: Vec<Value> = if let Some(soa) = &arr.scalar_soa {
-        (0..arr.len()).map(|i| soa.get_value(i).unwrap_or(Value::VOID)).collect()
-    } else {
-        arr.elements.clone()
+    let same_tag = match &arr.scalar_soa {
+        Some(column) => column.tag() == target_tag || arr.is_empty(),
+        None => arr.elements.first().is_none_or(|e| e.scalar_tag() == Some(target_tag)),
     };
-    let elements: Vec<Value> = src_elems
-        .iter()
-        .map(|e| cast_scalar_value(e, target_tag))
-        .collect();
+    if same_tag {
+        return val;
+    }
+    let converted = arr.scalar_soa.as_ref()
+        .and_then(|column| column.cast_integers(target_tag))
+        .unwrap_or_else(|| cast_array_elements(arr, target_tag));
     Value::ref_val(HeapObj::Array(ArrayValue {
-        elements,
-        fixed_size: arr.fixed_size,
-        elem_is_ref: false,
-        scalar_soa: None,
+        elements: Vec::new(), fixed_size: arr.fixed_size,
+        elem_is_ref: false, scalar_soa: Some(converted),
     }))
+}
+
+fn cast_array_elements(arr: &crate::value::ArrayValue, target_tag: crate::value::ValueTag) -> crate::value::ScalarSoA {
+    use crate::value::{ScalarSoA, ValueTag};
+    let values = (0..arr.len()).map(|i| arr.get(i).unwrap());
+    macro_rules! column {
+        ($tag:ident, $read:ident) => {
+            ScalarSoA::$tag(values.map(|v| cast_scalar_value(&v, ValueTag::$tag).$read()).collect())
+        };
+    }
+    match target_tag {
+        ValueTag::I8 => column!(I8, as_i8),
+        ValueTag::I16 => column!(I16, as_i16),
+        ValueTag::I32 => column!(I32, as_i32),
+        ValueTag::I64 => column!(I64, as_i64),
+        ValueTag::I128 => column!(I128, as_i128),
+        ValueTag::U8 => column!(U8, as_u8),
+        ValueTag::U16 => column!(U16, as_u16),
+        ValueTag::U32 => column!(U32, as_u32),
+        ValueTag::U64 => column!(U64, as_u64),
+        ValueTag::U128 => column!(U128, as_u128),
+        ValueTag::Isize => column!(Isize, as_isize),
+        ValueTag::Usize => column!(Usize, as_usize),
+        ValueTag::Bool => column!(Bool, as_bool),
+        ValueTag::F64 => column!(F64, as_f64),
+        ValueTag::F128 => column!(F128, as_f128),
+        ValueTag::Char => ScalarSoA::Char(values.map(|v| cast_scalar_value(&v, target_tag).as_char() as u32).collect()),
+        ValueTag::F16 => ScalarSoA::F16(values.map(|v| {
+            let Value::Scalar(scalar) = cast_scalar_value(&v, ValueTag::F16) else { unreachable!() };
+            unsafe { scalar.f16_val }
+        }).collect()),
+        ValueTag::F32 => ScalarSoA::F32(values.map(|v| {
+            let Value::Scalar(scalar) = cast_scalar_value(&v, ValueTag::F32) else { unreachable!() };
+            unsafe { scalar.f32_val }
+        }).collect()),
+        _ => unreachable!("non-scalar array cast target"),
+    }
 }
 
 /// compute_fn: generic type conversion — scalar → scalar (idx 278).
@@ -2437,9 +2682,16 @@ pub fn compute_cast_scalar(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 /// unwrapping the nullable).
 pub fn compute_non_null_assert(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
+    // Nested constructor tests carry the enclosing match as a second input.
+    // Explicit expr! and top-level constructor assertions are unconditional.
+    if n.input_count == 2 && !with_forced_input(frame, inputs[1], Value::as_bool) {
+        return Value::VOID;
+    }
     let v = force_input(frame, inputs[0]);
     if v.is_null() {
-        panic!("non-null assertion failed: value is null");
+        let sg = &graph.subgraphs[frame.subgraph_id.0 as usize];
+        let name = graph.sg_names.get(sg.function_id as usize).map(String::as_str).unwrap_or("");
+        panic!("non-null assertion failed: value is null in {name} (function {}, node {})", sg.function_id, node.0);
     }
     v
 }
@@ -2484,10 +2736,14 @@ pub fn compute_ref_of(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Val
         // (`&x` then `x = v` observed through the ref) is handled at COMPILE
         // time by the Builder's static rebinding (name reads/writes route
         // through this same Cell); the runtime ref itself is just the cell.
-        Value::Scalar(_, _) | Value::Null | Value::Void => {
+        Value::Scalar(_) | Value::Null | Value::Void => {
             let cell = crate::value::Cell::new(v.clone());
             Value::ref_val(crate::value::HeapObj::Cell(cell))
         }
+        // Str: share the Arc (reference semantics, same as heap refs).
+        Value::Str(_) => v.clone(),
+        // Record: share the single-block reference.
+        Value::Record(_) => v.clone(),
         // Already a heap reference: share the Arc directly (reference semantics, no deep copy).
         Value::Ref(_) => v,
     }
@@ -2572,21 +2828,14 @@ fn place_read_array_elem(arr: &Value, idx: &Value) -> Value {
 
 /// Place-ref live field read (Record by name position, Adt by field name).
 fn place_read_record_field(rec: &Value, field: &str) -> Value {
-    match rec.heap_obj() {
-        Some(crate::value::HeapObj::Record(r)) => r
+    match rec.as_record() {
+        Some(r) => r
+            .shape()
             .field_names
-            .iter()
-            .position(|n| n.as_deref() == Some(field))
-            .and_then(|i| r.fields.get(i))
-            .cloned()
+            .position(field)
+            .map(|i| r.field(i))
             .unwrap_or_else(|| panic!("place ref: record has no field '{}'", field)),
-        Some(crate::value::HeapObj::Adt(a)) => a
-            .fields
-            .iter()
-            .find(|f| f.name.as_deref() == Some(field))
-            .map(|f| f.value.clone())
-            .unwrap_or_else(|| panic!("place ref: variant has no field '{}'", field)),
-        _ => panic!("place ref: field access on non-record value"),
+        None => panic!("place ref: field access on non-record value"),
     }
 }
 
@@ -2633,8 +2882,8 @@ pub fn compute_deref_write(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
                 None => panic!("place ref: index on non-array value"),
             }
         }
-        Some(crate::value::HeapObj::RecordFieldRef { rec, field }) => match rec.heap_ref() {
-            Some(arc) => record_field_set_inplace(&arc, field, &new_val),
+        Some(crate::value::HeapObj::RecordFieldRef { rec, field }) => match rec.as_record() {
+            Some(r) => record_field_set_inplace(r, field, &new_val),
             None => panic!("place ref: field access on non-record value"),
         },
         Some(crate::value::HeapObj::GlobalSlotRef { slot }) => {
@@ -2649,18 +2898,14 @@ pub fn compute_deref_write(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 /// compute_fn: record field assignment (in-place mutation of a RecordValue's
 /// field; returns void).
 ///
-/// `inputs[0]` is the record-value node; `inputs[1]` is the new value. The
-/// field name is obtained from `graph.field_set_names[node]` and mutated in
-/// place via `Arc::make_mut`. After mutation the value is written back to the
-/// value-table slot so the change is visible to other nodes.
+/// A loop body can reference a receiver computed in its condition. After
+/// frame reuse the local mirror may be empty. Resolve the live receiver
+/// through the same frame chain as reads before mutating the shared object.
 pub fn compute_record_field_set(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let new_value = force_input(frame, inputs[1]);
-    graph.field_set_name(node.0 as usize)
-        .expect("field set node has no field name");
     let field_name = graph.field_set_name(node.0 as usize)
         .expect("field set node has no field name");
-    let record_node_local = NodeId(inputs[0].0.wrapping_sub(frame.node_offset));
     // &self semantics: mutate the Arc's underlying HeapObj directly, so the
     // change is visible to all owners. This is critical for iterator-style
     // patterns (next() mutating self.pos): the for loop passes the iterator
@@ -2676,10 +2921,8 @@ pub fn compute_record_field_set(frame: &mut Frame, node: NodeId, ctx: &EvalConte
     // frame is Suspended while the callee runs, so there is no concurrent
     // access to the same HeapObj. The Arc's refcount is unchanged (no clone or
     // drop), only the heap data is mutated.
-    if let Some(val) = frame.value_table.get_value_mut(record_node_local.0 as usize) {
-        if let Value::Ref(arc) = val {
-            record_field_set_inplace(arc, field_name, &new_value);
-        }
+    if let Value::Record(r) = frame.get_value_by_global_ref(inputs[0]) {
+        record_field_set_inplace(r, field_name, &new_value);
     }
     Value::VOID
 }
@@ -2689,26 +2932,16 @@ pub fn compute_record_field_set(frame: &mut Frame, node: NodeId, ctx: &EvalConte
 /// bypassing COW so every owner of the Arc observes the write — see
 /// compute_record_field_set for the safety argument (single-threaded engine).
 pub(crate) fn record_field_set_inplace(
-    rec_arc: &std::sync::Arc<crate::value::HeapObj>,
+    rec: &crate::value::RecordRef,
     field_name: &str,
     new_value: &Value,
 ) {
-    let ptr = std::sync::Arc::as_ptr(rec_arc) as *mut crate::value::HeapObj;
-    unsafe {
-        match &mut *ptr {
-            crate::value::HeapObj::Record(r) => {
-                if let Some(idx) = r.field_names.iter().position(|n| n.as_deref() == Some(field_name)) {
-                    if idx < r.fields.len() {
-                        r.fields[idx] = new_value.clone();
-                    }
-                }
-            }
-            crate::value::HeapObj::Adt(a) => {
-                if let Some(idx) = a.fields.iter().position(|f| f.name.as_deref() == Some(field_name)) {
-                    a.fields[idx].value = new_value.clone();
-                }
-            }
-            _ => {}
+    // Single-writer in-place tail write (same aliasing argument as the old
+    // Arc::as_ptr mutation: the engine executes one frame at a time and the
+    // owning frame is suspended while callees run).
+    if let Some(idx) = rec.shape().field_names.position(field_name) {
+        if idx < rec.field_count() {
+            unsafe { rec.set_field(idx, new_value.clone()) };
         }
     }
 }
@@ -2725,13 +2958,24 @@ pub(crate) fn record_field_set_inplace(
 /// indices grow the array to `idx + 1` (padding with Void), matching dynamic-array semantics.
 pub fn compute_array_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let idx = force_input(frame, inputs[1]).as_usize();
+    let idx = with_forced_input(frame, inputs[1], Value::as_usize);
     let new_value = force_input(frame, inputs[2]);
 
-    let arr_node_local = NodeId(inputs[0].0.wrapping_sub(frame.node_offset));
-    if let Some(val) = frame.value_table.get_value_mut(arr_node_local.0 as usize) {
-        if let Value::Ref(arc) = val {
-            array_store_inplace(arc, idx, &new_value);
+    // As for field stores, a condition such as i < arr.len() may own arr.
+    if let Value::Ref(arc) = frame.get_value_by_global_ref(inputs[0]) {
+        array_store_inplace(arc, idx, &new_value);
+    }
+    Value::VOID
+}
+
+/// Same alias and single-threaded execution contract as array_store_inplace.
+pub fn compute_sort_scalars(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
+    read_node_inputs!(frame, node, ctx, graph, n, inputs);
+    let value = force_input(frame, inputs[0]);
+    if let Value::Ref(arc) = value {
+        let ptr = std::sync::Arc::as_ptr(&arc) as *mut crate::value::HeapObj;
+        if let crate::value::HeapObj::Array(array) = unsafe { &mut *ptr } {
+            array.sort_scalars();
         }
     }
     Value::VOID
@@ -2739,9 +2983,7 @@ pub fn compute_array_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 
 /// Shared in-place array element store (used by `arr[i] = v` statements and
 /// place-ref deref writes). Mutates the heap object through `Arc::as_ptr`
-/// (same safety argument as compute_array_store). SoA is single-source truth:
-/// growth materializes from the SoA first, in-bounds writes keep the SoA in
-/// sync or invalidate it on type mismatch.
+/// (same safety argument as compute_array_store).
 pub(crate) fn array_store_inplace(
     arr_arc: &std::sync::Arc<crate::value::HeapObj>,
     idx: usize,
@@ -2750,40 +2992,7 @@ pub(crate) fn array_store_inplace(
     let ptr = std::sync::Arc::as_ptr(arr_arc) as *mut crate::value::HeapObj;
     unsafe {
         if let crate::value::HeapObj::Array(arr) = &mut *ptr {
-            if idx >= arr.len() {
-                // Single-source model: the live data may exist ONLY in
-                // the SoA (elements can be an empty shell after a
-                // single-source clone) — materialize elements from the
-                // SoA first, then grow, then drop the SoA (it cannot
-                // extend past the old length).
-                if let Some(soa) = arr.scalar_soa.take() {
-                    arr.elements = (0..soa.soa_len())
-                        .map(|i| soa.get_value(i).unwrap_or(Value::VOID))
-                        .collect();
-                }
-                arr.elements.resize(idx + 1, Value::VOID);
-            } else if arr.elements.len() <= idx {
-                // In-bounds for the array but beyond the (possibly
-                // empty/stale) elements shell: the SoA is the truth —
-                // write it there; elements may stay stale.
-                if let Some(ref mut soa) = arr.scalar_soa {
-                    if soa.try_store(idx, new_value) {
-                        // Written to the truth; the stale elements
-                        // shell is skipped via the length check below.
-                    } else {
-                        arr.scalar_soa = None;
-                    }
-                }
-            }
-            if arr.elements.len() > idx {
-                arr.elements[idx] = new_value.clone();
-            }
-            // Sync the SoA: if the type matches, write in place; otherwise invalidate the SoA cache.
-            if let Some(ref mut soa) = arr.scalar_soa {
-                if !soa.try_store(idx, new_value) {
-                    arr.scalar_soa = None;
-                }
-            }
+            arr.store(idx, new_value);
         }
     }
 }
@@ -2803,26 +3012,31 @@ pub fn compute_is_null(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Va
 pub fn compute_array_len(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let val = force_input(frame, inputs[0]);
+    if let Some(s) = val.as_str() {
+        return Value::i32(s.chars().count() as i32);
+    }
     let len = match val.heap_obj() {
         Some(crate::value::HeapObj::Array(arr)) => arr.len() as i32,
-        Some(crate::value::HeapObj::Str(s)) => s.codepoint_count() as i32,
         _ => 0,
     };
     Value::i32(len)
 }
 
-/// compute_fn: reference equality comparison (`===`), checks whether two Refs'
-/// Arc pointers refer to the same object. Returns `bool`. Uses `Arc::ptr_eq`
-/// when both sides are Refs; otherwise returns `false`.
+/// Strings carry a separate Arc, independent of the heap object variant.
+fn same_reference(lhs: &Value, rhs: &Value) -> bool {
+    match (lhs, rhs) {
+        (Value::Ref(a), Value::Ref(b)) => std::sync::Arc::ptr_eq(a, b),
+        (Value::Str(a), Value::Str(b)) => std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// compute_fn: reference equality comparison (`===`).
 pub fn compute_ref_eq(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let lhs = force_input(frame, inputs[0]);
     let rhs = force_input(frame, inputs[1]);
-    let eq = match (&lhs, &rhs) {
-        (Value::Ref(a), Value::Ref(b)) => std::sync::Arc::ptr_eq(a, b),
-        _ => false,
-    };
-    Value::bool_val(eq)
+    Value::bool_val(same_reference(&lhs, &rhs))
 }
 
 /// compute_fn: reference inequality comparison (`!==`), the negation of RefEq.
@@ -2830,11 +3044,7 @@ pub fn compute_ref_neq(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Va
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let lhs = force_input(frame, inputs[0]);
     let rhs = force_input(frame, inputs[1]);
-    let neq = match (&lhs, &rhs) {
-        (Value::Ref(a), Value::Ref(b)) => !std::sync::Arc::ptr_eq(a, b),
-        _ => true,
-    };
-    Value::bool_val(neq)
+    Value::bool_val(!same_reference(&lhs, &rhs))
 }
 
 /// compute_fn: semantic equality for composite types (record/adt/newtype/array/closure/throw, etc.).
@@ -2881,7 +3091,7 @@ pub fn compute_concat_list(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
             };
             push_truth(a, &mut elements);
             push_truth(b, &mut elements);
-            Value::ref_val(HeapObj::Array(ArrayValue::new(elements)))
+            Value::ref_val(HeapObj::Array(ArrayValue::new_runtime(elements)))
         }
         _ => make_error_throw("TypeError", "list concat on non-array operand"),
     }
@@ -2891,8 +3101,8 @@ pub fn compute_concat_list(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 pub fn compute_range(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use crate::value::{HeapObj, Range};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let start = force_input(frame, inputs[0]).as_i64();
-    let end = force_input(frame, inputs[1]).as_i64();
+    let start = with_forced_input(frame, inputs[0], Value::as_i64);
+    let end = with_forced_input(frame, inputs[1], Value::as_i64);
     Value::ref_val(HeapObj::Range(Range::new(start, end, false)))
 }
 
@@ -2900,12 +3110,12 @@ pub fn compute_range(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Valu
 pub fn compute_range_inclusive(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use crate::value::{HeapObj, Range};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let start = force_input(frame, inputs[0]).as_i64();
-    let end = force_input(frame, inputs[1]).as_i64();
+    let start = with_forced_input(frame, inputs[0], Value::as_i64);
+    let end = with_forced_input(frame, inputs[1], Value::as_i64);
     Value::ref_val(HeapObj::Range(Range::new(start, end, true)))
 }
 
-/// compute_fn: Elvis operation (`lhs ?: rhs`).
+/// compute_fn: Elvis operation (`lhs ?? rhs`).
 ///
 /// Uniformly handles Nullable and Throw, the two "potentially-absent value"
 /// types (Bug #28):
@@ -2944,7 +3154,7 @@ pub fn compute_call_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 
     // safe_op short-circuit: `?.method(args)` returns Null when the receiver is null, without invoking the call.
     if graph.safe_op_flag(node.0 as usize) {
-        let n = graph.node(node.0 as usize);
+        let n = frame.node_for_compute(node, graph);
         if n.input_count > 0 {
             let inputs = graph.inputs(n.inputs_offset, n.input_count);
             let recv = force_input(frame, inputs[0]);
@@ -2956,13 +3166,9 @@ pub fn compute_call_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 
     // Static binding: has call_target → collect args + return NodeResult::Call.
     if let Some(target_sg) = graph.call_target(node.0 as usize) {
-        if env_flag("FROND_DEBUG_CALL") {
-            eprintln!("[CALL] node={:?} target_sg={} frame.sg={} frame.offset={}",
-                node, target_sg.0, frame.subgraph_id.0, frame.node_offset);
-        }
         let is_async = graph.subgraphs[target_sg.0 as usize].has_suspend;
         let param_count = graph.subgraphs[target_sg.0 as usize].param_count as usize;
-        let n = graph.node(node.0 as usize);
+        let n = frame.node_for_compute(node, graph);
         let inputs = graph.inputs(n.inputs_offset, n.input_count);
         let args: Vec<Value> = inputs
             .iter()
@@ -2981,34 +3187,17 @@ pub fn compute_call_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 
     // Dynamic dispatch: vtable_call_methods (queries the method subgraph at runtime from a TraitVal).
     if let Some(method_idx) = graph.vtable_call_method(node.0 as usize) {
-        let n = graph.node(node.0 as usize);
+        let n = frame.node_for_compute(node, graph);
         let inputs = graph.inputs(n.inputs_offset, n.input_count);
         let recv_val = force_input(frame, inputs[0]);
 
-        let (target_sg, upvalues): (SubGraphId, Vec<Value>) = match recv_val.heap_obj() {
-            Some(crate::value::HeapObj::TraitVal(tv)) => {
-                let idx = method_idx as usize;
-                match tv.method_values.get(idx).and_then(|v| v.heap_obj()) {
-                    Some(crate::value::HeapObj::Closure(c)) => {
-                        (SubGraphId(c.func_id), c.upvalues.clone())
-                    }
-                    _ => panic!("vtable method_idx {} is not a Closure", method_idx),
-                }
-            }
-            Some(other) => {
-                // Concrete record/ADT passed as a trait-typed parameter: use the
-                // vtable_fallback_dispatch table to statically resolve the method subgraph
-                // by the value's type_name. This avoids requiring the caller to box the
-                // value into a TraitVal.
-                let type_name = match other {
-                    crate::value::HeapObj::Adt(a) => a.type_name.as_str(),
-                    crate::value::HeapObj::Record(r) => r.type_name.as_str(),
-                    crate::value::HeapObj::Newtype(n) => n.type_name.as_str(),
-                    _ => {
-                        return NodeResult::Value(crate::value::Value::NULL);
-                    }
-                };
-                let found = graph.vtable_fallback_dispatch.iter()
+        let (target_sg, upvalues): (SubGraphId, Vec<Value>) =
+        if let Some(rec) = recv_val.as_record() {
+            // Concrete record/ADT passed as a trait-typed parameter: use the
+            // vtable_fallback_dispatch table to statically resolve the method subgraph
+            // by the value's type_name (from the shared shape).
+            let type_name: &str = rec.shape().type_name.as_ref();
+            let found = graph.vtable_fallback_dispatch.iter()
                     .find(|((mi, tn), _)| *mi == method_idx && tn.as_ref() == type_name)
                     .map(|(_, sg)| *sg);
                 match found {
@@ -3031,13 +3220,24 @@ pub fn compute_call_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
                             closure_val: None,
                         });
                     }
-                    None => {
-                        return NodeResult::Value(crate::value::Value::NULL);
-                    }
+                None => {
+                    return NodeResult::Value(crate::value::Value::NULL);
                 }
             }
-            None => {
-                return NodeResult::Value(crate::value::Value::NULL);
+        } else {
+            match recv_val.heap_obj() {
+                Some(crate::value::HeapObj::TraitVal(tv)) => {
+                    let idx = method_idx as usize;
+                    match tv.method_values.get(idx).and_then(|v| v.heap_obj()) {
+                        Some(crate::value::HeapObj::Closure(c)) => {
+                            (SubGraphId(c.func_id), c.upvalues.clone())
+                        }
+                        _ => panic!("vtable method_idx {} is not a Closure", method_idx),
+                    }
+                }
+                _ => {
+                    return NodeResult::Value(crate::value::Value::NULL);
+                }
             }
         };
 
@@ -3078,22 +3278,8 @@ pub fn compute_gate_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
         .expect("Gate node has no branches");
 
     // Read the condition value.
-    let cond_raw = frame.get_value_by_global(branches.condition_input);
-    let cond = cond_raw.as_bool();
+    let cond = frame.get_value_by_global_ref(branches.condition_input).as_bool();
 
-    if env_flag("FROND_DEBUG_GATE") {
-        let sg = &graph.subgraphs[frame.subgraph_id.0 as usize];
-        eprintln!("[GATE] node={:?} cond_raw={:?} cond={} frame.sg={} frame.offset={} sg.range=[{},{}) branches={:?}",
-            node, cond_raw, cond, frame.subgraph_id.0, frame.node_offset,
-            sg.node_range.0 .0, sg.node_range.1 .0,
-            branches.branches.iter().map(|(c, sg, _)| (*c, sg.0)).collect::<Vec<_>>());
-        if node.0 == 27947 && std::env::var("FROND_DBG_PHI").is_ok() {
-            let l36 = frame.get_value_by_global(NodeId(27936));
-            let p32 = frame.get_value_by_global(NodeId(27932));
-            let a35 = frame.get_value_by_global(NodeId(27935));
-            eprintln!("[PHI] gate27947 ctx: lt={:?} param_si={:?} assert={:?}", l36, p32, a35);
-        }
-    }
 
     // Select a branch (borrowed — no branch-inputs clone per Gate execution).
     let (target_sg, branch_inputs) = branches
@@ -3111,17 +3297,6 @@ pub fn compute_gate_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
         .map(|&n| frame.get_value_by_global(n))
         .collect();
 
-    if env_flag("FROND_DEBUG_STALL") {
-        let (ns, ne) = graph.subgraphs[target_sg.0 as usize].node_range;
-        eprintln!("[GATE] node={} cond={} target_sg={} sg_range=[{},{}) params={} branch_inputs={:?} args={}",
-            node.0, cond, target_sg.0, ns.0, ne.0, param_count, branch_inputs, args.len());
-        for gid in ns.0..ne.0 {
-            let n = graph.node(gid as usize);
-            let cv = graph.const_value(gid as usize);
-            eprintln!("  [GATE-NODE] gid={} kind={:?} cf={} const_values={:?} inputs_count={}",
-                gid, n.kind, n.compute_fn.0, cv.is_some(), n.input_count);
-        }
-    }
 
     let gate_node_local = NodeId(node.0.wrapping_sub(frame.node_offset));
 
@@ -3177,41 +3352,26 @@ pub fn compute_await(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Node
 /// Output: `Value::ref_val(HeapObj::ChannelVal(Arc<ChannelValue>))`.
 pub fn compute_channel_create(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let capacity = force_input(frame, inputs[0]).as_usize();
+    let capacity = with_forced_input(frame, inputs[0], Value::as_usize);
     Value::ref_val(crate::value::HeapObj::ChannelVal(
         std::sync::Arc::new(crate::value::ChannelValue::new(capacity)),
     ))
 }
 
-/// compute_channel_send (idx 284): non-blocking send + returns
-/// `NodeResult::ChannelNotify`.
-///
-/// Inputs: `inputs[0] = channel ref`, `inputs[1] = value`.
-/// After sending, returns `NodeResult::ChannelNotify`; when the core loop
-/// consumes it, it triggers a `ChannelReady` event that wakes the suspended
-/// frames waiting on that channel (inline trigger, zero latency).
-pub fn compute_channel_send(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
+/// Send publishes readiness to the subscribed engines. Returning a normal
+/// value also keeps the linear executor from replaying an already sent message.
+pub fn compute_channel_send(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    // safe_op short-circuit: `?.send(v)` returns Null when the receiver is null.
-    if graph.safe_op_flag(node.0 as usize) {
-        let ch_val = force_input(frame, inputs[0]);
-        if ch_val.is_null() {
-            return NodeResult::Value(Value::Null);
-        }
-    }
     let ch_val = force_input(frame, inputs[0]);
     let val = force_input(frame, inputs[1]);
     let make_err = |msg: &str| make_error_throw("ChannelError", msg);
     let ch = match ch_val.heap_obj().and_then(|h| h.channel()) {
         Some(ch) => ch,
-        None => return NodeResult::Value(make_err("send on non-channel value")),
+        None => return make_err("send on non-channel value"),
     };
     match ch.send(val) {
-        Ok(()) => {
-            let ch_id = crate::ir::Ir::ChannelId(ch.id());
-            NodeResult::ChannelNotify(ch_id)
-        }
-        Err(e) => NodeResult::Value(make_err(e.message())),
+        Ok(()) => make_ok_throw(Value::VOID),
+        Err(e) => make_err(e.message()),
     }
 }
 
@@ -3253,6 +3413,7 @@ pub fn compute_closure_construct(frame: &mut Frame, node: NodeId, ctx: &EvalCont
         self_upvalue_idx: info.self_upvalue_idx,
         upvalue_ref_bits: 0,
         cell_upvalues: cell_bits,
+        detached: false,
     }))
 }
 
@@ -3287,6 +3448,7 @@ pub fn compute_trait_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContex
             self_upvalue_idx: -1,
             upvalue_ref_bits: 0,
             cell_upvalues: 0,
+            detached: false,
         })));
     }
 
@@ -3328,6 +3490,7 @@ pub fn compute_lazy_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContext
         self_upvalue_idx: -1,
         upvalue_ref_bits: 0,
         cell_upvalues: 0,
+        detached: false,
     }));
 
     Value::ref_val(HeapObj::LazyVal(LazyValue {
@@ -3527,15 +3690,8 @@ fn run_frame_sync(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
 /// A defer body is an independent subgraph; a new frame is created and run
 /// synchronously via `run_frame_sync`.
 fn run_defers_sync(frame: &mut Frame, graph: &DataFlowGraph) {
-    let defer_entries: Vec<RuntimeDefer> = std::mem::take(&mut frame.defer_stack);
-    for entry in defer_entries.iter().rev() {
-        let mut defer_frame = crate::engine::prepare_defer_frame_sync(
-            frame,
-            entry.body_subgraph,
-            graph,
-        );
-        let _ = run_frame_sync(&mut defer_frame, graph);
-    }
+    let entries = std::mem::take(&mut frame.defer_stack);
+    run_defer_entries_sync(frame, &entries, graph);
 }
 
 /// Inner implementation of `run_frame_sync` (does not execute defers).
@@ -3543,7 +3699,7 @@ fn run_defers_sync(frame: &mut Frame, graph: &DataFlowGraph) {
 /// Unified hot loop: pop → compute_fn → match NodeResult.
 /// - Call: recursively create a subframe + run synchronously + inject the return value.
 /// - Return/Break/Continue: set `control_signal` to terminate the loop.
-/// - Await/ChannelNotify/Cancel/SelectWait: not supported on the sync path, returns NULL.
+/// - Await/Cancel/SelectWait: not supported on the sync path, returns NULL.
 ///
 /// Not supported: async/await, channel/timer events, select, loop-body reuse.
 /// Suitable for thunk subgraphs (pure computation + synchronous function calls).
@@ -3573,28 +3729,7 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
                 if (return_local as usize) < frame.value_table.len()
                     && !frame.value_table.is_ready(return_local as usize)
                 {
-                    if env_flag("FROND_DEBUG_SYNC") {
-                        let ns = sg.node_range.0.0;
-                        let ne = sg.node_range.1.0;
-                        let nc = (ne - ns) as usize;
-                        eprintln!("[SYNC-NULL] sg={} return_node={} (local={}) offset={} range=[{},{}) not ready",
-                            sg.id.0, sg.return_node.0, return_local, frame.node_offset, ns, ne);
-                        // Print pending_inputs status for all nodes in range
-                        for i in 0..nc {
-                            let pi = frame.pending_inputs[i];
-                            let ready = frame.value_table.is_ready(i);
-                            let gid = NodeId(i as u32 + frame.node_offset);
-                            let kind = graph.node(gid.0 as usize).kind;
-                            eprintln!("[SYNC-NULL]   local={} global={} kind={:?} pending={} ready={}",
-                                i, gid.0, kind, pi, ready);
-                        }
-                    }
                     return Value::NULL;
-                }
-                if env_flag("FROND_DEBUG_SYNC") {
-                    let rv = frame.get_value_by_global(sg.return_node);
-                    eprintln!("[SYNC-RET] sg={} return_node={} (local={}) offset={} val={:?}",
-                        sg.id.0, sg.return_node.0, return_local, frame.node_offset, rv);
                 }
                 return frame.get_value_by_global(sg.return_node);
             }
@@ -3603,6 +3738,7 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
         let node_start = frame.node_offset;
         let graph_node_id = NodeId(local_id.0 + node_start);
         let node = graph.node(graph_node_id.0 as usize);
+        frame.cache_node(graph_node_id, node);
         let ctx = EvalContext { node_start, graph };
 
         // 3. COMPUTE.
@@ -3632,10 +3768,6 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
             NodeResult::Call(pending) => {
                 // Tail call: reuse the current frame.
                 if graph.tail_call_flag(graph_node_id.0 as usize) {
-                    if env_flag("FROND_DEBUG_CALL") {
-                        eprintln!("[CALL-TAIL] node={} target_sg={} (TAIL CALL)",
-                            graph_node_id.0, pending.target_sg.0);
-                    }
                     switch_subgraph(frame, graph, pending.target_sg, &pending.args);
                     continue;
                 }
@@ -3665,7 +3797,9 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
 
                 // Set up the frame-chain pointers.
                 let same_function = graph.subgraphs[frame.subgraph_id.0 as usize].function_id
-                    == graph.subgraphs[pending.target_sg.0 as usize].function_id;
+                    == graph.subgraphs[pending.target_sg.0 as usize].function_id
+                    && !pending.closure_val.as_ref().and_then(Value::heap_obj)
+                        .is_some_and(crate::value::HeapObj::is_detached_closure);
                 child_frame.parent_frame_ptr = if same_function {
                     frame as *mut Frame
                 } else {
@@ -3688,12 +3822,6 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
 
                 // Inject the return value into the current frame.
                 let consumer_count = graph.downstream_count(graph_node_id.0 as usize);
-                if env_flag("FROND_DEBUG_CALL") {
-                    let csg = &graph.subgraphs[pending.target_sg.0 as usize];
-                    eprintln!("[CALL] node={} target_sg={} range=[{},{}) child_result={:?} signal={:?} consumer_count={}",
-                        graph_node_id.0, pending.target_sg.0, csg.node_range.0.0, csg.node_range.1.0,
-                        child_result, child_signal, consumer_count);
-                }
                 frame.set_value(pending.call_node_local, child_result.clone(), consumer_count);
 
                 // Bug #65: do NOT unconditionally propagate ThrowVal(Err) as a Return
@@ -3732,12 +3860,6 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
 
                 // LoopBody completion handling.
                 if target_loop_kind == LoopKind::LoopBody {
-                    if env_flag("FROND_DEBUG_CALL") {
-                        eprintln!("[CALL-LB] node={} target_sg={} child_signal={:?} frame.sg={} frame.loop_kind={:?}",
-                            graph_node_id.0, pending.target_sg.0, child_signal,
-                            frame.subgraph_id.0,
-                            graph.subgraphs[frame.subgraph_id.0 as usize].loop_kind);
-                    }
                     match child_signal {
                         ControlSignal::Break | ControlSignal::Return(_) => {
                             frame.control_signal = child_signal;
@@ -3776,7 +3898,6 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
             }
             // Not supported on the sync path: async/await, channel/timer, select.
             NodeResult::Await(_)
-            | NodeResult::ChannelNotify(_)
             | NodeResult::Cancel(_)
             | NodeResult::SelectWait(_) => {
                 return Value::NULL;
@@ -3808,6 +3929,7 @@ pub fn compute_partial_construct(frame: &mut Frame, node: NodeId, ctx: &EvalCont
         bound_args,
         remaining_arity,
         self_upvalue_idx: -1,
+        detached: false,
     }))
 }
 
@@ -3817,14 +3939,13 @@ pub fn compute_str_bytes(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> 
     use crate::value::{ArrayValue, HeapObj};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let val = force_input(frame, inputs[0]);
-    let bytes: Vec<Value> = match val.heap_obj() {
-        Some(HeapObj::Str(s)) => s.bytes().as_bytes()
-            .iter()
-            .map(|&b| Value::u8(b))
-            .collect(),
-        _ => Vec::new(),
-    };
-    Value::ref_val(HeapObj::Array(ArrayValue::new(bytes)))
+    let bytes = val.as_str().unwrap_or_default().as_bytes();
+    Value::ref_val(HeapObj::Array(ArrayValue {
+        elements: Vec::new(),
+        fixed_size: None,
+        elem_is_ref: false,
+        scalar_soa: (!bytes.is_empty()).then(|| crate::value::ScalarSoA::U8(bytes.to_vec())),
+    }))
 }
 
 /// compute_fn: callable value invocation (idx 41) — uniformly handles `Closure | Partial`.
@@ -3842,7 +3963,7 @@ pub fn compute_str_bytes(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> 
 /// Unwraps a `Cell`-wrapped upvalue: if the value is a `Cell`, returns a clone of the inner value;
 /// otherwise returns a clone as-is.
 /// Used by `compute_closure_call` to convert `Cell` upvalues into raw values injected into the child frame parameters.
-fn unwrap_cell(v: &Value) -> Value {
+pub(crate) fn unwrap_cell(v: &Value) -> Value {
     match v.heap_obj() {
         Some(crate::value::HeapObj::Cell(cell)) => cell.get(),
         _ => v.clone(),
@@ -3895,6 +4016,7 @@ pub fn compute_closure_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
             bound_args: extended,
             remaining_arity: new_remaining as u8,
             self_upvalue_idx,
+            detached: callable_val.heap_obj().is_some_and(HeapObj::is_detached_closure),
         })));
     }
 
@@ -3923,16 +4045,12 @@ pub fn compute_closure_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
         target_sg,
         args,
         call_node_local,
-        is_async: false,
+        is_async: graph.subgraphs[target_sg.0 as usize].has_suspend,
         closure_val: Some(callable_val.clone()),
     })
 }
 
-/// compute_fn: cancels the child frame corresponding to an async handle.
-///
-/// `inputs[0]` = async handle value (an `i32` scalar whose value is `async_id`).
-/// Returns `NodeResult::Cancel`; the core loop looks up `async_id` -> `child_fid` in
-/// `AsyncJoinRuntime` to perform the cancellation.
+/// Request cancellation of a task owned by the current scheduler.
 pub fn compute_cancel_async_handle(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let handle_val = force_input(frame, inputs[0]);
@@ -3940,9 +4058,20 @@ pub fn compute_cancel_async_handle(frame: &mut Frame, node: NodeId, ctx: &EvalCo
     if graph.safe_op_flag(node.0 as usize) && handle_val.is_null() {
         return NodeResult::Value(Value::Null);
     }
-    // The async handle is an i32 scalar; its value is the async_id.
-    let async_id = crate::ir::Ir::AsyncHandleId(handle_val.as_i32() as u32);
-    NodeResult::Cancel(async_id)
+    match handle_val.heap_obj() {
+        Some(crate::value::HeapObj::AsyncVal(task)) => {
+            if task.cancel_if_cold() {
+                NodeResult::Value(Value::VOID)
+            } else {
+                match task.task_id() {
+                    Some(id) => NodeResult::Cancel(crate::ir::Ir::AsyncHandleId(id)),
+                    None => NodeResult::Value(Value::VOID),
+                }
+            }
+        }
+        // Older graphs can produce an already-completed inline value.
+        _ => NodeResult::Value(Value::VOID),
+    }
 }
 
 /// compute_fn: select gate node (idx 43) — returns `NodeResult::SelectWait`.
@@ -3975,8 +4104,8 @@ pub fn noop_compute_real(_frame: &mut Frame, _node: NodeId, _ctx: &EvalContext) 
 /// string consts used to cost 2 heap allocations every time they executed.
 pub fn compute_const(_frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
     let graph = ctx.graph;
-    if !graph.const_cache.is_empty() {
-        return NodeResult::Value(graph.const_cache[node.0 as usize].clone());
+    if graph.const_cache_indices.len() == graph.node_count() {
+        return NodeResult::Value(graph.cached_const(node.0 as usize).cloned().unwrap_or(Value::VOID));
     }
     if let Some(cv) = graph.const_value(node.0 as usize) {
         NodeResult::Value(crate::engine::alloc_const_value(cv, graph.string_pool_slice()))
@@ -4043,8 +4172,49 @@ fn type_inherits(graph: &crate::ir::Ir::DataFlowGraph, child: &str, ancestor: &s
 /// This is a runtime safety net; sema's exhaustiveness check should prevent
 /// reaching this node for ADT matches. For non-ADT matches without a catch-all,
 /// this serves as the unconditional panic.
-pub fn compute_match_fallback(_frame: &mut Frame, _node: NodeId, _ctx: &EvalContext) -> NodeResult {
-    panic!("non-exhaustive match: no arm matched at runtime");
+pub fn compute_match_fallback(frame: &mut Frame, node: NodeId, _ctx: &EvalContext) -> NodeResult {
+    let sg = &frame.graph.subgraphs[frame.subgraph_id.0 as usize];
+    let fn_name = frame
+        .graph
+        .sg_names
+        .get(sg.function_id as usize)
+        .cloned()
+        .unwrap_or_default();
+    // Debug: dump nearby values (inputs of the dispatch comparator).
+    let mut nearby = String::new();
+    let local = (node.0 - frame.node_offset) as usize;
+    if local >= 3 {
+        for probe in [local - 3, local - 2, local - 1] {
+            let v = frame.value_table.get_value(probe);
+            nearby.push_str(&format!(" v{}={:?}", probe, v));
+        }
+    }
+    // Caller chain: frame → caller frames (names via sg_names of each fn_id).
+    let mut chain = format!("{}", fn_name);
+    let mut caller = frame.caller;
+    let mut hops = 0;
+    while let Some((fid, _cn)) = caller {
+        if hops > 12 {
+            break;
+        }
+        // Look up the caller frame's name through the engine's frame table —
+        // not directly accessible here; approximate with sg id only.
+        chain.push_str(&format!(" <- frame{}", fid.0));
+        caller = None;
+        hops += 1;
+    }
+    // Match-arm label (compile-time diagnosis aid): identifies which source
+    // match tripped.
+    let arms_label = frame
+        .graph
+        .pattern_ctor_names
+        .get(node.0 as usize)
+        .and_then(|s| s.clone())
+        .unwrap_or_default();
+    panic!(
+        "non-exhaustive match: no arm matched at runtime [fn={} sg={} node={:?} local={:?} arms=[{}] near={} chain={}]",
+        fn_name, frame.subgraph_id.0, node, node.0 - frame.node_offset, arms_label, nearby, chain
+    );
 }
 
 /// compute_fn (idx 47): sequence node — waits for all inputs to be ready, then returns
@@ -4073,7 +4243,7 @@ pub fn compute_seq(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value 
 /// order and executes each defer body with its captured values.
 pub fn compute_defer_register(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
     let graph = ctx.graph;
-    let n = graph.node(node.0 as usize);
+    let n = frame.node_for_compute(node, graph);
     let body_sg = match graph.call_target(node.0 as usize) {
         Some(sg) => sg,
         None => return NodeResult::Value(Value::VOID),
@@ -4123,40 +4293,21 @@ pub fn compute_defer_register(frame: &mut Frame, node: NodeId, ctx: &EvalContext
 /// values).
 pub fn compute_block_defer_register(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
     let graph = ctx.graph;
-    let n = graph.node(node.0 as usize);
-    let body_sg = match graph.call_target(node.0 as usize) {
-        Some(sg) => sg,
-        None => return NodeResult::Value(Value::VOID),
+    let Some(body_subgraph) = graph.call_target(node.0 as usize) else {
+        return NodeResult::Value(Value::VOID);
     };
-    let inputs = graph.inputs(n.inputs_offset, n.input_count);
-    // Skip input[0] (effect-ordering dependency); the rest are captured NodeIds.
-    let captured_nodes: Vec<NodeId> = inputs.iter().skip(1).copied().collect();
-    let captured_values: Vec<Value> = captured_nodes
-        .iter()
-        .map(|&inp| frame.get_value_by_global(inp))
-        .collect();
+    // Block defers read the latest values through their parent frame.
+    // Only loop defers snapshot the variables for each iteration.
     let entry = RuntimeDefer {
-        body_subgraph: body_sg,
-        captured_nodes,
-        captured_values,
+        body_subgraph,
+        captured_nodes: Vec::new(),
+        captured_values: Vec::new(),
     };
-    if std::env::var("FROND_DEBUG_DEFER").is_ok() {
-        eprintln!("[DEFER-REG] sg={:?} frame_sg={:?} captures={}", body_sg, frame.subgraph_id, entry.captured_nodes.len());
-    }
     frame.defer_stack.push(entry);
     NodeResult::Value(Value::VOID)
 }
-/// Runs a list of runtime defer entries (already drained from a `defer_stack`) in LIFO order,
-/// executing each defer body synchronously as a defer frame created from `parent_frame`.
-///
-/// This is the shared core used by:
-///   - `compute_defer_run` (the loop-exit CF_DEFER_RUN node, normal loop exit), and
-///   - the Engine's break path (`complete_and_wake_caller`), so that defers registered during
-///     loop iterations also run when the loop is exited via `break` (Bug G).
-///
-/// `parent_frame` is the frame whose value table the defer bodies read outer variables from
-/// (typically the loop frame for loops, or the function frame for block defers). Captured values
-/// are injected into each defer frame so the body reads the snapshotted (per-registration) values.
+/// LIFO cleanup for the synchronous evaluator. The scheduler uses
+/// finish_frame so an async defer can suspend and resume normally.
 pub fn run_defer_entries_sync(parent_frame: &Frame, defers: &[RuntimeDefer], graph: &DataFlowGraph) {
     for entry in defers.iter().rev() {
         let mut defer_frame = prepare_defer_frame_sync(parent_frame, entry.body_subgraph, graph);
@@ -4176,17 +4327,15 @@ pub fn run_defer_entries_sync(parent_frame: &Frame, defers: &[RuntimeDefer], gra
     }
 }
 
-/// compute_defer_run (idx 323): drains the loop frame's `defer_stack` in LIFO order
-/// and executes each defer body synchronously.
-///
-/// Runs in void_sg (the loop-exit subgraph). The defer_stack lives on the **loop frame**
-/// (accessed via `parent_frame_ptr`). Defer frames are created from the **function frame**
-/// (accessed via `root_frame_ptr`) so they read the latest outer-variable values (e.g. `log`
-/// updated by previous defers in LIFO order). Captured loop-variable values are injected
-/// into the defer frame so the defer body reads per-iteration values.
-pub fn compute_defer_run(frame: &mut Frame, _node: NodeId, ctx: &EvalContext) -> NodeResult {
+/// A loop exit is a zero-input marker. Its owning frame drains the
+/// stack on exit, allowing each defer to suspend on the local scheduler.
+/// An explicit block drain still runs at the point of the instruction.
+pub fn compute_defer_run(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
     let graph = ctx.graph;
-    // Drain the loop frame's defer_stack (via parent_frame_ptr).
+    if frame.node_for_compute(node, graph).input_count == 0 {
+        return NodeResult::Value(Value::VOID);
+    }
+    // An explicit drain uses the enclosing frame when present.
     let defers: Vec<RuntimeDefer> = if !frame.parent_frame_ptr.is_null() {
         unsafe { &mut *frame.parent_frame_ptr }.defer_stack.drain(..).collect()
     } else {

@@ -1,0 +1,51 @@
+import builtin.socket.Raw.{raw_os_WSAStartup, raw_os_WSAGetLastError, raw_os_WSACleanup, raw_os_closesocket, raw_os_setsockopt, raw_os_ioctlsocket}
+import builtin.socket.Raw.{raw_os_getsockopt, raw_os_WSAPoll}
+import builtin.address.Raw.{raw_load32, raw_os_free, raw_store, raw_store32}
+import std.core.mem.internal.Storage.{reserve}
+
+// A successful socket or accept owns one Winsock reference until close.
+fun net_start(): bool {
+    val data = reserve(512)
+    val rc = raw_os_WSAStartup(514, data)
+    raw_os_free(data)
+    rc == 0
+}
+
+fun net_end(): void { raw_os_WSACleanup() }
+fun net_close(fd: i64): i32 { raw_os_closesocket(fd) }
+fun net_error(): i32 { raw_os_WSAGetLastError() }
+fun would_block(code: i32): bool { code == 10035 || code == 10036 || code == 10004 }
+fun interrupted(code: i32): bool { code == 10004 }
+fun set_nonblocking(fd: i64, buf: u64): bool {
+    raw_store32(buf, 1u32)
+    raw_os_ioctlsocket(fd, 0x8004667Eu32 as i32, buf) == 0
+}
+fun poll_native(buf: u64, count: u64, ms: i32): i32 { raw_os_WSAPoll(buf, count as i32, ms) }
+fun poll_stride(): u64 { 16u64 }
+fun poll_descriptor(fd: i64, writing: bool, buf: u64): void {
+    raw_store(buf, fd as u64)
+    raw_store32(buf + 8, if writing { 16u32 } else { 256u32 })
+}
+fun poll_ready(buf: u64): bool { (raw_load32(buf + 8) >> 16) != 0 }
+fun connected(fd: i64, buf: u64): bool {
+    raw_store32(buf + 4, 4u32)
+    raw_os_getsockopt(fd, 65535, 4103, buf, buf + 4) == 0 && raw_load32(buf) == 0
+}
+fun timeout_ns(fd: i64, writing: bool, buf: u64): i64 {
+    raw_store32(buf + 4, 4u32)
+    val option = if writing { 4101 } else { 4102 }
+    if raw_os_getsockopt(fd, 65535, option, buf, buf + 4) != 0 { return -1i64 }
+    (raw_load32(buf) as i64) * 1000000
+}
+fun inet6(): i32 { 23 }
+fun socket_level(): i32 { 65535 }
+fun reuse_option(): i32 { 4 }
+fun send_flags(): i32 { 0 }
+fun address_offset(): u64 { 32u64 }
+
+fun timeouts(fd: i64, ns: i64, buf: u64): bool {
+    if ns <= 0 { return true }
+    val ms = 1i64 + (ns - 1) / 1000000
+    raw_store32(buf, if ms > 4294967295i64 { 4294967295u32 } else { ms as u32 })
+    raw_os_setsockopt(fd, 65535, 4102, buf, 4) == 0 && raw_os_setsockopt(fd, 65535, 4101, buf, 4) == 0
+}

@@ -1,0 +1,2492 @@
+// Parse lexical tokens into a Frond syntax tree.
+//
+// Expressions use a Pratt parser. Virtual token splitting handles nested type closers, and negative literals are folded during parsing.
+// Backtracking disambiguates parenthesized expressions, record literals, and record updates. String interpolation is lexed and parsed separately, then restores the outer parser state.
+// Syntax errors recover at synchronization points.
+
+import std.collections.List
+import memory.Region.{tokens_begin, tokens_ready, tokens_end}
+import syntax.Lex.{AmpAmp, AmpEq, Ampersand, At, Bang, CaretEq, CharLiteral, Colon, Comma, Dot, DotDot, DotDotEq, Ellipsis, Eof, EqGt, Err, FalseLiteral, FloatLiteral, GtGt, GtGtEq, Identifier, IntLiteral, KwAs, KwAsync, KwAtomic, KwBreak, KwChannel, KwContinue, KwDefer, KwElse, KwFor, KwFun, KwIf, KwImport, KwIn, KwLazy, KwLoop, KwMatch, KwOverride, KwPack, KwPub, KwReturn, KwSelect, KwSuper, KwThis, KwThrow, KwTrait, KwType, KwVal, KwVar, KwWhile, LBrace, LBracket, LParen, LtLtEq, Minus, MinusEq, MinusGt, NullLiteral, PercentEq, Pipe, PipeEq, PlusEq, Question, QuestionDot, QuestionQuestion, RBrace, RBracket, RParen, RawBlock, SlashEq, Star, StarEq, StringLiteral, Tilde, TrueLiteral, tokenize_bytes}
+import syntax.Ast
+import syntax.parser.Literal.{codepoint_to_str, contains_interpolation, decode_utf8, is_trim_empty, parse_char_value, parse_u64, split_float_suffix, split_int_suffix, unescape_string}
+import syntax.parser.Operator.{lookup_binary_op, min_precedence, slice_precedence}
+
+pub type PErr = PErr(pub line: i64, pub column: i64, pub message: str)
+
+fun int_to_key(idx: i64): str {
+    "{idx}"
+}
+
+// ── Parser state ──
+
+pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, errors: List<PErr>,
+    pending_eq: bool, pending_gt: bool, pending_gt_eq: bool) {
+
+    fun n(): i64 { toks.len() as i64 }
+
+    fun tok_at(i: i64): Tk { toks[i as usize] }
+
+    fun lexeme_of(t: Tk): str {
+        (src[t.start as usize..t.end as usize]) as str
+    }
+
+    // ── Token navigation ──
+
+    fun base_token(): Tk {
+        if current > 0 {
+            tok_at(current - 1)
+        } else {
+            tok_at(0)
+        }
+    }
+
+    fun peek(): Tk {
+        if pending_eq {
+            val b = base_token()
+            return Tk(Lex.Eq, b.start, b.end, b.line, b.column + 1)
+        }
+        if pending_gt {
+            val b = base_token()
+            return Tk(Lex.Gt, b.start, b.end, b.line, b.column + 1)
+        }
+        if pending_gt_eq {
+            val b = base_token()
+            return Tk(Lex.GtEq, b.start, b.end, b.line, b.column + 1)
+        }
+        if current >= n() {
+            return tok_at(n() - 1)
+        }
+        tok_at(current)
+    }
+
+    fun previous(): Tk { tok_at(current - 1) }
+
+    fun is_at_end(): bool { peek().kind == Eof }
+
+    fun &advance(): Tk {
+        if pending_eq {
+            pending_eq = false
+            val b = base_token()
+            return Tk(Lex.Eq, b.start, b.end, b.line, b.column + 1)
+        }
+        if pending_gt {
+            pending_gt = false
+            val b = base_token()
+            return Tk(Lex.Gt, b.start, b.end, b.line, b.column + 1)
+        }
+        if pending_gt_eq {
+            pending_gt_eq = false
+            val b = base_token()
+            return Tk(Lex.GtEq, b.start, b.end, b.line, b.column + 1)
+        }
+        if !is_at_end() {
+            current = current + 1
+        }
+        tok_at(current - 1)
+    }
+
+    fun check(kind: TokKind): bool {
+        val next = peek().kind
+        next != Eof && next == kind
+    }
+
+    fun &match_token(kind: TokKind): bool {
+        if check(kind) {
+            advance()
+            return true
+        }
+        false
+    }
+
+    fun &expect(kind: TokKind, message: str): Throw<Tk, PErr> {
+        if check(kind) {
+            return Ok(advance())
+        }
+        val t = peek()
+        report_error_at(t.line, t.column, message)?
+        Ok(t)
+    }
+
+    fun check_identifier(name: str): bool {
+        peek().kind == Identifier && lexeme_of(peek()) == name
+    }
+
+    fun check_close_angle(): bool {
+        if pending_gt || pending_gt_eq {
+            return true
+        }
+        if current >= n() {
+            return false
+        }
+        val k = tok_at(current).kind
+        k == Lex.Gt || k == Lex.GtEq || k == GtGt || k == GtGtEq
+    }
+
+    fun &expect_close_angle(message: str): Throw<void, PErr> {
+        if check(Lex.Gt) {
+            advance()
+            return Ok(void)
+        }
+        if pending_gt_eq {
+            pending_gt_eq = false
+            pending_eq = true
+            return Ok(void)
+        }
+        if current < n() {
+            val k = tok_at(current).kind
+            if k == Lex.GtEq {
+                current = current + 1
+                pending_eq = true
+                return Ok(void)
+            }
+            if k == GtGt {
+                current = current + 1
+                pending_gt = true
+                return Ok(void)
+            }
+            if k == GtGtEq {
+                current = current + 1
+                pending_gt_eq = true
+                return Ok(void)
+            }
+        }
+        val t = peek()
+        report_error_at(t.line, t.column, message)?
+        Ok(void)
+    }
+
+    // ── Error recovery ──
+
+    fun &report_error_at(line: i64, column: i64, message: str): Throw<void, PErr> {
+        errors.push(PErr(line, column, message))
+        throw PErr(line, column, message)
+    }
+
+    fun &report_error(message: str): Throw<void, PErr> {
+        val t = peek()
+        report_error_at(t.line, t.column, message)?
+        Ok(void)
+    }
+
+    fun &reject_paren_condition(kw_name: str): Throw<void, PErr> {
+        if check(LParen) && paren_wraps_full_condition() {
+            report_error("parentheses are not allowed around the " + kw_name + " condition")?
+        }
+        Ok(void)
+    }
+
+    fun paren_wraps_full_condition(): bool {
+        var i: i64 = current
+        if i >= n() || tok_at(i).kind != LParen {
+            return false
+        }
+        var depth: i64 = 0
+        while i < n() {
+            val k = tok_at(i).kind
+            if k == LParen {
+                depth = depth + 1
+            } else if k == RParen {
+                depth = depth - 1
+                if depth == 0 {
+                    val next = i + 1
+                    if next >= n() {
+                        return true
+                    }
+                    val nk = tok_at(next).kind
+                    if lookup_binary_op(nk) != null {
+                        return false
+                    }
+                    // Postfix access (field, index, or `as`) groups the receiver; it is not a conditional wrapper.
+                    return !(nk == Dot || nk == LBracket || nk == KwAs)
+                }
+            } else if k == Eof {
+                return false
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fun &synchronize(): void {
+        while !is_at_end() {
+            val k = peek().kind
+            if k == KwFun || k == KwType || k == KwTrait || k == KwImport
+                || k == KwPack || k == KwPub || k == KwVal || k == KwVar {
+                break
+            }
+            if k == RBrace {
+                advance()
+                break
+            }
+            advance()
+        }
+    }
+
+    // ── Module parsing ──
+
+    pub fun &parse_module(module_name: str): Throw<ModuleAst, PErr> {
+        val decls = List.empty()
+        while !is_at_end() {
+            val k = peek().kind
+            val at_decl_kw = k == KwFun || k == KwType || k == KwTrait
+                || k == KwImport || k == KwPack || k == KwPub || k == At
+            val d = try_parse_decl()
+            match d {
+                null => {}
+                decl => {
+                    decls.push(decl)
+                    continue
+                }
+            }
+            if at_decl_kw {
+                val before_sync = current
+                synchronize()
+                if current == before_sync && !is_at_end() {
+                    advance()
+                }
+                continue
+            }
+            val before_expr = current
+            val expr = match parse_expr() {
+                Ok(e) => e
+                Error(_) => {
+                    synchronize()
+                    continue
+                }
+            }
+            if current == before_expr {
+                advance()
+                continue
+            }
+            val span = ast.expr(expr).span
+            if match_token(Lex.Eq) {
+                val value = match parse_expr() {
+                    Ok(v) => v
+                    Error(_) => {
+                        synchronize()
+                        continue
+                    }
+                }
+                val stmt = ast.alloc_stmt(span, AssignS(expr, value))
+                val void_expr = ast.alloc_expr(span, VoidLit)
+                decls.push(Sd(span, ExprDeclD(void_expr, stmt)))
+            } else {
+                decls.push(Sd(span, ExprDeclD(expr, null)))
+            }
+        }
+        if errors.len() > 0 {
+            val e0 = errors.get(0 as usize) ?? PErr(0, 0, "?")
+            throw e0
+        }
+        Ok(ModuleAst(module_name, module_name, ast, decls.as_array()))
+    }
+
+    fun &parse_attributes(): Attr[] {
+        val attrs = List.empty()
+        while check(At) {
+            advance()
+            val name_tok = match expect(Identifier, "expected attribute name") {
+                Ok(t) => t
+                Error(_) => break
+            }
+            val args = List.empty()
+            if check(LParen) {
+                advance()
+                while !check(RParen) && !is_at_end() {
+                    if check(StringLiteral) {
+                        val lex = lexeme_of(advance())
+                        if lex.len() >= 2 {
+                            args.push((lex.bytes()[1 as usize..(lex.len() - 1) as usize]) as str)
+                        } else {
+                            args.push(lex)
+                        }
+                    } else if check(Identifier) {
+                        args.push(lexeme_of(advance()))
+                    } else {
+                        advance()
+                    }
+                    if check(Comma) {
+                        advance()
+                    }
+                }
+                // expect records the diagnostic for parse_module's recovery loop.
+                val _ = expect(RParen, "expected ')' after attribute args")
+            } else if check(StringLiteral) {
+                val lex = lexeme_of(advance())
+                if lex.len() >= 2 {
+                    args.push((lex.bytes()[1 as usize..(lex.len() - 1) as usize]) as str)
+                } else {
+                    args.push(lex)
+                }
+            }
+            attrs.push(Attr(lexeme_of(name_tok), args.as_array()))
+        }
+        attrs.as_array()
+    }
+
+    fun &try_parse_decl(): Sd? {
+        val saved = current
+        val attributes = parse_attributes()
+        if attributes.len() > 0 && !check(KwPub) && !check(KwAsync) && !check(KwFun) {
+            current = saved
+            return null
+        }
+        var visibility = Priv
+        if match_token(KwPub) {
+            visibility = Pub
+        }
+        var is_async = false
+        if match_token(KwAsync) {
+            if !check(KwFun) {
+                return null
+            }
+            is_async = true
+        }
+        if check(KwFun) {
+            match parse_fun_decl(visibility, is_async, attributes) {
+                Ok(d) => return d
+                Error(_) => return null
+            }
+        }
+        if check(KwType) {
+            match parse_type_decl(visibility) {
+                Ok(d) => return d
+                Error(_) => return null
+            }
+        }
+        if check(KwTrait) {
+            match parse_trait_decl(visibility) {
+                Ok(d) => return d
+                Error(_) => return null
+            }
+        }
+        if check(KwImport) {
+            match parse_use_decl(visibility) {
+                Ok(d) => return d
+                Error(_) => return null
+            }
+        }
+        if check(KwPack) {
+            match parse_pack_decl(visibility) {
+                Ok(d) => return d
+                Error(_) => return null
+            }
+        }
+        if visibility == Pub && (check(KwVal) || check(KwVar)) {
+            match parse_stmt() {
+                Ok(stmt) => {
+                    val ss = ast.stmt(stmt)
+                    val s = match ss.node {
+                        ValDeclS(name, ta, value, _) => ValDeclS(name, ta, value, visibility)
+                        VarDeclS(name, ta, value, _) => VarDeclS(name, ta, value, visibility)
+                        other => other
+                    }
+                    val span = ss.span
+                    val stmt_ref = ast.alloc_stmt(span, s)
+                    val dummy = ast.alloc_expr(span, VoidLit)
+                    return Sd(span, ExprDeclD(dummy, stmt_ref))
+                },
+                Error(_) => return null,
+            }
+        }
+        if visibility == Pub {
+            current = saved
+        }
+        val k = peek().kind
+        if k == KwVal || k == KwVar || k == KwFor || k == KwWhile
+            || k == KwLoop || k == KwDefer || k == KwThrow || k == KwReturn {
+            match parse_stmt() {
+                Ok(stmt) => {
+                    val span = ast.stmt(stmt).span
+                    val dummy = ast.alloc_expr(span, VoidLit)
+                    return Sd(span, ExprDeclD(dummy, stmt))
+                },
+                Error(_) => return null,
+            }
+        }
+        null
+    }
+
+    // ── Declaration parsing ──
+
+    fun &parse_fun_decl(visibility: Vis, is_async: bool, attributes: Attr[]): Throw<Sd, PErr> {
+        val fun_tok = advance()
+        val name_tok = expect(Identifier, "expected function name")?
+        val type_params = List.empty()
+        if match_token(Lex.Lt) {
+            parse_type_param_list(type_params)?
+            expect_close_angle("expected '>' to close type parameter list")?
+        }
+        val params = List.empty()
+        expect(LParen, "expected '(' to start parameter list")?
+        if !check(RParen) {
+            parse_param_list(params)?
+        }
+        expect(RParen, "expected ')' to close parameter list")?
+        val return_type = if match_token(Colon) {
+            parse_type()?
+        } else {
+            report_error_at(name_tok.line, name_tok.column,
+                "function declaration must explicitly annotate the return type (use ': void' for no return value)")?
+            null
+        }
+        var external = false
+        var ai = 0 as usize
+        while ai < attributes.len() {
+            if attributes[ai].name == "extern" { external = true }
+            ai = ai + 1
+        }
+        val extern_c_body = if check(RawBlock) {
+            val tok = advance()
+            lexeme_of(tok)
+        } else if external {
+            ""
+        } else {
+            null
+        }
+        val body = if extern_c_body != null {
+            ast.alloc_expr(Span(fun_tok.line, fun_tok.column), VoidLit)
+        } else {
+            parse_expr()?
+        }
+        Ok(Sd(Span(fun_tok.line, fun_tok.column),
+            FunDeclD(visibility, lexeme_of(name_tok), type_params.as_array(), params.as_array(),
+                return_type, body, is_async, lexeme_of(name_tok) == "main", attributes, extern_c_body)))
+    }
+
+    fun &parse_type_decl(visibility: Vis): Throw<Sd, PErr> {
+        val type_tok = advance()
+        val name_tok = expect(Identifier, "expected type name")?
+        val type_params = List.empty()
+        if match_token(Lex.Lt) {
+            parse_type_param_list(type_params)?
+            expect_close_angle("expected '>' to close type parameter list")?
+        }
+        val implemented_traits = List.empty()
+        val base_types = List.empty()
+        if match_token(LParen) {
+            if !check(RParen) {
+                parse_trait_bound_list(base_types)?
+            }
+            expect(RParen, "expected ')' to close base type list")?
+        }
+        if match_token(Colon) {
+            val has_paren = check(LParen)
+            if has_paren {
+                advance()
+            }
+            parse_trait_bound_list(implemented_traits)?
+            if has_paren {
+                expect(RParen, "expected ')' after trait list")?
+            }
+        }
+        expect(Lex.Eq, "expected '=' to define type body")?
+        val def = parse_type_def()?
+        val methods = List.empty()
+        if match_token(LBrace) {
+            parse_method_block(methods)?
+            expect(RBrace, "expected '}}' to close method block")?
+        }
+        Ok(Sd(Span(type_tok.line, type_tok.column),
+            TypeDeclD(visibility, lexeme_of(name_tok), type_params.as_array(),
+                base_types.as_array(), implemented_traits.as_array(), def, methods.as_array())))
+    }
+
+    fun &parse_type_def(): Throw<TypeD, PErr> {
+        if match_token(Pipe) {
+            return parse_adt_body()
+        }
+        if check(LParen) {
+            val saved = current
+            val d = try_parse_record_type_def()
+            if d != null {
+                return Ok(d)
+            }
+            current = saved
+        }
+        if check(Identifier) {
+            val saved = current
+            advance()
+            if check(LParen) {
+                advance()
+                if !check(RParen) {
+                    val saved2 = current
+                    if check(Identifier) {
+                        advance()
+                        if check(Colon) {
+                            current = saved
+                            val d = try_parse_single_ctor_adt()
+                            if d != null {
+                                return Ok(d)
+                            }
+                            current = saved
+                        }
+                        current = saved2
+                    }
+                    current = saved
+                    val d = try_parse_single_ctor_adt()
+                    if d != null {
+                        return Ok(d)
+                    }
+                    current = saved
+                } else {
+                    current = saved
+                    val d = try_parse_single_ctor_adt()
+                    if d != null {
+                        return Ok(d)
+                    }
+                    current = saved
+                }
+            }
+            current = saved
+        }
+        val target = parse_type()?
+        if check(Pipe) {
+            report_error("each variant of a sum type must be prefixed with '|', including the first; for example `type Color = | Red | Green`")?
+        }
+        Ok(AliasD(target))
+    }
+
+    fun &try_parse_single_ctor_adt(): TypeD? {
+        val name_tok = advance()
+        if !check(LParen) {
+            return null
+        }
+        advance()
+        if check(RParen) {
+            advance()
+            return AdtD([Cd(lexeme_of(name_tok), [], null)])
+        }
+        val name_idx = if check(KwPub) { current + 1 } else { current }
+        if name_idx + 1 < n()
+            && tok_at(name_idx).kind == Identifier
+            && tok_at(name_idx + 1).kind == Colon {
+            val fields = List.empty()
+            match parse_constructor_field_list(fields) {
+                Ok(_) => {}
+                Error(_) => return null
+            }
+            match expect(RParen, "expected ')'") {
+                Ok(_) => {}
+                Error(_) => return null
+            }
+            return AdtD([Cd(lexeme_of(name_tok), fields.as_array(), null)])
+        }
+        val first_type = match parse_type() {
+            Ok(t) => t
+            Error(_) => return null
+        }
+        if check(Comma) {
+            val fields = List.empty()
+            fields.push(Cfl(null, first_type, false))
+            while match_token(Comma) {
+                if check(RParen) {
+                    break
+                }
+                val ty = match parse_type() {
+                    Ok(t) => t
+                    Error(_) => return null
+                }
+                fields.push(Cfl(null, ty, false))
+            }
+            match expect(RParen, "expected ')'") {
+                Ok(_) => {}
+                Error(_) => return null
+            }
+            return AdtD([Cd(lexeme_of(name_tok), fields.as_array(), null)])
+        }
+        match expect(RParen, "expected ')'") {
+            Ok(_) => {}
+            Error(_) => return null
+        }
+        NewtypeD(lexeme_of(name_tok), first_type)
+    }
+
+    fun &try_parse_record_type_def(): TypeD? {
+        advance()
+        if check(RParen) {
+            val next_is_arrow = current + 1 < n() && tok_at(current + 1).kind == MinusGt
+            if !next_is_arrow {
+                advance()
+                return RecordD([])
+            }
+            return null
+        }
+        val k = peek().kind
+        if k == Identifier || k == KwPub {
+            val is_pub0 = match_token(KwPub)
+            val name = advance()
+            if check(Colon) {
+                advance()
+                val ty = match parse_type() {
+                    Ok(t) => t
+                    Error(_) => return null
+                }
+                val fields = List.empty()
+                fields.push(Rft(lexeme_of(name), ty, is_pub0))
+                while match_token(Comma) {
+                    if check(RParen) {
+                        break
+                    }
+                    val f_pub = match_token(KwPub)
+                    val field_name = match expect(Identifier, "expected field name") {
+                        Ok(t) => t
+                        Error(_) => return null
+                    }
+                    val _ = expect(Colon, "expected ':'")
+                    val field_ty = match parse_type() {
+                        Ok(t) => t
+                        Error(_) => return null
+                    }
+                    fields.push(Rft(lexeme_of(field_name), field_ty, f_pub))
+                }
+                val _ = expect(RParen, "expected ')'")
+                return RecordD(fields.as_array())
+            }
+            return null
+        }
+        null
+    }
+
+    fun &parse_adt_body(): Throw<TypeD, PErr> {
+        val ctors = List.empty()
+        ctors.push(parse_constructor_def()?)
+        while match_token(Pipe) {
+            ctors.push(parse_constructor_def()?)
+        }
+        Ok(AdtD(ctors.as_array()))
+    }
+
+    fun &parse_constructor_def(): Throw<Cd, PErr> {
+        val name_tok = expect(Identifier, "expected constructor name")?
+        val fields = List.empty()
+        if match_token(LParen) {
+            if !check(RParen) {
+                parse_constructor_field_list(fields)?
+            }
+            expect(RParen, "expected ')' to close constructor fields")?
+        }
+        val return_type = if match_token(Colon) {
+            parse_type()?
+        } else {
+            null
+        }
+        Ok(Cd(lexeme_of(name_tok), fields.as_array(), return_type))
+    }
+
+    fun &parse_constructor_field_list(fields: List<Cfl>): Throw<void, PErr> {
+        fields.push(parse_constructor_field()?)
+        while match_token(Comma) {
+            if check(RParen) {
+                break
+            }
+            fields.push(parse_constructor_field()?)
+        }
+        Ok(void)
+    }
+
+    fun &parse_constructor_field(): Throw<Cfl, PErr> {
+        val k = peek().kind
+        if k == Identifier || k == KwPub {
+            val saved = current
+            val is_pub = match_token(KwPub)
+            val name = advance()
+            if match_token(Colon) {
+                val ty = parse_type()?
+                return Ok(Cfl(lexeme_of(name), ty, is_pub))
+            }
+            current = saved
+        }
+        val ty = parse_type()?
+        Ok(Cfl(null, ty, false))
+    }
+
+    fun &parse_trait_decl(visibility: Vis): Throw<Sd, PErr> {
+        val trait_tok = advance()
+        val name_tok = expect(Identifier, "expected trait name")?
+        val type_params = List.empty()
+        if match_token(Lex.Lt) {
+            parse_type_param_list(type_params)?
+            expect_close_angle("expected '>' to close type parameter list")?
+        }
+        val parents = List.empty()
+        if match_token(LParen) {
+            if !check(RParen) {
+                parse_trait_bound_list_inner(parents)?
+            }
+            expect(RParen, "expected ')' to close parent trait list")?
+        }
+        val associated_types = List.empty()
+        val methods = List.empty()
+        expect(LBrace, "expected '{{' to start trait body")?
+        while !check(RBrace) && !is_at_end() {
+            if check(KwType) {
+                associated_types.push(parse_associated_type()?)
+            } else {
+                methods.push(parse_method_decl()?)
+            }
+        }
+        expect(RBrace, "expected '}}' to close trait body")?
+        Ok(Sd(Span(trait_tok.line, trait_tok.column),
+            TraitDeclD(visibility, lexeme_of(name_tok), type_params.as_array(),
+                parents.as_array(), associated_types.as_array(), methods.as_array())))
+    }
+
+    fun &parse_associated_type(): Throw<Atd, PErr> {
+        advance()
+        val name_tok = expect(Identifier, "expected associated type name")?
+        val kind = if match_token(Colon) {
+            parse_kind()?
+        } else {
+            null
+        }
+        Ok(Atd(lexeme_of(name_tok), kind))
+    }
+
+    fun &parse_method_decl(): Throw<Md, PErr> {
+        var visibility = Priv
+        if match_token(KwPub) {
+            visibility = Pub
+        }
+        val is_override = match_token(KwOverride)
+        val is_async = match_token(KwAsync)
+        expect(KwFun, "expected 'fun'")?
+        val is_ref_receiver = match_token(Ampersand)
+        val name_tok = expect(Identifier, "expected method name")?
+        val type_params = List.empty()
+        if match_token(Lex.Lt) {
+            parse_type_param_list(type_params)?
+            expect_close_angle("expected '>'")?
+        }
+        val params = List.empty()
+        expect(LParen, "expected '('")?
+        if !check(RParen) {
+            parse_param_list(params)?
+        }
+        expect(RParen, "expected ')'")?
+        val nspan = Span(name_tok.line, name_tok.column)
+        val this_type = if is_ref_receiver {
+            val this_ty = ast.alloc_type(nspan, TThis)
+            ast.alloc_type(nspan, TRef(this_ty))
+        } else {
+            ast.alloc_type(nspan, TThis)
+        }
+        // Place the implicit `this` parameter before explicit parameters.
+        val params_all: Prm[] = [Prm("this", this_type)] ++ params.as_array()
+        val return_type = if match_token(Colon) {
+            parse_type()?
+        } else {
+            report_error("method declaration must explicitly annotate the return type (use ': void' for no return value)")?
+            null
+        }
+        val delegate = if match_token(Lex.Eq) {
+            val trait_tok = expect(Identifier, "expected delegate trait name")?
+            expect(Dot, "expected '.'")?
+            val method_tok = expect(Identifier, "expected delegate method name")?
+            Del(lexeme_of(trait_tok), lexeme_of(method_tok))
+        } else {
+            null
+        }
+        val body = if check(LBrace) {
+            parse_expr()?
+        } else {
+            null
+        }
+        Ok(Md(lexeme_of(name_tok), type_params.as_array(), params_all,
+            return_type, body, is_override, delegate, visibility, is_async))
+    }
+
+    fun &parse_use_decl(visibility: Vis): Throw<Sd, PErr> {
+        val use_tok = advance()
+        val first = expect(Identifier, "expected module name")?
+        val module_path = List.empty()
+        module_path.push(lexeme_of(first))
+        var dot_before_brace = false
+        while match_token(Dot) {
+            if check(LBrace) {
+                dot_before_brace = true
+                break
+            }
+            val part = expect(Identifier, "expected module path segment")?
+            module_path.push(lexeme_of(part))
+        }
+        val items = if check(LBrace) {
+            if !dot_before_brace {
+                report_error("selective import must use '.{{ }}' syntax; expected '.' before '{{'")?
+            }
+            advance()
+            val item_list = List.empty()
+            if !check(RBrace) {
+                item_list.push(parse_import_item()?)
+                while match_token(Comma) {
+                    if check(RBrace) {
+                        break
+                    }
+                    item_list.push(parse_import_item()?)
+                }
+            }
+            expect(RBrace, "expected '}}'")?
+            Items(item_list.as_array())
+        } else {
+            NoItems
+        }
+        Ok(Sd(Span(use_tok.line, use_tok.column),
+            ImportDeclD(module_path.as_array(), items, visibility)))
+    }
+
+    fun &parse_import_item(): Throw<Ii, PErr> {
+        val name = expect(Identifier, "expected import item name")?
+        val alias = if match_token(KwAs) {
+            val alias_tok = expect(Identifier, "expected alias")?
+            lexeme_of(alias_tok)
+        } else {
+            null
+        }
+        Ok(Ii(lexeme_of(name), alias))
+    }
+
+    fun &parse_pack_decl(visibility: Vis): Throw<Sd, PErr> {
+        val pack_tok = advance()
+        val name_tok = expect(Identifier, "expected pack name")?
+        Ok(Sd(Span(pack_tok.line, pack_tok.column), PackDeclD(visibility, lexeme_of(name_tok))))
+    }
+
+    // ── Type parameters, parameters, and bounds ──
+
+    fun &parse_type_param_list(items: List<Tp>): Throw<void, PErr> {
+        items.push(parse_type_param()?)
+        while match_token(Comma) {
+            if check_close_angle() {
+                break
+            }
+            items.push(parse_type_param()?)
+        }
+        Ok(void)
+    }
+
+    fun &parse_type_param(): Throw<Tp, PErr> {
+        val name_tok = expect(Identifier, "expected type parameter name")?
+        val bounds = List.empty()
+        val kind = if match_token(Colon) {
+            val has_paren = check(LParen)
+            if has_paren || check(Identifier) {
+                if has_paren {
+                    advance()
+                }
+                val trait_name_tok = expect(Identifier, "expected trait name")?
+                val trait_name = parse_name_path_tail(trait_name_tok, "expected trait name after '.'")?
+                bounds.push(Tb(trait_name, []))
+                if has_paren {
+                    while match_token(Comma) {
+                        if check(RParen) {
+                            break
+                        }
+                        val next_trait = expect(Identifier, "expected trait name")?
+                        val next_name = parse_name_path_tail(next_trait, "expected trait name after '.'")?
+                        bounds.push(Tb(next_name, []))
+                    }
+                    expect(RParen, "expected ')' after trait list")?
+                }
+                null
+            } else {
+                parse_kind()?
+            }
+        } else {
+            null
+        }
+        Ok(Tp(lexeme_of(name_tok), kind, bounds.as_array()))
+    }
+
+    fun &parse_kind(): Throw<Kind, PErr> {
+        parse_kind_arrow()
+    }
+
+    fun &parse_kind_arrow(): Throw<Kind, PErr> {
+        val left = parse_kind_primary()?
+        if match_token(MinusGt) {
+            val right = parse_kind_arrow()?
+            return Ok(KArrow(left, right))
+        }
+        Ok(left)
+    }
+
+    fun &parse_kind_primary(): Throw<Kind, PErr> {
+        if check(Star) {
+            advance()
+            return Ok(KStar)
+        }
+        if match_token(LParen) {
+            val kind = parse_kind_arrow()?
+            expect(RParen, "expected ')'")?
+            return Ok(kind)
+        }
+        report_error("expected kind (* or arrow kind)")?
+        Ok(KStar)
+    }
+
+    fun &parse_param_list(items: List<Prm>): Throw<void, PErr> {
+        items.push(parse_param()?)
+        while match_token(Comma) {
+            if check(RParen) {
+                break
+            }
+            items.push(parse_param()?)
+        }
+        Ok(void)
+    }
+
+    fun &parse_param(): Throw<Prm, PErr> {
+        val name_tok = expect(Identifier, "expected parameter name")?
+        val ta = if match_token(Colon) {
+            parse_type()?
+        } else {
+            null
+        }
+        Ok(Prm(lexeme_of(name_tok), ta))
+    }
+
+    fun &parse_trait_bound_list(bounds: List<Tb>): Throw<void, PErr> {
+        parse_trait_bound_list_inner(bounds)
+    }
+
+    fun &parse_trait_bound_list_inner(bounds: List<Tb>): Throw<void, PErr> {
+        bounds.push(parse_trait_bound()?)
+        while match_token(Comma) {
+            if check(RParen) {
+                break
+            }
+            bounds.push(parse_trait_bound()?)
+        }
+        Ok(void)
+    }
+
+    // The first segment of a qualified path has already been consumed. Read the remaining `.Ident` segments.
+    // Return a single segment unchanged. Join multiple segments as `A.Point` for type annotations, trait names, and constructor patterns.
+    fun &parse_name_path_tail(first: Tk, err_msg: str): Throw<str, PErr> {
+        if !check(Dot) {
+            return Ok(lexeme_of(first))
+        }
+        var joined = lexeme_of(first)
+        while match_token(Dot) {
+            val seg = expect(Identifier, err_msg)?
+            joined = joined + "." + lexeme_of(seg)
+        }
+        Ok(joined)
+    }
+
+    fun &parse_trait_bound(): Throw<Tb, PErr> {
+        val name_tok = expect(Identifier, "expected trait name")?
+        val name = parse_name_path_tail(name_tok, "expected trait name after '.'")?
+        val type_args = List.empty()
+        if match_token(Lex.Lt) {
+            parse_type_arg_list(type_args)?
+            expect_close_angle("expected '>'")?
+        }
+        Ok(Tb(name, type_args.as_array()))
+    }
+
+    fun &parse_method_block(methods: List<Md>): Throw<void, PErr> {
+        while !check(RBrace) && !is_at_end() {
+            methods.push(parse_method_decl()?)
+        }
+        Ok(void)
+    }
+
+    fun &parse_type_arg_list(items: List<i64>): Throw<void, PErr> {
+        items.push(parse_type()?)
+        while match_token(Comma) {
+            if check_close_angle() {
+                break
+            }
+            items.push(parse_type()?)
+        }
+        Ok(void)
+    }
+
+    // ── Type parsing ──
+
+    fun &parse_type(): Throw<i64, PErr> {
+        if match_token(Ampersand) {
+            val prev = previous()
+            val span = Span(prev.line, prev.column)
+            val inner = parse_type()?
+            return Ok(ast.alloc_type(span, TRef(inner)))
+        }
+        if match_token(AmpAmp) {
+            val prev = previous()
+            val span = Span(prev.line, prev.column)
+            val inner = parse_type()?
+            val inner_ref = ast.alloc_type(span, TRef(inner))
+            return Ok(ast.alloc_type(span, TRef(inner_ref)))
+        }
+        if match_token(Star) {
+            val prev = previous()
+            val span = Span(prev.line, prev.column)
+            val inner = parse_type()?
+            return Ok(ast.alloc_type(span, TRawPtr(inner)))
+        }
+        parse_function_type()
+    }
+
+    fun &parse_function_type(): Throw<i64, PErr> {
+        if check(LParen) && paren_group_followed_by_arrow() {
+            val p = peek()
+            val span = Span(p.line, p.column)
+            advance()
+            val params = List.empty()
+            if !check(RParen) {
+                params.push(parse_type()?)
+                while match_token(Comma) {
+                    if check(RParen) {
+                        break
+                    }
+                    params.push(parse_type()?)
+                }
+            }
+            expect(RParen, "expected ')'")?
+            expect(MinusGt, "expected '->'")?
+            val return_type = parse_type()?
+            return Ok(ast.alloc_type(span, TFunction(params.as_array(), return_type)))
+        }
+        val left = parse_nullable_type()?
+        if match_token(MinusGt) {
+            val return_type = parse_type()?
+            val left_span = ast.ty(left).span
+            return Ok(ast.alloc_type(left_span, TFunction([left], return_type)))
+        }
+        Ok(left)
+    }
+
+    fun paren_group_followed_by_arrow(): bool {
+        var i: i64 = current
+        if i >= n() || tok_at(i).kind != LParen {
+            return false
+        }
+        var depth: i64 = 0
+        while i < n() {
+            val k = tok_at(i).kind
+            if k == LParen {
+                depth = depth + 1
+            } else if k == RParen {
+                depth = depth - 1
+                if depth == 0 {
+                    val next = i + 1
+                    return next < n() && tok_at(next).kind == MinusGt
+                }
+            } else if k == Eof {
+                return false
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fun &parse_nullable_type(): Throw<i64, PErr> {
+        var ty = parse_primary_type()?
+        while true {
+            if match_token(Question) {
+                val span = ast.ty(ty).span
+                ty = ast.alloc_type(span, TNullable(ty))
+            } else if match_token(QuestionQuestion) {
+                var span = ast.ty(ty).span
+                ty = ast.alloc_type(span, TNullable(ty))
+                span = ast.ty(ty).span
+                ty = ast.alloc_type(span, TNullable(ty))
+            } else if check(LBracket) {
+                ty = parse_array_type_suffix(ty)?
+            } else {
+                break
+            }
+        }
+        Ok(ty)
+    }
+
+    fun &parse_array_type_suffix(ty: i64): Throw<i64, PErr> {
+        val bracket = advance()
+        var size: i64? = null
+        if !check(RBracket) {
+            val size_tok = expect(IntLiteral, "expected array size")?
+            size = parse_u64(lexeme_of(size_tok))
+            if size == null {
+                report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")?
+            }
+        }
+        expect(RBracket, "expected ']'")?
+        Ok(ast.alloc_type(Span(bracket.line, bracket.column), TArray(ty, size)))
+    }
+
+    fun &parse_primary_type(): Throw<i64, PErr> {
+        if check(LParen) {
+            if is_paren_record_type() {
+                return parse_record_type()
+            }
+            val p = peek()
+            var span = Span(p.line, p.column)
+            advance()
+            val inner = parse_type()?
+            expect(RParen, "expected ')'")?
+            var ty = inner
+            while match_token(LBracket) {
+                var size: i64? = null
+                if !check(RBracket) {
+                    val size_tok = expect(IntLiteral, "expected array size")?
+                    size = parse_u64(lexeme_of(size_tok))
+                    if size == null {
+                        report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")?
+                    }
+                }
+                expect(RBracket, "expected ']'")?
+                ty = ast.alloc_type(span, TArray(ty, size))
+            }
+            return Ok(ty)
+        }
+        val is_this_type_kw = check(KwThis)
+            || (check(Identifier) && lexeme_of(peek()) == "This")
+        if is_this_type_kw {
+            val tok = advance()
+            val span = Span(tok.line, tok.column)
+            var ty = ast.alloc_type(span, TThis)
+            while match_token(LBracket) {
+                var size: i64? = null
+                if !check(RBracket) {
+                    val size_tok = expect(IntLiteral, "expected array size")?
+                    size = parse_u64(lexeme_of(size_tok))
+                    if size == null {
+                        report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")?
+                    }
+                }
+                expect(RBracket, "expected ']'")?
+                ty = ast.alloc_type(span, TArray(ty, size))
+            }
+            return Ok(ty)
+        }
+        val name_tok = expect(Identifier, "expected type name")?
+        val span = Span(name_tok.line, name_tok.column)
+        val name = parse_name_path_tail(name_tok, "expected type name after '.'")?
+        var ty = if match_token(Lex.Lt) {
+            val args = List.empty()
+            args.push(parse_type()?)
+            while match_token(Comma) {
+                if check_close_angle() {
+                    break
+                }
+                args.push(parse_type()?)
+            }
+            expect_close_angle("expected '>' to close type parameters")?
+            ast.alloc_type(span, TGeneric(name, args.as_array()))
+        } else {
+            ast.alloc_type(span, TNamed(name))
+        }
+        while match_token(LBracket) {
+            var size: i64? = null
+            if !check(RBracket) {
+                val size_tok = expect(IntLiteral, "expected array size")?
+                size = parse_u64(lexeme_of(size_tok))
+                if size == null {
+                    report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")?
+                }
+            }
+            expect(RBracket, "expected ']'")?
+            ty = ast.alloc_type(span, TArray(ty, size))
+        }
+        Ok(ty)
+    }
+
+    fun is_paren_record_type(): bool {
+        var i: i64 = current
+        if i >= n() || tok_at(i).kind != LParen {
+            return false
+        }
+        i = i + 1
+        if i >= n() || tok_at(i).kind == RParen {
+            return false
+        }
+        if tok_at(i).kind == Identifier {
+            val next = i + 1
+            if next < n() && tok_at(next).kind == Colon {
+                return true
+            }
+        }
+        false
+    }
+
+    fun &parse_record_type(): Throw<i64, PErr> {
+        val lparen = advance()
+        val span = Span(lparen.line, lparen.column)
+        val fields = List.empty()
+        if !check(RParen) {
+            val f_pub0 = match_token(KwPub)
+            val name_tok = expect(Identifier, "expected field name")?
+            expect(Colon, "expected ':'")?
+            val ty = parse_type()?
+            fields.push(Rft(lexeme_of(name_tok), ty, f_pub0))
+            while match_token(Comma) {
+                if check(RParen) {
+                    break
+                }
+                val f_pub = match_token(KwPub)
+                val field_name = expect(Identifier, "expected field name")?
+                expect(Colon, "expected ':'")?
+                val field_ty = parse_type()?
+                fields.push(Rft(lexeme_of(field_name), field_ty, f_pub))
+            }
+        }
+        expect(RParen, "expected ')'")?
+        if fields.len() == 0 {
+            return Ok(ast.alloc_type(span, TNamed("void")))
+        }
+        Ok(ast.alloc_type(span, TRecord(fields.as_array())))
+    }
+
+    // ── Expression parsing ──
+
+    pub fun &parse_expr(): Throw<i64, PErr> {
+        parse_binary(min_precedence())
+    }
+
+    fun &parse_binary(min_prec: i64): Throw<i64, PErr> {
+        var left = parse_as_cast()?
+        // A block, if, or match followed by `-` or `&` is ambiguous across a newline boundary.
+        val ln = ast.expr(left).node
+        val is_blocky = match ln {
+            BlockE(_, _) => true
+            IfE(_, _, _) => true
+            MatchE(_, _) => true
+            _ => false
+        }
+        val pk = peek().kind
+        if is_blocky && (pk == Minus || pk == Ampersand) {
+            return Ok(left)
+        }
+        while true {
+            val candidate = lookup_binary_op(peek().kind)
+            if candidate == null {
+                break
+            }
+            val mapping = candidate!
+            if mapping.prec < min_prec {
+                break
+            }
+            if mapping.deref_check && current > 0 {
+                val prev_tok = tok_at(current - 1)
+                if peek().line != prev_tok.line {
+                    break
+                }
+            }
+            if (peek().kind == Minus || peek().kind == Ampersand)
+                && postfix_opens_new_statement() {
+                break
+            }
+            val op_tok = advance()
+            val next_min = if mapping.right_assoc {
+                mapping.prec
+            } else {
+                mapping.prec + 1
+            }
+            val right = parse_binary(next_min)?
+            left = ast.alloc_expr(Span(op_tok.line, op_tok.column), BinaryE(mapping.op, left, right))
+        }
+        Ok(left)
+    }
+
+    fun &parse_as_cast(): Throw<i64, PErr> {
+        var left = parse_unary()?
+        while match_token(KwAs) {
+            val as_tok = previous()
+            val target = parse_cast_type()?
+            left = ast.alloc_expr(Span(as_tok.line, as_tok.column), AsCast(left, target))
+        }
+        Ok(left)
+    }
+
+    fun &parse_cast_type(): Throw<i64, PErr> {
+        if match_token(Ampersand) {
+            val prev = previous()
+            val span = Span(prev.line, prev.column)
+            val inner = parse_cast_type()?
+            return Ok(ast.alloc_type(span, TRef(inner)))
+        }
+        if match_token(AmpAmp) {
+            val prev = previous()
+            val span = Span(prev.line, prev.column)
+            val inner = parse_cast_type()?
+            val inner_ref = ast.alloc_type(span, TRef(inner))
+            return Ok(ast.alloc_type(span, TRef(inner_ref)))
+        }
+        if match_token(Star) {
+            val prev = previous()
+            val span = Span(prev.line, prev.column)
+            val inner = parse_cast_type()?
+            return Ok(ast.alloc_type(span, TRawPtr(inner)))
+        }
+        val is_this_type_kw = check(KwThis)
+            || (check(Identifier) && lexeme_of(peek()) == "This")
+        var ty = if is_this_type_kw {
+            val tok = advance()
+            ast.alloc_type(Span(tok.line, tok.column), TThis)
+        } else {
+            val name_tok = expect(Identifier, "expected type name after 'as'")?
+            val name = parse_name_path_tail(name_tok, "expected type name after '.'")?
+            ast.alloc_type(Span(name_tok.line, name_tok.column), TNamed(name))
+        }
+        while true {
+            if match_token(Question) {
+                var span = ast.ty(ty).span
+                ty = ast.alloc_type(span, TNullable(ty))
+            } else if match_token(QuestionQuestion) {
+                var span = ast.ty(ty).span
+                ty = ast.alloc_type(span, TNullable(ty))
+                span = ast.ty(ty).span
+                ty = ast.alloc_type(span, TNullable(ty))
+            } else if check(LBracket) {
+                ty = parse_array_type_suffix(ty)?
+            } else {
+                break
+            }
+        }
+        Ok(ty)
+    }
+
+    fun &parse_unary(): Throw<i64, PErr> {
+        if match_token(Bang) {
+            val op_tok = previous()
+            val operand = parse_unary()?
+            return Ok(ast.alloc_expr(Span(op_tok.line, op_tok.column), UnaryE(Not, operand)))
+        }
+        if match_token(Tilde) {
+            val op_tok = previous()
+            val operand = parse_unary()?
+            return Ok(ast.alloc_expr(Span(op_tok.line, op_tok.column), UnaryE(BitNot, operand)))
+        }
+        if match_token(Ampersand) {
+            val op_tok = previous()
+            val operand = parse_unary()?
+            return Ok(ast.alloc_expr(Span(op_tok.line, op_tok.column), RefOfE(operand)))
+        }
+        if match_token(AmpAmp) {
+            val op_tok = previous()
+            val operand = parse_unary()?
+            val inner = ast.alloc_expr(Span(op_tok.line, op_tok.column), RefOfE(operand))
+            return Ok(ast.alloc_expr(Span(op_tok.line, op_tok.column), RefOfE(inner)))
+        }
+        if match_token(Star) {
+            val op_tok = previous()
+            val operand = parse_unary()?
+            return Ok(ast.alloc_expr(Span(op_tok.line, op_tok.column), DerefE(operand)))
+        }
+        if match_token(Minus) {
+            val op_tok = previous()
+            if check(IntLiteral) {
+                val lit_tok = advance()
+                return parse_negative_int_literal(lit_tok)
+            }
+            if check(FloatLiteral) {
+                val lit_tok = advance()
+                return parse_negative_float_literal(lit_tok)
+            }
+            val operand = parse_unary()?
+            return Ok(ast.alloc_expr(Span(op_tok.line, op_tok.column), UnaryE(Neg, operand)))
+        }
+        parse_postfix()
+    }
+
+    fun postfix_opens_new_statement(): bool {
+        current > 0 && peek().line != tok_at(current - 1).line
+    }
+
+    fun is_call_node(id: i64): bool {
+        match ast.expr(id).node {
+            CallE(_, _, _) => true
+            _ => false
+        }
+    }
+
+    fun &parse_postfix(): Throw<i64, PErr> {
+        var expr = parse_primary()?
+        while true {
+            if match_token(Question) {
+                val op_tok = previous()
+                expr = ast.alloc_expr(Span(op_tok.line, op_tok.column), PropagateE(expr))
+            } else if match_token(Bang) {
+                val op_tok = previous()
+                expr = ast.alloc_expr(Span(op_tok.line, op_tok.column), NonNullAssertE(expr))
+            } else if match_token(QuestionDot) {
+                val op_tok = previous()
+                val field_tok = expect(Identifier, "expected field or method name")?
+                if check(LParen) {
+                    val r = parse_call_args()?
+                    expr = ast.alloc_expr(Span(op_tok.line, op_tok.column),
+                        SafeMethodCallE(expr, lexeme_of(field_tok), r.args, r.type_args))
+                } else {
+                    expr = ast.alloc_expr(Span(op_tok.line, op_tok.column),
+                        SafeAccessE(expr, lexeme_of(field_tok)))
+                }
+            } else if match_token(Dot) {
+                val op_tok = previous()
+                val field_tok = expect(Identifier, "expected field or method name")?
+                if check(LParen) || (check(Lex.Lt) && is_turbofish_call()) {
+                    val r = parse_call_args()?
+                    expr = ast.alloc_expr(Span(op_tok.line, op_tok.column),
+                        MethodCallE(expr, lexeme_of(field_tok), r.args, r.type_args))
+                } else {
+                    expr = ast.alloc_expr(Span(op_tok.line, op_tok.column),
+                        FieldAccessE(expr, lexeme_of(field_tok)))
+                }
+            } else if check(LParen) && !postfix_opens_new_statement() {
+                if is_call_node(expr) {
+                    report_error("chained call f(a)(b) is not allowed; use default currying: bind the partial result to a variable first")?
+                }
+                val call_tok = peek()
+                val r = parse_call_args()?
+                expr = ast.alloc_expr(Span(call_tok.line, call_tok.column),
+                    CallE(expr, r.args, r.type_args))
+            } else if check(Lex.Lt) && is_turbofish_call() {
+                advance()
+                val type_args = List.empty()
+                parse_type_arg_list(type_args)?
+                expect_close_angle("expected '>'")?
+                if is_call_node(expr) {
+                    report_error("chained call f(a)(b) is not allowed; use default currying: bind the partial result to a variable first")?
+                }
+                val call_tok = peek()
+                expect(LParen, "expected '('")?
+                val args = List.empty()
+                if !check(RParen) {
+                    args.push(parse_expr()?)
+                    while match_token(Comma) {
+                        if check(RParen) {
+                            break
+                        }
+                        args.push(parse_expr()?)
+                    }
+                }
+                expect(RParen, "expected ')'")?
+                expr = ast.alloc_expr(Span(call_tok.line, call_tok.column),
+                    CallE(expr, args.as_array(), type_args.as_array()))
+            } else if check(LBracket) && !postfix_opens_new_statement() {
+                val bracket_tok = advance()
+                val start = parse_binary(slice_precedence())?
+                if match_token(DotDotEq) || match_token(DotDot) {
+                    val inclusive = previous().kind == DotDotEq
+                    val end = parse_binary(slice_precedence())?
+                    expect(RBracket, "expected ']' after slice end")?
+                    expr = ast.alloc_expr(Span(bracket_tok.line, bracket_tok.column),
+                        SliceE(expr, start, end, inclusive))
+                } else {
+                    expect(RBracket, "expected ']'")?
+                    expr = ast.alloc_expr(Span(bracket_tok.line, bracket_tok.column),
+                        IndexE(expr, start))
+                }
+            } else {
+                break
+            }
+        }
+        Ok(expr)
+    }
+
+    fun is_turbofish_call(): bool {
+        if !check(Lex.Lt) {
+            return false
+        }
+        var i: i64 = current + 1
+        var depth: i64 = 1
+        while i < n() {
+            val k = tok_at(i).kind
+            if k == Lex.Lt {
+                depth = depth + 1
+            } else if k == Lex.Gt {
+                depth = depth - 1
+                if depth == 0 {
+                    return i + 1 < n() && tok_at(i + 1).kind == LParen
+                }
+            } else if k == GtGt {
+                // Virtually split `>>` into two closing tokens for nested generics such as A<B<C>>.
+                depth = depth - 2
+                if depth <= 0 {
+                    return i + 1 < n() && tok_at(i + 1).kind == LParen
+                }
+            } else if k == Lex.GtEq {
+                depth = depth - 1
+                if depth <= 0 {
+                    return false
+                }
+            } else if k == GtGtEq {
+                depth = depth - 2
+                if depth <= 0 {
+                    return false
+                }
+            } else if k == LBrace || k == RBrace || k == Lex.Eq || k == EqGt || k == Eof {
+                return false
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fun &parse_call_args(): Throw<ArgsRes, PErr> {
+        if match_token(Lex.Lt) {
+            val ta = List.empty()
+            parse_type_arg_list(ta)?
+            if match_token(Lex.Gt) {
+                expect(LParen, "expected '('")?
+                val args = List.empty()
+                if !check(RParen) {
+                    args.push(parse_expr()?)
+                    while match_token(Comma) {
+                        if check(RParen) {
+                            break
+                        }
+                        args.push(parse_expr()?)
+                    }
+                }
+                expect(RParen, "expected ')'")?
+                return Ok(ArgsRes(args.as_array(), ta.as_array()))
+            }
+            current = current - (ta.len() as i64) - 1
+        }
+        expect(LParen, "expected '('")?
+        val args = List.empty()
+        if !check(RParen) {
+            args.push(parse_expr()?)
+            while match_token(Comma) {
+                if check(RParen) {
+                    break
+                }
+                args.push(parse_expr()?)
+            }
+        }
+        expect(RParen, "expected ')'")?
+        Ok(ArgsRes(args.as_array(), []))
+    }
+
+    // ── Primary expressions ──
+
+    fun &parse_primary(): Throw<i64, PErr> {
+        if match_token(IntLiteral) {
+            val tok = previous()
+            return Ok(parse_int_literal(tok))
+        }
+        if match_token(FloatLiteral) {
+            val tok = previous()
+            return Ok(parse_float_literal(tok))
+        }
+        if match_token(TrueLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), BoolLit(true)))
+        }
+        if match_token(FalseLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), BoolLit(false)))
+        }
+        if match_token(CharLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), CharLit(parse_char_value(lexeme_of(tok)))))
+        }
+        if match_token(StringLiteral) {
+            val tok = previous()
+            return parse_string_literal(tok)
+        }
+        if match_token(NullLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), NullLit))
+        }
+        if check(KwFun) && n() > current + 1 && tok_at(current + 1).kind == LParen {
+            return parse_lambda_fun(false)
+        }
+        if check(KwAsync) && n() > current + 1 && tok_at(current + 1).kind == KwFun {
+            advance()
+            return parse_lambda_fun(true)
+        }
+        if match_token(KwIf) {
+            return parse_if_expr()
+        }
+        if match_token(KwMatch) {
+            return parse_match_expr()
+        }
+        if match_token(KwLazy) {
+            return parse_lazy_expr()
+        }
+        if match_token(KwAtomic) {
+            return parse_atomic_expr()
+        }
+        if match_token(KwSelect) {
+            return parse_select_expr()
+        }
+        if check(KwTrait) && n() > current + 1 && tok_at(current + 1).kind == LBrace {
+            return parse_inline_trait_value()
+        }
+        if match_token(LBracket) {
+            return parse_array_literal()
+        }
+        if check(LBrace) {
+            return parse_block_expr()
+        }
+        if match_token(LParen) {
+            return parse_paren_or_record_or_lambda()
+        }
+        if check(KwType) && n() > current + 1 && tok_at(current + 1).kind == LParen {
+            val tok = advance()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), Ident(lexeme_of(tok))))
+        }
+        if check(KwThis) {
+            val tok = advance()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), Ident("this")))
+        }
+        if check(KwSuper) {
+            val tok = advance()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), Ident("super")))
+        }
+        val k = peek().kind
+        if k == Identifier || k == KwChannel {
+            if check(Identifier) && lexeme_of(peek()) == "void" {
+                val tok = advance()
+                return Ok(ast.alloc_expr(Span(tok.line, tok.column), VoidLit))
+            }
+            val tok = advance()
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), Ident(lexeme_of(tok))))
+        }
+        if check(Err) {
+            val lex = lexeme_of(peek())
+            var shown: str = ""
+            val lb = lex.bytes()
+            var i: i64 = 0
+            val lim = if lb.len() < 4 { lb.len() } else { 4 }
+            while i < lim as i64 {
+                val d = decode_utf8(lb, i)
+                shown = shown + (codepoint_to_str(d.cp))
+                i = i + d.len
+            }
+            report_error("unexpected character '" + shown + "'")?
+        }
+        if check(KwVal) || check(KwVar) {
+            val what = if check(KwVal) { "val" } else { "var" }
+            report_error("expected expression; '" + what + "' starts a declaration, wrap the body in {{ ... }}")?
+        }
+        report_error("expected expression")?
+        Ok(0)
+    }
+
+    // ── Literal expressions ──
+
+    fun &parse_int_literal(tok: Tk): i64 {
+        val r = split_int_suffix(lexeme_of(tok))
+        ast.alloc_expr(Span(tok.line, tok.column), IntLit(r.num, r.suffix))
+    }
+
+    fun &parse_negative_int_literal(lit_tok: Tk): Throw<i64, PErr> {
+        val r = split_int_suffix(lexeme_of(lit_tok))
+        Ok(ast.alloc_expr(Span(lit_tok.line, lit_tok.column), IntLit("-" + r.num, r.suffix)))
+    }
+
+    fun &parse_float_literal(tok: Tk): i64 {
+        val r = split_float_suffix(lexeme_of(tok))
+        ast.alloc_expr(Span(tok.line, tok.column), FloatLit(r.num, r.suffix))
+    }
+
+    fun &parse_negative_float_literal(lit_tok: Tk): Throw<i64, PErr> {
+        val r = split_float_suffix(lexeme_of(lit_tok))
+        Ok(ast.alloc_expr(Span(lit_tok.line, lit_tok.column), FloatLit("-" + r.num, r.suffix)))
+    }
+
+    fun &parse_string_literal(tok: Tk): Throw<i64, PErr> {
+        val raw = lexeme_of(tok)
+        val rb = raw.bytes()
+        if !contains_interpolation(raw) {
+            val content = (rb[1 as usize..(rb.len() - 1) as usize]) as str
+            val value = unescape_string(content)
+            return Ok(ast.alloc_expr(Span(tok.line, tok.column), StrLit(value)))
+        }
+        val content = (rb[1 as usize..(rb.len() - 1) as usize]) as str
+        val b = content.bytes()
+        val blen = b.len() as i64
+        val parts = List.empty()
+        var i: i64 = 0
+        var literal_start: i64 = 0
+        while i < blen {
+            if b[i as usize] == (92 as u8) {
+                if i + 1 < blen && b[(i + 1) as usize] == (117 as u8) {
+                    i = i + 2
+                    if i < blen && b[i as usize] == (123 as u8) {
+                        while i < blen && b[i as usize] != (125 as u8) {
+                            i = i + 1
+                        }
+                        if i < blen {
+                            i = i + 1
+                        }
+                    } else {
+                        i = i + 4
+                    }
+                    continue
+                }
+                if i + 1 < blen && b[(i + 1) as usize] == (120 as u8) {
+                    i = i + 4
+                    continue
+                }
+                i = i + 2
+                continue
+            }
+            if b[i as usize] == (123 as u8) {
+                if i + 1 < blen && b[(i + 1) as usize] == (123 as u8) {
+                    i = i + 2
+                    continue
+                }
+                if i > literal_start {
+                    val text = unescape_string((b[literal_start as usize..i as usize]) as str)
+                    parts.push(IpLit(text))
+                }
+                i = i + 1
+                val expr_start = i
+                var brace_depth: i64 = 1
+                while i < blen && brace_depth > 0 {
+                    if b[i as usize] == (123 as u8) {
+                        brace_depth = brace_depth + 1
+                    } else if b[i as usize] == (125 as u8) {
+                        brace_depth = brace_depth - 1
+                    } else if b[i as usize] == (92 as u8) {
+                        i = i + 1
+                    } else if b[i as usize] == (34 as u8) {
+                        i = i + 1
+                        while i < blen {
+                            if b[i as usize] == (92 as u8) {
+                                i = i + 1
+                            } else if b[i as usize] == (34 as u8) {
+                                break
+                            }
+                            i = i + 1
+                        }
+                    }
+                    i = i + 1
+                }
+                val expr_text = (b[expr_start as usize..(i - 1) as usize]) as str
+                if is_trim_empty(expr_text) {
+                    throw PErr(tok.line, tok.column + i, "empty interpolation expression in string literal; use {{}} for literal braces")
+                }
+                val unescaped_expr = unescape_string(expr_text)
+                val expr = parse_interpolation_expr(unescaped_expr)?
+                parts.push(IpExpr(expr))
+                literal_start = i
+                continue
+            }
+            i = i + 1
+        }
+        if literal_start < blen {
+            val text = unescape_string((b[literal_start as usize..blen as usize]) as str)
+            parts.push(IpLit(text))
+        }
+        Ok(ast.alloc_expr(Span(tok.line, tok.column), StrInterp(parts.as_array())))
+    }
+
+    fun &parse_interpolation_expr(text: str): Throw<i64, PErr> {
+        val sub_src = text.bytes()
+        val sub_toks = tokenize_bytes(sub_src)
+
+        val saved_src = src
+        val saved_toks = toks
+        val saved_current = current
+        val saved_pe = pending_eq
+        val saved_pg = pending_gt
+        val saved_pge = pending_gt_eq
+        val saved_errors = errors.len()
+
+        src = sub_src
+        toks = sub_toks.as_array()
+        current = 0
+        pending_eq = false
+        pending_gt = false
+        pending_gt_eq = false
+
+        val result = parse_expr()
+        src = saved_src
+        toks = saved_toks
+        current = saved_current
+        pending_eq = saved_pe
+        pending_gt = saved_pg
+        pending_gt_eq = saved_pge
+        match result {
+            Ok(_) => {}
+            Error(_) => {
+                while errors.len() > saved_errors {
+                    errors.pop()
+                }
+            }
+        }
+        result
+    }
+
+    // ── Special expressions ──
+
+    fun &parse_lambda_fun(is_async: bool): Throw<i64, PErr> {
+        val fun_tok = advance()
+        val span = Span(fun_tok.line, fun_tok.column)
+        val params = List.empty()
+        expect(LParen, "expected '('")?
+        if !check(RParen) {
+            parse_param_list(params)?
+        }
+        expect(RParen, "expected ')'")?
+        expect(Colon, "expected ':' followed by return type in lambda")?
+        val return_type = parse_type()?
+        val body_expr = parse_expr()?
+        Ok(ast.alloc_expr(span, LambdaE(params.as_array(), LBlock(body_expr), is_async, return_type)))
+    }
+
+    fun &parse_paren_or_record_or_lambda(): Throw<i64, PErr> {
+        val lparen_tok = previous()
+        val span = Span(lparen_tok.line, lparen_tok.column)
+        if match_token(RParen) {
+            return Ok(ast.alloc_expr(span, VoidLit))
+        }
+        val saved = current
+        if peek().kind == Ellipsis {
+            advance()
+            val base_expr = parse_expr()?
+            val updates = List.empty()
+            while match_token(Comma) {
+                if check(RParen) {
+                    break
+                }
+                val field_name = expect(Identifier, "expected field name")?
+                expect(Colon, "expected ':'")?
+                val field_value = parse_expr()?
+                updates.push(Rfe(lexeme_of(field_name), field_value))
+            }
+            expect(RParen, "expected ')'")?
+            return Ok(ast.alloc_expr(span, RecordExtendE(base_expr, updates.as_array())))
+        }
+        if peek().kind == Identifier {
+            val name_tok = advance()
+            if check(Colon) {
+                advance()
+                val value = parse_expr()?
+                val fields = List.empty()
+                fields.push(Rfe(lexeme_of(name_tok), value))
+                while match_token(Comma) {
+                    if check(RParen) {
+                        break
+                    }
+                    if check(Ellipsis) {
+                        advance()
+                        val base_expr = parse_expr()?
+                        val updates = List.empty()
+                        var f: i64 = 0
+                        while f < fields.len() as i64 {
+                            updates.push(fields.get(f as usize) ?? Rfe("", 0))
+                            f = f + 1
+                        }
+                        while match_token(Comma) {
+                            if check(RParen) {
+                                break
+                            }
+                            val fname = expect(Identifier, "expected field name")?
+                            expect(Colon, "expected ':'")?
+                            val fvalue = parse_expr()?
+                            updates.push(Rfe(lexeme_of(fname), fvalue))
+                        }
+                        expect(RParen, "expected ')'")?
+                        return Ok(ast.alloc_expr(span, RecordExtendE(base_expr, updates.as_array())))
+                    }
+                    val field_name = expect(Identifier, "expected field name")?
+                    expect(Colon, "expected ':'")?
+                    val field_value = parse_expr()?
+                    fields.push(Rfe(lexeme_of(field_name), field_value))
+                }
+                expect(RParen, "expected ')'")?
+                return Ok(ast.alloc_expr(span, RecordLitE(fields.as_array())))
+            }
+            current = saved
+        }
+        val first_expr = parse_expr()?
+        if match_token(Comma) {
+            report_error_at(lparen_tok.line, lparen_tok.column,
+                "anonymous tuples are not allowed; use named record fields like (name: value, ...)")?
+            return Ok(ast.alloc_expr(Span(lparen_tok.line, lparen_tok.column), VoidLit))
+        }
+        expect(RParen, "expected ')'")?
+        Ok(first_expr)
+    }
+
+    fun &parse_if_expr(): Throw<i64, PErr> {
+        val if_tok = previous()
+        val span = Span(if_tok.line, if_tok.column)
+        reject_paren_condition("if")?
+        val cond = parse_expr()?
+        val then_branch = parse_unary()?
+        val else_branch = if match_token(KwElse) {
+            parse_unary()?
+        } else {
+            null
+        }
+        Ok(ast.alloc_expr(span, IfE(cond, then_branch, else_branch)))
+    }
+
+    fun &parse_match_expr(): Throw<i64, PErr> {
+        val match_tok = previous()
+        val span = Span(match_tok.line, match_tok.column)
+        reject_paren_condition("match")?
+        val scrutinee = parse_expr()?
+        expect(LBrace, "expected '{{'")?
+        val arms = List.empty()
+        while !check(RBrace) && !is_at_end() {
+            val arm = match parse_match_arm() {
+                Ok(a) => a
+                Error(_) => {
+                    while !check(Comma) && !check(RBrace) && !is_at_end() {
+                        advance()
+                    }
+                    if match_token(Comma) {
+                        continue
+                    }
+                    break
+                }
+            }
+            arms.push(arm)
+            match_token(Comma)
+        }
+        expect(RBrace, "expected '}}'")?
+        Ok(ast.alloc_expr(span, MatchE(scrutinee, arms.as_array())))
+    }
+
+    fun &parse_match_arm(): Throw<Marm, PErr> {
+        val pattern = parse_pattern()?
+        val guard = if match_token(KwIf) {
+            reject_paren_condition("if guard")?
+            parse_expr()?
+        } else {
+            null
+        }
+        expect(EqGt, "expected '=>'")?
+        val k = peek().kind
+        val body = if k == KwThrow || k == KwReturn || k == KwBreak || k == KwContinue {
+            val stmt_tok = peek()
+            val stmt = parse_stmt()?
+            val span = Span(stmt_tok.line, stmt_tok.column)
+            ast.alloc_expr(span, BlockE([stmt], null))
+        } else {
+            parse_expr()?
+        }
+        Ok(Marm(pattern, guard, body))
+    }
+
+    fun &parse_lazy_expr(): Throw<i64, PErr> {
+        val lazy_tok = previous()
+        val expr = parse_expr()?
+        Ok(ast.alloc_expr(Span(lazy_tok.line, lazy_tok.column), LazyE(expr)))
+    }
+
+    fun &parse_atomic_expr(): Throw<i64, PErr> {
+        val atomic_tok = previous()
+        val value = parse_primary()?
+        Ok(ast.alloc_expr(Span(atomic_tok.line, atomic_tok.column), AtomicE(value)))
+    }
+
+    fun &parse_select_expr(): Throw<i64, PErr> {
+        val select_tok = previous()
+        val span = Span(select_tok.line, select_tok.column)
+        expect(LBrace, "expected '{{'")?
+        val arms = List.empty()
+        while !check(RBrace) && !is_at_end() {
+            arms.push(parse_select_arm()?)
+            match_token(Comma)
+        }
+        expect(RBrace, "expected '}}'")?
+        Ok(ast.alloc_expr(span, SelectE(arms.as_array())))
+    }
+
+    fun &parse_select_arm(): Throw<SelArm, PErr> {
+        if check_identifier("timeout") {
+            advance()
+            expect(LParen, "expected '('")?
+            val duration = parse_expr()?
+            expect(RParen, "expected ')'")?
+            expect(EqGt, "expected '=>'")?
+            val body = parse_expr()?
+            return Ok(SelTimeout(duration, body))
+        }
+        val channel_expr = parse_expr()?
+        expect(EqGt, "expected '=>'")?
+        val binding = if check(Identifier) && current + 1 < n() && tok_at(current + 1).kind == EqGt {
+            val name_tok = advance()
+            advance()
+            lexeme_of(name_tok)
+        } else {
+            null
+        }
+        val body = parse_expr()?
+        Ok(SelRecv(channel_expr, binding, body))
+    }
+
+    fun &parse_inline_trait_value(): Throw<i64, PErr> {
+        val trait_tok = advance()
+        val span = Span(trait_tok.line, trait_tok.column)
+        expect(LBrace, "expected '{{'")?
+        val methods = List.empty()
+        while !check(RBrace) && !is_at_end() {
+            methods.push(parse_method_decl()?)
+        }
+        expect(RBrace, "expected '}}'")?
+        Ok(ast.alloc_expr(span, InlineTraitE(methods.as_array())))
+    }
+
+    fun &parse_array_literal(): Throw<i64, PErr> {
+        val bracket_tok = previous()
+        val span = Span(bracket_tok.line, bracket_tok.column)
+        val elements = List.empty()
+        if !check(RBracket) {
+            val first = parse_expr()?
+            elements.push(first)
+            if match_token(Comma) {
+                if match_token(DotDot) {
+                    val count = parse_expr()?
+                    expect(RBracket, "expected ']' after array fill count")?
+                    return Ok(ast.alloc_expr(span,
+                        ArrayLitE(elements.as_array(), first, count, true)))
+                }
+                if !check(RBracket) {
+                    elements.push(parse_expr()?)
+                    while match_token(Comma) {
+                        if check(RBracket) {
+                            break
+                        }
+                        elements.push(parse_expr()?)
+                    }
+                }
+            }
+        }
+        expect(RBracket, "expected ']'")?
+        Ok(ast.alloc_expr(span, ArrayLitE(elements.as_array(), 0, 0, false)))
+    }
+
+    fun &parse_block_expr(): Throw<i64, PErr> {
+        val brace_tok = advance()
+        val span = Span(brace_tok.line, brace_tok.column)
+        val stmts = List.empty()
+        var trailing: i64 = -1
+        while !check(RBrace) && !is_at_end() {
+            if is_stmt_start() {
+                val stmt = parse_stmt()?
+                var is_expr_stmt = false
+                var inner: i64 = 0
+                match ast.stmt(stmt).node {
+                    ExprS(e) => {
+                        is_expr_stmt = true
+                        inner = e
+                    }
+                    _ => {}
+                }
+                if is_expr_stmt && check(RBrace) {
+                    trailing = inner
+                    break
+                }
+                stmts.push(stmt)
+            } else {
+                val stmt = parse_expr_or_assignment_stmt()?
+                var is_expr_stmt = false
+                var inner: i64 = 0
+                match ast.stmt(stmt).node {
+                    ExprS(e) => {
+                        is_expr_stmt = true
+                        inner = e
+                    }
+                    _ => {}
+                }
+                if is_expr_stmt && check(RBrace) {
+                    trailing = inner
+                    break
+                }
+                stmts.push(stmt)
+            }
+        }
+        expect(RBrace, "expected '}}'")?
+        if trailing >= 0 {
+            Ok(ast.alloc_expr(span, BlockE(stmts.as_array(), trailing)))
+        } else {
+            Ok(ast.alloc_expr(span, BlockE(stmts.as_array(), null)))
+        }
+    }
+
+    // ── Statement parsing ──
+
+    fun is_stmt_start(): bool {
+        val k = peek().kind
+        k == KwVal || k == KwVar || k == KwFun || k == KwType
+            || k == KwTrait || k == KwReturn || k == KwDefer || k == KwThrow
+            || k == KwBreak || k == KwContinue || k == KwFor || k == KwWhile
+            || k == KwLoop
+    }
+
+    pub fun &parse_stmt(): Throw<i64, PErr> {
+        if match_token(KwVal) {
+            return parse_val_decl()
+        }
+        if match_token(KwVar) {
+            return parse_var_decl()
+        }
+        if match_token(KwFun) {
+            return parse_fun_stmt()
+        }
+        if check(KwType) {
+            val decl = parse_type_decl(Priv)?
+            return Ok(ast.alloc_stmt(decl.span, LocalDeclS(decl.decl)))
+        }
+        if check(KwTrait) {
+            val decl = parse_trait_decl(Priv)?
+            return Ok(ast.alloc_stmt(decl.span, LocalDeclS(decl.decl)))
+        }
+        if match_token(KwReturn) {
+            return parse_return_stmt()
+        }
+        if match_token(KwDefer) {
+            return parse_defer_stmt()
+        }
+        if match_token(KwThrow) {
+            return parse_throw_stmt()
+        }
+        if match_token(KwBreak) {
+            val tok = previous()
+            return Ok(ast.alloc_stmt(Span(tok.line, tok.column), BreakS))
+        }
+        if match_token(KwContinue) {
+            val tok = previous()
+            return Ok(ast.alloc_stmt(Span(tok.line, tok.column), ContinueS))
+        }
+        if match_token(KwFor) {
+            return parse_for_stmt()
+        }
+        if match_token(KwWhile) {
+            return parse_while_stmt()
+        }
+        if match_token(KwLoop) {
+            return parse_loop_stmt()
+        }
+        parse_expr_or_assignment_stmt()
+    }
+
+    fun &parse_fun_stmt(): Throw<i64, PErr> {
+        val fun_tok = previous()
+        val span = Span(fun_tok.line, fun_tok.column)
+        if check(Identifier) && !check_identifier("in") {
+            val name_tok = expect(Identifier, "expected function name")?
+            val type_params = List.empty()
+            if match_token(Lex.Lt) {
+                parse_type_param_list(type_params)?
+                expect_close_angle("expected '>' to close type parameter list")?
+            }
+            val params = List.empty()
+            expect(LParen, "expected '('")?
+            if !check(RParen) {
+                parse_param_list(params)?
+            }
+            expect(RParen, "expected ')'")?
+            val return_type = if match_token(Colon) {
+                parse_type()?
+            } else {
+                null
+            }
+            val body = parse_expr()?
+            val decl = FunDeclD(Priv, lexeme_of(name_tok), type_params.as_array(),
+                params.as_array(), return_type, body, false, false, [], null)
+            return Ok(ast.alloc_stmt(span, LocalDeclS(decl)))
+        }
+        val params = List.empty()
+        expect(LParen, "expected '('")?
+        if !check(RParen) {
+            parse_param_list(params)?
+        }
+        expect(RParen, "expected ')'")?
+        expect(Colon, "expected ':' followed by return type in lambda")?
+        val return_type = parse_type()?
+        val body_expr = parse_expr()?
+        val lambda = ast.alloc_expr(span, LambdaE(params.as_array(), LBlock(body_expr), false, return_type))
+        Ok(ast.alloc_stmt(span, ExprS(lambda)))
+    }
+
+    fun &parse_val_decl(): Throw<i64, PErr> {
+        val val_tok = previous()
+        val name_tok = expect(Identifier, "expected variable name")?
+        val ta = if match_token(Colon) {
+            parse_type()?
+        } else {
+            null
+        }
+        expect(Lex.Eq, "expected '='")?
+        val value = parse_expr()?
+        Ok(ast.alloc_stmt(Span(val_tok.line, val_tok.column),
+            ValDeclS(lexeme_of(name_tok), ta, value, Priv)))
+    }
+
+    fun &parse_var_decl(): Throw<i64, PErr> {
+        val var_tok = previous()
+        val name_tok = expect(Identifier, "expected variable name")?
+        val ta = if match_token(Colon) {
+            parse_type()?
+        } else {
+            null
+        }
+        expect(Lex.Eq, "expected '='")?
+        val value = parse_expr()?
+        Ok(ast.alloc_stmt(Span(var_tok.line, var_tok.column),
+            VarDeclS(lexeme_of(name_tok), ta, value, Priv)))
+    }
+
+    fun &parse_return_stmt(): Throw<i64, PErr> {
+        val return_tok = previous()
+        val value = if !check(RBrace) && !is_stmt_start() && !is_at_end() {
+            parse_expr()?
+        } else {
+            null
+        }
+        Ok(ast.alloc_stmt(Span(return_tok.line, return_tok.column), ReturnS(value)))
+    }
+
+    fun &parse_defer_stmt(): Throw<i64, PErr> {
+        val defer_tok = previous()
+        val span = Span(defer_tok.line, defer_tok.column)
+        val expr = parse_expr()?
+        if match_token(Lex.Eq) {
+            val value = parse_expr()?
+            val expr_span = ast.expr(expr).span
+            val assign_expr = ast.alloc_expr(expr_span, AssignE(expr, value))
+            return Ok(ast.alloc_stmt(span, DeferS(assign_expr)))
+        }
+        Ok(ast.alloc_stmt(span, DeferS(expr)))
+    }
+
+    fun &parse_throw_stmt(): Throw<i64, PErr> {
+        val throw_tok = previous()
+        val expr = parse_expr()?
+        Ok(ast.alloc_stmt(Span(throw_tok.line, throw_tok.column), ThrowS(expr)))
+    }
+
+    fun &parse_for_stmt(): Throw<i64, PErr> {
+        val for_tok = previous()
+        val span = Span(for_tok.line, for_tok.column)
+        val name_tok = expect(Identifier, "expected iterator variable name")?
+        expect(KwIn, "expected 'in'")?
+        reject_paren_condition("for")?
+        val iterable = parse_expr()?
+        val body = parse_unary()?
+        Ok(ast.alloc_stmt(span, ForS(lexeme_of(name_tok), iterable, body)))
+    }
+
+    fun &parse_while_stmt(): Throw<i64, PErr> {
+        val while_tok = previous()
+        val span = Span(while_tok.line, while_tok.column)
+        reject_paren_condition("while")?
+        val condition = parse_expr()?
+        val body = parse_unary()?
+        Ok(ast.alloc_stmt(span, WhileS(condition, body)))
+    }
+
+    fun &parse_loop_stmt(): Throw<i64, PErr> {
+        val loop_tok = previous()
+        val body = parse_unary()?
+        Ok(ast.alloc_stmt(Span(loop_tok.line, loop_tok.column), LoopS(body)))
+    }
+
+    fun &parse_expr_or_assignment_stmt(): Throw<i64, PErr> {
+        val expr = parse_expr()?
+        if match_token(Lex.Eq) {
+            val eq_tok = previous()
+            val value = parse_expr()?
+            val expr_span = ast.expr(expr).span
+            match ast.expr(expr).node {
+                Ident(_) => {
+                    return Ok(ast.alloc_stmt(expr_span, AssignS(expr, value)))
+                }
+                FieldAccessE(recv, field) => {
+                    return Ok(ast.alloc_stmt(Span(eq_tok.line, eq_tok.column),
+                        FieldAssignS(recv, field, value)))
+                }
+                _ => {
+                    return Ok(ast.alloc_stmt(Span(eq_tok.line, eq_tok.column),
+                        AssignS(expr, value)))
+                }
+            }
+        }
+        val cop = peek_compound_assign()
+        if cop != null {
+            advance()
+            val op_tok = previous()
+            val value = parse_expr()?
+            return Ok(ast.alloc_stmt(Span(op_tok.line, op_tok.column),
+                CompAssignS(expr, cop, value)))
+        }
+        val expr_span = ast.expr(expr).span
+        Ok(ast.alloc_stmt(expr_span, ExprS(expr)))
+    }
+
+    fun peek_compound_assign(): COp? {
+        val k = peek().kind
+        if k == PlusEq { return AddA }
+        if k == MinusEq { return SubA }
+        if k == StarEq { return MulA }
+        if k == SlashEq { return DivA }
+        if k == PercentEq { return ModA }
+        if k == AmpEq { return BitAndA }
+        if k == PipeEq { return BitOrA }
+        if k == CaretEq { return BitXorA }
+        if k == LtLtEq { return ShlA }
+        if k == GtGtEq { return ShrA }
+        null
+    }
+
+    // ── Pattern parsing ──
+
+    fun &parse_pattern(): Throw<i64, PErr> {
+        parse_or_pattern()
+    }
+
+    fun &parse_or_pattern(): Throw<i64, PErr> {
+        var left = parse_primary_pattern()?
+        while match_token(Pipe) {
+            val pipe_tok = previous()
+            val right = parse_primary_pattern()?
+            left = ast.alloc_pattern(Span(pipe_tok.line, pipe_tok.column), POr(left, right))
+        }
+        Ok(left)
+    }
+
+    fun &parse_primary_pattern(): Throw<i64, PErr> {
+        if check(Identifier) && lexeme_of(peek()) == "_" {
+            val tok = advance()
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PWild))
+        }
+        if match_token(NullLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PLit(PLNull)))
+        }
+        if match_token(TrueLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PLit(PLBool(true))))
+        }
+        if match_token(FalseLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PLit(PLBool(false))))
+        }
+        if match_token(IntLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PLit(PLInt(lexeme_of(tok)))))
+        }
+        if match_token(FloatLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PLit(PLFloat(lexeme_of(tok)))))
+        }
+        if match_token(CharLiteral) {
+            val tok = previous()
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PLit(PLChar(parse_char_value(lexeme_of(tok))))))
+        }
+        if match_token(StringLiteral) {
+            val tok = previous()
+            val lb = lexeme_of(tok).bytes()
+            val value = (lb[1 as usize..(lb.len() - 1) as usize]) as str
+            return Ok(ast.alloc_pattern(Span(tok.line, tok.column), PLit(PLStr(value))))
+        }
+        if match_token(LParen) {
+            return parse_record_pattern()
+        }
+        if check(KwVal) || check(KwVar) {
+            val name_tok = advance()
+            if check(LParen) {
+                return parse_constructor_pattern(name_tok)
+            }
+            return Ok(ast.alloc_pattern(Span(name_tok.line, name_tok.column), PVar(lexeme_of(name_tok))))
+        }
+        if check(Identifier) {
+            val name_tok = advance()
+            if check(Dot) {
+                // A qualified constructor path such as A.Tag(...) can only be a constructor; variable names cannot contain dots.
+                // A following `(` selects the payload form. Without it, parse a unit constructor.
+                val span = Span(name_tok.line, name_tok.column)
+                val name = parse_name_path_tail(name_tok, "expected pattern name after '.'")?
+                if check(LParen) {
+                    return parse_constructor_pattern_at(name, span)
+                }
+                return Ok(ast.alloc_pattern(span, PCtor(name, [])))
+            }
+            if check(LParen) {
+                return parse_constructor_pattern(name_tok)
+            }
+            return Ok(ast.alloc_pattern(Span(name_tok.line, name_tok.column), PVar(lexeme_of(name_tok))))
+        }
+        report_error("expected pattern")?
+        Ok(0)
+    }
+
+    fun &parse_constructor_pattern(name_tok: Tk): Throw<i64, PErr> {
+        parse_constructor_pattern_at(lexeme_of(name_tok), Span(name_tok.line, name_tok.column))
+    }
+
+    fun &parse_constructor_pattern_at(name: str, span: Span): Throw<i64, PErr> {
+        advance()
+        val patterns = List.empty()
+        if !check(RParen) {
+            patterns.push(parse_pattern()?)
+            while match_token(Comma) {
+                if check(RParen) {
+                    break
+                }
+                patterns.push(parse_pattern()?)
+            }
+        }
+        expect(RParen, "expected ')'")?
+        Ok(ast.alloc_pattern(span, PCtor(name, patterns.as_array())))
+    }
+
+    fun &parse_record_pattern(): Throw<i64, PErr> {
+        val lparen = previous()
+        val span = Span(lparen.line, lparen.column)
+        val fields = List.empty()
+        if !check(RParen) {
+            if peek().kind == Identifier {
+                val saved = current
+                val name_tok = advance()
+                if check(Colon) {
+                    advance()
+                    val pattern = parse_pattern()?
+                    fields.push(Prf(lexeme_of(name_tok), pattern))
+                    while match_token(Comma) {
+                        if check(RParen) {
+                            break
+                        }
+                        val field_name = expect(Identifier, "expected field name")?
+                        expect(Colon, "expected ':'")?
+                        val field_pattern = parse_pattern()?
+                        fields.push(Prf(lexeme_of(field_name), field_pattern))
+                    }
+                    expect(RParen, "expected ')'")?
+                    return Ok(ast.alloc_pattern(span, PRecord(fields.as_array())))
+                }
+                current = saved
+            }
+            val first = parse_pattern()?
+            fields.push(Prf(int_to_key(0), first))
+            var idx: i64 = 1
+            while match_token(Comma) {
+                if check(RParen) {
+                    break
+                }
+                val p = parse_pattern()?
+                fields.push(Prf(int_to_key(idx), p))
+                idx = idx + 1
+            }
+        }
+        expect(RParen, "expected ')'")?
+        Ok(ast.alloc_pattern(span, PRecord(fields.as_array())))
+    }
+}
+
+type ArgsRes = ArgsRes(args: i64[], type_args: i64[])
+
+// Entry point: source text to module.
+pub fun parse_module_text(source: str, module_name: str): Throw<ModuleAst, PErr> {
+    // Only offsets and copied lexemes reach the AST. Parser state and all
+    // errors live in the surrounding region, including on early returns.
+    tokens_begin()
+    val src = source.bytes()
+    val toks = tokenize_bytes(src).as_array()
+    tokens_ready()
+    defer tokens_end()
+    val p = Parser(src, toks, 0, Ast.new_arena(),
+        List.empty(), false, false, false)
+    p.parse_module(module_name)
+}

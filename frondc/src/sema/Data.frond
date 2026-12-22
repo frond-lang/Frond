@@ -1,0 +1,149 @@
+// Data structures shared by semantic analysis and the backend.
+// Preserve registration order in definition and instance lists. Name indexes store canonical keys and declaration locations.
+// TypeRepr retains source-level type structure for cross-module signature resolution and backend instantiation.
+
+import std.collections.List
+import std.collections.Map
+import syntax.Ast
+import types.Ty
+
+// ── Type definitions ────────────────────────────────────────────────────────
+
+pub type TDK = | TAdt | TRecord | TAlias | TNewtype
+
+// Keep definition-kind tags stable in semantic dumps.
+pub fun tdk_debug(k: TDK): str {
+    match k {
+        TAdt => "Adt"
+        TRecord => "Record"
+        TAlias => "Alias"
+        TNewtype => "Newtype"
+    }
+}
+
+// Retain the full source type shape so method signatures can be reconstructed during cross-module lookup.
+pub type TR =
+    | TRNamed(str)
+    | TRThis
+    | TRGeneric(str, TR[])
+    | TRNullable(TR)
+    | TRRef(TR)
+    | TRRaw(TR)
+    | TRFun(TR[], TR)
+    | TRArray(TR, i64?)
+
+// Mark builtin method operations that the backend lowers directly.
+pub type IK =
+    | IKUnOp(i64)
+    | IKAwait
+    | IKChannelAwait
+    | IKBinOp(i64)
+    | IKTriOp(i64)
+
+pub fun ik_debug(k: IK?): str {
+    match k {
+        null => ""
+        IKUnOp(n) => "UnOp({n})"
+        IKAwait => "Await"
+        IKChannelAwait => "ChannelAwait"
+        IKBinOp(n) => "BinOp({n})"
+        IKTriOp(n) => "TriOp({n})"
+    }
+}
+
+// Constructor definition. A null name denotes a positional field; field_types and field_names have matching indexes.
+pub type Ctor = Ctor(pub name: str, pub type_name: str, pub field_names: str?[], pub field_types: u32[],
+    pub field_is_pub: bool[], pub is_newtype: bool, pub return_type_name: str?, pub return_type_node: i64?,
+    pub field_type_reprs: TR[], pub def_span: Span, pub def_module: str)
+
+// Method signature indexed by method_idx in TDef.methods.
+pub type MSig = MSig(pub name: str, pub param_is_ref: bool[], pub return_is_ref: bool, pub is_async: bool,
+    pub is_throwing: bool, pub param_type_reprs: TR[], pub return_type_repr: TR?, pub intrinsic: IK?,
+    pub has_body: bool, pub delegate_trait: str?, pub is_pub: bool)
+
+// Type definition. Record fields live in constructors[0]; aliases have no constructors.
+pub type TDef = TDef(pub name: str, pub kind: TDK, pub constructors: Ctor[], pub type_params: str[],
+    pub target_type_name: str?, pub target_type: u32?, pub methods: MSig[], pub bases: str[])
+
+// Each trait stores its direct parent names and its own declared method signatures.
+pub type TTDef = TTDef(pub name: str, pub parents: str[], pub methods: TMS[])
+
+// Top-level function signature, keyed by "module\0name".
+pub type FSig = FSig(pub name: str, pub module_name: str, pub type_params: str[], pub return_type: u32,
+    pub param_is_ref: bool[], pub return_is_ref: bool, pub is_async: bool, pub is_throwing: bool)
+
+// ── Trait witness table ───────────────────────────────────────────────
+
+pub type WEnt = WEnt(pub trait_name: str, pub type_id: i64, pub method_slots: Map<str, i64>, pub type_name: str)
+
+// ── Monomorphized, trait-default, and inherited instances ──────────────────
+
+pub type Mono = Mono(pub instance_id: i64, pub func_name: str, pub module_name: str, pub type_args: u32[],
+    pub return_type: u32, pub is_async: bool, pub local_count: i64)
+
+pub type TDefI = TDefI(pub type_id: i64, pub type_name: str, pub trait_idx: i64, pub trait_name: str, pub method_idx: i64)
+
+pub type InhI = InhI(pub type_id: i64, pub type_name: str, pub method_idx: i64, pub base_module: str,
+    pub base_type_name: str, pub base_method_idx: i64)
+
+// ── Diagnostics ────────────────────────────────────────────────────────────
+
+pub type SErr = SErr(pub message: str, pub line: i64, pub column: i64, pub file_path: str?)
+
+pub fun new_err(message: str, line: i64, column: i64): SErr {
+    SErr(message, line, column, null)
+}
+
+pub fun new_err_path(message: str, file_path: str, line: i64, column: i64): SErr {
+    SErr(message, line, column, file_path)
+}
+
+// ── Inference state ────────────────────────────────────────────────────────
+
+// Equality constraint between two types, t1 = t2.
+pub type CEq = CEq(pub t1: u32, pub t2: u32)
+
+// Conflict between equality constraints and its diagnostic cause.
+pub type CErr = CErr(pub t1: u32, pub t2: u32, pub reason: str)
+
+// Constraint solver with an equality queue and multi-candidate records keyed by variable index.
+pub type SolverRec = SolverRec(
+    pub pending: List<CEq>,
+    pub cands: Map<str, List<u32>>,
+    pub errors: List<CErr>,
+)
+
+pub fun new_solver(): SolverRec {
+    SolverRec(List.empty<CEq>(), Map.empty<str, List<u32>>(), List.empty<CErr>())
+}
+
+// Kinds of control-flow narrowing facts.
+pub type NK =
+    | NKNonNull
+    | NKIsCheck(u32)
+    | NKCtorMatch(str, str[])
+
+// Flow fact mapping a path such as "u" or "obj.field" to its narrowed type and fact kind.
+pub type FFact = FFact(pub path: str, pub narrowed_ty: u32, pub kind: NK)
+
+// Scoped fact table with a list and a path index whose values are indexes into facts.
+pub type FlowScope = FlowScope(pub facts: List<FFact>, pub by_path: Map<str, List<i64>>)
+
+// Flow context with a scope stack. Inner scopes shadow outer scopes; retain at least the root scope.
+pub type FlowCtx = FlowCtx(pub scopes: List<FlowScope>)
+
+pub fun new_flow(): FlowCtx {
+    val scopes = List.empty<FlowScope>()
+    scopes.push(FlowScope(List.empty<FFact>(), Map.empty<str, List<i64>>()))
+    FlowCtx(scopes)
+}
+
+// Method calls deferred until their receiver types are known.
+pub type DCall = DCall(pub expr: i64, pub env: u32)
+
+// Record AST IDs in touched order on first access. Store type handles plus one in types; zero means replay has not visited the node.
+pub type InstCtx = InstCtx(pub types: u64[], pub touched: List<i64>, pub locals: List<i64>,
+    pub reusable: bool)
+
+// The two groups of node IDs correspond to expression types and local-declaration types in handles.
+pub type BodyTypes = BodyTypes(pub expressions: List<i64>, pub locals: List<i64>, pub handles: u32[])

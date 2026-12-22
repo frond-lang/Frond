@@ -1,0 +1,109 @@
+import builtin.address.Raw.{raw_load, raw_os_free, raw_store, raw_trap}
+import builtin.thread.Raw.{raw_os_clock_gettime, raw_os_pthread_cond_timedwait, raw_darwin, raw_os_getcontext, raw_os_makecontext, raw_os_nanosleep, raw_os_pthread_detach, raw_os_pthread_self, raw_os_sched_yield, raw_os_swapcontext, raw_os_pthread_cond_destroy, raw_os_pthread_cond_init, raw_os_pthread_cond_signal, raw_os_pthread_cond_wait, raw_os_pthread_create, raw_os_pthread_join, raw_os_pthread_mutex_destroy, raw_os_pthread_mutex_init, raw_os_pthread_mutex_lock, raw_os_pthread_mutex_unlock}
+import std.core.mem.internal.Storage.{zeroed}
+
+// Aligned caller storage for pthread_mutex_t and pthread_cond_t on Darwin
+// and Linux. A latched predicate covers early signals and spurious wakes.
+fun signal_new(): u64 {
+    val handle = zeroed(264)
+    if raw_os_pthread_mutex_init(handle, 0) != 0 {
+        raw_os_free(handle)
+        return 0u64
+    }
+    if raw_os_pthread_cond_init(handle + 128, 0) != 0 {
+        raw_os_pthread_mutex_destroy(handle)
+        raw_os_free(handle)
+        return 0u64
+    }
+    handle
+}
+
+fun signal_free(handle: u64): void {
+    raw_os_pthread_cond_destroy(handle + 128)
+    raw_os_pthread_mutex_destroy(handle)
+    raw_os_free(handle)
+}
+
+fun signal_send(handle: u64): void {
+    if raw_os_pthread_mutex_lock(handle) != 0 { raw_trap() }
+    raw_store(handle + 256, 1)
+    if raw_os_pthread_cond_signal(handle + 128) != 0 { raw_trap() }
+    if raw_os_pthread_mutex_unlock(handle) != 0 { raw_trap() }
+}
+
+fun signal_wait(handle: u64): void {
+    if raw_os_pthread_mutex_lock(handle) != 0 { raw_trap() }
+    while raw_load(handle + 256) == 0 {
+        if raw_os_pthread_cond_wait(handle + 128, handle) != 0 { raw_trap() }
+    }
+    raw_store(handle + 256, 0)
+    if raw_os_pthread_mutex_unlock(handle) != 0 { raw_trap() }
+}
+
+fun thread_create(entry: u64): u64 {
+    val slot = zeroed(8)
+    defer raw_os_free(slot)
+    if raw_os_pthread_create(slot, 0, entry, 0) != 0 { return 0u64 }
+    raw_load(slot)
+}
+
+fun thread_join(token: u64): void {
+    if raw_os_pthread_join(token, 0) != 0 { raw_trap() }
+}
+
+fun start_thread(entry: u64, data: u64): u64 {
+    val slot = zeroed(8)
+    defer raw_os_free(slot)
+    if raw_os_pthread_create(slot, 0, entry, data) != 0 { return 0u64 }
+    raw_load(slot)
+}
+fun detach_thread(thread: u64): void { raw_os_pthread_detach(thread) }
+fun thread_id(): u64 { raw_os_pthread_self() }
+fun yield_thread(): void { raw_os_sched_yield() }
+fun pause_thread(): void {
+    val ts = zeroed(16)
+    raw_store(ts + 8, 1000000)
+    raw_os_nanosleep(ts, 0)
+    raw_os_free(ts)
+}
+
+// ucontext_t is opaque apart from uc_stack and uc_link. These offsets are
+// for the 64-bit Linux and Darwin ABIs supported by the native backend.
+fun scheduler_context(): u64 { zeroed(8192) }
+fun scheduler_close(context: u64): void { raw_os_free(context) }
+fun fiber_new(entry: u64): u64 {
+    val context = zeroed(8192 + 2097152)
+    if raw_os_getcontext(context) != 0 { raw_trap() }
+    if raw_darwin() != 0 {
+        raw_store(context + 8, context + 8192)
+        raw_store(context + 16, 2097152)
+        raw_store(context + 24, 0)
+        raw_store(context + 32, 0)
+    } else {
+        raw_store(context + 8, 0)
+        raw_store(context + 16, context + 8192)
+        raw_store(context + 24, 0)
+        raw_store(context + 32, 2097152)
+    }
+    raw_os_makecontext(context, entry, 0)
+    context
+}
+fun fiber_switch(from_ctx: u64, to_ctx: u64): void {
+    if raw_os_swapcontext(from_ctx, to_ctx) != 0 { raw_trap() }
+}
+fun fiber_drop(context: u64): void { raw_os_free(context) }
+
+fun signal_timeout(handle: u64, ns: u64): void {
+    val deadline = zeroed(16)
+    defer raw_os_free(deadline)
+    if raw_os_clock_gettime(0, deadline) != 0 { raw_trap() }
+    val nanos = raw_load(deadline + 8) + ns
+    raw_store(deadline, raw_load(deadline) + nanos / 1000000000)
+    raw_store(deadline + 8, nanos % 1000000000)
+    if raw_os_pthread_mutex_lock(handle) != 0 { raw_trap() }
+    while raw_load(handle + 256) == 0 {
+        if raw_os_pthread_cond_timedwait(handle + 128, handle, deadline) != 0 { break }
+    }
+    raw_store(handle + 256, 0)
+    if raw_os_pthread_mutex_unlock(handle) != 0 { raw_trap() }
+}

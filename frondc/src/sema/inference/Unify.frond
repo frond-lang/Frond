@@ -1,0 +1,824 @@
+import std.collections.List
+import std.collections.Map
+import types.Arena.{TypeArena, adt_parts, array_is_fixed, array_parts, async_value, display, fn_parts, fresh_type_var, generic_parts, lazy_value, nullable_inner, record_fields, ref_parts, resolve, thr_parts, trait_parts}
+import sema.Data
+import sema.Semares.{SemaRes, get_trait_def, get_type_def}
+import sema.Ictx.{ICtx, PropOperand, ReturnReq, ReturnReqKind, RRNullable, RRThrow, RRThrowStmt}
+import sema.Relate.{ty_is_numeric, type_contains_typevar}
+import sema.inference.Diagnostics.{add_error_at}
+import sema.inference.Solver.{solver_add_equality, solver_record_candidate, unify_ok}
+
+// Check a fixed-length contract directionally. A dynamic source cannot prove
+// the length required by T[N], while T[N] can flow into a T[] destination.
+fun fixed_array_length_mismatch_inner(a: TypeArena, expected: u32, actual: u32,
+    depth: i64): str? {
+    if depth >= 64 { return null }
+    val e = resolve(a, expected)
+    val v = resolve(a, actual)
+    if e == v { return null }
+    match Arena.get(a, e) {
+        TTypeVar(_) => { return null }
+        TArray(_) => {
+            match Arena.get(a, v) {
+                TTypeVar(_) | TUnknown | TNever | TVoid => { return null }
+                TArray(_) => {
+                    val ep = array_parts(a, e)
+                    val vp = array_parts(a, v)
+                    if array_is_fixed(a, e) {
+                        match ep.b {
+                            null => {}
+                            expected_size => {
+                            match vp.b {
+                                null => {
+                                    return "cannot verify fixed array length {expected_size} from a dynamically sized array"
+                                }
+                                actual_size => {
+                                    if actual_size != expected_size {
+                                        return "fixed array length mismatch: expected {expected_size}, found {actual_size}"
+                                    }
+                                },
+                            }
+                            },
+                        }
+                    }
+                    fixed_array_length_mismatch_inner(a, ep.a, vp.a, depth + 1)
+                },
+                _ => { null },
+            }
+        },
+        TNullable(_) => {
+            match Arena.get(a, v) {
+                TNullable(_) => fixed_array_length_mismatch_inner(a,
+                    nullable_inner(a, e), nullable_inner(a, v), depth + 1)
+                _ => fixed_array_length_mismatch_inner(a, nullable_inner(a, e), v, depth + 1)
+            }
+        },
+        TThrow(_) => {
+            val ep = thr_parts(a, e)
+            match Arena.get(a, v) {
+                TThrow(_) => {
+                    val vp = thr_parts(a, v)
+                    match fixed_array_length_mismatch_inner(a, ep.a, vp.a, depth + 1) {
+                        null => fixed_array_length_mismatch_inner(a, ep.b, vp.b, depth + 1)
+                        mismatch => mismatch
+                    }
+                }
+                TVoid => { null }
+                _ => { fixed_array_length_mismatch_inner(a, ep.a, v, depth + 1) }
+            }
+        },
+        TRef(_) => {
+            match Arena.get(a, v) {
+                TRef(_) => fixed_array_length_mismatch_inner(a,
+                    ref_parts(a, e).a, ref_parts(a, v).a, depth + 1)
+                _ => { null }
+            }
+        },
+        TAsync(_) => {
+            match Arena.get(a, v) {
+                TAsync(_) => fixed_array_length_mismatch_inner(a,
+                    async_value(a, e), async_value(a, v), depth + 1)
+                _ => { null }
+            }
+        },
+        TRecord(_) => {
+            match Arena.get(a, v) {
+                TRecord(_) => {
+                    val ep = record_fields(a, e)
+                    val vp = record_fields(a, v)
+                    if ep.len() != vp.len() { return null }
+                    var i: usize = 0
+                    while i < ep.len() {
+                        match fixed_array_length_mismatch_inner(a, ep[i].ty, vp[i].ty, depth + 1) {
+                            null => {}
+                            mismatch => { return mismatch }
+                        }
+                        i = i + 1
+                    }
+                    null
+                }
+                _ => { null }
+            }
+        },
+        TFn(_) => {
+            match Arena.get(a, v) {
+                TFn(_) => {
+                    val ep = fn_parts(a, e)
+                    val vp = fn_parts(a, v)
+                    if ep.ps.len() != vp.ps.len() { return null }
+                    var i: usize = 0
+                    while i < ep.ps.len() {
+                        match fixed_array_length_mismatch_inner(a, ep.ps[i], vp.ps[i], depth + 1) {
+                            null => {}
+                            mismatch => { return mismatch }
+                        }
+                        i = i + 1
+                    }
+                    fixed_array_length_mismatch_inner(a, ep.ret, vp.ret, depth + 1)
+                }
+                _ => { null }
+            }
+        },
+        TAdt(_) => {
+            match Arena.get(a, v) {
+                TAdt(_) => {
+                    val ep = adt_parts(a, e)
+                    val vp = adt_parts(a, v)
+                    if ep.a != vp.a || ep.b.len() != vp.b.len() { return null }
+                    var i: usize = 0
+                    while i < ep.b.len() {
+                        match fixed_array_length_mismatch_inner(a, ep.b[i], vp.b[i], depth + 1) {
+                            null => {}
+                            mismatch => { return mismatch }
+                        }
+                        i = i + 1
+                    }
+                    null
+                }
+                _ => { null }
+            }
+        },
+        TGeneric(_) => {
+            match Arena.get(a, v) {
+                TGeneric(_) => {
+                    val ep = generic_parts(a, e)
+                    val vp = generic_parts(a, v)
+                    if ep.a != vp.a || ep.b.len() != vp.b.len() { return null }
+                    var i: usize = 0
+                    while i < ep.b.len() {
+                        match fixed_array_length_mismatch_inner(a, ep.b[i], vp.b[i], depth + 1) {
+                            null => {}
+                            mismatch => { return mismatch }
+                        }
+                        i = i + 1
+                    }
+                    null
+                }
+                _ => { null }
+            }
+        },
+        TTrait(_) => {
+            match Arena.get(a, v) {
+                TTrait(_) => {
+                    val ep = trait_parts(a, e)
+                    val vp = trait_parts(a, v)
+                    if ep.a != vp.a || ep.b.len() != vp.b.len() { return null }
+                    var i: usize = 0
+                    while i < ep.b.len() {
+                        match fixed_array_length_mismatch_inner(a, ep.b[i], vp.b[i], depth + 1) {
+                            null => {}
+                            mismatch => { return mismatch }
+                        }
+                        i = i + 1
+                    }
+                    null
+                }
+                _ => { null }
+            }
+        },
+        _ => { null },
+    }
+}
+
+pub fun fixed_array_length_mismatch(a: TypeArena, expected: u32, actual: u32): str? {
+    fixed_array_length_mismatch_inner(a, expected, actual, 0)
+}
+
+// ── Type unification, relaxation, and propagation checks ─────────────────────
+
+// Try to unify types immediately. Keep unresolved equality constraints for another fixed-point pass.
+// If only one side is Lazy, expand that side before unifying.
+// Skip Hindley–Milner constraints during instantiation.
+pub fun unify_or_constrain(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): void {
+    if ctx.inst != null {
+        return
+    }
+    val ra = resolve(a, t1)
+    val rb = resolve(a, t2)
+    var a_is_lazy = false
+    var b_is_lazy = false
+    match Arena.get(a, ra) {
+        TLazy(_) => { a_is_lazy = true }
+        _ => {},
+    }
+    match Arena.get(a, rb) {
+        TLazy(_) => { b_is_lazy = true }
+        _ => {},
+    }
+    if a_is_lazy && !b_is_lazy {
+        unify_or_constrain(ctx, a, lazy_value(a, ra), t2)
+        return
+    }
+    if b_is_lazy && !a_is_lazy {
+        unify_or_constrain(ctx, a, t1, lazy_value(a, rb))
+        return
+    }
+    solver_record_candidate(ctx, a, t1, t2)
+    if !unify_ok(a, t1, t2) {
+        solver_add_equality(ctx, t1, t2)
+    }
+}
+
+// Detect wrapper leaks when a Nullable or Throw value flows to an unwrapped target, and return the leak kind.
+pub fun unwrap_leak_kind(a: TypeArena, target: u32, value: u32): str? {
+    val rt = resolve(a, target)
+    val rv = resolve(a, value)
+    val ct = Arena.get(a, rt)
+    val cv = Arena.get(a, rv)
+    match ct {
+        TNullable(_) => { null }
+        TTypeVar(_) => { null }
+        _ => {
+            match cv {
+                TTypeVar(_) => { null }
+                TNullable(_) => { "nullable" }
+                _ => {
+                    match ct {
+                        TThrow(_) => { null }
+                        _ => {
+                            match cv {
+                                TThrow(_) => { "throw" }
+                                _ => { null }
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// Check whether inheritance allows an argument type to satisfy a parameter type.
+pub type SSub = | SSNo | SSYes | SSMsg(str)
+
+fun inheritance_substitutable(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, arg: u32): SSub {
+    val rp = resolve(a, param)
+    val ra = resolve(a, arg)
+    var pname = ""
+    match Arena.get(a, rp) {
+        TAdt(_) => { pname = adt_parts(a, rp).a }
+        _ => { return SSNo }
+    }
+    var aname = ""
+    match Arena.get(a, ra) {
+        TAdt(_) => { aname = adt_parts(a, ra).a }
+        _ => { return SSNo }
+    }
+    if pname == aname {
+        return SSNo
+    }
+    // Walk up the first base type one level at a time and check every direct base at each level.
+    var ok = false
+    var late = false
+    var current: str? = aname
+    var hops: i64 = 0
+    while current != null && hops <= s.type_defs.len() as i64 {
+        val cn = current ?? ""
+        val def = get_type_def(s, cn)
+        if def == null {
+            return SSNo
+        }
+        val target = def ?? TDef("", TAlias, [], [], null, null, [], [])
+        var next: str? = null
+        var i: usize = 0
+        while i < target.bases.len() {
+            val b = target.bases[i]
+            if b == pname {
+                if i == 0 && !late {
+                    ok = true
+                } else {
+                    late = true
+                    ok = false
+                }
+            }
+            if i == 0 {
+                next = if true { b } else { null }
+            }
+            i = i + 1
+        }
+        if ok || late {
+            break
+        }
+        current = next
+        hops = hops + 1
+    }
+    if ok || late {
+        return SSYes
+    }
+    SSNo
+}
+
+// Check call-site arguments. Report mismatches between concrete types, with exceptions for numeric and Error interfaces;
+// guard against wrapper leaks, support nullable and Throw widening, and use inheritance or trait witnesses.
+pub fun unify_call_arg(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, arg: u32,
+    line: i64, column: i64, arg_is_null_lit: bool): void {
+    match fixed_array_length_mismatch(a, param, arg) {
+        null => {}
+        mismatch => {
+            add_error_at(s, "argument type mismatch: {mismatch}", line, column)
+            return
+        },
+    }
+    val rp = resolve(a, param)
+    val ra = resolve(a, arg)
+    val concrete_pair = !type_contains_typevar(a, rp) && !type_contains_typevar(a, ra)
+    val hard_fail = !unify_ok(a, rp, ra)
+    val both_numeric = ty_is_numeric(Arena.get(a, rp)) && ty_is_numeric(Arena.get(a, ra))
+    // Allow covariance for the Error interface parameter, identified by the ADT name "Error".
+    var param_is_error_iface = false
+    match Arena.get(a, rp) {
+        TAdt(_) => {
+            if adt_parts(a, rp).a == "Error" {
+                param_is_error_iface = true
+            }
+        },
+        _ => {},
+    }
+    if concrete_pair && !both_numeric && !param_is_error_iface && hard_fail {
+        match unwrap_leak_kind(a, param, arg) {
+            null => {}
+            kind => {
+                if !arg_is_null_lit {
+                    add_error_at(s,
+                        "argument type incompatible: cannot pass a {kind} value where '{display(a, rp)}' is expected — unwrap explicitly ('?? default', '!', '?', or an '!= null' narrowed branch)",
+                        line, column)
+                    return
+                }
+            },
+        }
+        var widened = false
+        match try_widen_unify(ctx, a, param, arg) {
+            TWOk(_) => { widened = true }
+            TWErr(_) => { widened = false }
+        }
+        if !widened {
+            match inheritance_substitutable(ctx, a, s, param, arg) {
+                SSYes => { return }
+                SSMsg(m) => {
+                    add_error_at(s, m, line, column)
+                    return
+                }
+                SSNo => {},
+            }
+        }
+        if !widened {
+            // For trait parameter substitution, accept a concrete type with a witness for that trait or one of its subtraits.
+            var tname: str? = null
+            match Arena.get(a, rp) {
+                TTrait(_) => { tname = if true { trait_parts(a, rp).a } else { null } }
+                TAdt(_) => {
+                    val n = adt_parts(a, rp).a
+                    if get_trait_def(s, n) != null {
+                        tname = if true { n } else { null }
+                    }
+                },
+                _ => {},
+            }
+            match tname {
+                null => {}
+                tn => {
+                    match Arena.get(a, ra) {
+                        TAdt(_) => {
+                            val aname = adt_parts(a, ra).a
+                            var has_witness = false
+                            var wi: usize = 0
+                            while wi < s.witness_entries.len() && !has_witness {
+                                val e = s.witness_entries.get(wi) ?? WEnt("", 0, Map.empty<str, i64>(), "")
+                                if e.trait_name == tn {
+                                    if e.type_name == aname {
+                                        has_witness = true
+                                    }
+                                }
+                                wi = wi + 1
+                            }
+                            if has_witness {
+                                return
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+        if !widened {
+            add_error_at(s,
+                "argument type mismatch: cannot pass '{display(a, ra)}' where '{display(a, rp)}' is expected",
+                line, column)
+            return
+        }
+    }
+    unify_or_constrain(ctx, a, param, arg)
+}
+
+// Unify the declared return type with the inferred body type, allowing nullable or Throw relaxation and unwrapping Async;
+// also guard against wrapper leaks. Return true on success.
+pub fun unify_return_type(ctx: ICtx, a: TypeArena, s: SemaRes, declared: u32, inferred: u32,
+    line: i64, column: i64): bool {
+    val r_declared = resolve(a, declared)
+    val r_inferred = resolve(a, inferred)
+    val declared_ty = Arena.get(a, r_declared)
+    val inferred_ty = Arena.get(a, r_inferred)
+    // For an Async declaration, unwrap exactly one layer to match the function body’s result. An Async value in the body
+    // keeps its type; only explicit await extracts the task result.
+    match declared_ty {
+        TAsync(_) => {
+            val da = async_value(a, r_declared)
+            // Strip exactly the function wrapper. If its declared result is
+            // itself Async, compare that nested handle without stripping it.
+            match Arena.get(a, resolve(a, da)) {
+                TAsync(_) => {
+                    match fixed_array_length_mismatch(a, da, r_inferred) {
+                        null => {}
+                        mismatch => { add_error_at(s, "return type mismatch: {mismatch}", line, column) }
+                    }
+                    return unify_ok(a, da, r_inferred)
+                }
+                _ => {},
+            }
+            return unify_return_type(ctx, a, s, da, r_inferred, line, column)
+        },
+        _ => {},
+    }
+    match fixed_array_length_mismatch(a, r_declared, r_inferred) {
+        null => {}
+        mismatch => { add_error_at(s, "return type mismatch: {mismatch}", line, column) }
+    }
+    match declared_ty {
+        TNullable(_) => {
+            match inferred_ty {
+                TNullable(_) => { unify_ok(a, declared, inferred) }
+                TVoid => { true }
+                _ => {
+                    val inner = nullable_inner(a, r_declared)
+                    match try_widen_unify(ctx, a, inner, r_inferred) {
+                        TWOk(_) => { true }
+                        TWErr(_) => { unify_ok(a, inner, r_inferred) }
+                    }
+                },
+            }
+        },
+        TThrow(_) => {
+            match inferred_ty {
+                TThrow(_) => {
+                    match try_widen_unify(ctx, a, declared, inferred) {
+                        TWOk(_) => { true }
+                        TWErr(_) => { unify_ok(a, declared, inferred) }
+                    }
+                }
+                TVoid => { true }
+                _ => {
+                    val p = thr_parts(a, r_declared)
+                    match try_widen_unify(ctx, a, p.a, r_inferred) {
+                        TWOk(_) => { true }
+                        TWErr(_) => { unify_ok(a, p.a, r_inferred) }
+                    }
+                },
+            }
+        },
+        _ => {
+            // Check for wrapper leaks, except for a Throw value with a void payload.
+            match unwrap_leak_kind(a, r_declared, r_inferred) {
+                null => {}
+                kind => {
+                    var void_payload = false
+                    if kind == "throw" {
+                        val p = thr_parts(a, r_inferred)
+                        match Arena.get(a, resolve(a, p.a)) {
+                            TVoid => { void_payload = true }
+                            _ => {},
+                        }
+                    }
+                    if !void_payload {
+                        add_error_at(s,
+                            "return type mismatch: body evaluates to a {kind} value ('{display(a, r_inferred)}') but the declared return type is '{display(a, r_declared)}' — unwrap explicitly ('?? default', '!', '?', or an '!= null' narrowed branch)",
+                            line, column)
+                        return false
+                    }
+                },
+            }
+            match try_widen_unify(ctx, a, r_declared, r_inferred) {
+                TWOk(_) => { true }
+                TWErr(_) => { unify_ok(a, declared, inferred) }
+            }
+        },
+    }
+}
+
+// Return constraints retry against the async body's result, stripping only
+// the task wrapper recorded in the function signature.
+pub fun return_body_type(a: TypeArena, declared: u32, is_async: bool): u32 {
+    val resolved = resolve(a, declared)
+    if is_async {
+        match Arena.get(a, resolved) {
+            TAsync(_) => { return async_value(a, resolved) }
+            _ => {},
+        }
+    }
+    resolved
+}
+
+// `expected_return` is already the async function's result type. Add one
+// temporary wrapper so unify_return_type strips the synthetic function layer
+// and preserves an explicitly nested Async<T> returned by the body.
+pub fun unify_body_return_type(ctx: ICtx, a: TypeArena, s: SemaRes, expected: u32,
+    inferred: u32, line: i64, column: i64): bool {
+    unify_return_type(ctx, a, s, make_async(a, expected), inferred, line, column)
+}
+
+// Handle nullable and error wrappers during unification. Keep Async<T> opaque so callers must explicitly await it.
+// Numeric types must still match exactly.
+pub type TW = | TWOk(u32) | TWErr(str)
+
+pub fun try_widen_unify(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): TW {
+    val r1 = resolve(a, t1)
+    val r2 = resolve(a, t2)
+    match Arena.get(a, r1) {
+        TNever => { return TWOk(r2) }
+        _ => {},
+    }
+    match Arena.get(a, r2) {
+        TNever => { return TWOk(r1) }
+        _ => {},
+    }
+    if unify_ok(a, r1, r2) {
+        return TWOk(r1)
+    }
+    val c1 = Arena.get(a, r1)
+    val c2 = Arena.get(a, r2)
+    match c1 {
+        TNullable(_) => {
+            match c2 {
+                TNullable(_) => {
+                    val i1 = resolve(a, nullable_inner(a, r1))
+                    val i2 = resolve(a, nullable_inner(a, r2))
+                    if unify_ok(a, i1, i2) {
+                        return TWOk(r1)
+                    }
+                    return TWErr("type mismatch")
+                },
+                TVoid => { return TWOk(r1) },
+                _ => {
+                    if unify_ok(a, nullable_inner(a, r1), r2) {
+                        return TWOk(r1)
+                    }
+                    return TWErr("type mismatch")
+                },
+            }
+        },
+        TThrow(_) => {
+            match c2 {
+                TThrow(_) => {
+                    val p1 = thr_parts(a, r1)
+                    val p2 = thr_parts(a, r2)
+                    if !unify_ok(a, p1.b, p2.b) {
+                        return TWErr("type mismatch")
+                    }
+                    if unify_ok(a, p1.a, p2.a) {
+                        return TWOk(r1)
+                    }
+                    match try_widen_unify(ctx, a, p1.a, p2.a) {
+                        TWOk(_) => { return TWOk(r1) }
+                        TWErr(_) => { return TWErr("type mismatch") }
+                    }
+                },
+                TVoid => { return TWOk(r1) },
+                _ => {
+                    if unify_ok(a, thr_parts(a, r1).a, r2) {
+                        return TWOk(r1)
+                    }
+                    return TWErr("type mismatch")
+                },
+            }
+        },
+        TVoid => {
+            match c2 {
+                TNullable(_) => { return TWOk(r2) }
+                TThrow(_) => { return TWOk(r2) }
+                _ => { return TWErr("type mismatch") }
+            }
+        },
+        _ => {
+            match c2 {
+                TNullable(_) => {
+                    if unify_ok(a, r1, nullable_inner(a, r2)) {
+                        return TWOk(r2)
+                    }
+                    return TWErr("type mismatch")
+                },
+                TThrow(_) => {
+                    if unify_ok(a, r1, thr_parts(a, r2).a) {
+                        return TWOk(r2)
+                    }
+                    return TWErr("type mismatch")
+                },
+                _ => { return TWErr("type mismatch") }
+            }
+        },
+    }
+}
+
+// Validate ? propagation by unwrapping nullable types or the Throw value and error types and unifying them with the outer return type;
+// defer when the type is still a TypeVar and report an error for all other types.
+pub fun check_propagate(ctx: ICtx, a: TypeArena, s: SemaRes, resolved_inner: u32, inner_ty: u32,
+    expected_return: u32?, line: i64, column: i64): u32 {
+    match Arena.get(a, resolved_inner) {
+        TNullable(_) => {
+            check_propagation_operand(ctx, a, s, resolved_inner, expected_return,
+                ctx.in_defer, line, column)
+            nullable_inner(a, resolved_inner)
+        }
+        TThrow(_) => {
+            check_propagation_operand(ctx, a, s, resolved_inner, expected_return,
+                ctx.in_defer, line, column)
+            thr_parts(a, resolved_inner).a
+        }
+        TTypeVar(_) => {
+            val output = fresh_type_var(a)
+            ctx.pending_propagation_operands.push(PropOperand(resolved_inner, output,
+                expected_return, ctx.in_defer, line, column))
+            output
+        }
+        _ => {
+            add_error_at(s,
+                "propagation operator '?' cannot be used on a non-nullable, non-throw expression",
+                line, column)
+            inner_ty
+        },
+    }
+}
+
+fun check_propagation_operand(ctx: ICtx, a: TypeArena, s: SemaRes, operand: u32,
+    expected_return: u32?, in_defer: bool, line: i64, column: i64): void {
+    if in_defer { return }
+    val resolved = resolve(a, operand)
+    match Arena.get(a, resolved) {
+        TNullable(_) => require_return_kind(ctx, a, s, expected_return, RRNullable, line, column)
+        TThrow(_) => require_return_kind(ctx, a, s, expected_return,
+            RRThrow(thr_parts(a, resolved).b), line, column)
+        _ => {}
+    }
+}
+
+fun resolve_pending_propagations(ctx: ICtx, a: TypeArena, s: SemaRes, final: bool): void {
+    val remaining = List.empty<PropOperand>()
+    var i: usize = 0
+    while i < ctx.pending_propagation_operands.len() {
+        val pending = ctx.pending_propagation_operands.get(i) ?? PropOperand(0, 0, null, false, 0, 0)
+        val operand = resolve(a, pending.operand)
+        match Arena.get(a, operand) {
+            TTypeVar(_) => {
+                if final {
+                    add_error_at(s,
+                        "propagation operator '?' cannot be used on a non-nullable, non-throw expression",
+                        pending.line, pending.column)
+                } else {
+                    remaining.push(PropOperand(operand, pending.output, pending.expected_return,
+                        pending.in_defer, pending.line, pending.column))
+                }
+            }
+            TNullable(_) => {
+                val value = nullable_inner(a, operand)
+                match try_widen_unify(ctx, a, pending.output, value) {
+                    TWOk(_) => {}
+                    TWErr(_) => add_error_at(s,
+                        "propagation result type does not match its expected value type",
+                        pending.line, pending.column)
+                }
+                check_propagation_operand(ctx, a, s, operand, pending.expected_return,
+                    pending.in_defer, pending.line, pending.column)
+            }
+            TThrow(_) => {
+                val value = thr_parts(a, operand).a
+                match try_widen_unify(ctx, a, pending.output, value) {
+                    TWOk(_) => {}
+                    TWErr(_) => add_error_at(s,
+                        "propagation result type does not match its expected value type",
+                        pending.line, pending.column)
+                }
+                check_propagation_operand(ctx, a, s, operand, pending.expected_return,
+                    pending.in_defer, pending.line, pending.column)
+            }
+            _ => add_error_at(s,
+                "propagation operator '?' cannot be used on a non-nullable, non-throw expression",
+                pending.line, pending.column)
+        }
+        i = i + 1
+    }
+    ctx.pending_propagation_operands = remaining
+}
+
+fun require_return_kind(ctx: ICtx, a: TypeArena, s: SemaRes, expected: u32?, kind: ReturnReqKind,
+    line: i64, column: i64): void {
+    match expected {
+        null => { report_return_requirement(s, kind, line, column) }
+        expected_ty => {
+            val resolved = resolve(a, expected_ty ?? 0)
+            match Arena.get(a, resolved) {
+                TTypeVar(_) => { ctx.pending_return_requirements.push(ReturnReq(resolved, kind, line, column)) }
+                _ => { check_return_requirement(ctx, a, s, resolved, kind, line, column) }
+            }
+        }
+    }
+}
+
+fun check_return_requirement(ctx: ICtx, a: TypeArena, s: SemaRes, expected: u32, kind: ReturnReqKind,
+    line: i64, column: i64): void {
+    val resolved = resolve(a, expected)
+    val ty = Arena.get(a, resolved)
+    match kind {
+        RRNullable => {
+            match ty {
+                TNullable(_) => {}
+                TVoid => {}
+                _ => { report_return_requirement(s, kind, line, column) }
+            }
+        }
+        RRThrow(source_error) => {
+            match ty {
+                TThrow(_) => {
+                    val target_error = thr_parts(a, resolved).b
+                    check_throw_error_type(ctx, a, s, source_error, target_error,
+                        "'?' error type does not match the enclosing Throw return type", line, column)
+                }
+                TVoid => {}
+                _ => { report_return_requirement(s, kind, line, column) }
+            }
+        }
+        RRThrowStmt(source_error) => {
+            match ty {
+                TThrow(_) => {
+                    val target_error = thr_parts(a, resolved).b
+                    check_throw_error_type(ctx, a, s, source_error, target_error,
+                        "'throw' error type does not match the enclosing Throw return type", line, column)
+                }
+                _ => { report_return_requirement(s, kind, line, column) }
+            }
+        }
+    }
+}
+
+fun check_throw_error_type(ctx: ICtx, a: TypeArena, s: SemaRes, source_error: u32,
+    target_error: u32, message: str, line: i64, column: i64): void {
+    var compatible = unify_ok(a, source_error, target_error)
+    if !compatible {
+        match Arena.get(a, resolve(a, target_error)) {
+            TAdt(_) => {
+                if adt_parts(a, resolve(a, target_error)).a == "Error" {
+                    compatible = true
+                }
+            }
+            _ => {}
+        }
+    }
+    if !compatible {
+        match inheritance_substitutable(ctx, a, s, target_error, source_error) {
+            SSYes => { compatible = true }
+            _ => {}
+        }
+    }
+    if !compatible { add_error_at(s, message, line, column) }
+}
+
+fun report_return_requirement(s: SemaRes, kind: ReturnReqKind, line: i64, column: i64): void {
+    match kind {
+        RRNullable => add_error_at(s, "nullable '?' requires a nullable or void return type", line, column)
+        RRThrow(_) => add_error_at(s, "'?' requires a Throw or void return type", line, column)
+        RRThrowStmt(_) => add_error_at(s, "throw statement requires a Throw<T, E> return type", line, column)
+    }
+}
+
+pub fun validate_return_requirements(ctx: ICtx, a: TypeArena, s: SemaRes): void {
+    resolve_pending_propagations(ctx, a, s, true)
+    var i: usize = 0
+    while i < ctx.pending_return_requirements.len() {
+        val req = ctx.pending_return_requirements.get(i) ?? ReturnReq(0, RRThrowStmt(0), 0, 0)
+        val expected = resolve(a, req.expected)
+        match Arena.get(a, expected) {
+            TTypeVar(_) => { report_return_requirement(s, req.kind, req.line, req.column) }
+            _ => { check_return_requirement(ctx, a, s, expected, req.kind, req.line, req.column) }
+        }
+        i = i + 1
+    }
+    ctx.pending_return_requirements = List.empty<ReturnReq>()
+}
+
+pub fun resolve_concrete_return_requirements(ctx: ICtx, a: TypeArena, s: SemaRes): void {
+    resolve_pending_propagations(ctx, a, s, false)
+    val remaining = List.empty<ReturnReq>()
+    var i: usize = 0
+    while i < ctx.pending_return_requirements.len() {
+        val req = ctx.pending_return_requirements.get(i) ?? ReturnReq(0, RRThrowStmt(0), 0, 0)
+        val expected = resolve(a, req.expected)
+        match Arena.get(a, expected) {
+            TTypeVar(_) => { remaining.push(ReturnReq(expected, req.kind, req.line, req.column)) }
+            _ => { check_return_requirement(ctx, a, s, expected, req.kind, req.line, req.column) }
+        }
+        i = i + 1
+    }
+    ctx.pending_return_requirements = remaining
+}
+
+pub fun check_throw_stmt(ctx: ICtx, a: TypeArena, s: SemaRes, thrown_ty: u32,
+    expected_return: u32?, line: i64, column: i64): void {
+    require_return_kind(ctx, a, s, expected_return, RRThrowStmt(thrown_ty), line, column)
+}

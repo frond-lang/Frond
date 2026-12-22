@@ -1,0 +1,188 @@
+import std.collections.List
+import types.Arena.{TypeArena, bind_var, make_nullable, nullable_inner, resolve, unify}
+import sema.Data
+import sema.Semares.{parse_i64_dec}
+import sema.Ictx.{ICtx}
+import sema.Relate.{resolve_has_typevar, types_equal}
+
+pub fun unify_ok(a: TypeArena, x: u32, y: u32): bool {
+    match unify(a, x, y) {
+        Ok(_) => { true }
+        Error(_) => { false }
+    }
+}
+
+// ── Constraint solver: equality fixed points and candidate ambiguity checks ──
+
+pub fun solver_add_equality(ctx: ICtx, t1: u32, t2: u32): void {
+    ctx.solver.pending.push(CEq(t1, t2))
+}
+
+// Record multiple candidates before unification. Rigid variables are excluded; get returns TypeVar unchanged.
+pub fun solver_record_candidate(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): void {
+    val c1 = Arena.get(a, t1)
+    val c2 = Arena.get(a, t2)
+    var var_idx: u32? = null
+    var other: u32 = 0
+    var record = false
+    match c1 {
+        TTypeVar(i) => {
+            match c2 {
+                TTypeVar(_) => {}
+                _ => {
+                    var_idx = if true { i } else { null }
+                    other = t2
+                    record = true
+                },
+            }
+        },
+        _ => {
+            match c2 {
+                TTypeVar(j) => {
+                    var_idx = if true { j } else { null }
+                    other = t1
+                    record = true
+                },
+                _ => {},
+            }
+        },
+    }
+    if record {
+        val key = "{var_idx ?? 0}"
+        match ctx.solver.cands.get(key) {
+            null => {
+                val bucket = List.empty<u32>()
+                bucket.push(other)
+                ctx.solver.cands.set(key, bucket)
+            },
+            l => { l.push(other) },
+        }
+    }
+}
+
+// Retry unresolved equality constraints until no further unification is possible. Keep constraints with unbound variables
+// for another pass and record conflicts between fully determined types as errors.
+pub fun solver_solve(ctx: ICtx, a: TypeArena): void {
+    var pending = ctx.solver.pending
+    ctx.solver.pending = List.empty<CEq>()
+    var go = true
+    while go {
+        if pending.len() == 0 {
+            go = false
+        } else {
+            var current = pending
+            pending = List.empty<CEq>()
+            var changed = false
+            var i: usize = 0
+            while i < current.len() {
+                val c = current.get(i) ?? CEq(0, 0)
+                solver_record_candidate(ctx, a, c.t1, c.t2)
+                val r1 = resolve(a, c.t1)
+                val r2 = resolve(a, c.t2)
+                if r1 == r2 {
+                // Both handles resolve to the same type, so no further work is needed.
+                } else {
+                    if unify_ok(a, r1, r2) {
+                        changed = true
+                    } else {
+                        if resolve_has_typevar(a, r1) || resolve_has_typevar(a, r2) {
+                            pending.push(CEq(c.t1, c.t2))
+                        } else {
+                            ctx.solver.errors.push(CErr(c.t1, c.t2, "type mismatch"))
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            if !changed {
+                go = false
+            }
+        }
+    }
+    // After solving, deduplicate candidate types and bind a unique candidate. Merge multiple candidates under nullable rules or report ambiguity.
+    solver_finalize(ctx, a)
+}
+
+fun solver_finalize(ctx: ICtx, a: TypeArena): void {
+    val keys = ctx.solver.cands.keys()
+    var ki: usize = 0
+    while ki < keys.len() {
+        val key = keys[ki]
+        val cands = ctx.solver.cands.get(key) ?? List.empty<u32>()
+        val idx = parse_i64_dec(key) as u32
+        // Type handles are not interned, so deduplicate candidates by structural equality.
+        val unique = List.empty<u32>()
+        var i: usize = 0
+        while i < cands.len() {
+            val r = resolve(a, cands.get(i) ?? 0)
+            var dup = false
+            var k: usize = 0
+            while k < unique.len() && !dup {
+                if types_equal(a, unique.get(k) ?? 0, r) {
+                    dup = true
+                }
+                k = k + 1
+            }
+            if !dup {
+                unique.push(r)
+            }
+            i = i + 1
+        }
+        if unique.len() == 1 {
+            val resolved = resolve(a, unique.get(0) ?? 0)
+            bind_var(a, idx, resolved)
+        } else {
+            if unique.len() == 2 {
+                // Nullable join: if candidates include a nullish type (Null or Nullable<var>) and a concrete X, merge them as X?.
+                val u0 = unique.get(0) ?? 0u32
+                val u1 = unique.get(1) ?? 0u32
+                val n0 = is_nullish(a, u0)
+                val n1 = is_nullish(a, u1)
+                var base_h: u32 = 0
+                var has_base = false
+                if n0 && !n1 {
+                    base_h = u1
+                    has_base = true
+                } else {
+                    if n1 && !n0 {
+                        base_h = u0
+                        has_base = true
+                    }
+                }
+                if has_base {
+                    val nullable = make_nullable(a, resolve(a, base_h))
+                    bind_var(a, idx, nullable)
+                } else {
+                    solver_ambiguous(ctx, a, idx, unique, cands)
+                }
+            } else {
+                if unique.len() > 2 {
+                    solver_ambiguous(ctx, a, idx, unique, cands)
+                }
+            }
+        }
+        ki = ki + 1
+    }
+}
+
+fun solver_ambiguous(ctx: ICtx, a: TypeArena, idx: u32, unique: List<u32>, cands: List<u32>): void {
+    val resolved = resolve(a, cands.get(0) ?? 0)
+    bind_var(a, idx, resolved)
+    ctx.solver.errors.push(CErr(unique.get(0) ?? 0, unique.get(1) ?? 0,
+        "ambiguous inference for TypeVar{idx}: {unique.len()} distinct candidates"))
+}
+
+// A nullish type is Null or Nullable with an unbound inner type.
+fun is_nullish(a: TypeArena, h: u32): bool {
+    val r = resolve(a, h)
+    match Arena.get(a, r) {
+        TNull => { true }
+        TNullable(_) => {
+            match Arena.get(a, resolve(a, nullable_inner(a, r))) {
+                TTypeVar(_) => { true }
+                _ => { false }
+            }
+        },
+        _ => { false }
+    }
+}

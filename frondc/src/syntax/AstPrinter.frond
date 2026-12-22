@@ -1,0 +1,1519 @@
+// AstPrinter emits a canonical S-expression for `frond debug --stage ast`, with one node per line and two-space nesting.
+// Strings are quoted and escape special characters.
+// Escape quotes, backslashes, newline, tab, carriage return, and control characters below 0x20 as \u{x}. Empty lists use `(label )`.
+// Represent a missing optional value as `(none)`.
+//
+// An empty type-argument list and omitted type arguments both print as an empty list for Call and MethodCall nodes.
+
+import std.collections.List
+import std.core.types.Str
+import syntax.Ast
+import syntax.AstEscape.{escape_default_str, escape_str}
+
+// ── Canonical operator names ──
+
+fun bop_str(op: BOp): str {
+    match op {
+        Add => "add"
+        Sub => "sub"
+        Mul => "mul"
+        Div => "div"
+        Mod => "mod"
+        Eq => "eq"
+        Neq => "neq"
+        RefEq => "ref_eq"
+        RefNeq => "ref_neq"
+        Lt => "lt"
+        Gt => "gt"
+        LtEq => "lt_eq"
+        GtEq => "gt_eq"
+        And => "and"
+        Or => "or"
+        BitAnd => "bit_and"
+        BitOr => "bit_or"
+        BitXor => "bit_xor"
+        Shl => "shl"
+        Shr => "shr"
+        ConcatList => "concat_list"
+        Range => "range"
+        RangeIncl => "range_inclusive"
+        ElvisOp => "elvis"
+    }
+}
+
+fun uop_str(op: UOp): str {
+    match op {
+        Not => "not"
+        Neg => "neg"
+        BitNot => "bit_not"
+    }
+}
+
+fun cop_str(op: COp): str {
+    match op {
+        AddA => "add_assign"
+        SubA => "sub_assign"
+        MulA => "mul_assign"
+        DivA => "div_assign"
+        ModA => "mod_assign"
+        BitAndA => "bit_and_assign"
+        BitOrA => "bit_or_assign"
+        BitXorA => "bit_xor_assign"
+        ShlA => "shl_assign"
+        ShrA => "shr_assign"
+    }
+}
+
+fun bool_str(b: bool): str {
+    if b { "true" } else { "false" }
+}
+
+// ── Printer ──
+
+pub type Pr = Pr(pub buf: str, pub indent: i64, pub arena: AstArena ) {
+
+    pub fun &print_module(m: ModuleAst): str {
+        val initial = if indent > 0 { indent } else { 0i64 }
+        val first_prefix = Str.repeat("  ", initial as i32)
+        val printer = AstPrinter(List.empty<str>(), indent, arena, List.from([first_prefix]), initial)
+        printer.write_module(m)
+        indent = printer.indent
+        buf = buf + Str.join(printer.line_chunks.as_array(), "")
+        buf
+    }
+}
+
+type AstPrinter = AstPrinter(pub line_chunks: List<str>, pub indent: i64, arena: AstArena, indentation: List<str>, initial_indent: i64) {
+    fun &wl(text: str): void {
+        if indent > 0 {
+            val depth = (indent - initial_indent) as usize
+            while indentation.len() <= depth {
+                val previous = indentation.get(indentation.len() - 1) ?? ""
+                indentation.push(previous + "  ")
+            }
+            line_chunks.push(indentation.get(depth) ?? "")
+        }
+        line_chunks.push(text)
+        line_chunks.push("\n")
+    }
+    fun &ind(): void { indent = indent + 1 }
+    fun &ded(): void { if indent > 0 { indent = indent - 1 } }
+
+    fun &ve(id: i64): void { visit_expr(id) }
+    fun &vt(id: i64): void { visit_type(id) }
+    fun &vs(id: i64): void { visit_stmt(id) }
+    fun &vp(id: i64): void { visit_pattern(id) }
+
+    fun &expr_list(label: str, items: i64[]): void {
+        if items.len() == 0 {
+            wl("(" + label + " ())")
+            return
+        }
+        wl("(" + label)
+        ind()
+        var i: i64 = 0
+        while i < items.len() as i64 {
+            ve(items[i as usize])
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &type_list(label: str, items: i64[]): void {
+        if items.len() == 0 {
+            wl("(" + label + " ())")
+            return
+        }
+        wl("(" + label)
+        ind()
+        var i: i64 = 0
+        while i < items.len() as i64 {
+            vt(items[i as usize])
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &type_args_opt(args: i64[]): void {
+        if args.len() > 0 {
+            type_list("type_args", args)
+        } else {
+            wl("(type_args ())")
+        }
+    }
+
+    pub fun &write_module(m: ModuleAst): void {
+        wl("(module \"" + escape_str(m.name) + "\"")
+        ind()
+        match m.source_path {
+            null => {}
+            p => { wl("(source_path \"" + escape_str(p) + "\")") }
+        }
+        var i: i64 = 0
+        while i < m.decls.len() as i64 {
+            visit_decl(m.decls[i as usize])
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &visit_decl(d: Sd): void {
+        match d.decl {
+            FunDeclD(vis, name, tps, params, rt, body, is_async, is_entry, attrs, extern_c) => {
+                wl("(fun_decl \"" + name + "\"")
+                ind()
+                var a: i64 = 0
+                while a < attrs.len() as i64 {
+                    val at = attrs[a as usize]
+                    if at.args.len() == 0 {
+                        wl("(attribute \"" + at.name + "\")")
+                    } else {
+                        var s: str = ""
+                        var k: i64 = 0
+                        while k < at.args.len() as i64 {
+                            if k > 0 { s = s + " " }
+                            s = s + "\"" + at.args[k as usize] + "\""
+                            k = k + 1
+                        }
+                        wl("(attribute \"" + at.name + "\" (args " + s + "))")
+                    }
+                    a = a + 1
+                }
+                print_vis(vis)
+                print_tps(tps)
+                print_prms(params)
+                print_rt(rt)
+                wl("(is_async " + bool_str(is_async) + ")(is_entry " + bool_str(is_entry) + ")")
+                wl("(body")
+                ind()
+                ve(body)
+                ded()
+                wl(")")
+                match extern_c {
+                    null => {}
+                    c => {
+                        wl("(extern_c_body")
+                        ind()
+                        wl("\"" + escape_default_str(c) + "\"")
+                        ded()
+                        wl(")")
+                    }
+                }
+                ded()
+                wl(")")
+            }
+            TypeDeclD(vis, name, tps, bases, itraits, def, methods) => {
+                wl("(type_decl \"" + name + "\"")
+                ind()
+                print_vis(vis)
+                print_tps(tps)
+                if bases.len() > 0 {
+                    wl("(base_types")
+                    ind()
+                    var b: i64 = 0
+                    while b < bases.len() as i64 {
+                        wl("\"" + bases[b as usize].trait_name + "\"")
+                        b = b + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                print_bounds(itraits)
+                visit_type_def(def)
+                print_mds(methods)
+                ded()
+                wl(")")
+            }
+            TraitDeclD(vis, name, tps, parents, assoc, methods) => {
+                wl("(trait_decl \"" + name + "\"")
+                ind()
+                print_vis(vis)
+                print_tps(tps)
+                print_bounds(parents)
+                print_assoc(assoc)
+                print_mds(methods)
+                ded()
+                wl(")")
+            }
+            ImportDeclD(path, items, vis) => {
+                var ps: str = ""
+                var i: i64 = 0
+                while i < path.len() as i64 {
+                    if i > 0 { ps = ps + "." }
+                    ps = ps + path[i as usize]
+                    i = i + 1
+                }
+                wl("(import_decl \"" + ps + "\"")
+                ind()
+                print_vis(vis)
+                match items {
+                    NoItems => { wl("(items (none))") }
+                    Items(list) => {
+                        wl("(items")
+                        ind()
+                        var k: i64 = 0
+                        while k < list.len() as i64 {
+                            val it = list[k as usize]
+                            match it.alias {
+                                null => { wl("(item \"" + it.name + "\")") }
+                                al => { wl("(item \"" + it.name + "\" (alias \"" + al + "\"))") }
+                            }
+                            k = k + 1
+                        }
+                        ded()
+                        wl(")")
+                    }
+                }
+                ded()
+                wl(")")
+            }
+            PackDeclD(vis, name) => {
+                wl("(pack_decl \"" + name + "\"")
+                ind()
+                print_vis(vis)
+                ded()
+                wl(")")
+            }
+            ExprDeclD(expr, stmt) => {
+                wl("(expr_decl")
+                ind()
+                ve(expr)
+                match stmt {
+                    null => { wl("(stmt (none))") }
+                    s => {
+                        wl("(stmt")
+                        ind()
+                        vs(s)
+                        ded()
+                        wl(")")
+                    }
+                }
+                ded()
+                wl(")")
+            }
+        }
+    }
+
+    fun &visit_type_def(def: TypeD): void {
+        match def {
+            AdtD(ctors) => {
+                wl("(adt")
+                ind()
+                var i: i64 = 0
+                while i < ctors.len() as i64 {
+                    val c = ctors[i as usize]
+                    wl("(constructor \"" + c.name + "\"")
+                    ind()
+                    if c.fields.len() == 0 {
+                        wl("(fields ())")
+                    } else {
+                        wl("(fields")
+                        ind()
+                        var k: i64 = 0
+                        while k < c.fields.len() as i64 {
+                            val f = c.fields[k as usize]
+                            match f.name {
+                                null => {
+                                    wl("(positional_field")
+                                    ind()
+                                    vt(f.ty)
+                                    ded()
+                                    wl(")")
+                                }
+                                fname => {
+                                    wl("(field \"" + fname + "\"")
+                                    ind()
+                                    vt(f.ty)
+                                    ded()
+                                    wl(")")
+                                }
+                            }
+                            k = k + 1
+                        }
+                        ded()
+                        wl(")")
+                    }
+                    match c.return_type {
+                        null => { wl("(return_type (none))") }
+                        rt => {
+                            wl("(return_type")
+                            ind()
+                            vt(rt)
+                            ded()
+                            wl(")")
+                        }
+                    }
+                    ded()
+                    wl(")")
+                    i = i + 1
+                }
+                ded()
+                wl(")")
+            }
+            RecordD(fields) => {
+                    wl("(record")
+                ind()
+                if fields.len() == 0 {
+                    wl("(fields ())")
+                } else {
+                    wl("(fields")
+                    ind()
+                    var k: i64 = 0
+                    while k < fields.len() as i64 {
+                        val f = fields[k as usize]
+                        wl("(field \"" + f.name + "\"")
+                        ind()
+                        vt(f.ty)
+                        ded()
+                        wl(")")
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            AliasD(target) => {
+                wl("(alias")
+                ind()
+                vt(target)
+                ded()
+                wl(")")
+            }
+            NewtypeD(name, inner) => {
+                wl("(newtype \"" + name + "\"")
+                ind()
+                vt(inner)
+                ded()
+                wl(")")
+            }
+        }
+    }
+
+    fun &visit_type(id: i64): void {
+        match arena.ty(id).node {
+            TNamed(name) => { wl("(type_named \"" + name + "\")") }
+            TThis => { wl("(type_self)") }
+            TGeneric(name, args) => {
+                wl("(type_generic \"" + name + "\"")
+                ind()
+                type_list("type_args", args)
+                ded()
+                wl(")")
+            }
+            TNullable(inner) => {
+                wl("(type_nullable")
+                ind()
+                vt(inner)
+                ded()
+                wl(")")
+            }
+            TRef(inner) => {
+                wl("(type_ref")
+                ind()
+                vt(inner)
+                ded()
+                wl(")")
+            }
+            TRawPtr(inner) => {
+                wl("(type_raw_ptr")
+                ind()
+                vt(inner)
+                ded()
+                wl(")")
+            }
+            TFunction(params, rt) => {
+                wl("(type_function")
+                ind()
+                type_list("params", params)
+                wl("(return_type")
+                ind()
+                vt(rt)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            TRecord(fields) => {
+                wl("(type_record")
+                ind()
+                if fields.len() == 0 {
+                    wl("(fields ())")
+                } else {
+                    wl("(fields")
+                    ind()
+                    var k: i64 = 0
+                    while k < fields.len() as i64 {
+                        val f = fields[k as usize]
+                        wl("(field \"" + f.name + "\"")
+                        ind()
+                        vt(f.ty)
+                        ded()
+                        wl(")")
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            TArray(elem, size) => {
+                wl("(type_array")
+                ind()
+                wl("(element_type")
+                ind()
+                vt(elem)
+                ded()
+                wl(")")
+                match size {
+                    null => { wl("(size (none))") }
+                    s => { wl("(size " + "{s}" + ")") }
+                }
+                ded()
+                wl(")")
+            }
+            TKindAnn(inner, kind) => {
+                wl("(type_kind_annotated")
+                ind()
+                vt(inner)
+                wl("(kind")
+                ind()
+                visit_kind(kind)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+        }
+    }
+
+    fun &visit_kind(kind: Kind): void {
+        match kind {
+            KStar => { wl("(kind_star)") }
+            KArrow(p, r) => {
+                wl("(kind_arrow")
+                ind()
+                wl("(param")
+                ind()
+                visit_kind(p)
+                ded()
+                wl(")")
+                wl("(result")
+                ind()
+                visit_kind(r)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+        }
+    }
+
+    fun &visit_expr(id: i64): void {
+        match arena.expr(id).node {
+            IntLit(raw, suffix) => {
+                match suffix {
+                    null => { wl("(int_lit \"" + raw + "\" (suffix (none)))") }
+                    s => { wl("(int_lit \"" + raw + "\" (suffix \"" + s + "\"))") }
+                }
+            }
+            FloatLit(raw, suffix) => {
+                match suffix {
+                    null => { wl("(float_lit \"" + raw + "\" (suffix (none)))") }
+                    s => { wl("(float_lit \"" + raw + "\" (suffix \"" + s + "\"))") }
+                }
+            }
+            BoolLit(b) => { wl("(bool_lit " + bool_str(b) + ")") }
+            CharLit(c) => { wl("(char_lit " + "{c}" + ")") }
+            StrLit(s) => { wl("(str_lit \"" + escape_str(s) + "\")") }
+            StrInterp(parts) => {
+                wl("(str_interp")
+                ind()
+                var i: i64 = 0
+                while i < parts.len() as i64 {
+                    match parts[i as usize] {
+                        IpLit(text) => { wl("(literal \"" + escape_str(text) + "\")") }
+                        IpExpr(e) => {
+                            wl("(expression")
+                            ind()
+                            ve(e)
+                            ded()
+                            wl(")")
+                        }
+                    }
+                    i = i + 1
+                }
+                ded()
+                wl(")")
+            }
+            NullLit => { wl("(null_lit)") }
+            VoidLit => { wl("(void_lit)") }
+            Ident(name) => { wl("(ident \"" + name + "\")") }
+            AssignE(target, value) => {
+                wl("(assign")
+                ind()
+                wl("(target")
+                ind()
+                ve(target)
+                ded()
+                wl(")")
+                wl("(value")
+                ind()
+                ve(value)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            CompAssignE(op, target, value) => {
+                wl("(compound_assign")
+                ind()
+                wl("(op " + cop_str(op) + ")")
+                wl("(target")
+                ind()
+                ve(target)
+                ded()
+                wl(")")
+                wl("(value")
+                ind()
+                ve(value)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            BinaryE(op, lhs, rhs) => {
+                wl("(binary")
+                ind()
+                wl("(op " + bop_str(op) + ")")
+                wl("(lhs")
+                ind()
+                ve(lhs)
+                ded()
+                wl(")")
+                wl("(rhs")
+                ind()
+                ve(rhs)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            UnaryE(op, operand) => {
+                wl("(unary")
+                ind()
+                wl("(op " + uop_str(op) + ")")
+                wl("(operand")
+                ind()
+                ve(operand)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            AsCast(expr, target) => {
+                wl("(as")
+                ind()
+                ve(expr)
+                wl("(target")
+                ind()
+                vt(target)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            RefOfE(inner) => {
+                wl("(ref_of")
+                ind()
+                ve(inner)
+                ded()
+                wl(")")
+            }
+            DerefE(inner) => {
+                wl("(deref")
+                ind()
+                ve(inner)
+                ded()
+                wl(")")
+            }
+            CallE(callee, args, type_args) => {
+                wl("(call")
+                ind()
+                wl("(callee")
+                ind()
+                ve(callee)
+                ded()
+                wl(")")
+                type_args_opt(type_args)
+                expr_list("args", args)
+                ded()
+                wl(")")
+            }
+            MethodCallE(recv, method, args, type_args) => {
+                wl("(method_call \"" + method + "\"")
+                ind()
+                wl("(recv")
+                ind()
+                ve(recv)
+                ded()
+                wl(")")
+                type_args_opt(type_args)
+                expr_list("args", args)
+                ded()
+                wl(")")
+            }
+            FieldAccessE(recv, field) => {
+                wl("(field_access \"" + field + "\"")
+                ind()
+                ve(recv)
+                ded()
+                wl(")")
+            }
+            IndexE(recv, index) => {
+                wl("(index")
+                ind()
+                wl("(recv")
+                ind()
+                ve(recv)
+                ded()
+                wl(")")
+                wl("(index")
+                ind()
+                ve(index)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            SliceE(recv, start, end, inclusive) => {
+                wl("(slice (inclusive " + bool_str(inclusive) + ")")
+                ind()
+                wl("(recv")
+                ind()
+                ve(recv)
+                ded()
+                wl(")")
+                wl("(start")
+                ind()
+                ve(start)
+                ded()
+                wl(")")
+                wl("(end")
+                ind()
+                ve(end)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            SafeAccessE(recv, field) => {
+                wl("(safe_access \"" + field + "\"")
+                ind()
+                ve(recv)
+                ded()
+                wl(")")
+            }
+            SafeMethodCallE(recv, method, args, type_args) => {
+                wl("(safe_method_call \"" + method + "\"")
+                ind()
+                wl("(recv")
+                ind()
+                ve(recv)
+                ded()
+                wl(")")
+                type_args_opt(type_args)
+                expr_list("args", args)
+                ded()
+                wl(")")
+            }
+            PropagateE(inner) => {
+                wl("(propagate")
+                ind()
+                ve(inner)
+                ded()
+                wl(")")
+            }
+            NonNullAssertE(inner) => {
+                wl("(non_null_assert")
+                ind()
+                ve(inner)
+                ded()
+                wl(")")
+            }
+            ElvisE(lhs, rhs) => {
+                wl("(elvis")
+                ind()
+                wl("(lhs")
+                ind()
+                ve(lhs)
+                ded()
+                wl(")")
+                wl("(rhs")
+                ind()
+                ve(rhs)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            ArrayLitE(elements, fv, fc, has_fill) => {
+                wl("(array_lit")
+                ind()
+                expr_list("elements", elements)
+                if has_fill {
+                    wl("(fill")
+                    ind()
+                    wl("(value")
+                    ind()
+                    ve(fv)
+                    ded()
+                    wl(")")
+                    wl("(count")
+                    ind()
+                    ve(fc)
+                    ded()
+                    wl(")")
+                    ded()
+                    wl(")")
+                } else {
+                    wl("(fill (none))")
+                }
+                ded()
+                wl(")")
+            }
+            RecordLitE(fields) => {
+                wl("(record_lit")
+                ind()
+                if fields.len() == 0 {
+                    wl("(fields ())")
+                } else {
+                    wl("(fields")
+                    ind()
+                    var k: i64 = 0
+                    while k < fields.len() as i64 {
+                        val f = fields[k as usize]
+                        wl("(field \"" + f.name + "\"")
+                        ind()
+                        ve(f.value)
+                        ded()
+                        wl(")")
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            RecordExtendE(base, updates) => {
+                wl("(record_extend")
+                ind()
+                wl("(base")
+                ind()
+                ve(base)
+                ded()
+                wl(")")
+                if updates.len() == 0 {
+                    wl("(updates ())")
+                } else {
+                    wl("(updates")
+                    ind()
+                    var k: i64 = 0
+                    while k < updates.len() as i64 {
+                        val f = updates[k as usize]
+                        wl("(field \"" + f.name + "\"")
+                        ind()
+                        ve(f.value)
+                        ded()
+                        wl(")")
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            LambdaE(params, body, is_async, rt) => {
+                wl("(lambda (is_async " + bool_str(is_async) + ")")
+                ind()
+                print_prms(params)
+                print_rt(rt)
+                match body {
+                    LBlock(b) => {
+                        wl("(body_block")
+                        ind()
+                        ve(b)
+                        ded()
+                        wl(")")
+                    }
+                    LExpr(b) => {
+                        wl("(body_expr")
+                        ind()
+                        ve(b)
+                        ded()
+                        wl(")")
+                    }
+                }
+                ded()
+                wl(")")
+            }
+            IfE(cond, then_b, else_b) => {
+                wl("(if")
+                ind()
+                wl("(cond")
+                ind()
+                ve(cond)
+                ded()
+                wl(")")
+                wl("(then")
+                ind()
+                ve(then_b)
+                ded()
+                wl(")")
+                match else_b {
+                    null => { wl("(else (none))") }
+                    e => {
+                        wl("(else")
+                        ind()
+                        ve(e)
+                        ded()
+                        wl(")")
+                    }
+                }
+                ded()
+                wl(")")
+            }
+            BlockE(stmts, trailing) => {
+                wl("(block")
+                ind()
+                if stmts.len() == 0 {
+                    wl("(stmts ())")
+                } else {
+                    wl("(stmts")
+                    ind()
+                    var k: i64 = 0
+                    while k < stmts.len() as i64 {
+                        vs(stmts[k as usize])
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                match trailing {
+                    null => { wl("(trailing (none))") }
+                    e => {
+                        wl("(trailing")
+                        ind()
+                        ve(e)
+                        ded()
+                        wl(")")
+                    }
+                }
+                ded()
+                wl(")")
+            }
+            MatchE(scrutinee, arms) => {
+                wl("(match")
+                ind()
+                wl("(scrutinee")
+                ind()
+                ve(scrutinee)
+                ded()
+                wl(")")
+                if arms.len() == 0 {
+                    wl("(arms ())")
+                } else {
+                    wl("(arms")
+                    ind()
+                    var k: i64 = 0
+                    while k < arms.len() as i64 {
+                        val arm = arms[k as usize]
+                        wl("(arm")
+                        ind()
+                        wl("(pattern")
+                        ind()
+                        vp(arm.pattern)
+                        ded()
+                        wl(")")
+                        match arm.guard {
+                            null => { wl("(guard (none))") }
+                            g => {
+                                wl("(guard")
+                                ind()
+                                ve(g)
+                                ded()
+                                wl(")")
+                            }
+                        }
+                        wl("(body")
+                        ind()
+                        ve(arm.body)
+                        ded()
+                        wl(")")
+                        ded()
+                        wl(")")
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            AtomicE(inner) => {
+                wl("(atomic")
+                ind()
+                ve(inner)
+                ded()
+                wl(")")
+            }
+            LazyE(inner) => {
+                wl("(lazy")
+                ind()
+                ve(inner)
+                ded()
+                wl(")")
+            }
+            SelectE(arms) => {
+                wl("(select")
+                ind()
+                if arms.len() == 0 {
+                    wl("(arms ())")
+                } else {
+                    wl("(arms")
+                    ind()
+                    var k: i64 = 0
+                    while k < arms.len() as i64 {
+                        match arms[k as usize] {
+                            SelRecv(ch, binding, body) => {
+                                wl("(receive")
+                                ind()
+                                wl("(channel")
+                                ind()
+                                ve(ch)
+                                ded()
+                                wl(")")
+                                match binding {
+                                    null => { wl("(binding (none))") }
+                                    b => { wl("(binding \"" + b + "\")") }
+                                }
+                                wl("(body")
+                                ind()
+                                ve(body)
+                                ded()
+                                wl(")")
+                                ded()
+                                wl(")")
+                            }
+                            SelTimeout(duration, body) => {
+                                wl("(timeout")
+                                ind()
+                                wl("(duration")
+                                ind()
+                                ve(duration)
+                                ded()
+                                wl(")")
+                                wl("(body")
+                                ind()
+                                ve(body)
+                                ded()
+                                wl(")")
+                                ded()
+                                wl(")")
+                            }
+                        }
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            InlineTraitE(methods) => {
+                wl("(inline_trait")
+                ind()
+                print_mds(methods)
+                ded()
+                wl(")")
+            }
+        }
+    }
+
+    fun &visit_stmt(id: i64): void {
+        match arena.stmt(id).node {
+            ValDeclS(name, ta, value, vis) => {
+                wl("(val_decl \"" + name + "\"")
+                ind()
+                print_vis(vis)
+                match ta {
+                    null => { wl("(type (none))") }
+                    t => {
+                        wl("(type")
+                        ind()
+                        vt(t)
+                        ded()
+                        wl(")")
+                    }
+                }
+                wl("(value")
+                ind()
+                ve(value)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            VarDeclS(name, ta, value, vis) => {
+                wl("(var_decl \"" + name + "\"")
+                ind()
+                print_vis(vis)
+                match ta {
+                    null => { wl("(type (none))") }
+                    t => {
+                        wl("(type")
+                        ind()
+                        vt(t)
+                        ded()
+                        wl(")")
+                    }
+                }
+                wl("(value")
+                ind()
+                ve(value)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            AssignS(target, value) => {
+                wl("(assignment")
+                ind()
+                wl("(target")
+                ind()
+                ve(target)
+                ded()
+                wl(")")
+                wl("(value")
+                ind()
+                ve(value)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            FieldAssignS(object, field, value) => {
+                wl("(field_assignment \"" + field + "\"")
+                ind()
+                wl("(object")
+                ind()
+                ve(object)
+                ded()
+                wl(")")
+                wl("(value")
+                ind()
+                ve(value)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            CompAssignS(target, op, value) => {
+                wl("(compound_assignment")
+                ind()
+                wl("(op " + cop_str(op) + ")")
+                wl("(target")
+                ind()
+                ve(target)
+                ded()
+                wl(")")
+                wl("(value")
+                ind()
+                ve(value)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            ExprS(expr) => {
+                wl("(expression_stmt")
+                ind()
+                ve(expr)
+                ded()
+                wl(")")
+            }
+            ReturnS(value) => {
+                match value {
+                    null => { wl("(return (none))") }
+                    e => {
+                        wl("(return")
+                        ind()
+                        ve(e)
+                        ded()
+                        wl(")")
+                    }
+                }
+            }
+            DeferS(expr) => {
+                wl("(defer")
+                ind()
+                ve(expr)
+                ded()
+                wl(")")
+            }
+            ThrowS(expr) => {
+                wl("(throw")
+                ind()
+                ve(expr)
+                ded()
+                wl(")")
+            }
+            BreakS => { wl("(break)") }
+            ContinueS => { wl("(continue)") }
+            ForS(name, iterable, body) => {
+                wl("(for \"" + name + "\"")
+                ind()
+                wl("(iterable")
+                ind()
+                ve(iterable)
+                ded()
+                wl(")")
+                wl("(body")
+                ind()
+                ve(body)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            WhileS(condition, body) => {
+                wl("(while")
+                ind()
+                wl("(cond")
+                ind()
+                ve(condition)
+                ded()
+                wl(")")
+                wl("(body")
+                ind()
+                ve(body)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            LoopS(body) => {
+                wl("(loop")
+                ind()
+                wl("(body")
+                ind()
+                ve(body)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            LocalDeclS(decl) => {
+                wl("(local-decl")
+                ind()
+                match decl {
+                    FunDeclD(_, name, _, _, _, body, _, _, _, _) => {
+                        wl("(fun " + name + ")")
+                        ve(body)
+                    }
+                    TypeDeclD(_, name, _, _, _, _, _) => {
+                        wl("(type " + name + ")")
+                    }
+                    TraitDeclD(_, name, _, _, _, _) => {
+                        wl("(trait " + name + ")")
+                    }
+                    _ => { wl("(unknown)") }
+                }
+                ded()
+                wl(")")
+            }
+        }
+    }
+
+    fun &visit_pattern(id: i64): void {
+        match arena.pat(id).node {
+            PWild => { wl("(wildcard)") }
+            PLit(lit) => {
+                wl("(pattern_literal")
+                ind()
+                match lit {
+                    PLInt(s) => { wl("(int \"" + s + "\")") }
+                    PLFloat(s) => { wl("(float \"" + s + "\")") }
+                    PLBool(b) => { wl("(bool " + bool_str(b) + ")") }
+                    PLChar(c) => { wl("(char " + "{c}" + ")") }
+                    PLStr(s) => { wl("(string \"" + escape_str(s) + "\")") }
+                    PLNull => { wl("(null)") }
+                }
+                ded()
+                wl(")")
+            }
+            PVar(name) => { wl("(pattern_var \"" + name + "\")") }
+            PCtor(name, pats) => {
+                wl("(pattern_constructor \"" + name + "\"")
+                ind()
+                if pats.len() == 0 {
+                    wl("(patterns ())")
+                } else {
+                    wl("(patterns")
+                    ind()
+                    var k: i64 = 0
+                    while k < pats.len() as i64 {
+                        vp(pats[k as usize])
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            PRecord(fields) => {
+                wl("(pattern_record")
+                ind()
+                if fields.len() == 0 {
+                    wl("(fields ())")
+                } else {
+                    wl("(fields")
+                    ind()
+                    var k: i64 = 0
+                    while k < fields.len() as i64 {
+                        val f = fields[k as usize]
+                        wl("(field \"" + f.name + "\"")
+                        ind()
+                        vp(f.pattern)
+                        ded()
+                        wl(")")
+                        k = k + 1
+                    }
+                    ded()
+                    wl(")")
+                }
+                ded()
+                wl(")")
+            }
+            POr(left, right) => {
+                wl("(or_pattern")
+                ind()
+                wl("(left")
+                ind()
+                vp(left)
+                ded()
+                wl(")")
+                wl("(right")
+                ind()
+                vp(right)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+            PGuard(pattern, condition) => {
+                wl("(guard_pattern")
+                ind()
+                wl("(pattern")
+                ind()
+                vp(pattern)
+                ded()
+                wl(")")
+                wl("(condition")
+                ind()
+                ve(condition)
+                ded()
+                wl(")")
+                ded()
+                wl(")")
+            }
+        }
+    }
+
+    fun &print_mds(methods: Md[]): void {
+        if methods.len() == 0 {
+            wl("(methods ())")
+            return
+        }
+        wl("(methods")
+        ind()
+        var i: i64 = 0
+        while i < methods.len() as i64 {
+            print_md(methods[i as usize])
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &print_md(m: Md): void {
+        wl("(method \"" + m.name + "\"")
+        ind()
+        print_vis(m.vis)
+        wl("(is_async " + bool_str(m.is_async) + ")(is_override " + bool_str(m.is_override) + ")")
+        print_tps(m.tps)
+        print_prms(m.params)
+        print_rt(m.rt)
+        match m.delegate {
+            null => { wl("(delegate (none))") }
+            d => { wl("(delegate (trait \"" + d.trait_name + "\") (method \"" + d.method_name + "\"))") }
+        }
+        match m.body {
+            null => { wl("(body (none))") }
+            b => {
+                wl("(body")
+                ind()
+                ve(b)
+                ded()
+                wl(")")
+            }
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &print_assoc(assoc: Atd[]): void {
+        if assoc.len() == 0 {
+            wl("(associated_types ())")
+            return
+        }
+        wl("(associated_types")
+        ind()
+        var i: i64 = 0
+        while i < assoc.len() as i64 {
+            val a = assoc[i as usize]
+            wl("(associated_type \"" + a.name + "\"")
+            ind()
+            match a.kind {
+                null => { wl("(kind (none))") }
+                k => {
+                    wl("(kind")
+                    ind()
+                    visit_kind(k)
+                    ded()
+                    wl(")")
+                }
+            }
+            ded()
+            wl(")")
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &print_vis(vis: Vis): void {
+        match vis {
+            Priv => { wl("(visibility private)") }
+            Pub => { wl("(visibility public)") }
+        }
+    }
+
+    fun &print_tps(params: Tp[]): void {
+        if params.len() == 0 {
+            wl("(type_params ())")
+            return
+        }
+        wl("(type_params")
+        ind()
+        var i: i64 = 0
+        while i < params.len() as i64 {
+            val tp = params[i as usize]
+            wl("(type_param \"" + tp.name + "\"")
+            ind()
+            match tp.kind {
+                null => { wl("(kind (none))") }
+                k => {
+                    wl("(kind")
+                    ind()
+                    visit_kind(k)
+                    ded()
+                    wl(")")
+                }
+            }
+            print_bounds(tp.bounds)
+            ded()
+            wl(")")
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &print_prms(params: Prm[]): void {
+        if params.len() == 0 {
+            wl("(params ())")
+            return
+        }
+        wl("(params")
+        ind()
+        var i: i64 = 0
+        while i < params.len() as i64 {
+            val p = params[i as usize]
+            wl("(param \"" + p.name + "\"")
+            ind()
+            match p.ta {
+                null => { wl("(type (none))") }
+                t => {
+                    wl("(type")
+                    ind()
+                    vt(t)
+                    ded()
+                    wl(")")
+                }
+            }
+            ded()
+            wl(")")
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &print_bounds(bounds: Tb[]): void {
+        if bounds.len() == 0 {
+            wl("(bounds ())")
+            return
+        }
+        wl("(bounds")
+        ind()
+        var i: i64 = 0
+        while i < bounds.len() as i64 {
+            val b = bounds[i as usize]
+            wl("(trait_bound \"" + b.trait_name + "\"")
+            ind()
+            type_list("type_args", b.type_args)
+            ded()
+            wl(")")
+            i = i + 1
+        }
+        ded()
+        wl(")")
+    }
+
+    fun &print_rt(rt: i64?): void {
+        match rt {
+            null => { wl("(return_type (none))") }
+            t => {
+                wl("(return_type")
+                ind()
+                vt(t)
+                ded()
+                wl(")")
+            }
+        }
+    }
+}
+
+pub fun print_module(m: ModuleAst): str {
+    val p = Pr("", 0, m.arena)
+    p.print_module(m)
+}

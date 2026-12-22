@@ -1,0 +1,4 @@
+import builtin.handles.Raw.{raw_os_CloseHandle, raw_os_WaitForSingleObject}
+
+fun close_handle(handle: u64): i32 { raw_os_CloseHandle(handle) }
+fun wait_handle(handle: u64): i32 { raw_os_WaitForSingleObject(handle, -1) }

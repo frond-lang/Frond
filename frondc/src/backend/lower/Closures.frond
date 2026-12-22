@@ -1,0 +1,292 @@
+// Lexical bindings are keyed by their LLVM alloca, not the source name.
+// This also preserves shadowing when a saved defer body is lowered later.
+import backend.Llvm
+import backend.Target.{current_module}
+import backend.instance.Registry.{register_closure, row_args, row_handle}
+import backend.layout.Scalar.{opaque_ptr}
+import backend.instance.Generics.{args_resolvable, inst_param_ty}
+import backend.layout.Types.{llty_for_h}
+import backend.lower.Concurrent.{make_closure, managed_pack, unbox_value}
+import backend.runtime.Tracing.{emit_write, root_scoped_slot, root_value}
+import syntax.Ast
+import types.Arena
+import types.Ty
+import sema.Semares
+import sema.Mono
+import std.collections.Map
+import std.ffi.FfiError
+
+type Capture = Capture(pub name: str, pub ty: u32, pub cell: bool, pub template: i64)
+type LocalTemplate = LocalTemplate(pub body: i64, pub rt: i64?, pub params: Prm[], pub names: str[],
+    pub async_body: bool, pub owner: str, pub ast: AstArena, pub decl: Sd, pub outer: usize, pub fields: Capture[], pub receiver: u32)
+var templates: Map<i64, LocalTemplate> = Map.empty<i64, LocalTemplate>()
+var template_slots: Map<i64, i64> = Map.empty<i64, i64>()
+var specializations: Map<str, i64> = Map.empty<str, i64>()
+type Environment = Environment(pub owner: usize, pub fields: Capture[])
+var environments: Map<i64, Environment> = Map.empty<i64, Environment>()
+var lexical_owner: usize = 0
+var cells: Map<i64, bool> = Map.empty<i64, bool>()
+var local_rows: Map<i64, i64> = Map.empty<i64, i64>()
+type Replay = Replay(pub module_name: str, pub ast: AstArena, pub body: i64, pub rt: i64?, pub is_async: bool,
+    pub params: Prm[], pub tps: str[], pub args: u32[], pub receiver: u32,
+    pub names: str[], pub types: u32[])
+var replays: Map<i64, Replay> = Map.empty<i64, Replay>()
+
+pub fun reset_closures(): void {
+    environments = Map.empty<i64, Environment>()
+    templates = Map.empty<i64, LocalTemplate>()
+    specializations = Map.empty<str, i64>()
+    replays = Map.empty<i64, Replay>()
+}
+
+pub fun replay_closure(a: TypeArena, s: SemaRes, ri: usize, tables: Mono.FTabs, progress: Map<str, i64>): bool {
+    val pending = replays.get(ri as i64)
+    if pending == null { return false }
+    val spec = pending!
+    Mono.replay_lexical_body(a, s, spec.tps, spec.params, spec.rt, spec.is_async,
+        spec.body, spec.args, spec.receiver,
+        spec.ast, tables, progress, spec.module_name, spec.names, spec.types)
+    true
+}
+
+// A generic body can be replayed for a different type before the worklist
+// reaches its local functions. Restore the enclosing specialization first.
+pub fun begin_closure_row(ri: usize): usize {
+    if !template_slots.is_empty() { template_slots = Map.empty<i64, i64>() }
+    if !cells.is_empty() { cells = Map.empty<i64, bool>() }
+    if !local_rows.is_empty() { local_rows = Map.empty<i64, i64>() }
+    lexical_owner = match environments.get(ri as i64) {
+        null => ri,
+        env => env.owner
+    }
+    lexical_owner
+}
+
+pub fun is_cell(slot: u64): bool {
+    !cells.is_empty() && cells.has(slot as i64)
+}
+
+pub fun local_row(slot: u64): i64 {
+    local_rows.get(slot as i64) ?? -1i64
+}
+
+// A captured var owns a single heap cell, rooted from its declaring scope
+// and from each closure. A loop allocates a fresh cell per execution.
+pub fun bind_slot(lib: Lib, b: u64, ty: u64, value: u64, name: str, cell: bool): Throw<u64, FfiError> {
+    val slot = Llvm.build_alloca(lib, b, ty, name)?
+    Llvm.build_store(lib, b, value, slot)?
+    root_scoped_slot(slot, ty)
+    if cell { cells.set(slot as i64, true) }
+    Ok(slot)
+}
+
+// The same heap cell backs captured vars and address-taken bindings.
+pub fun bind_value(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
+    ty: u64, value: u64, name: str, shared: bool): Throw<u64, FfiError> {
+    if !shared { return bind_slot(lib, b, ty, value, name, false) }
+    root_value(lib, value)?
+    val cell = managed_pack(lib, ctx, b, cache, [ty], [value], 0u64)?
+    bind_slot(lib, b, opaque_ptr(lib, ctx, cache)?, cell, name, true)
+}
+
+pub fun binding_address(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, slot: u64): Throw<u64, FfiError> {
+    if !is_cell(slot) { return Ok(slot) }
+    val cell = Llvm.build_load(lib, b, opaque_ptr(lib, ctx, cache)?, slot, "var.cell")?
+    // The RHS of an assignment can suspend or trigger compaction.
+    root_value(lib, cell)?
+    Ok(cell)
+}
+
+// Register a private function and build its environment at the declaration
+// site. A named function receives itself as an argument for recursion.
+pub fun lexical_closure(lib: Lib, ctx: u64, b: u64, a: TypeArena, s: SemaRes, owner: str, ast: AstArena,
+    slots: Map<str, u64>, tys: Map<str, u32>, cache: Map<str, u64>, key: str, name: str,
+    params: Prm[], body: i64, signature: u32, asynchronous: bool, generic_stmt: i64): Throw<u64, FfiError> {
+    val p = opaque_ptr(lib, ctx, cache)?
+    val parts = Arena.fn_parts(a, Arena.resolve(a, signature))
+    val ret = if asynchronous { Arena.async_value(a, Arena.resolve(a, parts.ret)) } else { parts.ret }
+    val names = (s.lambda_captures.get(key) ?? Map.empty<str, bool>()).keys()
+    var captures: Capture[] = []
+    var values: u64[] = []
+    var types: u64[] = []
+    var receiver = 0u32
+    if params.len() > 0 && params[0].name == "this" {
+        receiver = parts.ps[0]
+    }
+    var i: usize = 0
+    while i < names.len() {
+        val field = names[i]
+        if slots.has(field) && tys.has(field) {
+            val h = tys.get(field) ?? 0u32
+            if field == "this" { receiver = h }
+            val slot = slots.get(field) ?? 0u64
+            val cell = is_cell(slot)
+            val lt = if cell { p } else { llty_for_h(lib, ctx, cache, a, s, h)? }
+            captures = captures ++ [Capture(field, h, cell, template_slots.get(slot as i64) ?? -1i64)]
+            types = types ++ [lt]
+            values = values ++ [Llvm.build_load(lib, b, lt, slot, "capture")?]
+        }
+        i = i + 1
+    }
+    val env = if types.len() == 0 { Llvm.const_null(lib, p)? }
+        else { managed_pack(lib, ctx, b, cache, types, values, 0u64)? }
+    if generic_stmt >= 0 {
+        val statement = ast.stmt(generic_stmt)
+        match statement.node {
+            LocalDeclS(decl) => {
+                match decl {
+                    FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
+                        var tp_names: str[] = []
+                        var ti: usize = 0
+                        while ti < tps.len() {
+                            tp_names = tp_names ++ [tps[ti].name]
+                            ti = ti + 1
+                        }
+                        // Named calls use their specialized LLVM entry directly.
+                        // Keep the normal closure layout for recursive captures.
+                        val word = Llvm.i64_type(lib, ctx)?
+                        val zero = Llvm.const_null(lib, word)?
+                        val data = managed_pack(lib, ctx, b, cache, [word, p, word], [zero, env, zero], 0u64)?
+                        val slot = bind_slot(lib, b, p, data, name, false)?
+                        slots.set(name, slot)
+                        tys.set(name, signature)
+                        val id = templates.len() as i64
+                        templates.set(id, LocalTemplate(body, rt, params, tp_names, asynchronous, owner,
+                            ast, Sd(statement.span, decl), lexical_owner, captures, receiver))
+                        template_slots.set(slot as i64, id)
+                        return Ok(env)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        throw FfiError(Other, "invalid local generic declaration")
+    }
+    val ri = register_closure(lib, ctx, current_module(), a, s, cache, owner, ast, body,
+        [Prm(name, null)] ++ params, [signature] ++ parts.ps, ret, asynchronous, receiver)?
+    environments.set(ri as i64, Environment(lexical_owner, captures))
+    if key == "" && receiver != 0 {
+        replays.set(ri as i64, Replay(owner, ast, body, null, asynchronous,
+            params, [], [], receiver, [], []))
+    }
+    val closure = make_closure(lib, ctx, b, cache, a, s, ri, env, true)?
+    if name != "" {
+        val slot = bind_slot(lib, b, p, closure, name, false)?
+        slots.set(name, slot)
+        tys.set(name, signature)
+        local_rows.set(slot as i64, ri as i64)
+    }
+    Ok(closure)
+}
+
+pub fun is_template(slot: u64): bool {
+    !template_slots.is_empty() && template_slots.has(slot as i64)
+}
+
+// Reuse a body only for calls to the very same lexical declaration and
+// concrete type arguments. The environment remains local to each activation.
+pub fun specialize_local(lib: Lib, ctx: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    slot: u64, name: str, args: i64[], hints: i64[], result: u32): Throw<usize, FfiError> {
+    val id = template_slots.get(slot as i64)!
+    val spec = templates.get(id)!
+    val types = Mono.infer_type_args(a, s, name, args, hints, spec.names, spec.decl, spec.ast, spec.ast, spec.owner, spec.owner)
+    if types.len() != spec.names.len() || !args_resolvable(a, s, types) {
+        throw FfiError(Other, "cannot infer type arguments for local function '{name}'")
+    }
+    val key = Mono.mono_cache_key(a, spec.owner, "{name}.{id}", types, spec.async_body)
+    val known = specializations.get(key)
+    if known != null { return Ok((known ?? 0) as usize) }
+    var ph: u32[] = []
+    var i: usize = 0
+    while i < spec.params.len() {
+        ph = ph ++ [inst_param_ty(a, s, spec.ast, spec.params[i].ta, spec.names, types)]
+        i = i + 1
+    }
+    val ret = if spec.rt != null { inst_param_ty(a, s, spec.ast, spec.rt, spec.names, types) }
+        else if spec.async_body { Arena.async_value(a, Arena.resolve(a, result)) }
+        else { result }
+    val sig = Arena.make_fn(a, ph, if spec.async_body { Arena.make_async(a, ret) } else { ret })
+    val row = register_closure(lib, ctx, current_module(), a, s, cache, spec.owner, spec.ast, spec.body,
+        [Prm(name, null)] ++ spec.params, [sig] ++ ph, ret, spec.async_body, spec.receiver)?
+    specializations.set(key, row as i64)
+    environments.set(row as i64, Environment(spec.outer, spec.fields))
+    var names = [name]
+    var bindings = [sig]
+    i = 0
+    while i < spec.fields.len() {
+        names = names ++ [spec.fields[i].name]
+        bindings = bindings ++ [spec.fields[i].ty]
+        i = i + 1
+    }
+    replays.set(row as i64, Replay(spec.owner, spec.ast, spec.body, spec.rt, spec.async_body,
+        spec.params, spec.names, types, spec.receiver, names, bindings))
+    Ok(row)
+}
+
+// A lazy object starts with its zero-argument closure, so the object itself
+// is a valid call packet. The second field holds the boxed result. A box
+// distinguishes a cached null or void from an unevaluated expression.
+pub fun force_lazy(lib: Lib, ctx: u64, b: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, object: u64, inner: u32): Throw<u64, FfiError> {
+    val p = opaque_ptr(lib, ctx, cache)?
+    val empty = Llvm.const_null(lib, p)?
+    val layout = Llvm.struct_type(lib, ctx, [p, p])?
+    val slot = Llvm.build_struct_gep(lib, b, layout, object, 1u32, "lazy.cache")?
+    val cached = Llvm.build_load(lib, b, p, slot, "lazy.cached")?
+    val pending = Llvm.build_icmp(lib, b, cached, empty, 32u32, "lazy.pending")?
+    val before = Llvm.insert_block(lib, b)?
+    val run = Llvm.append_block(lib, ctx, fref, "lazy.force")?
+    val done = Llvm.append_block(lib, ctx, fref, "lazy.done")?
+    Llvm.build_cond_br(lib, b, pending, run, done)?
+    Llvm.position_builder_at_end(lib, b, run)?
+    val closure = Llvm.build_load(lib, b, p, object, "lazy.thunk")?
+    val entry = Llvm.build_load(lib, b, p, closure, "lazy.entry")?
+    val ft = Llvm.function_type(lib, p, [p], false)?
+    val box = Llvm.build_call2(lib, b, ft, entry, [object], "lazy.result")?
+    root_value(lib, box)?
+    emit_write(lib, b, object, slot, box)?
+    emit_write(lib, b, object, object, empty)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    val result = Llvm.phi_pair(lib, b, p, "lazy.box", cached, before, box, run)?
+    unbox_value(lib, ctx, b, cache, a, s, inner, result)
+}
+
+// Copy captures into rooted slots before the function's first safepoint.
+// Shared cells stay indirect even when forwarded through another closure.
+pub fun bind_captures(lib: Lib, ctx: u64, b: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    slots: Map<str, u64>, tys: Map<str, u32>, ri: usize): Throw<void, FfiError> {
+    if !environments.has(ri as i64) { return Ok(void) }
+    val name = row_args(ri)[0].name
+    if name != "" { local_rows.set((slots.get(name) ?? 0u64) as i64, ri as i64) }
+    val captures = environments.get(ri as i64)!.fields
+    if captures.len() == 0 { return Ok(void) }
+    val p = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val closure = Llvm.get_param(lib, row_handle(ri), 0u32)?
+    val layout = Llvm.struct_type(lib, ctx, [word, p, word])?
+    val ptr = Llvm.build_struct_gep(lib, b, layout, closure, 1u32, "")?
+    val env = Llvm.build_load(lib, b, p, ptr, "env")?
+    var types: u64[] = []
+    var i: usize = 0
+    while i < captures.len() {
+        val c = captures[i]
+        val lt = if c.cell { p } else { llty_for_h(lib, ctx, cache, a, s, c.ty)? }
+        types = types ++ [lt]
+        i = i + 1
+    }
+    val shape = Llvm.struct_type(lib, ctx, types)?
+    i = 0
+    while i < captures.len() {
+        val c = captures[i]
+        val addr = Llvm.build_struct_gep(lib, b, shape, env, i as u32, "")?
+        val value = Llvm.build_load(lib, b, types[i], addr, "capture")?
+        val slot = bind_slot(lib, b, types[i], value, c.name, c.cell)?
+        if c.template >= 0 { template_slots.set(slot as i64, c.template) }
+        slots.set(c.name, slot)
+        tys.set(c.name, c.ty)
+        i = i + 1
+    }
+    Ok(void)
+}

@@ -1,0 +1,23 @@
+// Socket handles and transfer counts are normalized by the target ABI.
+fun raw_os_WSAStartup(version: i32, data: u64): i32 { 0 }
+fun raw_os_WSAGetLastError(): i32 { 0 }
+fun raw_os_WSACleanup(): i32 { 0 }
+fun raw_os_socket(family: i32, kind: i32, protocol: i32): i64 { 0i64 }
+fun raw_os_connect(fd: i64, addr: u64, len: i32): i32 { 0 }
+fun raw_os_bind(fd: i64, addr: u64, len: i32): i32 { 0 }
+fun raw_os_listen(fd: i64, backlog: i32): i32 { 0 }
+fun raw_os_accept(fd: i64, addr: u64, len: u64): i64 { 0i64 }
+fun raw_os_getsockname(fd: i64, addr: u64, len: u64): i32 { 0 }
+fun raw_os_recvfrom(fd: i64, buf: u64, len: u64, flags: i32, addr: u64, addr_len: u64): i64 { 0i64 }
+fun raw_os_setsockopt(fd: i64, level: i32, option: i32, buf: u64, len: i32): i32 { 0 }
+fun raw_os_send(fd: i64, buf: u64, len: u64, flags: i32): i64 { 0i64 }
+fun raw_os_recv(fd: i64, buf: u64, len: u64, flags: i32): i64 { 0i64 }
+fun raw_os_sendto(fd: i64, buf: u64, len: u64, flags: i32, addr: u64, size: i32): i64 { 0i64 }
+fun raw_os_closesocket(fd: i64): i32 { 0 }
+fun raw_os_ioctlsocket(fd: i64, command: i32, value: u64): i32 { 0 }
+fun raw_os_poll(fds: u64, count: u64, timeout_ms: i32): i32 { 0 }
+fun raw_os_WSAPoll(fds: u64, count: i32, timeout_ms: i32): i32 { 0 }
+fun raw_os_getsockopt(fd: i64, level: i32, option: i32, value: u64, size: u64): i32 { 0 }
+fun raw_os_errno_location(): u64 { 0u64 }
+fun raw_os_getaddrinfo(host: u64, service: u64, hints: u64, result: u64): i32 { 0 }
+fun raw_os_freeaddrinfo(result: u64): void {}

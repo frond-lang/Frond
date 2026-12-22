@@ -1,0 +1,277 @@
+name: CI
+
+on:
+  push:
+    branches: [bootstrap, main]
+  pull_request:
+    branches: [bootstrap, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Every platform runs the host, native regression suites and three generations of frondc.
+  platform:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout-minutes || 180 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            llvm: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            cc: clang
+            cxx: clang++
+            llvm: aarch64-unknown-linux-gnu
+          - name: macos-arm64
+            runner: macos-15
+            cc: clang
+            cxx: clang++
+            llvm: aarch64-apple-darwin
+          - name: macos-x64
+            runner: macos-15-intel
+            # Leave time for all three compiler generations on slower Intel runners.
+            timeout-minutes: 210
+            cc: clang
+            cxx: clang++
+            llvm: x86_64-apple-darwin
+          - name: windows-x64
+            runner: windows-2025
+            cc: cl
+            cxx: cl
+            llvm: x86_64-pc-windows-msvc
+          - name: windows-arm64
+            runner: windows-11-vs2026-arm
+            cc: cl
+            cxx: cl
+            msvc-arch: amd64_arm64
+            llvm: aarch64-w64-windows-gnu
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+
+      - id: setup
+        uses: ./Frond/.github/actions/setup-frond
+        with:
+          msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
+          prefetch-triple: ${{ matrix.llvm }}
+
+      - name: Set up Python for the TLS test server and native checks
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Rust tests
+        working-directory: Frond/core
+        run: cargo test --release
+
+      - name: Functional tests
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/run_functional.sh
+
+      - name: Negative tests
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/negative/run.sh
+
+      - name: Lexer differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_lex.sh
+
+      - name: Parser differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_ast.sh
+
+      - name: Module loader differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_load.sh
+
+      - name: Native backend regression suite
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash Frond/.github/scripts/native-backend-suite.sh
+
+      - name: Self-hosting fixed point
+        shell: bash
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: |
+          set -euo pipefail
+          seed_dir="$(mktemp -d)"
+          trap 'rm -rf "$seed_dir"' EXIT
+          seed="$seed_dir/frondc.fndo"
+          (cd Frond/frondc && "$FROND" build -O 2 -o "$seed")
+          test -s "$seed"
+          python tests/scripts/native_selfhost.py "$seed" --host-frond "$FROND" --functional
+
+  # Exercise the archive layout before a tag is created. The release builder
+  # checks three native compiler generations, then this job extracts the
+  # actual tarball and compiles a program with no FRONDC_* lookup variables.
+  native-distribution:
+    name: standalone native compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CC: clang
+      CXX: clang++
+      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/llvm
+          ref: d011b746219a5a770aeb1616a4236e438bfc61db
+          path: llvm
+          sparse-checkout: |
+            llvm/LICENSE.TXT
+          sparse-checkout-cone-mode: false
+
+      - id: setup
+        uses: ./Frond/.github/actions/setup-frond
+        with:
+          rust-target: x86_64-unknown-linux-gnu
+          prefetch-triple: x86_64-unknown-linux-gnu
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Build standalone package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python Frond/.github/scripts/build-native-release.py \
+            --host "${{ steps.setup.outputs.frond-bin }}" \
+            --toolchain "$FRONDC_TOOLCHAIN" \
+            --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
+            --target x86_64-unknown-linux-gnu \
+            --source-root "$GITHUB_WORKSPACE/Frond" \
+            --output "$GITHUB_WORKSPACE/dist/fronc-x86_64-unknown-linux-gnu" \
+            --version "ci-${GITHUB_SHA::12}"
+
+      - name: Inspect the packaged archive
+        shell: bash
+        run: |
+          set -euxo pipefail
+          unset FRONDC_TOOLCHAIN FRONDC_STD_ROOT
+          package="$GITHUB_WORKSPACE/dist/fronc-x86_64-unknown-linux-gnu"
+          archive="$RUNNER_TEMP/fronc-x86_64-unknown-linux-gnu.tar.gz"
+          tar czf "$archive" -C "$package" .
+          extracted="$(mktemp -d)"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$extracted" "$work"' EXIT
+          tar xzf "$archive" -C "$extracted"
+          (cd "$extracted" && sha256sum --check MANIFEST.sha256)
+          compiler="$extracted/bin/fronc"
+          printf 'fun main(): void { }\n' > "$work/Main.frond"
+          (
+            cd "$work"
+            "$compiler" native Main.frond
+          )
+          test -s "$work/Main.o"
+          test -x "$work/Main"
+          "$work/Main"
+
+  differential-heavy:
+    name: Differential checks (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+
+      - id: setup
+        uses: ./Frond/.github/actions/setup-frond
+
+      - name: Type operation differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_tyops.sh
+
+      - name: Semantic analysis differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_sema.sh
+
+  linux-musl:
+    name: Linux x64 musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: clang
+      CXX: clang++
+      FROND_SKIP: crypto_primitives llvm_bind llvm_probe
+      FROND: ${{ github.workspace }}/Frond/core/target/x86_64-unknown-linux-musl/release/frond
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/tests
+          path: tests
+
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/apps
+          path: apps
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Set up Python for the TLS test server
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Frond/core
+
+      - name: Build engine
+        working-directory: Frond/core
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Functional tests
+        run: bash tests/scripts/run_functional.sh
+
+      - name: Negative tests
+        run: bash tests/negative/run.sh

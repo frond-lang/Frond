@@ -8,3 +8,5 @@ pub pack Tty
 pub pack Proc
 pub pack Info
 pub pack Os
+pub pack OsError
+pub pack Thread

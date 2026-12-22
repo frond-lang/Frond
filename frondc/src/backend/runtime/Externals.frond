@@ -1,0 +1,86 @@
+import backend.Llvm
+import std.collections.Map
+import std.ffi.FfiError
+
+var extern_llvm: Map<str, u64> = Map.empty<str, u64>()
+var extern_fts: Map<str, u64> = Map.empty<str, u64>()
+var extern_params: Map<str, u32[]> = Map.empty<str, u32[]>()
+
+// Track extern functions whose LLVM return type is void.
+var extern_voids: Map<str, bool> = Map.empty<str, bool>()
+
+// Only declarations explicitly requested by the application lowering may
+// receive a runtime body. Keep the exact LLVM handles across the change of
+// type environment, then consume each once when binding the private bodies.
+var pending_runtime: Map<str, u64> = Map.empty<str, u64>()
+
+pub fun begin_module(): void {
+    reset_externals()
+    pending_runtime = Map.empty<str, u64>()
+}
+
+pub fun runtime_fn(lib: Lib, module: u64, name: str, ft: u64): Throw<u64, FfiError> {
+    val known = pending_runtime.get(name) ?? 0u64
+    if known != 0 {
+        if Llvm.global_type(lib, known)? != ft { throw FfiError(Other, "incompatible runtime declaration: " + name) }
+        return Ok(known)
+    }
+    val f = Llvm.add_function(lib, module, name, ft)?
+    pending_runtime.set(name, f)
+    Ok(f)
+}
+
+pub fun needs_runtime(name: str): bool { pending_runtime.has(name) }
+
+pub fun has_pending_runtime(): bool { !pending_runtime.is_empty() }
+
+pub fun take_runtime_fn(name: str): u64 {
+    val f = pending_runtime.get(name) ?? 0u64
+    if f != 0 { pending_runtime.remove(name) }
+    f
+}
+
+pub fun check_runtime_bindings(): Throw<void, FfiError> {
+    if !pending_runtime.is_empty() {
+        throw FfiError(Other, "missing runtime definition for " + pending_runtime.keys()[0])
+    }
+    Ok(void)
+}
+
+// CRT and Win32 functions may be used by several native runtime emitters.
+// Add each external declaration once so LLVM does not suffix duplicate names.
+pub fun external_fn(lib: Lib, module: u64, cache: Map<str, u64>, name: str,
+    fn_type: u64): Throw<u64, FfiError> {
+    val key = "crtdecl:{name}"
+    val fnh = match cache.get(key) {
+        null => {
+            val added = Llvm.add_function(lib, module, name, fn_type)?
+            cache.set(key, added)
+            added
+        },
+        fnh => fnh ?? 0u64,
+    }
+    Ok(fnh)
+}
+
+// LLVM handles belong to the current module. Parameter types belong to this compilation’s TypeArena.
+pub fun reset_externals(): void {
+    extern_llvm = Map.empty<str, u64>()
+    extern_fts = Map.empty<str, u64>()
+    extern_params = Map.empty<str, u32[]>()
+    extern_voids = Map.empty<str, bool>()
+}
+
+// Keep Frond parameter types in the table and expand strings and arrays to C ABI pointer-and-length pairs at the call site.
+pub fun register_external(name: str, handle: u64, ft: u64, params: u32[], returns_void: bool): void {
+    extern_llvm.set(name, handle)
+    extern_fts.set(name, ft)
+    extern_params.set(name, params)
+    extern_voids.set(name, returns_void)
+}
+
+pub fun has_external(name: str): bool { extern_llvm.has(name) }
+pub fun external_handle(name: str): u64 { extern_llvm.get(name) ?? 0u64 }
+pub fun external_type(name: str): u64 { extern_fts.get(name) ?? 0u64 }
+pub fun external_params(name: str): u32[] { extern_params.get(name) ?? [] }
+pub fun external_returns_void(name: str): bool { extern_voids.get(name) == true }

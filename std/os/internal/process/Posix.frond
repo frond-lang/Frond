@@ -1,0 +1,243 @@
+import builtin.address.Raw.{raw_os___instant_now_ns, raw_copy, raw_load, raw_load32, raw_load8, raw_os_free, raw_store, raw_store32, raw_store8}
+import builtin.process.Raw.{raw_os_strlen, raw_os_setenv, raw_os_unsetenv, raw_os_readlink, raw_os_system, raw_os_kill, raw_os_usleep, raw_environment, raw_os_close, raw_os_fcntl, raw_os_memchr, raw_os_pipe, raw_os_posix_spawn_file_actions_addchdir_np, raw_os_posix_spawn_file_actions_addclose, raw_os_posix_spawn_file_actions_adddup2, raw_os_posix_spawn_file_actions_addopen, raw_os_posix_spawn_file_actions_destroy, raw_os_posix_spawn_file_actions_init, raw_os_posix_spawnp, raw_os_read, raw_os_waitpid}
+import std.core.mem.internal.Storage.{reserve, zeroed}
+import builtin.thread.Raw.{raw_darwin}
+import builtin.filesystem.Raw.{raw_os_realpath}
+import builtin.process.Raw.{raw_os__NSGetExecutablePath, raw_os_gethostname, raw_os_isatty, raw_os_sysconf}
+import std.os.internal.process.Process.{spawn_valid, valid_env_key}
+
+// LP64 POSIX process ABI.
+
+fun rt_os_is_tty(fd: i32): i32 { raw_os_isatty(fd) }
+
+fun rt_os_cpu_count(): i64 {
+    // _SC_NPROCESSORS_ONLN on Darwin and Linux.
+    raw_os_sysconf(if raw_darwin() != 0 { 58 } else { 84 })
+}
+
+fun rt_os_hostname_into(buf: u64, cap: u64): i64 {
+    if cap == 0 { return -2i64 }
+    if raw_os_gethostname(buf, cap) != 0 { return -1i64 }
+    // POSIX permits a truncated result without a trailing NUL.
+    val end = raw_os_memchr(buf, 0, cap)
+    if end == 0 { -2i64 } else { (end - buf) as i64 }
+}
+
+fun terminated(src: u64, n: u64): u64 {
+    val p = zeroed(n + 1)
+    if n > 0 { raw_copy(p, src, n) }
+    p
+}
+
+// Count separators first to avoid reserving one pointer per input byte.
+fun posix_vector(first: u64, blob: u64, size: u64): u64 {
+    var n = 0u64
+    var i = 0u64
+    while i < size {
+        if raw_load8(blob + i) == 0 { n = n + 1 }
+        i = i + 1
+    }
+    val vec = zeroed((n + 2) * 8)
+    var slot = vec
+    if first != 0 {
+        raw_store(slot, first)
+        slot = slot + 8
+    }
+    i = 0
+    while i < size {
+        raw_store(slot, blob + i)
+        slot = slot + 8
+        i = raw_os_memchr(blob + i, 0, size - i) - blob + 1
+    }
+    vec
+}
+
+fun pipe_fd(fd: i32): i32 {
+    var result = fd
+    if fd < 3 {
+        result = raw_os_fcntl(fd, 0, 3)
+        raw_os_close(fd)
+        if result < 0 { return -1 }
+    }
+    if raw_os_fcntl(result, 2, 1) == 0 { return result }
+    raw_os_close(result)
+    -1
+}
+
+fun launch_pipe(file: u64, argv: u64, env: u64, actions: u64): u64 {
+    val record = zeroed(32)
+    val fds = record + 8
+    if raw_os_pipe(fds) != 0 {
+        raw_os_free(record)
+        return 0u64
+    }
+    val rd = pipe_fd(raw_load32(fds) as i32)
+    val wr = pipe_fd(raw_load32(fds + 4) as i32)
+    // /dev/null with its trailing zero in caller-owned memory
+    val path = record + 16
+    raw_store(path, 0x6c756e2f7665642fu64)
+    raw_store8(path + 8, 108u8)
+    if rd >= 0 && wr >= 0 &&
+        raw_os_posix_spawn_file_actions_addopen(actions, 0, path, 0, 0) == 0 &&
+        raw_os_posix_spawn_file_actions_adddup2(actions, wr, 1) == 0 &&
+        raw_os_posix_spawn_file_actions_adddup2(actions, wr, 2) == 0 &&
+        raw_os_posix_spawn_file_actions_addclose(actions, rd) == 0 &&
+        raw_os_posix_spawn_file_actions_addclose(actions, wr) == 0 &&
+        raw_os_posix_spawnp(record, file, actions, 0, argv, env) == 0 {
+        raw_os_close(wr)
+        raw_store32(fds, rd as u32)
+        return record
+    }
+    if rd >= 0 { raw_os_close(rd) }
+    if wr >= 0 { raw_os_close(wr) }
+    raw_os_free(record)
+    0u64
+}
+
+fun spawn_child(prog: u64, pn: u64, args: u64, an: u64, dir: u64, dn: u64, env: u64, en: u64, capture: bool): u64 {
+    if !spawn_valid(prog, pn, args, an, dir, dn, env, en) { return 0u64 }
+    val file = terminated(prog, pn)
+    defer raw_os_free(file)
+    val cwd = terminated(dir, dn)
+    defer raw_os_free(cwd)
+    val argv = posix_vector(file, args, an)
+    defer raw_os_free(argv)
+    val vars = posix_vector(0, env, en)
+    defer raw_os_free(vars)
+    val envp = if en == 0 { raw_environment() } else { vars }
+    // glibc uses 80 bytes on LP64, Darwin stores an opaque pointer.
+    val actions = zeroed(88)
+    defer raw_os_free(actions)
+    if raw_os_posix_spawn_file_actions_init(actions) != 0 { return 0u64 }
+    defer raw_os_posix_spawn_file_actions_destroy(actions)
+    if dn != 0 && raw_os_posix_spawn_file_actions_addchdir_np(actions, cwd) != 0 { return 0u64 }
+    if capture { return launch_pipe(file, argv, envp, actions) }
+    val pid = actions + 80
+    if raw_os_posix_spawnp(pid, file, actions, 0, argv, envp) != 0 { return 0u64 }
+    raw_load32(pid) as u64
+}
+
+fun rt_os_process_wait(handle: u64): i32 {
+    val slot = reserve(4)
+    defer raw_os_free(slot)
+    if raw_os_waitpid(handle as i32, slot, 0) < 0 { return -1 }
+    decode_status(raw_load32(slot))
+}
+
+fun decode_status(status: u32): i32 {
+    val signal = status & 127
+    if signal == 0 { return ((status >> 8) & 255) as i32 }
+    if signal == 127 { return -1 }
+    (signal + 128) as i32
+}
+
+fun rt_os_process_close(handle: u64): i32 { 0 }
+
+fun rt_os_capture_read_into(handle: u64, buf: u64, n: u64): i64 {
+    val count = raw_os_read(raw_load32(handle + 8) as i32, buf, n)
+    if count > 0 { count } else { -1i64 }
+}
+
+fun rt_os_capture_finish(handle: u64): i32 {
+    val child = raw_load(handle)
+    raw_os_close(raw_load32(handle + 8) as i32)
+    raw_os_free(handle)
+    rt_os_process_wait(child)
+}
+
+fun rt_os_process_pid(handle: u64): i64 { handle as i64 }
+
+fun rt_os_process_wait_timeout(handle: u64, ms: i64): i32 {
+    val slot = reserve(4)
+    defer raw_os_free(slot)
+    val start = raw_os___instant_now_ns()
+    loop {
+        val pid = raw_os_waitpid(handle as i32, slot, 1)
+        if pid < 0 { return -1 }
+        if pid != 0 { return decode_status(raw_load32(slot)) }
+        val elapsed = (raw_os___instant_now_ns() - start) / 1000000
+        if ms <= elapsed { return -2 }
+        raw_os_usleep(1000)
+    }
+    -1
+}
+
+fun rt_os_process_kill(handle: u64): i32 {
+    if handle == 0 || handle > 2147483647 { return -1 }
+    raw_os_kill(handle as i32, 9)
+}
+
+fun rt_os_system(command: u64, len: u64): i32 {
+    if len != 0 && raw_os_memchr(command, 0, len) != 0 { return -1 }
+    val text = terminated(command, len)
+    defer raw_os_free(text)
+    val status = raw_os_system(text)
+    if status == -1 { -1 } else { decode_status(status as u32) }
+}
+
+fun rt_os_executable_into(buf: u64, len: u64): i64 {
+    if raw_darwin() != 0 {
+        // dyld takes a uint32_t capacity and includes the trailing NUL.
+        val capacity = reserve(4)
+        defer raw_os_free(capacity)
+        raw_store32(capacity, len as u32)
+        if raw_os__NSGetExecutablePath(buf, capacity) != 0 { return -2i64 }
+        // Keep dyld's path if the executable has since moved or been removed.
+        val resolved = raw_os_realpath(buf, 0)
+        if resolved == 0 { return raw_os_strlen(buf) as i64 }
+        defer raw_os_free(resolved)
+        val n = raw_os_strlen(resolved)
+        if n > len { return -2i64 }
+        raw_copy(buf, resolved, n)
+        return n as i64
+    }
+    // /proc/self/exe, including its terminator, on little-endian targets.
+    val path = reserve(16)
+    defer raw_os_free(path)
+    raw_store(path, 0x65732f636f72702fu64)
+    raw_store(path + 8, 0x00006578652f666cu64)
+    val size = raw_os_readlink(path, buf, len)
+    if size >= 0 && size as u64 == len { return -2i64 }
+    size
+}
+
+fun rt_os_env_vars_count(): i64 {
+    val env = raw_environment()
+    if env == 0 { return 0i64 }
+    var count = 0u64
+    while raw_load(env + count * 8) != 0 { count = count + 1 }
+    count as i64
+}
+
+fun rt_os_env_var_get_into(index: i64, buf: u64, cap: u64): i64 {
+    var entry = raw_environment()
+    if entry == 0 || index < 0 { return -1i64 }
+    var i = 0i64
+    while i < index {
+        if raw_load(entry) == 0 { return -1i64 }
+        entry = entry + 8
+        i = i + 1
+    }
+    val text = raw_load(entry)
+    if text == 0 { return -1i64 }
+    val n = raw_os_strlen(text)
+    if n >= cap { return -2i64 }
+    raw_copy(buf, text, n)
+    n as i64
+}
+
+fun rt_os_env_set(key: u64, n: u64, value: u64, len: u64): i32 {
+    if !valid_env_key(key, n) || (len > 0 && raw_os_memchr(value, 0, len) != 0) { return -1 }
+    val k = terminated(key, n)
+    defer raw_os_free(k)
+    val v = terminated(value, len)
+    defer raw_os_free(v)
+    raw_os_setenv(k, v, 1)
+}
+
+fun rt_os_env_remove(key: u64, n: u64): i32 {
+    if !valid_env_key(key, n) { return -1 }
+    val k = terminated(key, n)
+    defer raw_os_free(k)
+    raw_os_unsetenv(k)
+}

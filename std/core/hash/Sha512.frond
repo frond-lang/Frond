@@ -1,6 +1,6 @@
 // Sha512.frond — SHA-512 / SHA-384 digests (part of std.core.hash)
 //
-// Both sit on the embedded-C __sha512_into (builtin/crypto, one body with
+// Both sit on the __sha512_into (builtin/crypto, one body with
 // an is384 variant selector); this file is the thin width-facing wrapper.
 
 // SHA-512 digest of a byte array (64 bytes out).

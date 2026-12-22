@@ -78,13 +78,45 @@ impl<'a> IrBuilder<'a> {
                 match self.lookup_global_var(name) {
                     Some(slot) => self.compile_global_load(slot),
                     None => {
+                        // A named function used as a value (e.g. Thread.spawn(work))
+                        // uses the same callable representation as a capture-free
+                        // lambda. Respect lexical shadowing and module resolution.
+                        if self.expr_type_handle(expr_id).is_some_and(|ty| {
+                            matches!(self.type_arena.get(ty), crate::types::Type::Fn(_))
+                        }) {
+                            match self.resolve_func("function_value", name, None, None) {
+                                Some(Ok(subgraph_id)) => {
+                                    let arity = self.graph.subgraphs[subgraph_id.0 as usize].param_count;
+                                    let inputs_offset = self.graph.inputs_pool.push(&[]);
+                                    let node = self.graph.add_node(Node {
+                                        kind: NodeKind::BinOp,
+                                        input_count: 0,
+                                        inputs_offset,
+                                        compute_fn: CF_CLOSURE_CONSTRUCT,
+                                    });
+                                    self.graph.set_closure_info(node, ClosureInfo {
+                                        subgraph_id, arity, self_upvalue_idx: -1,
+                                    });
+                                    return node;
+                                }
+                                Some(Err(diag)) => self.errors.push(diag),
+                                None => {}
+                            }
+                        }
                         // Nullary ADT / type constructor detection: when an Ident is neither a
                         // local nor a global variable, check whether it is a nullary constructor
                         // (e.g. `Lt`/`Leaf`/`Red`) and compile it as a nullary construct node.
                         // Parameterized constructors (non-empty `field_names`) are not handled
                         // here (they go through the `Call` path with arguments).
                         // A newtype always has an inner value, so it can never be nullary.
-                        let tf_info = self.lookup_constructor_field_names(name)
+                        // S2 ID path first (NAME_RESOLUTION_PLAN): sema's expected-type
+                        // adjudication (infer_nullary_ctor_with_expected) recorded the owning
+                        // type — the bare-name ctor tables below are first-wins and pick the
+                        // WRONG entry under cross-module same-named constructors (case #0:
+                        // nullary `TDK.TAdt` vs unary `Ty.TAdt` silently compiled to void).
+                        let tf_info = self
+                            .ctor_tf_info_from_resolution(expr_id, name, 0)
+                            .or_else(|| self.lookup_constructor_field_names(name))
                             .or_else(|| self.lookup_type_field_names(name));
                         match tf_info {
                             Some(info) if info.field_names.is_empty() && info.kind != RecordLitKind::Newtype => {
@@ -100,10 +132,35 @@ impl<'a> IrBuilder<'a> {
                                     field_names: Vec::new(),
                                     constructor: name.to_string(),
                                     kind: info.kind,
+                    field_tags: Vec::new(),
                                 });
                                 node
                             }
-                            _ => self.compile_const(),
+                            Some(_) => {
+                                // A constructor with fields referenced as a bare VALUE.
+                                // The old silent `compile_const()` produced a void that
+                                // surfaced as far-away non-exhaustive match panics —
+                                // report at the reference site instead. EXEMPT module
+                                // receivers (`Path.from(..)`: the Ident names a module
+                                // AND its type; Path 0 never consumes the compiled
+                                // receiver node, so the void was harmless there).
+                                let is_module_recv = {
+                                    let key = crate::sema::Sema::module_expr_key(
+                                        self.expr_key_module(),
+                                        expr_id.0 as u64,
+                                    );
+                                    self.sema.module_func_recv_exprs.contains(&key)
+                                };
+                                if !is_module_recv {
+                                    let sp = self.current_module().arena.expr(expr_id).span;
+                                    self.errors.push(format!(
+                                        "constructor '{}' requires arguments; it is not a value at {}:{} [mod={}]",
+                                        name, sp.line, sp.column, self.current_module().name
+                                    ));
+                                }
+                                self.compile_const()
+                            }
+                            None => self.compile_const(),
                         }
                     }
                 }

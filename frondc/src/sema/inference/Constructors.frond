@@ -1,0 +1,207 @@
+import std.collections.List
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{TypeArena, adt_parts, generic_parts, make_adt, resolve}
+import sema.Data
+import sema.Semares.{SemaRes, cached_tail_seg, ctor_defs_of, find_last_sub, resolve_module_qualifier, resolve_type_key, type_def_idx}
+import sema.Ictx.{ICtx}
+
+// Resolve a constructor from its qualified name and expected type.
+
+// Resolve Type.Ctor to the constructor’s owning type and field representations.
+pub fun check_qualified_ctor(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: str): QC? {
+    val canonical = resolve_type_key(s, type_name)
+    match type_def_idx(s, canonical) {
+        null => { null }
+        type_idx => {
+            match s.type_defs.get(type_idx as usize) {
+                null => { null }
+                def => {
+                    var ci: usize = 0
+                    while ci < def.constructors.len() {
+                        val ctor = def.constructors[ci]
+                        if ctor.name == ctor_name {
+                            return QC(ctor.type_name, ctor.field_type_reprs)
+                        }
+                        ci = ci + 1
+                    }
+                    null
+                },
+            }
+        },
+    }
+}
+
+pub type QC = QC(pub type_name: str, pub field_reprs: TR[])
+
+// Disambiguate constructors by name and expected type. For qualified names, anchor lookup to the module qualifier.
+pub fun find_ctor_def(ctx: ICtx, a: TypeArena, s: SemaRes, ctor_name: str, expected_ty: u32): Ctor? {
+    if Str.contains(ctor_name, ".") {
+        val bare = cached_tail_seg(s, ctor_name)
+        val pos = find_last_sub(ctor_name, ".")
+        val qual = Str.substring(ctor_name, 0, pos as usize)
+        val anchor = resolve_module_qualifier(s, s.current_module_name, qual)
+        val all = ctor_defs_of(s, bare)
+        val cands = List.empty<Ctor>()
+        var i: usize = 0
+        while i < all.len() {
+            val c = all.get(i) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
+            var in_module = false
+            match anchor {
+                null => { in_module = false }
+                QRes(_, true) => { in_module = !Str.contains(c.type_name, ".") }
+                QRes(anchor_path, false) => {
+                    in_module = Str.starts_with(c.type_name, "{anchor_path}.")
+                },
+            }
+            if in_module {
+                cands.push(c)
+            }
+            i = i + 1
+        }
+        if cands.len() == 1 {
+            return cands.get(0)
+        }
+        if cands.len() > 1 {
+            val exp_resolved = resolve(a, expected_ty)
+            match Arena.get(a, exp_resolved) {
+                TAdt(_) => {
+                    val exp_type_name = adt_parts(a, exp_resolved).a
+                    var ci: usize = 0
+                    var hit: Ctor? = null
+                    var hits: i64 = 0
+                    while ci < cands.len() {
+                        val c = cands.get(ci) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
+                        if c.type_name == exp_type_name {
+                            hit = if true { c } else { null }
+                            hits = hits + 1
+                        }
+                        ci = ci + 1
+                    }
+                    if hits == 1 {
+                        return hit
+                    }
+                }
+                _ => {},
+            }
+        }
+        if cands.len() > 0 {
+            return cands.get(0)
+        }
+        return null
+    }
+    val cands = ctor_defs_of(s, ctor_name)
+    if cands.len() <= 1 {
+        if cands.len() == 1 {
+            return cands.get(0)
+        }
+        return null
+    }
+    // Disambiguate using the expected type.
+    val exp_resolved = resolve(a, expected_ty)
+    match Arena.get(a, exp_resolved) {
+        TAdt(_) => {
+            val exp_type_name = adt_parts(a, exp_resolved).a
+            var ci: usize = 0
+            var hit: Ctor? = null
+            var hits: i64 = 0
+            while ci < cands.len() {
+                val c = cands.get(ci) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
+                if c.type_name == exp_type_name {
+                    hit = if true { c } else { null }
+                    hits = hits + 1
+                }
+                ci = ci + 1
+            }
+            if hits == 1 {
+                return hit
+            }
+        },
+        _ => {},
+    }
+    cands.get(0)
+}
+
+pub fun is_upper_name(name: str): bool {
+    val b = name.bytes()
+    if b.len() == 0 {
+        return false
+    }
+    b[0] >= 65 && b[0] <= 90
+}
+
+// Positional patterns store field indexes as decimal strings. Empty or non-numeric field names have no positional index.
+pub fun dec_idx_local(name: str): i64? {
+    val b = name.bytes()
+    if b.len() == 0 {
+        return null
+    }
+    var v: i64 = 0
+    var i: usize = 0
+    while i < b.len() {
+        val c = b[i]
+        if c < 48 || c > 57 {
+            return null
+        }
+        v = v * 10 + ((c - 48) as i64)
+        i = i + 1
+    }
+    v
+}
+
+// A zero-argument constructor has no arguments from which to infer generic parameters. Use the expected ADT type.
+pub fun infer_nullary_ctor_with_expected(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
+    name: str, expected: u32): u32? {
+    val ctors = ctor_defs_of(s, name)
+    if ctors.len() == 0 {
+        return null
+    }
+    var is_nullary = false
+    var ci: usize = 0
+    while ci < ctors.len() && !is_nullary {
+        val c = ctors.get(ci) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
+        if c.field_type_reprs.len() == 0 {
+            is_nullary = true
+        }
+        ci = ci + 1
+    }
+    if !is_nullary {
+        return null
+    }
+    val exp_resolved = resolve(a, expected)
+    var exp_type_name = ""
+    var exp_args: u32[] = []
+    match Arena.get(a, exp_resolved) {
+        TAdt(_) => {
+            val p = adt_parts(a, exp_resolved)
+            exp_type_name = p.a
+            exp_args = p.b
+        },
+        TGeneric(_) => {
+            val p = generic_parts(a, exp_resolved)
+            exp_type_name = p.a
+            exp_args = p.b
+        },
+        _ => { return null }
+    }
+    // For same-named constructors, prefer a zero-argument constructor whose type matches the expected type.
+    var type_name = ""
+    var matched = false
+    ci = 0
+    while ci < ctors.len() && !matched {
+        val c = ctors.get(ci) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
+        if c.field_type_reprs.len() == 0 && c.type_name == exp_type_name {
+            type_name = c.type_name
+            matched = true
+        }
+        ci = ci + 1
+    }
+    if !matched {
+        if ctors.len() == 1 {
+            type_name = (ctors.get(0) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")).type_name
+        } else {
+            return null
+        }
+    }
+    make_adt(a, type_name, exp_args)
+}

@@ -1,0 +1,358 @@
+import backend.Llvm
+import syntax.Ast
+import sema.Semares
+import types.Arena
+import types.Ty
+import std.collections.Map
+import std.core.types.Str
+import std.io.Fs
+import std.io.Path
+import module.Loader.{join_path}
+import module.Manifest.{parent_dir_of}
+import backend.Target.{current_module, target_data, target_windows}
+import backend.layout.Aggregate.{field_index, init_record, record_header, record_layout}
+import backend.layout.Scalar.{is_agg_kind, llty_for, opaque_ptr, tmp, ty_kind, void_ir_value}
+import backend.layout.Types.{agg_kind, llty_for_h}
+import backend.lower.Strings.{str_concat, str_lit_global}
+import backend.lower.Variants.{adt_ctor_build, throw_arm_layout, throw_box_val}
+import backend.runtime.Tracing.{tracing}
+import backend.runtime.Alloc.{alloc_buffer, alloc_variant, call_alloc, release_buffer}
+import backend.runtime.Externals.{external_fn, runtime_fn}
+import std.ffi.FfiError
+
+// Frond strings store their bytes inline at offset 8. OS loader calls need
+// a trailing NUL and keep neither the path nor the symbol name after return.
+pub fun loader_c_string(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, value: u64): Throw<u64, FfiError> {
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val len = Llvm.build_load(lib, b, i64ty, value, "byte_length")?
+    val size = Llvm.build_add(lib, b, len, Llvm.const_int(lib, i64ty, 1u64, false)?, "capacity")?
+    val dest = alloc_buffer(lib, b, size)?
+    val data = Llvm.build_inbounds_gep2(lib, b, i8ty, value,
+        [Llvm.const_int(lib, i64ty, 8u64, false)?], "utf8")?
+    val ft = Llvm.function_type(lib, ptrty, [ptrty, ptrty, i64ty], false)?
+    val copy = external_fn(lib, current_module(), cache, "memcpy", ft)?
+    Llvm.build_call2(lib, b, ft, copy, [dest, data, len], "copied")?
+    val end = Llvm.build_inbounds_gep2(lib, b, i8ty, dest, [len], "terminator")?
+    Llvm.build_store(lib, b, Llvm.const_int(lib, i8ty, 0u64, false)?, end)?
+    Ok(dest)
+}
+
+// Ask Win32 for the exact UTF-16 capacity (including NUL) before loading.
+fun open_windows_library(lib: Lib, ctx: u64, b: u64, fref: u64, cache: Map<str, u64>,
+    name: u64): Throw<u64, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i32ty = llty_for(lib, ctx, cache, TI32)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val nil = Llvm.const_null(lib, ptrty)?
+    val zero = Llvm.const_int(lib, i32ty, 0u64, false)?
+    val slot = Llvm.build_alloca(lib, b, ptrty, "module_handle")?
+    Llvm.build_store(lib, b, nil, slot)?
+    val ft = Llvm.function_type(lib, i32ty, [i32ty, i32ty, ptrty, i32ty, ptrty, i32ty], false)?
+    val decode = external_fn(lib, current_module(), cache, "MultiByteToWideChar", ft)?
+    val utf8 = Llvm.const_int(lib, i32ty, 65001u64, false)?
+    val strict = Llvm.const_int(lib, i32ty, 8u64, false)?
+    val nul_terminated = Llvm.const_int_str(lib, i32ty, "-1", 10u8)?
+    val units = Llvm.build_call2(lib, b, ft, decode, [utf8, strict, name, nul_terminated, nil, zero], "units")?
+    val convert = Llvm.append_block(lib, ctx, fref, "lib.convert")?
+    val load = Llvm.append_block(lib, ctx, fref, "lib.load")?
+    val release = Llvm.append_block(lib, ctx, fref, "lib.release")?
+    val done = Llvm.append_block(lib, ctx, fref, "lib.decoded")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, units, zero, 33u32, "valid")?, convert, done)?
+    Llvm.position_builder_at_end(lib, b, convert)?
+    val size = Llvm.build_mul(lib, b, Llvm.build_zext(lib, b, units, i64ty, "count")?,
+        Llvm.const_int(lib, i64ty, 2u64, false)?, "bytes")?
+    val wide = alloc_buffer(lib, b, size)?
+    val decoded = Llvm.build_call2(lib, b, ft, decode, [utf8, strict, name, nul_terminated, wide, units], "decoded")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, decoded, units, 32u32, "complete")?, load, release)?
+    Llvm.position_builder_at_end(lib, b, load)?
+    val open_ft = Llvm.function_type(lib, ptrty, [ptrty], false)?
+    val open_fn = external_fn(lib, current_module(), cache, "LoadLibraryW", open_ft)?
+    Llvm.build_store(lib, b, Llvm.build_call2(lib, b, open_ft, open_fn, [wide], "handle")?, slot)?
+    Llvm.build_br(lib, b, release)?
+    Llvm.position_builder_at_end(lib, b, release)?
+    release_buffer(lib, ctx, b, cache, wide)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    Llvm.build_load(lib, b, ptrty, slot, "loaded")
+}
+
+// The loader uses logical names for imports and the source path for the
+// entry. Refresh these roots on every entry of a multi-file invocation.
+var entry_key: str = ""
+var entry_file: str = ""
+var std_dir: str = ""
+
+pub fun set_library_sources(key: str, file: str, std_root: str): void {
+    entry_key = key
+    entry_file = file
+    std_dir = std_root
+}
+
+fun library_source(owner: str): str {
+    if owner == entry_key { return entry_file }
+    if Str.starts_with(owner, "std/") { return join_path(std_dir, Str.substring(owner, 4, owner.len())) }
+    join_path(parent_dir_of(entry_file), owner)
+}
+
+// Resource identity is relative to the declaring module. Keep the bytes out
+// of the string interner and pass their exact length, including interior NULs.
+pub fun lower_lib_embed(lib: Lib, ctx: u64, b: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, owner: str, asset: str, ret_h: u32): Throw<u64, FfiError> {
+    val file = if Path.from(asset).is_absolute_path() { asset } else { join_path(parent_dir_of(library_source(owner)), asset) }
+    val key = "embedded:" + file
+    var image = cache.get(key) ?? 0u64
+    var size = cache.get("size:" + key) ?? 0u64
+    if image == 0 {
+        val data = match Fs.read_file_bytes(Path.from(file)).await() {
+            Ok(bytes) => bytes
+            Error(e) => throw FfiError(Other, "Lib.embed cannot read '{file}': {e.message}")
+        }
+        size = data.len() as u64
+        val ty = Llvm.array_type2(lib, Llvm.int_type(lib, ctx, 8u32)?, size)?
+        image = Llvm.add_global(lib, current_module(), ty, ".frond.resource")?
+        Llvm.set_linkage_private(lib, image)?
+        Llvm.set_global_constant(lib, image, true)?
+        val bytes_fn: ForeignFn<u64> = lib.lookup("LLVMConstStringInContext2", "u64, cbuf, usize, u32")?
+        val value = if size == 0 { Llvm.const_null(lib, ty)? } else { bytes_fn.call(ctx, data, data.len(), 1u32)? }
+        Llvm.set_initializer(lib, image, value)?
+        cache.set(key, image)
+        cache.set("size:" + key, size)
+    }
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val context = Llvm.build_alloca(lib, b, ptr, "embed.context")?
+    Llvm.build_store(lib, b, Llvm.const_null(lib, ptr)?, context)?
+    val ft = Llvm.function_type(lib, ptr, [ptr, word, ptr], false)?
+    val load = runtime_fn(lib, current_module(), "__embed_open", ft)?
+    val handle = Llvm.build_call2(lib, b, ft, load, [image, Llvm.const_int(lib, word, size, false)?, context], "embedded")?
+    val close_type = Llvm.function_type(lib, Llvm.i32_type(lib, ctx)?, [ptr], false)?
+    val close = runtime_fn(lib, current_module(), "__embed_close", close_type)?
+    finish_library(lib, ctx, b, fref, cache, a, s, handle, close, Llvm.build_load(lib, b, ptr, context, "cleanup")?,
+        str_lit_global(lib, ctx, cache, asset)?, "Lib.embed failed for ", ret_h)
+}
+
+pub fun lower_lib_open(lib: Lib, ctx: u64, b: u64, fref: u64,
+    cache: Map<str, u64>, a: TypeArena, s: SemaRes, path: u64, ret_h: u32): Throw<u64, FfiError> {
+    val name = loader_c_string(lib, ctx, b, cache, path)?
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val handle = if target_windows() {
+        open_windows_library(lib, ctx, b, fref, cache, name)?
+    } else {
+        val i32ty = llty_for(lib, ctx, cache, TI32)?
+        val ft = Llvm.function_type(lib, ptrty, [ptrty, i32ty], false)?
+        val open_fn = external_fn(lib, current_module(), cache, "dlopen", ft)?
+        Llvm.build_call2(lib, b, ft, open_fn, [name, Llvm.const_int(lib, i32ty, 2u64, false)?], "loaded")?
+    }
+    release_buffer(lib, ctx, b, cache, name)?
+    val close_type = Llvm.function_type(lib, Llvm.i32_type(lib, ctx)?, [ptrty], false)?
+    val close_name = if target_windows() { "FreeLibrary" } else { "dlclose" }
+    val close = external_fn(lib, current_module(), cache, close_name, close_type)?
+    finish_library(lib, ctx, b, fref, cache, a, s, handle, close, handle, path, "Lib.open failed for ", ret_h)
+}
+
+fun finish_library(lib: Lib, ctx: u64, b: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, handle: u64, close: u64, argument: u64,
+    path: u64, failure: str, ret_h: u32): Throw<u64, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val parts = Arena.thr_parts(a, Arena.resolve(a, ret_h))
+    val result = Llvm.build_alloca(lib, b, ptrty, "lib.result")?
+    val failed = Llvm.append_block(lib, ctx, fref, "lib.error")?
+    val succeeded = Llvm.append_block(lib, ctx, fref, "lib.ok")?
+    val done = Llvm.append_block(lib, ctx, fref, "lib.done")?
+    val nil = Llvm.const_null(lib, ptrty)?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, handle, nil, 32u32, "failed")?, failed, succeeded)?
+    Llvm.position_builder_at_end(lib, b, succeeded)?
+    // Aliases share this cell. Closing it sets the handle to null for all users.
+    val cell = if tracing() {
+        val ft = Llvm.function_type(lib, ptrty, [ptrty, ptrty, ptrty], false)?
+        val open = runtime_fn(lib, current_module(), "__frond_gc_library", ft)?
+        Llvm.build_call2(lib, b, ft, open, [handle, close, argument], "lib.cell")?
+    } else {
+        val layout = Llvm.struct_type(lib, ctx, [ptrty, ptrty, ptrty])?
+        val raw = call_alloc(lib, ctx, cache, b, Llvm.abi_size_of_type(lib, target_data(), layout)?)?
+        Llvm.build_store(lib, b, handle, raw)?
+        Llvm.build_store(lib, b, close, Llvm.build_struct_gep(lib, b, layout, raw, 1u32, "disposer")?)?
+        Llvm.build_store(lib, b, argument, Llvm.build_struct_gep(lib, b, layout, raw, 2u32, "cleanup")?)?
+        raw
+    }
+    Llvm.build_store(lib, b, throw_box_val(lib, ctx, b, cache, a, s, cell, parts.a, false)?, result)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, failed)?
+    val idx = Semares.adt_ctor_index(s, "FfiErrorKind", "OpenFailed")
+    val kind = adt_ctor_build(lib, ctx, b, cache, a, s, "FfiErrorKind", idx, [])?
+    val prefix = str_lit_global(lib, ctx, cache, failure)?
+    val msg = str_concat(lib, ctx, b, cache, prefix, path)?
+    val error_h = Arena.make_adt(a, "FfiError", [])
+    val layout = record_layout(lib, ctx, cache, a, s, "FfiError")?
+    val payload = alloc_variant(lib, ctx, cache, b, layout, Llvm.abi_size_of_type(lib, target_data(), layout)?)?
+    init_record(lib, ctx, b, a, s, error_h, payload)?
+    val header = record_header(a, error_h)
+    val kind_idx = field_index(a, s, error_h, "kind")
+    val msg_idx = field_index(a, s, error_h, "message")
+    val kind_slot = Llvm.build_struct_gep(lib, b, layout, payload, header + (kind_idx as u32), "kind")?
+    val msg_slot = Llvm.build_struct_gep(lib, b, layout, payload, header + (msg_idx as u32), "message")?
+    Llvm.build_store(lib, b, kind, kind_slot)?
+    Llvm.build_store(lib, b, msg, msg_slot)?
+    Llvm.build_store(lib, b, throw_box_val(lib, ctx, b, cache, a, s, payload, parts.b, true)?, result)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    Llvm.build_load(lib, b, ptrty, result, "lib_result")
+}
+
+// In tracing mode Lib contains a pointer to the shared RC control block.
+// ForeignFn holds the same control block independently of the Lib wrapper.
+pub fun library_handle(lib: Lib, b: u64, ptr: u64, cell: u64): Throw<u64, FfiError> {
+    val raw = Llvm.build_load(lib, b, ptr, cell, "library")?
+    if tracing() { return Llvm.build_load(lib, b, ptr, raw, "handle") }
+    Ok(raw)
+}
+
+pub fun export_symbol(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, cell: u64, addr: u64): Throw<void, FfiError> {
+    if tracing() {
+        val p = opaque_ptr(lib, ctx, cache)?
+        val ft = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [p, p], false)?
+        val export_fn = runtime_fn(lib, current_module(), "__frond_gc_export", ft)?
+        Llvm.build_call2(lib, b, ft, export_fn, [cell, addr], "")?
+    }
+    Ok(void)
+}
+
+pub fun lib_symbol_ir(lib: Lib, ctx: u64, b: u64, fref: u64,
+    cache: Map<str, u64>, cell: u64, symbol: u64): Throw<u64, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val nil = Llvm.const_null(lib, ptrty)?
+    val addr = Llvm.build_alloca(lib, b, ptrty, "address")?
+    Llvm.build_store(lib, b, nil, addr)?
+    val handle = library_handle(lib, b, ptrty, cell)?
+    val search = Llvm.append_block(lib, ctx, fref, "lib.search")?
+    val done = Llvm.append_block(lib, ctx, fref, "lib.searched")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, handle, nil, 32u32, "closed")?, done, search)?
+    Llvm.position_builder_at_end(lib, b, search)?
+    val name = loader_c_string(lib, ctx, b, cache, symbol)?
+    val ft = Llvm.function_type(lib, ptrty, [ptrty, ptrty], false)?
+    val fn_name = if target_windows() { "GetProcAddress" } else { "dlsym" }
+    val lookup = external_fn(lib, current_module(), cache, fn_name, ft)?
+    Llvm.build_store(lib, b, Llvm.build_call2(lib, b, ft, lookup, [handle, name], "symbol")?, addr)?
+    release_buffer(lib, ctx, b, cache, name)?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    Llvm.build_load(lib, b, ptrty, addr, "symbol_address")
+}
+
+pub fun lower_lib_close(lib: Lib, ctx: u64, b: u64, fref: u64,
+    cache: Map<str, u64>, cell: u64): Throw<u64, FfiError> {
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val nil = Llvm.const_null(lib, ptrty)?
+    if tracing() {
+        val t = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [ptrty], false)?
+        val release = runtime_fn(lib, current_module(), "__frond_gc_close", t)?
+        Llvm.build_call2(lib, b, t, release, [cell], "")?
+        return void_ir_value(lib, ctx, cache)
+    }
+    val handle = Llvm.build_load(lib, b, ptrty, cell, "handle")?
+    val close = Llvm.append_block(lib, ctx, fref, "lib.close")?
+    val done = Llvm.append_block(lib, ctx, fref, "lib.closed")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, handle, nil, 32u32, "closed")?, done, close)?
+    Llvm.position_builder_at_end(lib, b, close)?
+    Llvm.build_store(lib, b, nil, cell)?
+    val ft = Llvm.function_type(lib, llty_for(lib, ctx, cache, TI32)?, [ptrty], false)?
+    val layout = Llvm.struct_type(lib, ctx, [ptrty, ptrty, ptrty])?
+    val close_fn = Llvm.build_load(lib, b, ptrty, Llvm.build_struct_gep(lib, b, layout, cell, 1u32, tmp())?, "disposer")?
+    val argument = Llvm.build_load(lib, b, ptrty, Llvm.build_struct_gep(lib, b, layout, cell, 2u32, tmp())?, "cleanup")?
+    Llvm.build_call2(lib, b, ft, close_fn, [argument], "released")?
+    Llvm.build_br(lib, b, done)?
+    Llvm.position_builder_at_end(lib, b, done)?
+    void_ir_value(lib, ctx, cache)
+}
+
+pub fun ffi_error_throw(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, result_h: u32, kind_name: str,
+    message: str): Throw<u64, FfiError> {
+    val result_parts = Arena.thr_parts(a, Arena.resolve(a, result_h))
+    val kind_index = Semares.adt_ctor_index(s, "FfiErrorKind", kind_name)
+    val error_layout = record_layout(lib, ctx, cache, a, s, "FfiError")?
+    val throw_layout = throw_arm_layout(lib, ctx, cache, a, s, result_parts.b, true)?
+    val key = "ffi.error:{kind_index}:{error_layout}:{throw_layout}:{message}"
+    val ft = Llvm.function_type0(lib, opaque_ptr(lib, ctx, cache)?, false)?
+    match cache.get(key) {
+        null => {}
+        found => { return Llvm.build_call2_0(lib, builder, ft, found ?? 0u64, tmp()) }
+    }
+    // Each failure still constructs fresh language values. Share only the code.
+    val helper = Llvm.add_function(lib, current_module(), ".ffi.error", ft)?
+    Llvm.set_linkage_private(lib, helper)?
+    val helper_builder = Llvm.create_builder(lib, ctx)?
+    val block = Llvm.append_block(lib, ctx, helper, "entry")?
+    Llvm.position_builder_at_end(lib, helper_builder, block)?
+    val kind_value = adt_ctor_build(lib, ctx, helper_builder, cache, a, s,
+        "FfiErrorKind", kind_index, [])?
+    val error_size = Llvm.abi_size_of_type(lib, target_data(), error_layout)?
+    val error_value = alloc_variant(lib, ctx, cache, helper_builder, error_layout, error_size)?
+    val error_h = Arena.make_adt(a, "FfiError", [])
+    init_record(lib, ctx, helper_builder, a, s, error_h, error_value)?
+    val header = record_header(a, error_h)
+    val kind_idx = field_index(a, s, error_h, "kind")
+    val msg_idx = field_index(a, s, error_h, "message")
+    val kind_slot = Llvm.build_struct_gep(lib, helper_builder, error_layout, error_value,
+        header + (kind_idx as u32), tmp())?
+    Llvm.build_store(lib, helper_builder, kind_value, kind_slot)?
+    val message_value = str_lit_global(lib, ctx, cache, message)?
+    val message_slot = Llvm.build_struct_gep(lib, helper_builder, error_layout, error_value,
+        header + (msg_idx as u32), tmp())?
+    Llvm.build_store(lib, helper_builder, message_value, message_slot)?
+    val error = throw_box_val(lib, ctx, helper_builder, cache, a, s, error_value, result_parts.b, true)?
+    Llvm.build_ret(lib, helper_builder, error)?
+    Llvm.dispose_builder(lib, helper_builder)
+    cache.set(key, helper)
+    Llvm.build_call2_0(lib, builder, ft, helper, tmp())
+}
+
+// Native ForeignFn values retain both the symbol and shared library cell.
+pub fun foreign_fn_layout(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<u64, FfiError> {
+    match cache.get("foreign_fn.native") {
+        null => {
+            val ptr = opaque_ptr(lib, ctx, cache)?
+            val layout = Llvm.struct_type(lib, ctx, [ptr, ptr])?
+            cache.set("foreign_fn.native", layout)
+            Ok(layout)
+        }
+        layout => Ok(layout ?? 0u64)
+    }
+}
+
+pub fun foreign_fn_box(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    symbol: u64, library_cell: u64): Throw<u64, FfiError> {
+    val layout = foreign_fn_layout(lib, ctx, cache)?
+    val size = Llvm.abi_size_of_type(lib, target_data(), layout)?
+    if tracing() {
+        val p = opaque_ptr(lib, ctx, cache)?
+        val ft = Llvm.function_type(lib, p, [p, p], false)?
+        val retain = runtime_fn(lib, current_module(), "__frond_gc_symbol", ft)?
+        return Llvm.build_call2(lib, builder, ft, retain, [symbol, library_cell], "lib.fn")
+    }
+    val value = call_alloc(lib, ctx, cache, builder, size)?
+    val symbol_slot = Llvm.build_struct_gep(lib, builder, layout, value, 0u32, tmp())?
+    val library_slot = Llvm.build_struct_gep(lib, builder, layout, value, 1u32, tmp())?
+    Llvm.build_store(lib, builder, symbol, symbol_slot)?
+    Llvm.build_store(lib, builder, library_cell, library_slot)?
+    Ok(value)
+}
+
+pub fun ffi_value_llvm_type(lib: Lib, ctx: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, h: u32): Throw<u64, FfiError> {
+    val rh = Arena.resolve(a, h)
+    val raw = Arena.get(a, rh)
+    if ty_kind(raw) == 4 {
+        return Llvm.void_type(lib, ctx)
+    }
+    if ty_kind(raw) == 2 {
+        return llty_for(lib, ctx, cache, TU8)
+    }
+    val is_ref = match raw { TRef(_) => true, _ => false }
+    if is_agg_kind(agg_kind(a, s, rh)) || is_ref {
+        return opaque_ptr(lib, ctx, cache)
+    }
+    llty_for_h(lib, ctx, cache, a, s, rh)
+}

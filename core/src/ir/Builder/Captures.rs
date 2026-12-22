@@ -103,7 +103,7 @@ impl<'a> IrBuilder<'a> {
             | crate::ast::Ast::Expr::Lazy(inner) => {
                 self.collect_free_idents_expr(*inner, names);
             }
-            // Elvis: `lhs ?: rhs`.
+            // Elvis: `lhs ?? rhs`.
             crate::ast::Ast::Expr::Elvis { lhs, rhs } => {
                 self.collect_free_idents_expr(*lhs, names);
                 self.collect_free_idents_expr(*rhs, names);

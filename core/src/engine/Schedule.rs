@@ -6,7 +6,8 @@
 use super::*;
 use crate::ir::Ir::*;
 use crate::ir::Ir::Frame;
-use crate::value::Value;
+use crate::value::{AsyncHandle, AsyncStatus, HeapObj, Value};
+use super::AsyncRt::AwaitOutcome;
 use crate::ir::Ir::char_from_u32_or_nul;
 
 // =========================================================================
@@ -38,11 +39,10 @@ pub fn alloc_const_value(cv: ConstValue, pool: &[u8]) -> Value {
         ConstValue::Null => Value::NULL,
         ConstValue::Void => Value::VOID,
         ConstValue::Str { offset, len } => {
-            use crate::value::{HeapObj, Str};
             let off = offset as usize;
             let end = off + len as usize;
             let s = std::str::from_utf8(&pool[off..end]).unwrap_or("");
-            Value::ref_val(HeapObj::Str(Str::new(s)))
+            Value::str_val(s)
         }
     }
 }
@@ -74,10 +74,6 @@ pub fn prepare_frame_nodes(frame: &mut Frame, graph: &DataFlowGraph) {
     // Use the precomputed nested_ranges (filled at build time) to avoid a runtime full-graph scan.
     let nested_ranges: &[(u32, u32)] = graph.sg_nested_ranges(sg_id.0 as usize);
 
-    if super::env_flag("FROND_DEBUG_STALL") {
-        eprintln!("[PREPARE] sg={} node_range=[{},{}) nested={:?}",
-            sg_id.0, node_start.0, node_start.0 + node_count as u32, nested_ranges);
-    }
 
     let is_nested = |global_idx: u32| -> bool {
         nested_ranges.iter().any(|&(s, e)| global_idx >= s && global_idx < e)
@@ -187,7 +183,150 @@ pub fn rebuild_linear_bailout(frame: &mut Frame, graph: &DataFlowGraph) {
 /// same-function branch, non-converter, no suspension/event sources, plain
 /// target sg, plain/LoopBody caller, non-body, control-signal-free own nodes,
 /// non-capturing gate. The pending-dependent bits (is_async, closure_val) and
-/// the FROND_NO_SAMEFRAME env stay at the call sites.
+/// same-frame eligibility stay at the call sites.
+/// E7 outer-value snapshot: walks the frame chain (parent first, then root —
+/// mirroring `get_value_by_global`) for the nearest frame whose slot for
+/// `gid` is ready, and clones that value. None when unready everywhere.
+fn snapshot_outer_value(frame: &Frame, gid: NodeId) -> Option<Value> {
+    let mut tried_root = false;
+    let mut f: *const Frame = frame as *const Frame;
+    loop {
+        let fr = unsafe { &*f };
+        let local = gid.0.wrapping_sub(fr.node_offset) as usize;
+        if local < fr.value_table.len() && fr.value_table.is_ready(local) {
+            return Some(fr.value_table.get_value(local));
+        }
+        if !fr.parent_frame_ptr.is_null() {
+            f = fr.parent_frame_ptr;
+            continue;
+        }
+        if !tried_root && !fr.root_frame_ptr.is_null() {
+            tried_root = true;
+            f = fr.root_frame_ptr;
+            continue;
+        }
+        return None;
+    }
+}
+
+/// L3'': saved caller context for a same-frame callee execution. The callee
+/// runs in THIS frame via the tail-call `switch_subgraph` machinery; when it
+/// completes (Return signal OR queue exhaustion — expression bodies never
+/// emit Return, the value sits in the return_node slot), the caller context
+/// is restored and the value written to the call node — replacing the E1
+/// child-frame launch (frame acquire + prepare + release).
+pub(super) struct SavedCallCtx {
+    pub subgraph_id: crate::ir::Ir::SubGraphId,
+    pub node_offset: u32,
+    pub value_table: crate::ir::Ir::ValueTable,
+    pub pending_inputs: Vec<u16>,
+    pub ready_queue: std::collections::VecDeque<crate::ir::Ir::NodeId>,
+    pub control_signal: crate::ir::Ir::ControlSignal,
+    pub suspend_state: crate::ir::Ir::SuspendState,
+    pub suspend_event: Option<crate::ir::Ir::RuntimeEvent>,
+    pub defer_stack: Vec<crate::ir::Ir::RuntimeDefer>,
+    pub branch_relays: Vec<(crate::ir::Ir::NodeId, crate::ir::Ir::NodeId)>,
+    pub linear_fresh: bool,
+    pub hot_body: Option<(crate::ir::Ir::FrameId, Box<Frame>)>,
+    pub cached_child_frame: Option<crate::ir::Ir::FrameId>,
+    pub same_fn_prep_cache: Option<Box<(u32, Vec<u8>, Vec<u16>, Vec<crate::ir::Ir::NodeId>)>>,
+    pub select_timers: Vec<(usize, crate::ir::Ir::TimerId)>,
+    /// The caller's frame chain — restored verbatim (a LoopBody caller's
+    /// outer-variable reads walk these; nulling them corrupts resolution).
+    pub root_frame_ptr: *mut Frame,
+    pub parent_frame_ptr: *mut Frame,
+    pub call_node_local: crate::ir::Ir::NodeId,
+}
+
+/// L3'' scratch: reusable callee-side table allocations, parked across calls
+/// (the pooled-frame equivalent — no per-call malloc/free for the switch).
+pub(super) struct L3Scratch {
+    pub table: crate::ir::Ir::ValueTable,
+    pub pending: Vec<u16>,
+    pub queue: std::collections::VecDeque<crate::ir::Ir::NodeId>,
+}
+
+/// L3'': pushes the caller context and switches the frame to the callee.
+/// Everything `switch_subgraph` resets is either saved here or intentionally
+/// kept (construct_cache: gid-keyed, valid across retargets — and RETAINED
+/// across calls, unlike a pooled E1 child whose cache is cleared on reuse).
+pub(super) fn enter_same_frame_callee(
+    frame: &mut Frame,
+    graph: &DataFlowGraph,
+    target_sg: crate::ir::Ir::SubGraphId,
+    args: &[crate::value::Value],
+    call_node_local: crate::ir::Ir::NodeId,
+    scratch: &mut Vec<L3Scratch>,
+) -> SavedCallCtx {
+    let sc = scratch.pop().unwrap_or(L3Scratch {
+        table: crate::ir::Ir::ValueTable::new(),
+        pending: Vec::new(),
+        queue: std::collections::VecDeque::new(),
+    });
+    let ctx = SavedCallCtx {
+        subgraph_id: frame.subgraph_id,
+        node_offset: frame.node_offset,
+        value_table: std::mem::replace(&mut frame.value_table, sc.table),
+        pending_inputs: std::mem::replace(&mut frame.pending_inputs, sc.pending),
+        ready_queue: std::mem::replace(&mut frame.ready_queue, sc.queue),
+        control_signal: frame.control_signal.clone(),
+        suspend_state: frame.suspend_state.clone(),
+        suspend_event: frame.suspend_event.clone(),
+        defer_stack: std::mem::take(&mut frame.defer_stack),
+        branch_relays: std::mem::take(&mut frame.branch_relays),
+        linear_fresh: frame.linear_fresh,
+        hot_body: frame.hot_body.take(),
+        cached_child_frame: frame.cached_child_frame.take(),
+        same_fn_prep_cache: frame.same_fn_prep_cache.take(),
+        select_timers: std::mem::take(&mut frame.select_timers),
+        root_frame_ptr: frame.root_frame_ptr,
+        parent_frame_ptr: frame.parent_frame_ptr,
+        call_node_local,
+    };
+    switch_subgraph(frame, graph, target_sg, args);
+    ctx
+}
+
+/// L3'': restores a saved caller context after the callee completed. The
+/// return value must be extracted from the callee frame BEFORE this runs.
+/// The callee-side allocations are parked back into the scratch for reuse
+/// (bounded: v1 callees cannot nest, so the stack stays tiny).
+pub(super) fn restore_caller_ctx(
+    frame: &mut Frame,
+    ctx: SavedCallCtx,
+    scratch: &mut Vec<L3Scratch>,
+) {
+    frame.subgraph_id = ctx.subgraph_id;
+    frame.node_offset = ctx.node_offset;
+    if scratch.len() < 4 {
+        let sc = L3Scratch {
+            table: std::mem::replace(&mut frame.value_table, ctx.value_table),
+            pending: std::mem::replace(&mut frame.pending_inputs, ctx.pending_inputs),
+            queue: std::mem::replace(&mut frame.ready_queue, ctx.ready_queue),
+        };
+        scratch.push(sc);
+    } else {
+        frame.value_table = ctx.value_table;
+        frame.pending_inputs = ctx.pending_inputs;
+        frame.ready_queue = ctx.ready_queue;
+    }
+    frame.control_signal = ctx.control_signal;
+    frame.suspend_state = ctx.suspend_state;
+    frame.suspend_event = ctx.suspend_event;
+    frame.defer_stack = ctx.defer_stack;
+    frame.branch_relays = ctx.branch_relays;
+    frame.linear_fresh = ctx.linear_fresh;
+    frame.hot_body = ctx.hot_body;
+    frame.cached_child_frame = ctx.cached_child_frame;
+    frame.same_fn_prep_cache = ctx.same_fn_prep_cache;
+    frame.select_timers = ctx.select_timers;
+    frame.root_frame_ptr = ctx.root_frame_ptr;
+    frame.parent_frame_ptr = ctx.parent_frame_ptr;
+    frame.state = FrameState::Ready;
+    frame.suspend_state = crate::ir::Ir::SuspendState::NotSuspended;
+    frame.suspend_event = None;
+}
+
 pub(super) fn same_frame_branch_ok(
     graph: &DataFlowGraph,
     frame: &Frame,
@@ -216,48 +355,10 @@ pub(super) fn same_frame_branch_ok(
     if capture {
         return false;
     }
-    let (cs, ce) = tsg.node_range;
-    let nested = graph.sg_nested_ranges(target_sg.0 as usize);
-    for gid in cs.0..ce.0 {
-        if nested.iter().any(|&(a, b)| gid >= a && gid < b) {
-            continue;
-        }
-        if crate::ir::Ir::is_control_flow_compute_fn(graph.node(gid as usize).compute_fn) {
-            return false;
-        }
-    }
-    true
+    graph.branch_control_free[target_sg.0 as usize]
 }
 
-/// E7 outer-value snapshot: walks the frame chain (parent first, then root —
-/// mirroring `get_value_by_global`) for the nearest frame whose slot for
-/// `gid` is ready, and clones that value. None when unready everywhere.
-fn snapshot_outer_value(frame: &Frame, gid: NodeId) -> Option<Value> {
-    let mut tried_root = false;
-    let mut f: *const Frame = frame as *const Frame;
-    loop {
-        let fr = unsafe { &*f };
-        let local = gid.0.wrapping_sub(fr.node_offset) as usize;
-        if local < fr.value_table.len() && fr.value_table.is_ready(local) {
-            return Some(fr.value_table.get_value(local));
-        }
-        if !fr.parent_frame_ptr.is_null() {
-            f = fr.parent_frame_ptr;
-            continue;
-        }
-        if !tried_root && !fr.root_frame_ptr.is_null() {
-            tried_root = true;
-            f = fr.root_frame_ptr;
-            continue;
-        }
-        return None;
-    }
-}
-
-/// E7 relay (free-function form for cross-module completion paths): `local`
-/// just produced a value on `frame` and is a registered branch return — copy
-/// the value to the gate's slot, notify the gate's consumers, and propagate
-/// chained relays (a cascade's outer return IS the inner gate).
+/// L3'': restores a caller context saved for same-frame callee execution.
 pub(super) fn relay_branch_value(
     frame: &mut Frame,
     graph: &DataFlowGraph,
@@ -269,9 +370,6 @@ pub(super) fn relay_branch_value(
             return;
         };
         let (_, gate_local) = frame.branch_relays.swap_remove(pos);
-        if super::env_flag("FROND_DEBUG_SF") {
-            eprintln!("[SF-FIRE] ret_local={} -> gate_local={}", cur.0, gate_local.0);
-        }
         let offset = frame.node_offset;
         let gate_gid = NodeId(gate_local.0 + offset);
         let cc = graph.downstream_count(gate_gid.0 as usize);
@@ -285,7 +383,7 @@ pub(super) fn relay_branch_value(
 pub fn notify_downstream(
     frame: &mut Frame,
     graph: &DataFlowGraph,
-    producer_local: NodeId,
+    _producer_local: NodeId,
     producer_graph: NodeId,
     node_start: NodeId,
 ) {
@@ -297,16 +395,6 @@ pub fn notify_downstream(
         if ds_local_id.0 as usize >= pending_len {
             continue;
         }
-
-        let pidx = producer_local.0 as usize;
-        // Consume the producer's reference count, but do not clear the ready flag.
-        // The ready flag means "this node has produced a value and need not be re-executed".
-        // Clearing ready would leave the node in a pending_inputs=0 && ready=false state; when the
-        // upstream is re-triggered the node would be re-pushed into ready_queue and executed
-        // repeatedly, causing exponential blow-up (especially for call/closure_call nodes).
-        // The value stays in the value_table until the frame ends (auto-released on frame drop)
-        // or is explicitly reset by reset_node_ready/reset_node_pending (loop-body reuse case).
-        let _still_has_consumers = frame.value_table.consume(pidx);
 
         // Skip the PENDING_EXTERNAL sentinel (nested-subgraph nodes / EventSource nodes):
         // these nodes are driven by child frames or events and must not be decremented by the
@@ -361,6 +449,10 @@ impl<S: LockStrategy> Engine<S> {
     /// levels overflow in debug, pass in release).
     pub(super) const INLINE_MAX_DEPTH: u32 = if cfg!(debug_assertions) { 48 } else { 256 };
 
+    /// Fairness slice budget: loop iterations before a frame yields back to
+    /// the scheduler (amortized yield cost at 2^18 iterations ≈ 0).
+    pub(super) const SLICE_ITERS: u64 = 1 << 18;
+
     /// Executes all ready nodes in the frame until the ready queue is empty or the frame suspends.
     ///
     /// `depth` = current inline-call nesting (E1). process_frame enters at 0; each inline
@@ -368,17 +460,70 @@ impl<S: LockStrategy> Engine<S> {
     pub(super) fn run_frame_nodes(&self, frame: &mut Frame, fid: FrameId, queue: &QueueHandle<'_>, depth: u32) {
         let graph = frame.graph.clone();
 
+        // L3'': stack of same-frame callee contexts. A leaf call pushes one;
+        // its completion (Return or queue exhaustion) pops. Scoped to this
+        // dispatch invocation — dropped when the frame finishes.
+        let mut l3_saved: Vec<SavedCallCtx> = Vec::new();
+        let mut l3_scratch: Vec<L3Scratch> = Vec::new();
         let mut iter_guard: u64 = 0;
+        // Fairness slicing: after SLICE_ITERS loop iterations the frame
+        // yields — state=Ready back to process_frame's requeue arm, giving
+        // every OTHER runnable frame (async tasks, timers, channels) a turn.
+        // The loop resumes exactly where it left off: the reset leaves the
+        // condition tree re-armed and the gate re-fires on re-dispatch.
+        // Amortized cost at 2^18 iterations is sub-nanosecond per iteration.
+        let mut slice_iters: u64 = 0;
         loop {
         iter_guard += 1;
         if iter_guard > 500000 {
             // Over the limit: mark Failed to prevent process_frame from re-enqueuing and causing a
             // livelock. process_frame's Failed branch wakes the caller or returns NULL.
+            // L3'': a same-frame callee hitting the guard must not fail the
+            // CALLER's frame — restore and continue with a NULL result
+            // (mirrors E1's Completed-or-Failed writeback).
+            if let Some(ctx) = l3_saved.pop() {
+                let cc = graph.downstream_count(
+                    (ctx.call_node_local.0 + ctx.node_offset) as usize,
+                );
+                let call_local = ctx.call_node_local;
+                restore_caller_ctx(frame, ctx, &mut l3_scratch);
+                frame.set_value(call_local, crate::value::Value::NULL, cc);
+                notify_downstream(frame, &graph, call_local, NodeId(call_local.0 + frame.node_offset), NodeId(frame.node_offset));
+                iter_guard = 0;
+                continue;
+            }
             frame.state = FrameState::Failed;
             return;
         }
             // Check the control signal (return/break/continue already triggered).
             if !matches!(frame.control_signal, ControlSignal::None) {
+                // L3'': a leaf callee's Return restores the caller context in
+                // place and relays the value to the call node — no frame
+                // completion, no scheduler round-trip. Cross-function returns
+                // are data, not signals, so nothing propagates (same matrix as
+                // finish_call_in_caller).
+                // Only TAKE a Return: the take runs before the pattern match,
+                // so an unguarded take would silently swallow Break/Continue
+                // signals (observed: while-break loops forever).
+                if matches!(frame.control_signal, ControlSignal::Return(_)) {
+                if let ControlSignal::Return(v) = std::mem::take(&mut frame.control_signal) {
+                    if let Some(ctx) = l3_saved.pop() {
+                        let cc = graph.downstream_count(
+                            (ctx.call_node_local.0 + ctx.node_offset) as usize,
+                        );
+                        let call_local = ctx.call_node_local;
+                        restore_caller_ctx(frame, ctx, &mut l3_scratch);
+                        frame.set_value(call_local, v, cc);
+                        notify_downstream(frame, &graph, call_local, NodeId(call_local.0 + frame.node_offset), NodeId(frame.node_offset));
+                        if !frame.branch_relays.is_empty() {
+                            relay_branch_value(frame, &graph, call_local);
+                        }
+                        iter_guard = 0;
+                        continue;
+                    }
+                    frame.control_signal = ControlSignal::Return(v);
+                }
+                }
                 break;
             }
             // Check whether the frame has been cancelled.
@@ -394,23 +539,23 @@ impl<S: LockStrategy> Engine<S> {
             let local_id = match frame.pop_ready() {
                 Some(n) => n,
                 None => {
-                    if super::env_flag("FROND_DEBUG_STALL") {
-                        let sg_id = frame.subgraph_id;
-                        let (ns, ne) = graph.subgraphs[sg_id.0 as usize].node_range;
-                        let ncnt = (ne.0 - ns.0) as usize;
-                        eprintln!("[STALL] frame={} sg={} node_range=[{},{}) control={:?}",
-                            fid.0, sg_id.0, ns.0, ne.0, frame.control_signal);
-                        for i in 0..ncnt {
-                            let gid = NodeId(i as u32 + ns.0);
-                            let n = graph.node(gid.0 as usize);
-                            let ready = i < frame.value_table.len() && frame.value_table.is_ready(i);
-                            let pi = frame.pending_inputs[i];
-                            if pi != PENDING_EXTERNAL || !ready {
-                                let inputs = graph.inputs(n.inputs_offset, n.input_count);
-                                eprintln!("  node={} kind={:?} cf={} ready={} pending={} inputs={:?}",
-                                    gid.0, n.kind, n.compute_fn.0, ready, pi, inputs);
-                            }
+                    // L3'': queue exhaustion inside a same-frame callee = its
+                    // completion (expression bodies never emit Return; the
+                    // value sits in the return_node slot). Extract, restore,
+                    // relay to the call node.
+                    if let Some(ctx) = l3_saved.pop() {
+                        let ret = extract_child_return(frame, &graph);
+                        let cc = graph.downstream_count(
+                            (ctx.call_node_local.0 + ctx.node_offset) as usize,
+                        );
+                        let call_local = ctx.call_node_local;
+                        restore_caller_ctx(frame, ctx, &mut l3_scratch);
+                        frame.set_value(call_local, ret, cc);
+                        notify_downstream(frame, &graph, call_local, NodeId(call_local.0 + frame.node_offset), NodeId(frame.node_offset));
+                        if !frame.branch_relays.is_empty() {
+                            relay_branch_value(frame, &graph, call_local);
                         }
+                        continue;
                     }
                     break;
                 }
@@ -419,6 +564,7 @@ impl<S: LockStrategy> Engine<S> {
             let node_start = frame.node_offset;
             let graph_node_id = NodeId(local_id.0 + node_start);
             let node = graph.node(graph_node_id.0 as usize);
+            frame.cache_node(graph_node_id, node);
             let ctx = EvalContext { node_start, graph: &graph };
 
             // COMPUTE: uniformly invoke compute_fn, with no specialization checks.
@@ -457,6 +603,27 @@ impl<S: LockStrategy> Engine<S> {
                     }
                 }
                 NodeResult::Call(pending) => {
+                    if pending.is_async {
+                        // Async calls evaluate their arguments now but retain a
+                        // cold task body. The first await creates and schedules
+                        // the task frame.
+                        let cancel_on_no_waiters = graph.subgraphs
+                            .get(pending.target_sg.0 as usize)
+                            .is_some_and(|sg| sg.cancel_on_no_waiters);
+                        let task = Value::ref_val(HeapObj::AsyncVal(AsyncHandle::cold(
+                            pending.target_sg.0,
+                            pending.args,
+                            cancel_on_no_waiters,
+                        )));
+                        let local = pending.call_node_local;
+                        let global = NodeId(local.0 + node_start);
+                        frame.set_value(local, task, graph.downstream_count(global.0 as usize));
+                        notify_downstream(frame, &graph, local, global, NodeId(node_start));
+                        if !frame.branch_relays.is_empty() {
+                            relay_branch_value(frame, &graph, local);
+                        }
+                        continue;
+                    }
                     // Tail-call graph jump.
                     let graph_call_id = NodeId(pending.call_node_local.0 + frame.node_offset);
                     // Same-function branch-frame guard: when this frame IS an if/match branch
@@ -480,7 +647,10 @@ impl<S: LockStrategy> Engine<S> {
                                     == NodeKind::Gate
                             })
                             .unwrap_or(false);
-                    if graph.tail_call_flag(graph_call_id.0 as usize) && !branch_frame_tail {
+                    if graph.tail_call_flag(graph_call_id.0 as usize)
+                        && !branch_frame_tail
+                        && frame.defer_stack.is_empty()
+                    {
                         let caller = frame.caller;
                         let propagate_to_parent =
                             if let Some((caller_fid, call_node)) = caller {
@@ -498,6 +668,7 @@ impl<S: LockStrategy> Engine<S> {
                                         .kind
                                         == NodeKind::Gate;
                                     caller_is_gate
+                                        && caller_frame.defer_stack.is_empty()
                                         && caller_loop_kind
                                             != crate::ir::Ir::LoopKind::LoopBody
                                         && caller_has_caller
@@ -514,7 +685,12 @@ impl<S: LockStrategy> Engine<S> {
                                 let mut frames = self.frames.lock();
                                 frames.remove(&caller_fid).and_then(|cf| cf.caller)
                             };
-                            self.event_waiters.lock().retain(|(_, f)| *f != caller_fid);
+                            {
+                                let mut ew = self.event_waiters.lock();
+                                for bucket in ew.values_mut() {
+                                    bucket.retain(|f| *f != caller_fid);
+                                }
+                            }
                             self.pending_completions.lock().remove(&caller_fid);
                             frame.caller = orig_caller;
                             switch_subgraph(
@@ -548,21 +724,15 @@ impl<S: LockStrategy> Engine<S> {
                     // value, not terminate this frame), LoopBody (E2 owns it), and
                     // async spawns.
                     // E7 same-frame branch execution (default on;
-                    // FROND_NO_SAMEFRAME=1 restores the child-frame protocol).
+                    // the child-frame protocol remains below as the ineligible fallback).
                     // The outer-input snapshot at launch mirrors the child
                     // frame's launch-time copy — without it, branch reads of
                     // enclosing-frame values (loop condition chains) see slots
                     // the E6 boundary delta cleared.
-                    if !pending.is_async
-                        && pending.closure_val.is_none()
-                        && !super::env_flag("FROND_NO_SAMEFRAME")
-                    {
+                    if pending.closure_val.is_none() {
                         let gate_gid =
                             NodeId(pending.call_node_local.0 + frame.node_offset);
                         if same_frame_branch_ok(&graph, frame, gate_gid, pending.target_sg) {
-                            if super::env_flag("FROND_DEBUG_SF") {
-                                eprintln!("[DRV-GATE] gate={} target={}", gate_gid.0, pending.target_sg.0);
-                            }
                             self.launch_same_frame_branch(
                                 frame,
                                 pending.call_node_local,
@@ -570,6 +740,58 @@ impl<S: LockStrategy> Engine<S> {
                                 &pending.args,
                             );
                             continue;
+                        }
+                    }
+
+                    // Scalar-chain fast call: an eligible pure-leaf subgraph
+                    // executes its compiled program in place — no child
+                    // frame, no queue round-trip, no compute_fn dispatch.
+                    // Bit-identical to the generic path (same arith kernels,
+                    // same record construct/field-get semantics). Outer
+                    // references (rare in leaves) read from THIS frame.
+                    if pending.closure_val.is_none() {
+                        // Leaf-call shape only: function-level plain sgs. A
+                        // LoopBody/branch/loop target must go through its own
+                        // completion protocol (E2 arm / branch relay) —
+                        // executing its program here would bypass Continue/
+                        // None handling and derail the loop.
+                        let tsg = &graph.subgraphs[pending.target_sg.0 as usize];
+                        if tsg.loop_kind == crate::ir::Ir::LoopKind::None
+                            && tsg.loop_parent_sg.is_none()
+                            && tsg.param_count as usize <= pending.args.len().max(tsg.param_count as usize)
+                        {
+                        if let Some(prog) =
+                            graph.scalar_prog(pending.target_sg.0 as usize)
+                        {
+                            let value = crate::pass::Scalarizer::run_scalar_prog(
+                                &prog, &pending.args, frame,
+                            );
+                            let node_start = frame.node_offset;
+                            let graph_node_id =
+                                NodeId(pending.call_node_local.0 + node_start);
+                            let consumer_count =
+                                graph.downstream_count(graph_node_id.0 as usize);
+                            frame.set_value(
+                                pending.call_node_local,
+                                value,
+                                consumer_count,
+                            );
+                            notify_downstream(
+                                frame,
+                                &graph,
+                                pending.call_node_local,
+                                graph_node_id,
+                                NodeId(node_start),
+                            );
+                            if !frame.branch_relays.is_empty() {
+                                relay_branch_value(
+                                    frame,
+                                    &graph,
+                                    pending.call_node_local,
+                                );
+                            }
+                            continue;
+                        }
                         }
                     }
 
@@ -582,7 +804,6 @@ impl<S: LockStrategy> Engine<S> {
                     // start_subgraph_frame below, never registered in the frames map unless it
                     // suspends). Async spawns and depth-exceeded calls keep the queue protocol.
                     let inline_sync = !is_loop_body
-                        && !pending.is_async
                         && depth < Self::INLINE_MAX_DEPTH;
                     if is_loop_body
                         && !graph.subgraphs[pending.target_sg.0 as usize].has_suspend
@@ -650,7 +871,7 @@ impl<S: LockStrategy> Engine<S> {
                                 );
                             }
                             body.caller = Some((fid, pending.call_node_local));
-                            if !super::env_flag("FROND_NO_REUSECHAIN") {
+                            {
                                 let parent_ptr =
                                     frame as *const Frame as *mut Frame;
                                 body.parent_frame_ptr = parent_ptr;
@@ -659,25 +880,202 @@ impl<S: LockStrategy> Engine<S> {
                                 } else {
                                     parent_ptr
                                 };
-                            } else {
-                                body.parent_frame_ptr = std::ptr::null_mut();
                             }
                             body.state = FrameState::Ready;
                         }
 
-                        self.run_frame_dispatch(&mut body, body_fid, queue, depth + 1);
+                        // Scalar-chain fast body: a LoopBody sg whose entire
+                        // body scalarizes (records included) executes as a
+                        // compiled program — zero frame dispatch this
+                        // iteration. Gated to carry-free loops: phi carries
+                        // stash from the body frame's slot mirrors, which the
+                        // program path never populates. Outer references
+                        // (loop-carried cells, enclosing locals) read from
+                        // the loop frame; heap cells are the transport.
+                        let scalar_body = graph
+                            .scalar_prog(pending.target_sg.0 as usize)
+                            .filter(|_| {
+                                graph.subgraphs[frame.subgraph_id.0 as usize]
+                                    .reset_plan
+                                    .as_ref()
+                                    .map_or(true, |p| {
+                                        p.carries_value.is_empty()
+                                            && p.carries_cell.is_empty()
+                                    })
+                            });
+                        if let Some(prog) = scalar_body {
+                            let simd_plan =
+                                graph.simd_maps.get(frame.subgraph_id.0 as usize)
+                                    .and_then(|p| p.clone());
+                            if let Some(plan) = simd_plan {
+                                let co0: Vec<crate::value::Value> = graph
+                                    .cond_prog(frame.subgraph_id.0 as usize)
+                                    .map(|cp| {
+                                        cp.outer_gids
+                                            .iter()
+                                            .map(|&g| frame.get_value_by_global(NodeId(g)))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let bo0: Vec<crate::value::Value> = prog
+                                    .outer_gids
+                                    .iter()
+                                    .map(|&g| frame.get_value_by_global(NodeId(g)))
+                                    .collect();
+                                let cprog0 =
+                                    graph.cond_prog(frame.subgraph_id.0 as usize).unwrap();
+                                if crate::pass::Scalarizer::run_simd_map(
+                                    &plan, &prog, &cprog0, &co0, &bo0,
+                                ) {
+                                    body.control_signal = ControlSignal::None;
+                                    body.state = FrameState::Ready;
+                                    self.reset_loop_iteration(frame, fid, &mut body);
+                                    frame.hot_body = Some((body_fid, body));
+                                    iter_guard = 0;
+                                    continue;
+                                }
+                            }
+                            if let Some(cprog) =
+                                graph.cond_prog(frame.subgraph_id.0 as usize)
+                            {
+                                // Tight-loop driver: body program + condition
+                                // program per iteration — no per-iteration
+                                // reset, no node dispatch, no gate relaunch.
+                                // Exits into the regular machinery: one final
+                                // reset, the condition tree re-evaluates for
+                                // real, the gate takes the exit branch.
+                                let mut body_exports = Vec::with_capacity(prog.exports.len());
+                                let mut condition_exports = Vec::with_capacity(cprog.exports.len());
+                                let mut scalar_temps =
+                                    Vec::with_capacity(
+                                        prog.temp_capacity().max(cprog.temp_capacity()),
+                                    );
+                                loop {
+                                    slice_iters += 1;
+                                    if slice_iters >= Self::SLICE_ITERS {
+                                        // Yield mid-loop: the loop state lives in heap
+                                        // cells + the while frame's slots — both survive
+                                        // the requeue; the reset re-arms the condition
+                                        // and the gate re-fires on the next dispatch.
+                                        body.control_signal = ControlSignal::None;
+                                        body.state = FrameState::Ready;
+                                        self.reset_loop_iteration(frame, fid, &mut body);
+                                        frame.hot_body = Some((body_fid, body));
+                                        frame.state = FrameState::Ready;
+                                        return;
+                                    }
+                                    // Outer values are RE-READ every iteration: the
+                                    // optimizer rewrites loop-carried state into
+                                    // mutable slots OUTSIDE the body sg — a read-once
+                                    // cache would pin the initial value forever.
+                                    crate::pass::Scalarizer::run_scalar_prog_ex_with_temps(
+                                        &prog,
+                                        &pending.args,
+                                        frame,
+                                        &[],
+                                        Some(&mut body_exports),
+                                        &mut scalar_temps,
+                                    );
+                                    // Write the body's exported values back into
+                                    // the LOOP FRAME's slots: optimizer-rotated
+                                    // loops park the phi in an enclosing-frame
+                                    // slot that BOTH the body (as an outer
+                                    // read) and the condition consume — without
+                                    // the write-back every iteration would read
+                                    // the initial value and never terminate.
+                                    {
+                                        let bns = graph.subgraphs
+                                            [pending.target_sg.0 as usize]
+                                            .node_range
+                                            .0
+                                            .0;
+                                        let foff = frame.node_offset;
+                                        for (i, &(bl, _op)) in prog.exports.iter().enumerate() {
+                                            let Some(v) = body_exports.get(i) else { continue };
+                                            let gid = bns + bl;
+                                            let local = gid.wrapping_sub(foff);
+                                            if (local as usize) < frame.value_table.len() {
+                                                let cc = graph.downstream_count(gid as usize);
+                                                frame.set_value(NodeId(local), v.clone(), cc);
+                                            }
+                                        }
+                                    }
+                                    let more = crate::pass::Scalarizer::run_scalar_prog_ex_with_temps(
+                                        &cprog,
+                                        &[],
+                                        frame,
+                                        &body_exports,
+                                        Some(&mut condition_exports),
+                                        &mut scalar_temps,
+                                    );
+                                    // Write the condition's tree-node slots back
+                                    // (the body's next outer re-read consumes
+                                    // them — e.g. the loop counter deref).
+                                    {
+                                        let wns = graph.subgraphs
+                                            [frame.subgraph_id.0 as usize]
+                                            .node_range
+                                            .0
+                                            .0;
+                                        let foff = frame.node_offset;
+                                        for (i, &(cslot, _op)) in cprog.exports.iter().enumerate() {
+                                            let Some(v) = condition_exports.get(i) else { continue };
+                                            let gid = wns + cslot;
+                                            let local = gid.wrapping_sub(foff);
+                                            if (local as usize) < frame.value_table.len() {
+                                                let cc = graph.downstream_count(gid as usize);
+                                                frame.set_value(NodeId(local), v.clone(), cc);
+                                            }
+                                        }
+                                    }
+                                    let continue_loop = more.as_bool();
+                                    drop(more);
+                                    // Release each iteration's values in scope-drop order
+                                    // while retaining the buffers' allocations for reuse.
+                                    condition_exports.clear();
+                                    body_exports.clear();
+                                    if !continue_loop {
+                                        break;
+                                    }
+                                }
+                                body.control_signal = ControlSignal::None;
+                                body.state = FrameState::Ready;
+                                self.reset_loop_iteration(frame, fid, &mut body);
+                                frame.hot_body = Some((body_fid, body));
+                                iter_guard = 0;
+                                continue;
+                            }
+                            let _ = crate::pass::Scalarizer::run_scalar_prog(
+                                &prog,
+                                &pending.args,
+                                frame,
+                            );
+                            body.control_signal = ControlSignal::None;
+                            body.state = FrameState::Ready;
+                        } else {
+                            self.run_frame_dispatch(&mut body, body_fid, queue, depth + 1);
+                        }
 
+                        if body.state == FrameState::Cancelled {
+                            self.release_frame(body);
+                            frame.cached_child_frame = None;
+                            frame.state = FrameState::Cancelling;
+                            break;
+                        }
                         if body.state == FrameState::Suspended {
                             // Body awaits/selects: hand it to the queue protocol (legacy
                             // suspend), where its completion re-enters
                             // complete_and_wake_caller's LoopBody handling.
                             self.frames.lock().insert(body_fid, body);
                             frame.cached_child_frame = Some(body_fid);
-                            queue.push(body_fid);
-                            self.event_waiters.lock().push((
-                                RuntimeEvent::SubgraphComplete(body_fid),
-                                fid,
-                            ));
+                            // The body already registered its wake source. A
+                            // second queue entry can run the same cached frame
+                            // again after the next iteration has been prepared.
+                            self.event_waiters
+                                .lock()
+                                .entry(RuntimeEvent::SubgraphComplete(body_fid))
+                                .or_default()
+                                .push(fid);
                             frame.state = FrameState::Suspended;
                             frame.suspend_state =
                                 SuspendState::WaitingSubgraph(body_fid);
@@ -692,19 +1090,7 @@ impl<S: LockStrategy> Engine<S> {
                                 let signal = body.control_signal.clone();
                                 frame.cached_child_frame = None;
                                 frame.control_signal = signal.clone();
-                                // Bug G: break/return exits the loop without entering the
-                                // void_sg, so CF_DEFER_RUN never drains the loop frame's
-                                // defer_stack — drain here (LIFO), as complete_and_wake_caller
-                                // does.
-                                if !frame.defer_stack.is_empty() {
-                                    let defers: Vec<crate::ir::Ir::RuntimeDefer> =
-                                        frame.defer_stack.drain(..).collect();
-                                    crate::ir::Compute::run_defer_entries_sync(
-                                        frame,
-                                        &defers,
-                                        &graph,
-                                    );
-                                }
+                                // finish_frame drains loop defers, including suspended cleanup.
                                 self.release_frame(body);
                                 // control_signal set: the outer loop breaks and the defer tail
                                 // runs; upstream propagation happens through the frame's own
@@ -718,6 +1104,11 @@ impl<S: LockStrategy> Engine<S> {
                                 // livelock: reset the node-pop guard (long loops legitimately
                                 // exceed 500k pops inside one run_frame_nodes invocation).
                                 iter_guard = 0;
+                                slice_iters += 1;
+                                if slice_iters >= Self::SLICE_ITERS {
+                                    frame.state = FrameState::Ready;
+                                    return;
+                                }
                                 continue;
                             }
                             ControlSignal::None => {
@@ -737,6 +1128,11 @@ impl<S: LockStrategy> Engine<S> {
                                 self.reset_loop_iteration(frame, fid, &mut body);
                                 frame.hot_body = Some((body_fid, body));
                                 iter_guard = 0;
+                                slice_iters += 1;
+                                if slice_iters >= Self::SLICE_ITERS {
+                                    frame.state = FrameState::Ready;
+                                    return;
+                                }
                                 continue;
                             }
                         }
@@ -776,9 +1172,7 @@ impl<S: LockStrategy> Engine<S> {
                                 // and the condition re-read a stale snapshot forever.
                                 // Box addresses are stable across remove/insert (see
                                 // process_frame), so the in-hand frame pointer is safe.
-                                if super::env_flag("FROND_NO_REUSECHAIN") {
-                                    bf.parent_frame_ptr = std::ptr::null_mut();
-                                } else {
+                                {
                                     let parent_ptr = frame as *const Frame as *mut Frame;
                                     bf.parent_frame_ptr = parent_ptr;
                                     bf.root_frame_ptr = if !frame.root_frame_ptr.is_null() {
@@ -802,12 +1196,6 @@ impl<S: LockStrategy> Engine<S> {
                                 frame,
                                 pending.closure_val.clone(),
                             );
-                            if super::env_flag("FROND_DEBUG_FORIN") {
-                                let bsg = &graph.subgraphs[pending.target_sg.0 as usize];
-                                eprintln!("[FORIN-CREATE] body_sg={} bfid={:?} args={:?} body_range=[{},{})",
-                                    pending.target_sg.0, bfid, pending.args,
-                                    bsg.node_range.0 .0, bsg.node_range.1 .0);
-                            }
                             frame.cached_child_frame = Some(bfid);
                             bfid
                         }
@@ -826,33 +1214,39 @@ impl<S: LockStrategy> Engine<S> {
                         )
                     };
 
-                    if pending.is_async {
-                        debug_assert!(!inline_sync);
-                        let async_id = self
-                            .async_join_runtime
-                            .lock()
-                            .alloc_and_register(child_fid);
-                        let async_handle = Value::i32(async_id.0 as i32);
-                        queue.push(child_fid);
-                        let node_start = frame.node_offset;
-                        let graph_node_id =
-                            NodeId(pending.call_node_local.0 + node_start);
-                        let consumer_count =
-                            graph.downstream_count(graph_node_id.0 as usize);
-                        frame.set_value(
-                            pending.call_node_local,
-                            async_handle,
-                            consumer_count,
-                        );
-                        notify_downstream(
+                    if inline_sync
+                        && pending.closure_val.is_none()
+                        && graph.callee_same_frame(pending.target_sg.0 as usize)
+                    {
+                        // L3'': leaf straight-line callee — execute it in THIS
+                        // frame (context swap via the tail-call switch machine)
+                        // instead of a child-frame launch. Completion is
+                        // intercepted at the Return signal or queue exhaustion.
+                        l3_saved.push(enter_same_frame_callee(
                             frame,
                             &graph,
+                            pending.target_sg,
+                            &pending.args,
                             pending.call_node_local,
-                            graph_node_id,
-                            NodeId(node_start),
-                        );
-                        if !frame.branch_relays.is_empty() {
-                            relay_branch_value(frame, &graph, pending.call_node_local);
+                            &mut l3_scratch,
+                        ));
+                        // Linear-planned callee: run its plan to completion
+                        // right here (the E9 fast path the pooled E1 child
+                        // gets); completion then lands in the interceptors
+                        // (Return at loop top / queue-exhaustion at pop). A
+                        // Bailed plan simply falls back to the queue loop.
+                        if let Some(bplan) = graph.linear_plan(pending.target_sg.0 as usize) {
+                            if !bplan.is_empty() {
+                                // switch_subgraph seeded this callee's queue.
+                                // The plan consumes those nodes directly. Leaving
+                                // seeds behind would execute effects (e.g. spawn
+                                // and join) twice when the queue loop resumes.
+                                frame.ready_queue.clear();
+                                match self.exec_plan(frame, fid, queue, depth, bplan, &graph) {
+                                    PlanFlow::Done => frame.ready_queue.clear(),
+                                    PlanFlow::Bailed => rebuild_linear_bailout(frame, &graph),
+                                }
+                            }
                         }
                         continue;
                     } else if inline_sync {
@@ -870,16 +1264,41 @@ impl<S: LockStrategy> Engine<S> {
                             pending.closure_val.clone(),
                         );
                         self.run_frame_dispatch(&mut child, child_fid, queue, depth + 1);
-                        if child.state == FrameState::Suspended {
-                            // Suspend fallback: hand the child to the queue exactly like the
-                            // legacy suspend path (Bug #78's pending_completions race resolution
-                            // in process_frame then applies verbatim).
+                        if child.state == FrameState::Cancelled {
+                            self.release_frame(child);
+                            frame.state = FrameState::Cancelling;
+                            break;
+                        }
+                        if child.state == FrameState::Ready {
+                            // Fairness slice yield (SLICE_ITERS): the child's
+                            // loop yielded mid-flight. Requeue it and suspend
+                            // the caller on its completion — exactly the
+                            // suspend fallback protocol minus the event
+                            // registration on the child (the queue push IS the
+                            // wakeup).
                             self.frames.lock().insert(child_fid, child);
                             queue.push(child_fid);
-                            self.event_waiters.lock().push((
-                                RuntimeEvent::SubgraphComplete(child_fid),
-                                fid,
-                            ));
+                            self.event_waiters
+                                .lock()
+                                .entry(RuntimeEvent::SubgraphComplete(child_fid))
+                                .or_default()
+                                .push(fid);
+                            frame.state = FrameState::Suspended;
+                            frame.suspend_state =
+                                SuspendState::WaitingSubgraph(child_fid);
+                            frame.suspend_event =
+                                Some(RuntimeEvent::SubgraphComplete(child_fid));
+                            return;
+                        }
+                        if child.state == FrameState::Suspended {
+                            // This child is waiting for a registered event.
+                            // Only its wake source may put it back on the queue.
+                            self.frames.lock().insert(child_fid, child);
+                            self.event_waiters
+                                .lock()
+                                .entry(RuntimeEvent::SubgraphComplete(child_fid))
+                                .or_default()
+                                .push(fid);
                             frame.state = FrameState::Suspended;
                             frame.suspend_state = SuspendState::WaitingSubgraph(child_fid);
                             frame.suspend_event =
@@ -898,10 +1317,11 @@ impl<S: LockStrategy> Engine<S> {
                         continue;
                     } else {
                         queue.push(child_fid);
-                        self.event_waiters.lock().push((
-                            RuntimeEvent::SubgraphComplete(child_fid),
-                            fid,
-                        ));
+                        self.event_waiters
+                            .lock()
+                            .entry(RuntimeEvent::SubgraphComplete(child_fid))
+                            .or_default()
+                            .push(fid);
                         frame.state = FrameState::Suspended;
                         frame.suspend_state = SuspendState::WaitingSubgraph(child_fid);
                         frame.suspend_event =
@@ -910,61 +1330,35 @@ impl<S: LockStrategy> Engine<S> {
                     }
                 }
                 NodeResult::Await(pending) => {
-                    let (event, ready_value, await_node_local) =
-                        self.resolve_check_and_register_await(&pending, fid);
-
-                    if let Some(value) = ready_value {
-                        let node_start = frame.node_offset;
-                        let graph_node_id =
-                            NodeId(await_node_local.0 + node_start);
-                        let consumer_count =
-                            graph.downstream_count(graph_node_id.0 as usize);
-                        frame.set_value(await_node_local, value, consumer_count);
-                        notify_downstream(
-                            frame,
-                            &graph,
-                            await_node_local,
-                            graph_node_id,
-                            NodeId(node_start),
-                        );
-                        if !frame.branch_relays.is_empty() {
-                            relay_branch_value(frame, &graph, await_node_local);
+                    let local = pending.await_node_local;
+                    match self.resolve_check_and_register_await(&pending, fid, queue) {
+                        AwaitOutcome::Ready(value) => {
+                            let global = NodeId(local.0 + frame.node_offset);
+                            frame.set_value(local, value, graph.downstream_count(global.0 as usize));
+                            notify_downstream(frame, &graph, local, global, NodeId(frame.node_offset));
+                            if !frame.branch_relays.is_empty() {
+                                relay_branch_value(frame, &graph, local);
+                            }
                         }
-                        continue;
-                    } else {
-                        frame.state = FrameState::Suspended;
-                        frame.suspend_state =
-                            SuspendState::WaitingEvent(await_node_local);
-                        frame.suspend_event = Some(event);
-                        return;
+                        AwaitOutcome::Waiting(event) => {
+                            frame.state = FrameState::Suspended;
+                            frame.suspend_state = SuspendState::WaitingEvent(local);
+                            frame.suspend_event = Some(event);
+                            return;
+                        }
+                        AwaitOutcome::Cancelled => {
+                            frame.state = FrameState::Cancelling;
+                            break;
+                        }
                     }
                 }
-                NodeResult::ChannelNotify(ch_id) => {
-                    self.on_event_arrived(
-                        RuntimeEvent::ChannelReady(ch_id),
-                        Value::VOID,
-                        queue,
-                    );
-                    // After a successful send we still must set the node value + notify downstream,
-                    // otherwise subsequent statements will never become ready.
-                    let consumer_count =
-                        graph.downstream_count(graph_node_id.0 as usize);
-                    frame.set_value(local_id, Value::VOID, consumer_count);
-                    notify_downstream(
-                        frame,
-                        &graph,
-                        local_id,
-                        graph_node_id,
-                        NodeId(node_start),
-                    );
-                }
                 NodeResult::Cancel(async_id) => {
-                    let child_fid = self
-                        .async_join_runtime
-                        .lock()
-                        .find_child_by_async_id(async_id);
-                    if let Some(child_fid) = child_fid {
-                        self.cancel_frame(child_fid, queue);
+                    let root = FrameId(async_id.0);
+                    let first_request = self.async_join_runtime.lock().begin_cancel(root);
+                    if first_request && self.cancel_frame(root, queue) {
+                        // The target is the stack currently executing this node.
+                        frame.state = FrameState::Cancelling;
+                        break;
                     }
                     let consumer_count =
                         graph.downstream_count(graph_node_id.0 as usize);
@@ -978,128 +1372,44 @@ impl<S: LockStrategy> Engine<S> {
                     );
                 }
                 NodeResult::SelectWait(gate_local) => {
-                    let info = graph.select_info_at(graph_node_id.0 as usize);
-
-                    if let Some(info) = info {
-                        // Tracks the selected branch: (subgraph_id, event_kind, channel value if Channel).
-                        let mut ready_branch: Option<(SubGraphId, EventSourceKind, Option<Value>)> = None;
-                        for (branch_idx, branch) in info.branches.iter().enumerate() {
-                            let event_val =
-                                frame.get_value_by_global(branch.event_source_node);
-                            let is_ready = match branch.event_kind {
-                                EventSourceKind::Channel => {
-                                    event_val
-                                        .heap_obj()
-                                        .and_then(|h| h.channel())
-                                        .map_or(false, |ch| ch.has_data() || ch.is_closed())
-                                }
-                                EventSourceKind::Timer => {
-                                    let timer_id = {
-                                        if let Some((_, tid)) = frame
-                                            .select_timers
-                                            .iter()
-                                            .find(|(idx, _)| *idx == branch_idx)
-                                        {
-                                            *tid
-                                        } else {
-                                            let duration_ns = event_val.as_i64();
-                                            let tid = self.timer_runtime.lock().start(
-                                                std::time::Duration::from_nanos(
-                                                    duration_ns as u64,
-                                                ),
-                                            );
-                                            frame.select_timers.push((branch_idx, tid));
-                                            tid
-                                        }
-                                    };
-                                    self.timer_runtime.lock().is_fired(timer_id)
-                                }
-                                _ => false,
-                            };
-                            if is_ready {
-                                // For a Channel branch, consume the value now (recv) so it is bound
-                                // to the arm's binding inside the body. The branch subgraph's first
-                                // param node receives this value. A closed/empty channel yields Null.
-                                let recv_val = if branch.event_kind == EventSourceKind::Channel {
-                                    Some(
-                                        event_val
-                                            .heap_obj()
-                                            .and_then(|h| h.channel())
-                                            .and_then(|ch| ch.recv())
-                                            .unwrap_or(Value::Null),
-                                    )
-                                } else {
-                                    None
-                                };
-                                ready_branch = Some((branch.subgraph_id, branch.event_kind, recv_val));
-                                break;
-                            }
+                    let info = graph.select_info_at(graph_node_id.0 as usize)
+                        .expect("select gate without branch metadata");
+                    match self.poll_select(frame, &info) {
+                        Some((sg_id, message)) => {
+                            let child = self.start_subgraph(fid, gate_local, sg_id, message.as_slice(), frame, None);
+                            queue.push(child);
+                            let event = RuntimeEvent::SubgraphComplete(child);
+                            self.event_waiters.lock().entry(event).or_default().push(fid);
+                            frame.suspend_state = SuspendState::WaitingSubgraph(child);
+                            frame.suspend_event = Some(event);
                         }
-
-                        if let Some((sg_id, ev_kind, recv_val)) = ready_branch {
-                            // Channel branch: pass the recv'd value as arg[0] (bound to the arm's
-                            // binding). Timer/other branches: no args.
-                            let args: Vec<Value> = if ev_kind == EventSourceKind::Channel {
-                                vec![recv_val.unwrap_or(Value::Null)]
-                            } else {
-                                Vec::new()
-                            };
-                            let child_fid =
-                                self.start_subgraph(fid, gate_local, sg_id, &args, frame, None);
-                            queue.push(child_fid);
-                            self.event_waiters.lock().push((
-                                RuntimeEvent::SubgraphComplete(child_fid),
-                                fid,
-                            ));
-                            frame.state = FrameState::Suspended;
-                            frame.suspend_state =
-                                SuspendState::WaitingSubgraph(child_fid);
-                            frame.suspend_event =
-                                Some(RuntimeEvent::SubgraphComplete(child_fid));
-                            return;
-                        } else {
-                            for (branch_idx, branch) in info.branches.iter().enumerate() {
-                                let event_val = frame
-                                    .get_value_by_global(branch.event_source_node);
-                                let event = match branch.event_kind {
-                                    EventSourceKind::Channel => {
-                                        if let Some(ch) = event_val
-                                            .heap_obj()
-                                            .and_then(|h| h.channel())
-                                        {
-                                            RuntimeEvent::ChannelReady(
-                                                crate::ir::Ir::ChannelId(ch.id()),
-                                            )
-                                        } else {
-                                            continue;
-                                        }
-                                    }
-                                    EventSourceKind::Timer => {
-                                        let timer_id = frame
-                                            .select_timers
-                                            .iter()
-                                            .find(|(idx, _)| *idx == branch_idx)
-                                            .map(|(_, tid)| *tid)
-                                            .expect(
-                                                "select timer should be started above",
-                                            );
-                                        RuntimeEvent::TimerFired(timer_id)
-                                    }
-                                    _ => continue,
-                                };
-                                self.event_waiters.lock().push((event, fid));
-                            }
-                            frame.state = FrameState::Suspended;
-                            frame.suspend_state =
-                                SuspendState::WaitingEvent(gate_local);
+                        None => {
+                            frame.suspend_state = SuspendState::WaitingEvent(gate_local);
                             frame.suspend_event = None;
-                            return;
                         }
                     }
+                    frame.state = FrameState::Suspended;
+                    return;
                 }
                 NodeResult::Return(v) => {
-                    if super::env_flag("FROND_DEBUG_SIGNAL") {
-                        eprintln!("[SIG-SET] node_local={} sg={} v={:?}", local_id.0, frame.subgraph_id.0, v);
+                    // L3'': a same-frame callee's explicit return completes
+                    // the call in place — restore the caller and relay the
+                    // value. MUST live here: the loop-top signal check never
+                    // runs after this arm (it breaks the loop), so a stacked
+                    // context would strand and the caller state be lost.
+                    if let Some(ctx) = l3_saved.pop() {
+                        let cc = graph.downstream_count(
+                            (ctx.call_node_local.0 + ctx.node_offset) as usize,
+                        );
+                        let call_local = ctx.call_node_local;
+                        restore_caller_ctx(frame, ctx, &mut l3_scratch);
+                        frame.set_value(call_local, v, cc);
+                        notify_downstream(frame, &graph, call_local, NodeId(call_local.0 + frame.node_offset), NodeId(frame.node_offset));
+                        if !frame.branch_relays.is_empty() {
+                            relay_branch_value(frame, &graph, call_local);
+                        }
+                        iter_guard = 0;
+                        continue;
                     }
                     frame.control_signal = ControlSignal::Return(v);
                     break;
@@ -1115,87 +1425,49 @@ impl<S: LockStrategy> Engine<S> {
             }
         }
 
-        self.finish_frame(frame, fid, queue, depth, &graph);
+        self.finish_frame(frame, queue, depth);
     }
 
-    /// Frame termination handling shared by the dataflow runner and the E5 linear runner:
-    /// suspend passthrough, Cancelling cleanup (defer + Failed), LIFO defer execution
-    /// (Bug #77 defer-waiter accounting), and the final Completed transition.
+    /// Pop only registered defers, in reverse order. A suspended cleanup
+    /// keeps its parent alive and resumes here, never in the function body.
     fn finish_frame(
         &self,
         frame: &mut Frame,
-        fid: FrameId,
         queue: &QueueHandle<'_>,
         depth: u32,
-        _graph: &DataFlowGraph,
     ) {
-        // Frame suspended: do not execute defer, do not mark Completed.
         if frame.state == FrameState::Suspended {
             return;
         }
-
-        // Frame cancelled: execute defer cleanup + mark Failed (spec 5.3).
-        if frame.state == FrameState::Cancelling {
-            let defer_entries: Vec<crate::ir::Ir::RuntimeDefer> =
-                std::mem::take(&mut frame.defer_stack);
-            for entry in defer_entries.iter().rev() {
-                let defer_fid = self.init_defer_frame(entry.body_subgraph, frame);
-                let mut defer_frame = self.frames.lock().remove(&defer_fid);
-                if let Some(df) = defer_frame.as_deref_mut() {
-                    self.run_frame_nodes(df, defer_fid, queue, depth);
-                }
-                if let Some(df) = defer_frame {
-                    if df.state != FrameState::Completed {
-                        self.frames.lock().insert(defer_fid, df);
+        let mut cancelled = frame.state == FrameState::Cancelling
+            || matches!(frame.suspend_state, SuspendState::WaitingDefer { cancelled: true, .. });
+        frame.suspend_state = SuspendState::NotSuspended;
+        // Awaiting a cancelled task can enter cleanup without an explicit
+        // cancel request. Make reentrant cancellation idempotent here too.
+        if cancelled && frame.caller.is_none() && !frame.defer_stack.is_empty() {
+            self.async_join_runtime.lock().begin_cancel(frame.id);
+        }
+        while let Some(entry) = frame.defer_stack.pop() {
+            let mut body = self.init_defer_frame(entry, frame);
+            let id = body.id;
+            self.run_frame_nodes(&mut body, id, queue, depth + 1);
+            match body.state {
+                FrameState::Ready | FrameState::Suspended => {
+                    if body.state == FrameState::Ready {
+                        queue.push(id);
                     }
+                    self.frames.lock().insert(id, body);
+                    frame.state = FrameState::Suspended;
+                    frame.suspend_state = SuspendState::WaitingDefer { child: id, cancelled };
+                    frame.suspend_event = None;
+                    return;
                 }
+                FrameState::Completed => {}
+                _ => cancelled = true,
             }
-            frame.state = FrameState::Failed;
-            return;
+            self.release_frame(body);
         }
-
-        // Execute defer (LIFO): any termination path drains the frame's runtime
-        // defer_stack. Only defers whose registration node actually EXECUTED are
-        // on the stack — unreached defers (error `?`-exit before their statement)
-        // never registered and never run, so they can no longer read unbound
-        // slots (the old static defer_table was drained unconditionally and
-        // crashed natively on that path).
-        let defer_entries: Vec<crate::ir::Ir::RuntimeDefer> =
-            std::mem::take(&mut frame.defer_stack);
-        let mut pending_defer_count: u32 = 0;
-        for entry in defer_entries.iter().rev() {
-            let defer_fid = self.init_defer_frame(entry.body_subgraph, frame);
-            let mut defer_frame = self.frames.lock().remove(&defer_fid);
-            if let Some(df) = defer_frame.as_deref_mut() {
-                self.run_frame_nodes(df, defer_fid, queue, depth);
-            }
-            if let Some(df) = defer_frame {
-                if df.state != FrameState::Completed {
-                    pending_defer_count += 1;
-                    self.frames.lock().insert(defer_fid, df);
-                } else {
-                    // Defer frame finished synchronously: unregister it so process_frame's
-                    // Completed branch does not mis-route it as a defer-waiter wakeup.
-                    self.defer_frames.lock().remove(&defer_fid);
-                }
-            }
-        }
-
-        if pending_defer_count > 0 {
-            // Bug #77: some defer frames are still running (suspended on calls/awaits inside the
-            // defer body). The frame must wait for all defer frames to finish before it can be
-            // marked Completed. Suspend the frame and register a defer-waiter; each defer frame's
-            // completion (in process_frame) decrements the count and, when it reaches zero, resumes
-            // this frame for the final Completed transition.
-            self.defer_waiters.lock().insert(fid, pending_defer_count);
-            frame.state = FrameState::Suspended;
-            frame.suspend_state = SuspendState::WaitingSubgraph(FrameId(0));
-            frame.suspend_event = None;
-            return;
-        }
-
-        // Mark the frame completed.
-        frame.state = FrameState::Completed;
+        frame.state = if cancelled { FrameState::Cancelled } else { FrameState::Completed };
     }
 
     /// E5 dispatch: fresh frames with a linearized plan run linearly (no readiness machinery);
@@ -1237,7 +1509,7 @@ impl<S: LockStrategy> Engine<S> {
 
         match self.exec_plan(frame, fid, queue, depth, plan, &graph) {
             PlanFlow::Done => {
-                self.finish_frame(frame, fid, queue, depth, &graph);
+                self.finish_frame(frame, queue, depth);
             }
             PlanFlow::Bailed => {
                 rebuild_linear_bailout(frame, &graph);
@@ -1271,10 +1543,10 @@ impl<S: LockStrategy> Engine<S> {
             }
             let local = NodeId(gid.0.wrapping_sub(node_start));
             if frame.value_table.is_ready(local.0 as usize) {
-                // Params / injected slots / already-executed nodes.
                 continue;
             }
             let node = graph.node(gid.0 as usize);
+            frame.cache_node(gid, node);
             let ctx = EvalContext { node_start, graph };
             let result = (graph.compute_fns[node.compute_fn.0 as usize])(frame, gid, &ctx);
             match result {
@@ -1316,12 +1588,8 @@ impl<S: LockStrategy> Engine<S> {
                     let gate_gid = NodeId(pending.call_node_local.0 + node_start);
                     if !pending.is_async
                         && pending.closure_val.is_none()
-                        && !super::env_flag("FROND_NO_SAMEFRAME")
                         && same_frame_branch_ok(graph, frame, gate_gid, pending.target_sg)
                     {
-                        if super::env_flag("FROND_DEBUG_SF") {
-                            eprintln!("[LIN-GATE] gate={}", gate_gid.0);
-                        }
                         self.launch_same_frame_branch(
                             frame,
                             pending.call_node_local,
@@ -1349,7 +1617,7 @@ impl<S: LockStrategy> Engine<S> {
                     return PlanFlow::Bailed;
                 }
                 _ => {
-                    // Engine-needing result (Await/ChannelNotify/Cancel/SelectWait):
+                    // Engine-needing result (Await/Cancel/SelectWait):
                     // bail — the dataflow engine re-drives it.
                     return PlanFlow::Bailed;
                 }
@@ -1392,6 +1660,7 @@ impl<S: LockStrategy> Engine<S> {
                 continue;
             }
             let node = graph.node(gid.0 as usize);
+            frame.cache_node(gid, node);
             let ctx = EvalContext { node_start, graph };
             let result = (graph.compute_fns[node.compute_fn.0 as usize])(frame, gid, &ctx);
             match result {
@@ -1426,12 +1695,8 @@ impl<S: LockStrategy> Engine<S> {
                     let gate_gid = NodeId(pending.call_node_local.0 + node_start);
                     if !pending.is_async
                         && pending.closure_val.is_none()
-                        && !super::env_flag("FROND_NO_SAMEFRAME")
                         && same_frame_branch_ok(graph, frame, gate_gid, pending.target_sg)
                     {
-                        if super::env_flag("FROND_DEBUG_SF") {
-                            eprintln!("[DRAIN-GATE] gate={}", gate_gid.0);
-                        }
                         let (nbs, nbe) =
                             graph.subgraphs[pending.target_sg.0 as usize].node_range;
                         ranges.push((nbs.0, nbe.0));
@@ -1481,6 +1746,65 @@ impl<S: LockStrategy> Engine<S> {
         true
     }
 
+    /// Post a terminal outcome once, after all of this frame's defers have
+    /// finished. Only synchronous calls unwind into their caller directly.
+    fn complete_frame(&self, frame: Box<Frame>, queue: &QueueHandle<'_>) {
+        let id = frame.id;
+        let cancelled = frame.state != FrameState::Completed;
+        if let Some((parent_id, _)) = frame.caller {
+            self.event_waiters.lock().remove(&RuntimeEvent::SubgraphComplete(id));
+            let mut frames = self.frames.lock();
+            if let Some(parent) = frames.get_mut(&parent_id) {
+                if let SuspendState::WaitingDefer { child, cancelled: pending } = &mut parent.suspend_state {
+                    debug_assert_eq!(*child, id);
+                    *pending |= cancelled;
+                    parent.state = FrameState::Ready;
+                } else if cancelled {
+                    // The child is already unwound. Continue at the parent's
+                    // cleanup without injecting a placeholder return value.
+                    parent.cached_child_frame = None;
+                    parent.suspend_state = SuspendState::NotSuspended;
+                    parent.suspend_event = None;
+                    parent.state = FrameState::Cancelling;
+                } else {
+                    drop(frames);
+                    self.complete_and_wake_caller(*frame, queue);
+                    return;
+                }
+                drop(frames);
+                self.release_frame(frame);
+                queue.push(parent_id);
+                return;
+            }
+            drop(frames);
+            self.complete_and_wake_caller(*frame, queue);
+            return;
+        }
+
+        let result = if cancelled { Err(()) } else { Ok(extract_child_return(&frame, &self.graph)) };
+        self.release_frame(frame);
+        let handle = self.async_join_runtime.lock().active_handle(id);
+        let Some(handle) = handle else {
+            // The thread entry is the only root without a task handle.
+            *self.result.lock() = Some(result);
+            return;
+        };
+        let Some(HeapObj::AsyncVal(task)) = handle.heap_obj() else { unreachable!() };
+        let event = RuntimeEvent::AsyncJoin(AsyncHandleId(id.0));
+        match result {
+            Ok(value) => {
+                task.complete(value.clone());
+                self.on_event_arrived(event, value, queue);
+                self.async_join_runtime.lock().remove(id);
+            }
+            Err(()) => {
+                task.set_status(AsyncStatus::Cancelled);
+                self.cancel_event_waiters(event, queue);
+                self.async_join_runtime.lock().remove(id);
+            }
+        }
+    }
+
     /// Processes one frame: timer check + run_frame_nodes + state transition.
     /// Returns (); the result is communicated via `self.result.lock()`.
     pub(super) fn process_frame(&self, fid: FrameId, queue: &QueueHandle<'_>) {
@@ -1501,21 +1825,20 @@ impl<S: LockStrategy> Engine<S> {
         // (Box addresses are stable).
         self.setup_frame_chain(frame);
 
-        // Execute the frame's ready nodes (lock-free).
-        self.run_frame_dispatch(frame, fid, queue, 0);
+        if frame.state == FrameState::Cancelling
+            || matches!(frame.suspend_state, SuspendState::WaitingDefer { .. })
+        {
+            self.finish_frame(frame, queue, 0);
+        } else {
+            self.run_frame_dispatch(frame, fid, queue, 0);
+        }
 
         // Handle the frame state.
         let state = frame.state;
-        let has_caller = frame.caller.is_some();
 
         match state {
             FrameState::Suspended => {
-                // Bug #77: if this frame is a defer-waiter (suspended waiting for its defer
-                // frames to complete), do not process pending_completions/pending_events — it
-                // must only be resumed when all its defer frames finish (handled in the
-                // defer-frame Completed/Failed branches below).
-                let is_defer_waiter = self.defer_waiters.lock().contains_key(&fid);
-                if is_defer_waiter {
+                if matches!(frame.suspend_state, SuspendState::WaitingDefer { .. }) {
                     self.frames.lock().insert(fid, frame_box);
                     return;
                 }
@@ -1549,13 +1872,14 @@ impl<S: LockStrategy> Engine<S> {
                     if let Some(mut frame) = fb_opt {
                     // Pending completion(s) present: consume the completion events directly.
                     if let Some(e) = event {
-                        self.event_waiters
-                            .lock()
-                            .retain(|(we, wf)| !(*we == e && *wf == fid));
+                        if let Some(bucket) = self.event_waiters.lock().get_mut(&e) {
+                            bucket.retain(|wf| *wf != fid);
+                        }
                     } else {
-                        self.event_waiters
-                            .lock()
-                            .retain(|(_, wf)| *wf != fid);
+                        let mut ew = self.event_waiters.lock();
+                        for bucket in ew.values_mut() {
+                            bucket.retain(|wf| *wf != fid);
+                        }
                     }
                     // Use frame.node_offset rather than subgraph.node_range.0 (same-function
                     // branch frame correction).
@@ -1650,17 +1974,40 @@ impl<S: LockStrategy> Engine<S> {
                     }
                 }
             }
-            FrameState::Completed => {
+            FrameState::Completed | FrameState::Cancelled | FrameState::Failed => {
                 // Cycle-collection pressure valve: at frame completion (a
                 // quiescent point) collect cyclic garbage when the registry
-                // grows past the threshold. Roots = every live frame's value
-                // table (globals live in the root frame's slots).
-                // Single-threaded engines only: in Multi mode other workers
-                // mutate the object graph concurrently and the stop-the-world
-                // assumption breaks (mid-run collection would race). Multi-mode
-                // cycles are reclaimed by the teardown sweep instead.
-                if self.wakeup.is_none()
-                    && crate::value::Registry::registered_count() > 1 << 16 {
+                // grows past the threshold. Soundness rests on (a) a
+                // thread-local registries and one mutator per heap (no local
+                // alloc/drop while the mark phase walks raw pointers) and (b)
+                // ROOT COMPLETENESS — the sweep replaces every unmarked
+                // registered object IN PLACE with Range(0,0), so any live
+                // Value location the roots miss is corrupted, not leaked.
+                // Root set: every frame table (live + pooled + this completing
+                // one) with its construct_cache, the graph's const_cache (the
+                // only holder of materialized constants between node
+                // executions — its omission swept ""-literals to Range(0,0)
+                // mid-run and corrupted str accumulators), pending
+                // completions/events, the result, live task handles, the
+                // ENGINE arena's ref slots, and the thread_local GLOBAL_ARENA's
+                // ref slots (Closure bound_args handles live there, not in
+                // self.arena).
+                // Leak-suspicion heuristic (乙①): fire only when the live
+                // set is LARGE and GROWING. A cyclic leak grows monotonically
+                // and is still caught; a stable large live set (e.g. a 1M
+                // record array) no longer pays a full-root mark at every
+                // frame completion — that transient (roots Vec + marked set)
+                // dominated peak RSS on big-live-set programs.
+                thread_local! {
+                    static VALVE_PREV: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+                }
+                let live_now = crate::value::Registry::registered_count();
+                let live_prev = VALVE_PREV.replace(live_now);
+                // The entry frame's completion IS program end — a full-root
+                // mark there is pure transient peak (dead=0 on healthy
+                // programs); teardown collection is the correct moment.
+                let is_entry = frame.subgraph_id == frame.graph.entry_subgraph.unwrap_or(frame.subgraph_id);
+                if !is_entry && live_now > (1 << 16) && live_now > live_prev + (1 << 15) {
                     let mut roots: Vec<crate::value::Value> = Vec::new();
                     // The completing frame itself was already TAKEN out of the
                     // frames map at the top of process_frame and is only held
@@ -1668,19 +2015,51 @@ impl<S: LockStrategy> Engine<S> {
                     // or everything referenced solely by this frame (e.g. two
                     // 5万-entry maps in main) reads as garbage and gets its
                     // edges released → use-after-free at teardown.
-                    roots.extend(frame.value_table.values.iter().cloned());
+                    fn frame_roots(f: &Frame, roots: &mut Vec<Value>) {
+                        roots.extend(f.value_table.values.iter().cloned());
+                        roots.extend(f.construct_cache.iter().map(|(_, v)| v.clone()));
+                        roots.extend(f.closure_val.iter().cloned());
+                        if let ControlSignal::Return(v) = &f.control_signal {
+                            roots.push(v.clone());
+                        }
+                        for entry in &f.defer_stack {
+                            roots.extend(entry.captured_values.iter().cloned());
+                        }
+                        if let Some((_, body)) = &f.hot_body {
+                            frame_roots(body, roots);
+                        }
+                    }
+                    frame_roots(frame, &mut roots);
                     let frames = self.frames.lock();
                     for f in frames.values() {
-                        roots.extend(f.value_table.values.iter().cloned());
+                        frame_roots(f, &mut roots);
                     }
                     drop(frames);
+                    // The graph's materialized constants (shared Arcs, often
+                    // the ONLY holder between node executions).
+                    roots.extend(self.graph.const_cache.iter().cloned());
+                    // Global variables live in graph.global_var_storage (the
+                    // place model's GlobalSlotRef home — NOT "the root frame's
+                    // slots" as older comments claimed). frondc's loader
+                    // caches are globals; without this root the first valve
+                    // fire swept the entire module-path/AST-string universe.
+                    for slot in self.graph.global_var_storage.iter() {
+                        let g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(v) = g.as_ref() {
+                            roots.push(v.clone());
+                        }
+                    }
+                    for table in self.graph.memo_tables.iter() {
+                        let entries = table.lock().unwrap_or_else(|e| e.into_inner());
+                        roots.extend(entries.values().cloned());
+                    }
                     // Engine-side Value holders outside the frame map:
                     // pooled frames, pending completions/events, the final
-                    // result, resolved-but-unjoined async results, and the
+                    // result, live task handles, and the
                     // arena's handle-backed slots (opaque to the edge walk,
                     // so rooted conservatively here).
                     for f in self.frame_pool.lock().iter() {
-                        roots.extend(f.value_table.values.iter().cloned());
+                        frame_roots(f, &mut roots);
                     }
                     for v in self.pending_completions.lock().values() {
                         for (_, val, _) in v.iter() {
@@ -1692,10 +2071,10 @@ impl<S: LockStrategy> Engine<S> {
                             roots.push(val.clone());
                         }
                     }
-                    if let Some(v) = self.result.lock().as_ref() {
+                    if let Some(Ok(v)) = self.result.lock().as_ref() {
                         roots.push(v.clone());
                     }
-                    self.async_join_runtime.lock().collect_results(&mut roots);
+                    self.async_join_runtime.lock().collect_roots(&mut roots);
                     {
                         let arena = self.arena.lock();
                         let mut arcs: Vec<std::sync::Arc<crate::value::HeapObj>> = Vec::new();
@@ -1705,194 +2084,21 @@ impl<S: LockStrategy> Engine<S> {
                             roots.push(crate::value::Value::from_ref(a));
                         }
                     }
+                    // The thread_local GLOBAL_ARENA is a DIFFERENT arena from
+                    // self.arena: Closure bound_args (and formerly Newtype
+                    // inner) handles are allocated there and were never rooted
+                    // by the self.arena pass above.
+                    crate::value::ValueArena::with_global(|g| {
+                        let mut arcs: Vec<std::sync::Arc<crate::value::HeapObj>> = Vec::new();
+                        g.collect_ref_arcs(&mut arcs);
+                        for a in arcs {
+                            roots.push(crate::value::Value::from_ref(a));
+                        }
+                    });
                     crate::value::Registry::collect_cycles(&roots);
                 }
 
-                // Bug #77: check if this is a defer frame completing. Defer frames are
-                // registered in `defer_frames` by init_defer_frame; their completion must
-                // decrement the parent's defer-waiter count and, when all defer frames are
-                // done, finalize the parent frame (without re-running run_frame_nodes, which
-                // would re-execute defer).
-                let is_defer_frame = self.defer_frames.lock().remove(&fid);
-                if is_defer_frame {
-                    let caller = frame.caller;
-                    self.release_frame(frame_box);
-                    if let Some((parent_fid, _)) = caller {
-                        let resume_parent = {
-                            let mut waiters = self.defer_waiters.lock();
-                            if let Some(count) = waiters.get_mut(&parent_fid) {
-                                *count -= 1;
-                                if *count == 0 {
-                                    waiters.remove(&parent_fid);
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        };
-                        if resume_parent {
-                            // All defer frames finished: finalize the parent frame directly.
-                            let mut parent_box = self.frames.lock().remove(&parent_fid);
-                            if let Some(pf) = parent_box.as_deref_mut() {
-                                pf.state = FrameState::Completed;
-                                pf.suspend_state = SuspendState::NotSuspended;
-                                pf.suspend_event = None;
-                            }
-                            if let Some(pf) = parent_box {
-                                let parent_has_caller = pf.caller.is_some();
-                                // The parent may itself have been spawned as an ASYNC call:
-                                // its await-er waits on AsyncJoin(parent_async_id), which
-                                // complete_and_wake_caller never fires (it only completes
-                                // SubgraphComplete waiters). Route through the async_join
-                                // completion exactly like the normal Completed branch, or
-                                // the await after the call is lost forever (silent drop).
-                                let async_id =
-                                    self.async_join_runtime.lock().find_by_child(parent_fid);
-                                if let Some(async_id) = async_id {
-                                    let return_value =
-                                        extract_child_return(&pf, &self.graph);
-                                    self.async_join_runtime
-                                        .lock()
-                                        .set_result(async_id, return_value.clone());
-                                    if super::env_flag("FROND_DEBUG_AWAIT") {
-                                        eprintln!("[CHILD-DONE] child={:?} async_id={:?}", fid, async_id);
-                                    }
-
-                                    let woken = self.on_event_arrived(
-                                        RuntimeEvent::AsyncJoin(async_id),
-                                        return_value,
-                                        queue,
-                                    );
-                                    if woken > 0 {
-                                        self.async_join_runtime.lock().remove_entry(async_id);
-                                    }
-                                    self.release_frame(pf);
-                                } else if parent_has_caller {
-                                    self.complete_and_wake_caller(*pf, queue);
-                                } else {
-                                    // Top-level frame (e.g. main): set the result.
-                                    let ret = extract_child_return(&pf, &self.graph);
-                                    *self.result.lock() = Some(ret);
-                                    self.release_frame(pf);
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-                if has_caller {
-                    // Distinguish sync-call vs async-call child-frame completion.
-                    let async_id = self.async_join_runtime.lock().find_by_child(fid);
-                    if let Some(async_id) = async_id {
-                        // async child frame completed: set the result + fire the AsyncJoin event.
-                        let return_value =
-                            extract_child_return(frame, &self.graph);
-                        self.async_join_runtime
-                            .lock()
-                            .set_result(async_id, return_value.clone());
-                        // frame_box is dropped (not put back).
-                        let woken = self.on_event_arrived(
-                            RuntimeEvent::AsyncJoin(async_id),
-                            return_value,
-                            queue,
-                        );
-                        // The waiter has been woken (value injected via the event), so the entry
-                        // can be safely cleaned up. If woken == 0 (no waiter), the entry is kept for
-                        // a consuming read by try_get_result.
-                        if woken > 0 {
-                            self.async_join_runtime.lock().remove_entry(async_id);
-                        }
-                        // Return the async child frame to the pool.
-                        self.release_frame(frame_box);
-                    } else {
-                        // sync child frame completed: clean up the waiter + write back + wake the
-                        // caller.
-                        self.event_waiters.lock().retain(|(e, _)| {
-                            !matches!(e, RuntimeEvent::SubgraphComplete(c) if *c == fid)
-                        });
-                        // Frame consumed: unbox and hand to complete_and_wake_caller.
-                        self.complete_and_wake_caller(*frame_box, queue);
-                    }
-                } else {
-                    // Top-level frame completed: return the result.
-                    let ret = extract_child_return(frame, &self.graph);
-                    *self.result.lock() = Some(ret);
-                    self.release_frame(frame_box);
-                }
-            }
-            FrameState::Failed => {
-                // Bug #77: a failed defer frame must also decrement the parent's defer-waiter
-                // count (treat failure as completion for accounting purposes).
-                let is_defer_frame = self.defer_frames.lock().remove(&fid);
-                if is_defer_frame {
-                    let caller = frame.caller;
-                    self.release_frame(frame_box);
-                    if let Some((parent_fid, _)) = caller {
-                        let resume_parent = {
-                            let mut waiters = self.defer_waiters.lock();
-                            if let Some(count) = waiters.get_mut(&parent_fid) {
-                                *count -= 1;
-                                if *count == 0 {
-                                    waiters.remove(&parent_fid);
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        };
-                        if resume_parent {
-                            let mut parent_box = self.frames.lock().remove(&parent_fid);
-                            if let Some(pf) = parent_box.as_deref_mut() {
-                                pf.state = FrameState::Failed;
-                                pf.suspend_state = SuspendState::NotSuspended;
-                                pf.suspend_event = None;
-                            }
-                            if let Some(pf) = parent_box {
-                                let parent_has_caller = pf.caller.is_some();
-                                // Same async-parent routing as the Completed branch:
-                                // an await-er waits on AsyncJoin, not SubgraphComplete.
-                                let async_id =
-                                    self.async_join_runtime.lock().find_by_child(parent_fid);
-                                if let Some(async_id) = async_id {
-                                    let return_value = Value::NULL;
-                                    self.async_join_runtime
-                                        .lock()
-                                        .set_result(async_id, return_value.clone());
-                                    let woken = self.on_event_arrived(
-                                        RuntimeEvent::AsyncJoin(async_id),
-                                        return_value,
-                                        queue,
-                                    );
-                                    if woken > 0 {
-                                        self.async_join_runtime.lock().remove_entry(async_id);
-                                    }
-                                    self.release_frame(pf);
-                                } else if parent_has_caller {
-                                    self.complete_and_wake_caller(*pf, queue);
-                                } else {
-                                    *self.result.lock() = Some(Value::NULL);
-                                    self.release_frame(pf);
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-                if has_caller {
-                    // Failed child frame (after cancel): clean up the waiter + wake the caller.
-                    self.event_waiters.lock().retain(|(e, _)| {
-                        !matches!(e, RuntimeEvent::SubgraphComplete(c) if *c == fid)
-                    });
-                    self.complete_and_wake_caller(*frame_box, queue);
-                } else {
-                    // Top-level frame Failed: return NULL.
-                    *self.result.lock() = Some(Value::NULL);
-                    self.release_frame(frame_box);
-                }
+                self.complete_frame(frame_box, queue);
             }
             _ => {
                 // Ready (control signal triggered but not suspended): put back + re-enqueue.
@@ -1933,13 +2139,6 @@ impl<S: LockStrategy> Engine<S> {
         args: &[Value],
     ) {
         let graph = frame.graph.clone();
-        if super::env_flag("FROND_DEBUG_SF") {
-            let sg = &graph.subgraphs[target_sg.0 as usize];
-            let (bs, be) = sg.node_range;
-            eprintln!("[SF-LAUNCH] sg={} range=[{},{}) frame_sg={} offset={} qlen={} ret={}",
-                target_sg.0, bs.0, be.0, frame.subgraph_id.0, frame.node_offset, frame.ready_queue.len(), sg.return_node.0);
-        }
-        super::EngineCore::exec_cov_bump(target_sg, graph.subgraphs.len());
         let sg = &graph.subgraphs[target_sg.0 as usize];
         let (bs, be) = sg.node_range;
         let offset = frame.node_offset;
@@ -1951,9 +2150,7 @@ impl<S: LockStrategy> Engine<S> {
         // 1. Clear the branch's slot range.
         let clear_start = bs.0.wrapping_sub(offset) as usize;
         let clear_end = ((be.0.wrapping_sub(offset) as usize)).min(table_len);
-        for i in clear_start..clear_end {
-            frame.value_table.reset_slot(i);
-        }
+        frame.value_table.reset_ready_range(clear_start, clear_end);
 
         // 1.5. Outer-input snapshot (the child-frame scheme's launch-time copy):
         // branch nodes may read enclosing-frame values (e.g. the loop's
@@ -1983,7 +2180,6 @@ impl<S: LockStrategy> Engine<S> {
                     if let Some(v) = snapshot_outer_value(frame, inp) {
                         frame.value_table.values[il] = v;
                         frame.value_table.set_ready(il);
-                        frame.value_table.refcounts[il] = 0;
                     }
                 }
             }
@@ -2077,3 +2273,4 @@ impl<S: LockStrategy> Engine<S> {
         relay_branch_value(frame, graph, local);
     }
 }
+

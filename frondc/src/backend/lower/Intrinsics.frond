@@ -1,0 +1,105 @@
+import backend.Llvm
+import sema.Semares
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.Target.{array_length, current_module}
+import backend.layout.Scalar.{llty_for, void_ir_value}
+import backend.lower.Variants.{nullable_box_val, nullable_null_global}
+import backend.runtime.Alloc.{call_alloc_dyn, emit_trap, release_owned}
+import backend.runtime.Externals.{external_fn, external_handle, external_type}
+import std.ffi.FfiError
+
+// Replace only the two concrete standard-library implementations. Preserve the convention that Power.sqrt(-0) returns positive zero,
+// and do not enable fast-math. f16 and f128 continue to use the original functions.
+pub fun emit_power_sqrt(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    fref: u64, ft: u64, is_double: bool): Throw<void, FfiError> {
+    val name = if is_double { "llvm.sqrt.f64" } else { "llvm.sqrt.f32" }
+    val ty = if is_double { llty_for(lib, ctx, cache, TF64)? } else { llty_for(lib, ctx, cache, TF32)? }
+    val intrinsic = external_fn(lib, current_module(), cache, name, ft)?
+    val x = Llvm.get_param(lib, fref, 0u32)?
+    val root = Llvm.build_call2(lib, builder, ft, intrinsic, [x], "sqrt")?
+    val zero = Llvm.const_null(lib, ty)?
+    val is_zero = Llvm.build_fcmp(lib, builder, x, zero, 1u32, "sqrt.zero")?
+    Llvm.build_ret(lib, builder, Llvm.build_select(lib, builder, is_zero, zero, root, "sqrt.result")?)
+}
+
+// The read primitive only writes to a fresh buffer. Publish the actual
+// length after success. EOF has a fresh empty array, failure returns null.
+// No partially initialized element can be reached, even through a slice.
+pub fun emit_read_fresh(lib: Lib, ctx: u64, b: u64, fref: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, inner: u32): Throw<void, FfiError> {
+    val ty = llty_for(lib, ctx, cache, TI64)?
+    val byte = llty_for(lib, ctx, cache, TI8)?
+    val header = Llvm.const_int(lib, ty, 16u64, false)?
+    val zero = Llvm.const_null(lib, ty)?
+    val handle = Llvm.get_param(lib, fref, 0u32)?
+    val count = Llvm.get_param(lib, fref, 1u32)?
+    val read = Llvm.append_block(lib, ctx, fref, "read")?
+    val filled = Llvm.append_block(lib, ctx, fref, "filled")?
+    val empty = Llvm.append_block(lib, ctx, fref, "empty")?
+    val eof = Llvm.append_block(lib, ctx, fref, "eof")?
+    val fail = Llvm.append_block(lib, ctx, fref, "fail")?
+    val fits = Llvm.build_icmp(lib, b, count, Llvm.const_int(lib, ty, 0x7fffffffffffffefu64, false)?, 37u32, "fits")?
+    Llvm.build_cond_br(lib, b, fits, read, fail)?
+    Llvm.position_builder_at_end(lib, b, read)?
+    val buf = call_alloc_dyn(lib, b, cache, Llvm.build_add(lib, b, count, header, "size")?)?
+    val data = Llvm.build_inbounds_gep2(lib, b, byte, buf, [header], "dest")?
+    val ft = external_type("__file_read_into")
+    val fnptr = external_handle("__file_read_into")
+    val n = Llvm.build_call2(lib, b, ft, fnptr, [handle, data, count, count], "bytes.read")?
+    val nonzero = Llvm.build_icmp(lib, b, n, zero, 33u32, "nonzero")?
+    val within = Llvm.build_icmp(lib, b, n, count, 37u32, "within")?
+    Llvm.build_cond_br(lib, b, Llvm.build_and(lib, b, nonzero, within, "valid")?, filled, empty)?
+    Llvm.position_builder_at_end(lib, b, filled)?
+    Llvm.build_store(lib, b, n, buf)?
+    Llvm.build_ret(lib, b, nullable_box_val(lib, ctx, b, cache, a, s, buf, inner)?)?
+    Llvm.position_builder_at_end(lib, b, empty)?
+    release_owned(lib, ctx, b, cache, buf)?
+    Llvm.build_cond_br(lib, b, nonzero, fail, eof)?
+    Llvm.position_builder_at_end(lib, b, eof)?
+    val result = call_alloc_dyn(lib, b, cache, header)?
+    Llvm.build_store(lib, b, zero, result)?
+    Llvm.build_ret(lib, b, nullable_box_val(lib, ctx, b, cache, a, s, result, inner)?)?
+    Llvm.position_builder_at_end(lib, b, fail)?
+    Llvm.build_ret(lib, b, nullable_null_global(lib, ctx, cache, a, s, inner)?)?
+    Ok(void)
+}
+
+// Mem.copy(dst, offset, text.bytes(), from, n). Strings are immutable,
+// so evaluating from and n cannot change the borrowed source. Keep the
+// usual no-op for zero length, even when the offsets are out of range.
+pub fun copy_string_range(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    fref: u64, vals: u64[]): Throw<u64, FfiError> {
+    val ty = llty_for(lib, ctx, cache, TI64)?
+    val byte_ty = llty_for(lib, ctx, cache, TI8)?
+    val n = vals[4]
+    val check = Llvm.append_block(lib, ctx, fref, "bytes.check")?
+    val copy = Llvm.append_block(lib, ctx, fref, "bytes.copy")?
+    val fail = Llvm.append_block(lib, ctx, fref, "bytes.oob")?
+    val done = Llvm.append_block(lib, ctx, fref, "bytes.done")?
+    val empty = Llvm.build_icmp(lib, builder, n, Llvm.const_null(lib, ty)?, 32u32, "empty")?
+    Llvm.build_cond_br(lib, builder, empty, done, check)?
+    Llvm.position_builder_at_end(lib, builder, check)?
+    val capacity = array_length(lib, builder, ty, vals[0])?
+    val len = Llvm.build_load(lib, builder, ty, vals[2], "bytes.len")?
+    val space = Llvm.build_sub(lib, builder, capacity, vals[1], "space")?
+    val tail = Llvm.build_sub(lib, builder, len, vals[3], "tail")?
+    val dst_ok = Llvm.build_and(lib, builder, Llvm.build_icmp(lib, builder, vals[1], capacity, 37u32, "dst.at")?,
+        Llvm.build_icmp(lib, builder, n, space, 37u32, "dst.count")?, "dst.ok")?
+    val src_ok = Llvm.build_and(lib, builder, Llvm.build_icmp(lib, builder, vals[3], len, 37u32, "src.at")?,
+        Llvm.build_icmp(lib, builder, n, tail, 37u32, "src.count")?, "src.ok")?
+    Llvm.build_cond_br(lib, builder, Llvm.build_and(lib, builder, dst_ok, src_ok, "fits")?, copy, fail)?
+    Llvm.position_builder_at_end(lib, builder, fail)?
+    emit_trap(lib, builder)?
+    Llvm.build_unreachable(lib, builder)?
+    Llvm.position_builder_at_end(lib, builder, copy)?
+    val dst = Llvm.build_add(lib, builder, vals[1], Llvm.const_int(lib, ty, 16u64, false)?, "dest.offset")?
+    val src = Llvm.build_add(lib, builder, vals[3], Llvm.const_int(lib, ty, 8u64, false)?, "source.offset")?
+    val to = Llvm.build_inbounds_gep2(lib, builder, byte_ty, vals[0], [dst], "to")?
+    val from = Llvm.build_inbounds_gep2(lib, builder, byte_ty, vals[2], [src], "from")?
+    Llvm.build_memcpy(lib, builder, to, from, n)?
+    Llvm.build_br(lib, builder, done)?
+    Llvm.position_builder_at_end(lib, builder, done)?
+    void_ir_value(lib, ctx, cache)
+}

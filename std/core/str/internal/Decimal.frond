@@ -1,0 +1,174 @@
+// Target-only integer conversion for IEEE binary16/32/64/128. The caller
+// provides three equally sized work areas and a separate output buffer.
+import builtin.address.Raw.{raw_load32, raw_store32, raw_store8}
+
+// Little-endian base 10^9. A limb times 2^32 plus carry fits in one u64.
+fun mul_add(p: u64, size: u64, factor: u64, add: u64): u64 {
+    var carry = add
+    var i = 0u64
+    while i < size {
+        val at = p + i * 4
+        val product = (raw_load32(at) as u64) * factor + carry
+        raw_store32(at, (product % 1000000000) as u32)
+        carry = product / 1000000000
+        i = i + 1
+    }
+    while carry != 0 {
+        raw_store32(p + i * 4, (carry % 1000000000) as u32)
+        carry = carry / 1000000000
+        i = i + 1
+    }
+    i
+}
+
+// For negative exponents multiply by 5^-e and put the decimal point
+// -e places from the right. All three interval values share this scale.
+fun scaled(p: u64, hi: u64, lo: u64, exponent: i64): u64 {
+    var n = mul_add(p, 0, 1, hi >> 32)
+    n = mul_add(p, n, 4294967296, hi & 4294967295u64)
+    n = mul_add(p, n, 4294967296, lo >> 32)
+    n = mul_add(p, n, 4294967296, lo & 4294967295u64)
+    var e = exponent
+    while e >= 32 {
+        n = mul_add(p, n, 4294967296, 0)
+        e = e - 32
+    }
+    while e <= -13 {
+        n = mul_add(p, n, 1220703125, 0)
+        e = e + 13
+    }
+    var factor = 1u64
+    while e < 0 {
+        factor = factor * 5
+        e = e + 1
+    }
+    if e > 0 { factor = 1u64 << (e as u64) }
+    if factor != 1 { n = mul_add(p, n, factor, 0) }
+    n
+}
+
+fun digit(p: u64, n: u64, pos: u64): u64 {
+    val limb = pos / 9
+    if limb >= n { return 0 }
+    var value = raw_load32(p + limb * 4) as u64
+    var remaining = pos % 9
+    while remaining != 0 {
+        value = value / 10
+        remaining = remaining - 1
+    }
+    value % 10
+}
+
+fun trailing(p: u64, n: u64): u64 {
+    var k = 0u64
+    while k < n * 9 && digit(p, n, k) == 0 { k = k + 1 }
+    k
+}
+
+// Try successively finer decimal grids. Keep the difference of the three
+// prefixes, so even a 36-digit significand needs no wide division. A grid
+// point on the interval boundary rounds to the even binary significand.
+fun shortest(out: u64, lower: u64, nl: u64, mid: u64, nm: u64, upper: u64,
+    nu: u64, scale: u64, even: bool): u64 {
+    val low_tail = trailing(lower, nl)
+    val high_tail = trailing(upper, nu)
+    var k = nu * 9
+    var below = 0u64
+    var above = 0u64
+    var up = false
+    while k > 0 {
+        k = k - 1
+        val d = digit(mid, nm, k)
+        if below < 2 { below = 10 * below + d - digit(lower, nl, k) }
+        if above < 2 { above = 10 * above + digit(upper, nu, k) - d }
+        val floor_ok = below > 0 || (even && low_tail >= k)
+        val ceil_ok = above > 1 || (above == 1 && (even || high_tail < k))
+        if floor_ok || ceil_ok {
+            up = ceil_ok && (!floor_ok || (k > 0 && digit(mid, nm, k - 1) >= 5))
+            break
+        }
+    }
+    // A carry through a run of nines also drops those trailing zeros.
+    if up {
+        while digit(mid, nm, k) == 9 { k = k + 1 }
+    } else {
+        while k < nm * 9 && digit(mid, nm, k) == 0 { k = k + 1 }
+    }
+    var top = nm * 9 - 1
+    while top > k && digit(mid, nm, top) == 0 { top = top - 1 }
+    if top < k { top = k }
+    if top < scale { top = scale }
+    var i = 0u64
+    var pos = top
+    loop {
+        var d = 0u64
+        if pos >= k { d = digit(mid, nm, pos) }
+        if pos == k && up { d = d + 1 }
+        raw_store8(out + i, (48 + d) as u8)
+        i = i + 1
+        if pos <= k && pos <= scale { break }
+        if pos == scale {
+            raw_store8(out + i, 46)
+            i = i + 1
+        }
+        pos = pos - 1
+    }
+    i
+}
+
+fun rt_frond_float_text(out: u64, work: u64, stride: u64, lo: u64, hi: u64, width: u64): u64 {
+    var fraction = 52u64
+    var bias = 1023u64
+    if width == 16 { fraction = 10; bias = 15 }
+    if width == 32 { fraction = 23; bias = 127 }
+    if width == 128 { fraction = 112; bias = 16383 }
+    var head = lo
+    if width == 128 { head = hi }
+    val hidden = 1u64 << (fraction & 63)
+    val exp = (head >> (fraction & 63)) & (bias * 2 + 1)
+    var top = head & (hidden - 1)
+    val empty = top == 0 && (width != 128 || lo == 0)
+    if exp == bias * 2 + 1 && !empty {
+        raw_store8(out, 78)
+        raw_store8(out + 1, 97)
+        raw_store8(out + 2, 78)
+        return 3
+    }
+    var sign = 0u64
+    if (head >> ((width - 1) & 63)) != 0 {
+        raw_store8(out, 45)
+        sign = 1
+    }
+    if exp == bias * 2 + 1 {
+        raw_store8(out + sign, 105)
+        raw_store8(out + sign + 1, 110)
+        raw_store8(out + sign + 2, 102)
+        return sign + 3
+    }
+    if exp == 0 && empty {
+        raw_store8(out + sign, 48)
+        return sign + 1
+    }
+    var e = exp
+    if exp == 0 { e = 1 } else { top = top | hidden }
+    var low = lo
+    var high = top
+    if width != 128 { low = top; high = 0 }
+    // Midpoints in quarter ulps. The gap to the predecessor halves at
+    // normal powers of two except at the smallest normal exponent.
+    val power = (e as i64) - (bias as i64) - (fraction as i64) - 2
+    val a = (high << 2) | (low >> 62)
+    val b = low << 2
+    var delta = 2u64
+    if empty && exp > 1 { delta = 1 }
+    var lower_hi = a
+    if b < delta { lower_hi = a - 1 }
+    val mid = work + stride
+    val upper = mid + stride
+    val nl = scaled(work, lower_hi, b - delta, power)
+    val nm = scaled(mid, a, b, power)
+    val nu = scaled(upper, a, b + 2, power)
+    var scale = 0u64
+    if power < 0 { scale = (0i64 - power) as u64 }
+    sign + shortest(out + sign, work, nl, mid, nm, upper, nu, scale, (low & 1) == 0)
+}

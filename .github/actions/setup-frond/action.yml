@@ -1,0 +1,168 @@
+# Check out Frond before invoking this local action. The test scripts expect
+# Frond, tests and apps to be sibling directories under the workspace root.
+name: 'Setup Frond engine'
+description: 'Check out test data, set up the platform compiler, build Frond, and optionally fetch LLVM assets'
+
+inputs:
+  rust-target:
+    description: 'rustup target triple (empty = host build, e.g. x86_64-apple-darwin / x86_64-unknown-linux-musl / aarch64-pc-windows-msvc)'
+    default: ''
+  msvc-arch:
+    description: 'MSVC command target architecture (x64 or amd64_arm64)'
+    default: 'x64'
+  prefetch-triple:
+    description: 'LLVM release triple to fetch. Leave empty for host-only jobs.'
+    default: ''
+
+outputs:
+  frond-bin:
+    description: 'Absolute path to the built frond executable'
+    value: ${{ steps.bin.outputs.frond-bin }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v5
+      with:
+        repository: frond-lang/tests
+        path: tests
+    - uses: actions/checkout@v5
+      with:
+        repository: frond-lang/apps
+        path: apps
+
+    - name: Setup MSVC (Windows)
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: ${{ inputs.msvc-arch }}
+
+    # The negative, differential and native suites use GNU timeout.
+    - name: Install GNU coreutils (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install coreutils
+        echo "$(brew --prefix)/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
+
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.rust-target }}
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: Frond/core
+
+    # Git Bash puts the coreutils link.exe ahead of the MSVC linker on PATH.
+    - name: Build engine (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      working-directory: Frond/core
+      env:
+        TARGET: ${{ inputs.rust-target }}
+      run: |
+        if ($env:TARGET) { cargo build --release "--target=$env:TARGET" }
+        else { cargo build --release }
+    - name: Build engine (unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      working-directory: Frond/core
+      env:
+        TARGET: ${{ inputs.rust-target }}
+      run: cargo build --release ${TARGET:+--target="$TARGET"}
+
+    - id: bin
+      name: Resolve binary path
+      shell: bash
+      env:
+        TARGET: ${{ inputs.rust-target }}
+      run: |
+        rel="Frond/core/target"
+        if [ -n "$TARGET" ]; then rel="$rel/$TARGET"; fi
+        rel="$rel/release/frond"
+        if [ "$RUNNER_OS" = "Windows" ]; then rel="$rel.exe"; fi
+        # The suites change directories before invoking the host.
+        echo "frond-bin=$GITHUB_WORKSPACE/$rel" >> "$GITHUB_OUTPUT"
+
+    # Fetch the release once for all probes. Keep its path in POSIX form
+    # because MSYS tar interprets a Windows drive prefix as a remote host.
+    - name: Download and verify the LLVM toolchain
+      if: inputs.prefetch-triple != ''
+      shell: bash
+      env:
+        TRIPLE: ${{ inputs.prefetch-triple }}
+      run: |
+        set -euxo pipefail
+        tmp="$(mktemp -d)"
+        trap 'rm -rf -- "$tmp"' EXIT
+        name="llvm-static-$TRIPLE"
+        archive=".llvm-dist/$name.tar.gz"
+        url="https://github.com/frond-lang/llvm/releases/download/llvm-static-21.1.8/$name.tar.gz"
+        # Reuse both downloads in the functional checksum test.
+        mkdir -p .llvm-dist
+        curl -fsSL --retry 3 -o "$archive" "$url"
+        curl -fsSL --retry 3 -o "$archive.sha256" "$url.sha256"
+        read -r digest _ < "$archive.sha256"
+        [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+        printf '%s *%s\n' "$digest" "$archive" | sha256sum --check -
+        tar -xzf "$archive" -C "$tmp"
+        root="$tmp/$name"
+        if [ "$TRIPLE" = aarch64-w64-windows-gnu ]; then
+          test "$RUNNER_ARCH" = ARM64
+          for file in crt2.o libmingw32.a libmingwex.a libgcc.a libcompiler_builtins.a \
+                      libmsvcrt.a libkernel32.a libws2_32.a; do
+            test -s "$root/linkview/$file"
+          done
+        fi
+        case "$TRIPLE" in
+          *windows-gnu|*windows-msvc) lib="$root/lib/llvm.dll"; lld="$root/bin/lld.exe" ;;
+          *apple-darwin) lib="$root/lib/llvm.dylib"; lld="$root/bin/lld" ;;
+          *linux-gnu) lib="$root/lib/llvm.so"; lld="$root/bin/lld" ;;
+          *) echo "unsupported LLVM asset target: $TRIPLE" >&2; exit 1 ;;
+        esac
+        test -s "$lib"
+        test -s "$lld"
+        test -s "$root/VERSION"
+        if [ "$RUNNER_OS" = Windows ]; then test -s "$root/lib/llvm.lib"; fi
+        cp "$lib" tests/functional/llvm_bind/src/assets/llvm-native.bin
+        if [ "$RUNNER_OS" = Windows ]; then
+          cp "$lib" tests/functional/llvm_smoke/src/assets/LLVM-C.dll
+        fi
+        dest="tests/functional/llvm_probe/assets/toolchain"
+        mkdir -p "$dest/lib" "$dest/bin"
+        cp "$lib" "$dest/lib/"
+        cp "$lld" "$dest/bin/"
+        cp -R "$root/linkview" "$dest/"
+        # libgcc is supplied by the current Linux runner. Keeping it beside
+        # the packaged CRT lets the Linux probe link on both runner arches.
+        if [ "$RUNNER_OS" = Linux ]; then
+          gcc_runtime="$(gcc -print-file-name=libgcc.a)"
+          test -s "$gcc_runtime"
+          cp "$gcc_runtime" "$dest/linkview/libgcc.a"
+        fi
+        if [ "$RUNNER_OS" = macOS ]; then
+          # Releases preceding the bundled libSystem.tbd use the runner's SDK.
+          if [ ! -f "$dest/linkview/libSystem.tbd" ]; then
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
+          # lld needs the target's quad-precision helpers for LLVM fp128.
+          # Use the static archive already installed with the Rust host.
+          if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
+            libdir="$(rustc --print target-libdir --target "$TRIPLE")"
+            builtins=("$libdir"/libcompiler_builtins-*.rlib)
+            test "${#builtins[@]}" -eq 1
+            test -s "${builtins[0]}"
+            cp "${builtins[0]}" "$dest/linkview/libcompiler_builtins.a"
+          fi
+        fi
+        cp "$root/VERSION" "$dest/"
+
+    - name: Build native ARM64 DLL fixture
+      if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      shell: pwsh
+      run: |
+        $source = Join-Path $env:GITHUB_WORKSPACE 'tests/functional/ffi_lib/src/assets/arm64-msimg32.c'
+        $dll = Join-Path $env:GITHUB_WORKSPACE 'tests/functional/ffi_lib/src/assets/msimg32.dll'
+        $import = Join-Path $env:RUNNER_TEMP 'arm64-msimg32.lib'
+        & cl.exe /nologo /LD "/Fe$dll" $source "/link" "/IMPLIB:$import"
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to build ARM64 embed-test DLL' }

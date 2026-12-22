@@ -65,7 +65,7 @@ impl<'a> InferContext<'a> {
                 // constructor with the expected type's type arguments directly.
                 if let Some(expected) = expected {
                     if let Expr::Ident(name) = &ast.expr(expr).node {
-                        if let Some(ty) = self.infer_nullary_ctor_with_expected(name, expected) {
+                        if let Some(ty) = self.infer_nullary_ctor_with_expected(expr, name, expected) {
                             return ty;
                         }
                     }
@@ -77,6 +77,14 @@ impl<'a> InferContext<'a> {
             Expr::Assign { target, value } => {
                 let target_ty = self.infer_expr(*target, ast, env, None);
                 let val_ty = self.infer_expr(*value, ast, env, Some(target_ty));
+                if let Some(mismatch) = self.fixed_array_length_mismatch(target_ty, val_ty) {
+                    let span = ast.expr(expr).span;
+                    self.add_error_at(
+                        &format!("assignment type mismatch: {}", mismatch),
+                        span.line,
+                        span.column,
+                    );
+                }
                 self.unify_or_constrain(target_ty, val_ty);
                 self.make_builtin(Type::Void)
             }
@@ -244,6 +252,10 @@ impl<'a> InferContext<'a> {
                     }
                 }
 
+                let saved_recv_pos = self.in_recv_position;
+                self.in_recv_position = true;
+                let recv_ty = self.infer_expr(*recv, ast, env, None);
+                self.in_recv_position = saved_recv_pos;
                 // Flow narrowing prefers the path-sensitive refinement:
                 // `if u.age != null { ... u.age ... }` looks the whole dotted
                 // path up in the flow fact table before field type resolution.
@@ -252,7 +264,6 @@ impl<'a> InferContext<'a> {
                         return narrowed_ty;
                     }
                 }
-                let recv_ty = self.infer_expr(*recv, ast, env, None);
                 // Detect a ModuleRef receiver: cross-module constant access such as Math.PI.
                 // On hit, record recv's expr key → mangled name (module_path.field) into
                 // module_const_recv_exprs, so IR compilation skips recv and emits a global_load directly.
@@ -272,7 +283,10 @@ impl<'a> InferContext<'a> {
                 self.lookup_field_type(recv_ty, field, span.line, span.column)
             }
             Expr::SafeAccess { recv, field } => {
+                let saved_recv_pos = self.in_recv_position;
+                self.in_recv_position = true;
                 let recv_ty = self.infer_expr(*recv, ast, env, None);
+                self.in_recv_position = saved_recv_pos;
                 let resolved = self.arena.resolve(recv_ty);
                 // SafeAccess `?.` is only meaningful for Nullable/Ref; for other types it degrades to an ordinary field access.
                 let is_nullable = matches!(self.arena.get(resolved), Type::Nullable(_));
@@ -324,7 +338,14 @@ impl<'a> InferContext<'a> {
                     }
                 }
                 let span = ast.expr(expr).span;
-                self.check_propagate(resolved, inner_ty, self.expected_return, span.line, span.column)
+                self.check_propagate(
+                    resolved,
+                    inner_ty,
+                    self.expected_return,
+                    expected,
+                    span.line,
+                    span.column,
+                )
             }
             Expr::NonNullAssert(operand) => {
                 let operand_ty = self.infer_expr(*operand, ast, env, None);
@@ -336,10 +357,12 @@ impl<'a> InferContext<'a> {
             }
             Expr::Elvis { lhs, rhs } => {
                 let left_ty = self.infer_expr(*lhs, ast, env, None);
-                let right_ty = self.infer_expr(*rhs, ast, env, None);
                 let rl = self.arena.resolve(left_ty);
                 if let Type::Nullable(_) = self.arena.get(rl) {
                     let inner = self.arena.nullable_inner(rl);
+                    // Context-sensitive fallbacks such as [] need the known
+                    // coalesced type while they are being inferred.
+                    let right_ty = self.infer_expr(*rhs, ast, env, Some(inner));
                     if let Err(e) = self.try_widen_unify(inner, right_ty) {
                         self.add_error(&format!("?? default value incompatible with Nullable inner type: {}", e));
                     }
@@ -347,11 +370,28 @@ impl<'a> InferContext<'a> {
                 } else if let Type::Throw(_) = self.arena.get(rl) {
                     // Throw<T,E> ?? rhs → returns T, symmetric with Nullable (Bug #28).
                     let value_ty = self.arena.throw_parts(rl).0;
+                    let right_ty = self.infer_expr(*rhs, ast, env, Some(value_ty));
                     if let Err(e) = self.try_widen_unify(value_ty, right_ty) {
                         self.add_error(&format!("?? default value incompatible with Throw value type: {}", e));
                     }
                     value_ty
+                } else if matches!(self.arena.get(rl), Type::TypeVar(_) | Type::Unknown) {
+                    let right_ty = self.infer_expr(*rhs, ast, env, None);
+                    // Pending LHS (case #1): constrain it to Nullable(rhs) so the
+                    // solver binds it before the deferred-method retry pass —
+                    // returning the bare var here kept every downstream
+                    // field/method chain unresolved. Result type = rhs (the
+                    // coalesce default's type). Both-pending stays as-is.
+                    let rr = self.arena.resolve(right_ty);
+                    if matches!(self.arena.get(rr), Type::TypeVar(_) | Type::Unknown) {
+                        left_ty
+                    } else {
+                        let nullable_rhs = self.arena.make_nullable(right_ty);
+                        self.unify_or_constrain(left_ty, nullable_rhs);
+                        right_ty
+                    }
                 } else {
+                    let _right_ty = self.infer_expr(*rhs, ast, env, None);
                     left_ty
                 }
             }
@@ -502,6 +542,15 @@ impl<'a> InferContext<'a> {
                 if return_type.is_none() {
                     self.add_error("lambda requires an explicit return type annotation: fun(params): T { ... }");
                 }
+                let lambda_span = ast.expr(expr).span;
+                self.check_async_return_annotation(
+                    "lambda",
+                    *is_async,
+                    *return_type,
+                    ast,
+                    lambda_span.line,
+                    lambda_span.column,
+                );
                 let child_env = self.sema_result.env.child(env);
                 let param_types: Vec<TypeHandle> = params
                     .iter()
@@ -518,14 +567,28 @@ impl<'a> InferContext<'a> {
                 // function), so its value must be checked against the lambda's own
                 // declared return type.
                 let saved_expected_return = self.expected_return;
+                let saved_in_defer = self.in_defer;
+                self.expected_return = None;
+                self.in_defer = false;
                 if let Some(rt) = return_type {
-                    self.expected_return = Some(self.type_from_ast(*rt, ast));
+                    let raw_ty = self.type_from_ast(*rt, ast);
+                    let signature_ty = self.wrap_async_return(raw_ty, *is_async);
+                    self.expected_return = Some(self.return_body_type(signature_ty, *is_async));
                 }
                 let body_ty = match body {
                     LambdaBody::Block(b) => self.infer_expr(*b, ast, child_env, None),
                     LambdaBody::Expression(e) => self.infer_expr(*e, ast, child_env, None),
                 };
+                if let Some(rt) = return_type {
+                    let raw_ty = self.type_from_ast(*rt, ast);
+                    let declared_ty = self.wrap_async_return(raw_ty, *is_async);
+                    self.check_async_body_task_result(
+                        "lambda", declared_ty, body_ty, *is_async,
+                        lambda_span.line, lambda_span.column,
+                    );
+                }
                 self.expected_return = saved_expected_return;
+                self.in_defer = saved_in_defer;
                 // ── Unified capture analysis ──
                 // Record the capture list for this lambda scope. The IR builder
                 // consumes this (replacing its own `collect_free_idents_expr`
@@ -553,40 +616,54 @@ impl<'a> InferContext<'a> {
                     }
                 }
                 let effective_body_ty = if let Some(rt) = return_type {
-                    let annot_ty = self.type_from_ast(*rt, ast);
-                    if let Err(e) = self.try_widen_unify(annot_ty, body_ty) {
-                        let span = ast.expr(expr).span;
+                    let raw_ty = self.type_from_ast(*rt, ast);
+                    let annot_ty = self.wrap_async_return(raw_ty, *is_async);
+                    if let Err(e) = self.unify_return_type(
+                        annot_ty,
+                        body_ty,
+                        lambda_span.line,
+                        lambda_span.column,
+                    ) {
                         self.add_error_at(
                             &format!("lambda body type incompatible with declared return type: {}", e),
-                            span.line,
-                            span.column,
+                            lambda_span.line,
+                            lambda_span.column,
                         );
                     }
                     // Non-void declared return type with no trailing expression and no
                     // return/throw would silently return garbage at runtime — reject it.
                     if let LambdaBody::Block(b) = body {
-                        let span = ast.expr(expr).span;
-                        self.check_missing_return_value("lambda", annot_ty, *b, ast, span.line, span.column);
+                        self.check_missing_return_value("lambda", annot_ty, *b, body_ty, ast, lambda_span.line, lambda_span.column);
                     }
                     // Sync lambda declaring Throw with a bare non-Throw tail —
                     // the from_datetime_utc/scanln leak class.
                     if !*is_async {
-                        let span = ast.expr(expr).span;
                         let body_root = match body {
                             LambdaBody::Block(b) => *b,
                             LambdaBody::Expression(e) => *e,
                         };
-                        self.check_throw_tail_wrapped("lambda", annot_ty, body_root, body_ty, ast, span.line, span.column);
+                        self.check_throw_tail_wrapped("lambda", annot_ty, body_root, body_ty, ast, lambda_span.line, lambda_span.column);
                     }
                     annot_ty
                 } else {
                     body_ty
                 };
-                let ret_ty = if *is_async {
-                    self.arena.make_async(effective_body_ty)
-                } else {
-                    effective_body_ty
-                };
+                if !*is_async {
+                    let body_root = match body {
+                        LambdaBody::Block(b) => *b,
+                        LambdaBody::Expression(e) => *e,
+                    };
+                    self.check_sync_fun_async_return(
+                        "lambda",
+                        effective_body_ty,
+                        body_ty,
+                        body_root,
+                        ast,
+                        lambda_span.line,
+                        lambda_span.column,
+                    );
+                }
+                let ret_ty = self.wrap_async_return(effective_body_ty, *is_async);
                 self.arena.make_fn(param_types.into_boxed_slice(), ret_ty)
             }
 
@@ -596,38 +673,36 @@ impl<'a> InferContext<'a> {
                 let bool_ty = self.make_builtin(Type::Bool);
                 self.unify_or_constrain(cond_ty, bool_ty);
 
-                // sema v2: extract flow facts (nullable narrowing).
-                let (then_facts, else_facts) = self.analyze_null_check_facts(ast, *cond, env);
-
                 let then_env = self.sema_result.env.child(env);
                 // Enter the then scope and apply the then facts.
                 self.flow_ctx.push_scope();
-                for fact in &then_facts {
-                    self.flow_ctx.add_fact(fact.clone());
-                }
+                self.apply_condition_facts(ast, *cond, env, true);
                 let then_ty = self.infer_expr(*then_branch, ast, then_env, expected);
                 self.flow_ctx.pop_scope();
 
-                if let Some(else_br) = else_branch {
+                let else_ty = if let Some(else_br) = else_branch {
                     let else_env = self.sema_result.env.child(env);
                     // Enter the else scope and apply the else facts.
                     self.flow_ctx.push_scope();
-                    for fact in &else_facts {
-                        self.flow_ctx.add_fact(fact.clone());
-                    }
+                    self.apply_condition_facts(ast, *cond, env, false);
                     let else_ty = self.infer_expr(*else_br, ast, else_env, expected);
                     self.flow_ctx.pop_scope();
 
-                    // v2 convergence: use only peer_type to unify branch types (eliminates the try_widen_unify dual-track scheme).
-                    // peer_type already inlines Never/Void filtering, numeric widening, and nullable/throw propagation.
-                    peer_type(self.arena, &[then_ty, else_ty])
+                    else_ty
                 } else {
-                    // No else branch: the implicit else falls through as Void.
-                    // peer_type(then, Void) ensures a diverging then (Never) does
-                    // not make the whole if diverge — the fall-through path is
-                    // reachable. Only an explicit `else { diverge }` yields Never.
-                    let void_ty = self.make_builtin(Type::Void);
-                    peer_type(self.arena, &[then_ty, void_ty])
+                    self.make_builtin(Type::Void)
+                };
+                // Only a reachable arm can make the if diverge. Keep normal
+                // value joins (including numeric promotion) for all other cases.
+                let reachable = match ast.expr(*cond).node {
+                    Expr::BoolLit(true) => Some(then_ty),
+                    Expr::BoolLit(false) => Some(else_ty),
+                    _ => None,
+                };
+                if let Some(never) = reachable.filter(|&t| matches!(self.arena.get(self.arena.resolve(t)), Type::Never)) {
+                    never
+                } else {
+                    peer_type(self.arena, &[then_ty, else_ty])
                 }
             }
 
@@ -747,7 +822,7 @@ impl<'a> InferContext<'a> {
                 }
             }
 
-            // ── inline_trait values: construct a TraitObject type ──
+            // ── `trait { ... }` values: construct a TraitObject type ──
             Expr::InlineTrait(_) => self.infer_inline_trait_expr(expr, ast, env, expected),
         }
     }
@@ -762,6 +837,7 @@ impl<'a> InferContext<'a> {
     /// otherwise returns `None` so the caller falls back to normal identifier inference.
     pub(super) fn infer_nullary_ctor_with_expected(
         &mut self,
+        expr: ExprId,
         name: &str,
         expected: TypeHandle,
     ) -> Option<TypeHandle> {
@@ -801,9 +877,88 @@ impl<'a> InferContext<'a> {
                 }
             }
         };
+        // S2 (NAME_RESOLUTION_PLAN): record the ONE adjudication so IR's bare
+        // Ident compile consumes the ID instead of re-resolving the bare name
+        // through the first-wins ctor tables — under cross-module same-named
+        // constructors (nullary `TDK.TAdt` vs unary `Ty.TAdt`) the string
+        // path picked the unary entry and silently compiled the VALUE to
+        // void (case #0: loadmany/check non-exhaustive panics).
+        let rec_mod = self
+            .instantiation_ctx
+            .as_ref()
+            .map(|i| i.module_name.clone())
+            .unwrap_or_else(|| self.current_module_name.clone());
+        self.sema_result
+            .record_ctor_resolution(&rec_mod, expr.0 as u64, &type_name);
         // Build the concrete instantiation: OwnerType<expected_args...>.
         // exp_args is already resolved/concrete (it came from the type annotation).
         Some(self.arena.make_adt(type_name, exp_args.to_vec().into_boxed_slice()))
+    }
+
+    /// S5 ambiguity hardening (zero-silence ruling): `Ident(name)` in VALUE
+    /// position whose env resolution lands on a FIRST-WON CONSTRUCTOR while
+    /// the name has ≥2 ctor owners. Value position carries no context to
+    /// adjudicate between the owners (a nullary variant value of one type vs
+    /// the same-named ctor-as-function of another), so the historical
+    /// first-win pick was a silent misresolution (the TRecord/TAdt mirror
+    /// case: pattern position disambiguates by scrutinee type, expression
+    /// position does not). Env resolutions that are NOT ctor-shaped
+    /// (ModuleRef, locals, plain values) and single-owner names are
+    /// unaffected.
+    pub(super) fn bare_ctor_ambiguity(
+        &mut self,
+        name: &str,
+        resolved_ty: TypeHandle,
+        expr: ExprId,
+        ast: &AstArena<'_>,
+    ) -> bool {
+        // Receiver position is adjudicated loudly downstream (member-access
+        // paths error on miss); the diagnostic targets silent consumers.
+        if self.in_recv_position {
+            return false;
+        }
+        let ctors = self.sema_result.get_ctor_defs(name);
+        if ctors.len() < 2 {
+            return false;
+        }
+        // Is the winning binding a first-won ctor registration? Test the
+        // resolved shape: Adt(owner) or Fn(..) -> Adt(owner). ModuleRef and
+        // everything else resolve legitimately.
+        let owner_hit: Option<&str> = {
+            let r = self.arena.resolve(resolved_ty);
+            match self.arena.get(r) {
+                Type::Adt(_) => Some(self.arena.adt_parts(r).0),
+                Type::Fn(_) => {
+                    let (_, ret) = self.arena.fn_parts(r);
+                    let rr = self.arena.resolve(ret);
+                    match self.arena.get(rr) {
+                        Type::Adt(_) => Some(self.arena.adt_parts(rr).0),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(winner) = owner_hit else { return false };
+        if !ctors.iter().any(|c| c.type_name.as_ref() == winner) {
+            return false;
+        }
+        let owners: Vec<String> = ctors
+            .iter()
+            .map(|c| c.type_name.as_ref().to_string())
+            .collect();
+        let span = ast.expr(expr).span;
+        self.add_error_at(
+            &format!(
+                "ambiguous constructor '{}': defined by types [{}]; use Module.{} to disambiguate",
+                name,
+                owners.join(", "),
+                name,
+            ),
+            span.line,
+            span.column,
+        );
+        true
     }
 
     /// Infer an `Expr::Ident` expression (extracted from `infer_expr_inner`).
@@ -859,7 +1014,14 @@ impl<'a> InferContext<'a> {
                     }
                     // 3. Full lookup (methods registered in parent env, top-level functions).
                     if let Some(scheme) = self.sema_result.env.lookup(env, name) {
-                        return self.freshen_type(scheme);
+                        let ty = self.freshen_type(scheme);
+                        // S5: the winning binding is a first-won ctor and the
+                        // name has multiple owners — value position cannot
+                        // adjudicate; diagnose instead of silent first-win.
+                        if self.bare_ctor_ambiguity(name, ty, expr, ast) {
+                            return self.arena.fresh_type_var();
+                        }
+                        return ty;
                     }
                     // 4. Trait default methods: permissive field fallback (TypeVar can't
                     //    verify field existence; deferred to monomorphization).
@@ -875,7 +1037,12 @@ impl<'a> InferContext<'a> {
                 } else {
                     // Outside methods: full env lookup.
                     if let Some(scheme) = self.sema_result.env.lookup(env, name) {
-                        return self.freshen_type(scheme);
+                        let ty = self.freshen_type(scheme);
+                        // S5: same hardening as the in-method full lookup.
+                        if self.bare_ctor_ambiguity(name, ty, expr, ast) {
+                            return self.arena.fresh_type_var();
+                        }
+                        return ty;
                     }
                 }
                 // Instantiation mode: the temporary InferContext's env does not contain module-level declarations;
@@ -890,7 +1057,76 @@ impl<'a> InferContext<'a> {
                     return self.arena.fresh_type_var();
                 }
                 let span = ast.expr(expr).span;
-                self.add_error_at(&format!("undefined variable '{}'", name), span.line, span.column);
+                // 方案 B 诊断升级(2026-09-05):名字**存在但不可见** ≠ 名字
+                // 不存在 —— 环境面收缩后,裸调未导入的名字是常态错误,给
+                // 出准确归属与导入导引(零静默:错误要可行动)。函数注册表
+                // → 构造器表(def_module)逐级回查;都无才维持原文案。
+                let diag = {
+                    let mut found = false;
+                    let mut msg = format!("undefined variable '{}'", name);
+                    if let Some(owners) = self.sema_result.func_sig_owners.get(&**name) {
+                        if owners.iter().any(|owner| {
+                            crate::module::StdlibEmbed::is_primitive(owner)
+                                || (owner.starts_with("std/") && module_logical_path(owner)
+                                    .and_then(|path| self.sema_result.module_envs.get(&path))
+                                    .is_some_and(|&scope| self.private_std_function(scope, name)))
+                        }) {
+                            msg = format!("'{}' is @internal (a stdlib implementation primitive)", name);
+                            found = true;
+                        } else if !owners.is_empty() {
+                            let mods: Vec<String> = owners
+                                .iter()
+                                .map(|o| {
+                                    o.strip_suffix(".frond").unwrap_or(o).replace('/', ".")
+                                })
+                                .collect();
+                            msg = format!(
+                                "function '{}' exists in module(s) [{}] — import it explicitly (e.g. import {}.{{{}}}) or use the qualified form",
+                                name,
+                                mods.join(", "),
+                                mods[0],
+                                name
+                            );
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        // 模块尾段命中(Fmt.dec 的 recv 位/值位通用):
+                        // 给模块导入导引(module_envs 键尾段匹配,注册序)。
+                        let mut tail_mods: Vec<String> = Vec::new();
+                        for k in self.sema_result.module_envs.keys() {
+                            if let Some(tail) = k.rsplit('.').next() {
+                                if tail == &**name {
+                                    tail_mods.push(k.clone());
+                                }
+                            }
+                        }
+                        if !tail_mods.is_empty() {
+                            msg = format!(
+                                "module '{}' exists — import it explicitly (e.g. import {}) to use its members",
+                                name,
+                                tail_mods[0]
+                            );
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        let ctors = self.sema_result.get_ctor_defs(&**name);
+                        if let Some(first) = ctors.first() {
+                            let m = first
+                                .def_module
+                                .strip_suffix(".frond")
+                                .unwrap_or(&first.def_module)
+                                .replace('/', ".");
+                            msg = format!(
+                                "constructor '{}' of type '{}' exists in module [{}] — import it explicitly (e.g. import {}.{{{}}}) or use the qualified form",
+                                name, first.type_name, m, m, first.type_name
+                            );
+                        }
+                    }
+                    msg
+                };
+                self.add_error_at(&diag, span.line, span.column);
                 self.arena.fresh_type_var()
             }
             _ => unreachable!("infer_ident_expr called on non-Ident expression"),
@@ -907,7 +1143,25 @@ impl<'a> InferContext<'a> {
         match &ast.expr(expr).node {
             Expr::Binary { op, lhs, rhs } => {
                 let left_ty = self.infer_expr(*lhs, ast, env, None);
-                let right_ty = self.infer_expr(*rhs, ast, env, None);
+                let right_expected = if *op == BinaryOp::Elvis {
+                    let rl = self.arena.resolve(left_ty);
+                    match self.arena.get(rl) {
+                        Type::Nullable(_) => Some(self.arena.nullable_inner(rl)),
+                        Type::Throw(_) => Some(self.arena.throw_parts(rl).0),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let right_ty = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    self.flow_ctx.push_scope();
+                    self.apply_condition_facts(ast, *lhs, env, *op == BinaryOp::And);
+                    let ty = self.infer_expr(*rhs, ast, env, right_expected);
+                    self.flow_ctx.pop_scope();
+                    ty
+                } else {
+                    self.infer_expr(*rhs, ast, env, right_expected)
+                };
                 let left_is_lit = Self::expr_is_literal(ast, *lhs);
                 let right_is_lit = Self::expr_is_literal(ast, *rhs);
                 let bin_span = ast.expr(expr).span;
@@ -1080,7 +1334,19 @@ impl<'a> InferContext<'a> {
                     BinaryOp::Elvis => {
                         let rl = self.arena.resolve(left_ty);
                         if let Type::Nullable(_) = self.arena.get(rl) {
-                            return self.arena.nullable_inner(rl);
+                            let inner = self.arena.nullable_inner(rl);
+                            // Case #1 root cure: bind a PENDING inner to the
+                            // default value type. Returning the bare inner var
+                            // kept every downstream field/method chain on the
+                            // coalesce result unresolved (they then fell into
+                            // the poisoned Path-0 free-fn fallback).
+                            let rr = self.arena.resolve(right_ty);
+                            if matches!(self.arena.get(rr), Type::TypeVar(_) | Type::Unknown) {
+                                self.unify_or_constrain(inner, right_ty);
+                            } else {
+                                let _ = self.try_widen_unify(inner, right_ty);
+                            }
+                            return inner;
                         }
                         // Throw<T,E> ?? rhs → returns T (the Ok value type), symmetric with Nullable (Bug #28).
                         if let Type::Throw(_) = self.arena.get(rl) {
@@ -1159,7 +1425,7 @@ impl<'a> InferContext<'a> {
                             .filter(|req| {
                                 !method_sigs
                                     .iter()
-                                    .any(|m| m.name == req.name && m.param_count == req.param_count)
+                                    .any(|m| m.name == req.name && m.is_async == req.is_async && m.param_count == req.param_count)
                             })
                             .map(|req| {
                                 format!(
@@ -1190,10 +1456,16 @@ impl<'a> InferContext<'a> {
                                 self.sema_result.env.define(method_env, param.name, param_ty);
                             }
                             let prev_return = self.expected_return;
-                            self.expected_return =
-                                m.return_type.map(|rt| self.type_from_ast(rt, ast));
+                            let prev_in_defer = self.in_defer;
+                            self.expected_return = None;
+                            self.in_defer = false;
+                            self.expected_return = m.return_type.map(|rt| {
+                                let signature_ty = self.type_from_ast(rt, ast);
+                                self.return_body_type(signature_ty, m.is_async)
+                            });
                             let _ = self.infer_expr(body, ast, method_env, self.expected_return);
                             self.expected_return = prev_return;
+                            self.in_defer = prev_in_defer;
                         }
                     }
 

@@ -1,0 +1,430 @@
+import backend.Llvm
+import types.Arena
+import types.Ty
+import std.collections.Map
+import backend.layout.Scalar.{llty_for, opaque_ptr, ty_kind}
+import backend.runtime.Alloc.{check_range}
+import backend.runtime.Externals.{has_external, register_external}
+import std.ffi.FfiError
+
+// ── Runtime primitives ───────────────────────────────────────────────────
+
+// Copy a byte range within the same array. Source and destination ranges may overlap.
+pub fun emit_rt_mem_copy(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena, cname: str, elem_name: str, elsz: u64): Throw<void, FfiError> {
+    if has_external(cname) {
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val voidty = Llvm.void_type(lib, ctx)?
+    val ft = Llvm.function_type(lib, voidty, [ptrty, i64ty, i64ty, ptrty, i64ty, i64ty, i64ty], false)?
+    val fnh = Llvm.add_function(lib, module, cname, ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val entry_blk = Llvm.append_block(lib, ctx, fnh, "entry")?
+    Llvm.position_builder_at_end(lib, builder, entry_blk)?
+    val dst = Llvm.get_param(lib, fnh, 0u32)?
+    val dat = Llvm.get_param(lib, fnh, 2u32)?
+    val src = Llvm.get_param(lib, fnh, 3u32)?
+    val sat = Llvm.get_param(lib, fnh, 5u32)?
+    val n = Llvm.get_param(lib, fnh, 6u32)?
+    val move = Llvm.append_block(lib, ctx, fnh, "move")?
+    val done = Llvm.append_block(lib, ctx, fnh, "done")?
+    val empty = Llvm.build_icmp(lib, builder, n, Llvm.const_null(lib, i64ty)?, 32u32, "empty")?
+    Llvm.build_cond_br(lib, builder, empty, done, move)?
+    Llvm.position_builder_at_end(lib, builder, move)?
+    check_range(lib, ctx, builder, fnh, Llvm.get_param(lib, fnh, 1u32)?, dat, n)?
+    check_range(lib, ctx, builder, fnh, Llvm.get_param(lib, fnh, 4u32)?, sat, n)?
+    val stride = Llvm.const_int(lib, i64ty, elsz, false)?
+    val doff = Llvm.build_mul(lib, builder, dat, stride, "dest.offset")?
+    val soff = Llvm.build_mul(lib, builder, sat, stride, "source.offset")?
+    val to = Llvm.build_inbounds_gep2(lib, builder, i8ty, dst, [doff], "to")?
+    val from = Llvm.build_inbounds_gep2(lib, builder, i8ty, src, [soff], "from")?
+    val bytes = Llvm.build_mul(lib, builder, n, stride, "bytes")?
+    Llvm.build_memmove(lib, builder, to, from, bytes)?
+    Llvm.build_br(lib, builder, done)?
+    Llvm.position_builder_at_end(lib, builder, done)?
+    Llvm.build_ret_void(lib, builder)?
+    Llvm.dispose_builder(lib, builder)
+    val elem_h = Arena.from_scalar_name(a, elem_name)
+    val arr_h = Arena.make_array(a, elem_h, null)
+    val usize_h = Arena.from_scalar_name(a, "usize")
+    register_external(cname, fnh, ft, [arr_h, usize_h, arr_h, usize_h, usize_h], true)
+    Ok(void)
+}
+
+// __hash_key_str:C ABI = (data ptr, len i64) → u64。FNV-1a 64 + "-0"
+// Normalize printed tokens: a minus sign, or any non-digit other than a period, starts a token treated as zero by the hash; advance by 2.
+// String hashing follows the standard library key-normalization rules for minus signs and leading zeros.
+pub fun emit_rt_hash_key_str(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    if has_external("__hash_key_str") {
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val ft = Llvm.function_type(lib, i64ty, [ptrty, i64ty], false)?
+    val fnh = Llvm.add_function(lib, module, "__hash_key_str", ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val entry_blk = Llvm.append_block(lib, ctx, fnh, "entry")?
+    Llvm.position_builder_at_end(lib, builder, entry_blk)?
+    val data = Llvm.get_param(lib, fnh, 0u32)?
+    val len = Llvm.get_param(lib, fnh, 1u32)?
+    val zero = Llvm.const_int(lib, i64ty, 0u64, false)?
+    val one = Llvm.const_int(lib, i64ty, 1u64, false)?
+    val two = Llvm.const_int(lib, i64ty, 2u64, false)?
+    val basis = Llvm.const_int(lib, i64ty, 14695981039346656037u64, false)?
+    val prime = Llvm.const_int(lib, i64ty, 1099511628211u64, false)?
+    val c45 = Llvm.const_int(lib, i64ty, 45u64, false)?
+    val c48 = Llvm.const_int(lib, i64ty, 48u64, false)?
+    val c46 = Llvm.const_int(lib, i64ty, 46u64, false)?
+    val c57 = Llvm.const_int(lib, i64ty, 57u64, false)?
+    val hslot = Llvm.build_alloca(lib, builder, i64ty, "h")?
+    Llvm.build_store(lib, builder, basis, hslot)?
+    val islot = Llvm.build_alloca(lib, builder, i64ty, "i")?
+    Llvm.build_store(lib, builder, zero, islot)?
+    val loop_blk = Llvm.append_block(lib, ctx, fnh, "loop")?
+    val body_blk = Llvm.append_block(lib, ctx, fnh, "body")?
+    val tok_blk = Llvm.append_block(lib, ctx, fnh, "tok")?
+    val tok_yes_blk = Llvm.append_block(lib, ctx, fnh, "tok.yes")?
+    val tok_no_blk = Llvm.append_block(lib, ctx, fnh, "tok.no")?
+    val step_blk = Llvm.append_block(lib, ctx, fnh, "step")?
+    val done_blk = Llvm.append_block(lib, ctx, fnh, "done")?
+    Llvm.build_br(lib, builder, loop_blk)?
+    Llvm.position_builder_at_end(lib, builder, loop_blk)?
+    val i0 = Llvm.build_load(lib, builder, i64ty, islot, "i")?
+    val more = Llvm.build_icmp(lib, builder, i0, len, 36u32, "more")?
+    Llvm.build_cond_br(lib, builder, more, body_blk, done_blk)?
+    Llvm.position_builder_at_end(lib, builder, body_blk)?
+    val addr = Llvm.build_inbounds_gep2(lib, builder, i8ty, data, [i0], "cp")?
+    val cb = Llvm.build_load(lib, builder, i8ty, addr, "c")?
+    val cw = Llvm.build_zext(lib, builder, cb, i64ty, "cw")?
+    val i1 = Llvm.build_add(lib, builder, i0, one, "i1")?
+    val inlen = Llvm.build_icmp(lib, builder, i1, len, 36u32, "inlen")?
+    // When c is - and i + 1 is within the string, inspect the following byte.
+    val isdash = Llvm.build_icmp(lib, builder, cw, c45, 32u32, "isdash")?
+    val dashok = Llvm.build_and(lib, builder, isdash, inlen, "dashok")?
+    Llvm.build_cond_br(lib, builder, dashok, tok_blk, tok_no_blk)?
+    Llvm.position_builder_at_end(lib, builder, tok_blk)?
+    val a1 = Llvm.build_inbounds_gep2(lib, builder, i8ty, data, [i1], "n1p")?
+    val n1b = Llvm.build_load(lib, builder, i8ty, a1, "n1b")?
+    val n1w = Llvm.build_zext(lib, builder, n1b, i64ty, "n1w")?
+    val is0 = Llvm.build_icmp(lib, builder, n1w, c48, 32u32, "is0")?
+    Llvm.build_cond_br(lib, builder, is0, tok_yes_blk, tok_no_blk)?
+    Llvm.position_builder_at_end(lib, builder, tok_yes_blk)?
+    // Set next to data[i + 2] when available, otherwise 0. Treat a non-digit other than a period as a zero token.
+    val i2 = Llvm.build_add(lib, builder, i0, two, "i2")?
+    val i2in = Llvm.build_icmp(lib, builder, i2, len, 36u32, "i2in")?
+    // For a trailing "-0", select a valid index before reading the lookahead byte.
+    val lookahead = Llvm.build_select(lib, builder, i2in, i2, i1, "lookahead")?
+    val a2 = Llvm.build_inbounds_gep2(lib, builder, i8ty, data, [lookahead], "n2p")?
+    val n2b = Llvm.build_load(lib, builder, i8ty, a2, "n2b")?
+    val n2w = Llvm.build_zext(lib, builder, n2b, i64ty, "n2w")?
+    val n2v = Llvm.build_select(lib, builder, i2in, n2w, zero, "n2v")?
+    val dlo = Llvm.build_icmp(lib, builder, n2v, c48, 35u32, "dlo")?
+    val dhi = Llvm.build_icmp(lib, builder, n2v, c57, 37u32, "dhi")?
+    val dig = Llvm.build_and(lib, builder, dlo, dhi, "dig")?
+    val dot = Llvm.build_icmp(lib, builder, n2v, c46, 32u32, "dot")?
+    val skipok = Llvm.build_or(lib, builder, dig, dot, "skipok")?
+    Llvm.build_cond_br(lib, builder, skipok, tok_no_blk, step_blk)?
+    Llvm.position_builder_at_end(lib, builder, step_blk)?
+    // "-0" token:h = (h ^ '0') * prime;i += 2。
+    val h0s = Llvm.build_load(lib, builder, i64ty, hslot, "h0s")?
+    val xs = Llvm.build_xor(lib, builder, h0s, c48, "xs")?
+    val hs = Llvm.build_mul(lib, builder, xs, prime, "hs")?
+    Llvm.build_store(lib, builder, hs, hslot)?
+    Llvm.build_store(lib, builder, i2, islot)?
+    Llvm.build_br(lib, builder, loop_blk)?
+    Llvm.position_builder_at_end(lib, builder, tok_no_blk)?
+    val h0 = Llvm.build_load(lib, builder, i64ty, hslot, "h0")?
+    val x0 = Llvm.build_xor(lib, builder, h0, cw, "x0")?
+    val h1 = Llvm.build_mul(lib, builder, x0, prime, "h1")?
+    Llvm.build_store(lib, builder, h1, hslot)?
+    Llvm.build_store(lib, builder, i1, islot)?
+    Llvm.build_br(lib, builder, loop_blk)?
+    Llvm.position_builder_at_end(lib, builder, done_blk)?
+    val hf = Llvm.build_load(lib, builder, i64ty, hslot, "hf")?
+    Llvm.build_ret(lib, builder, hf)?
+    Llvm.dispose_builder(lib, builder)
+    register_external("__hash_key_str", fnh, ft, [Arena.from_scalar_name(a, "str")], false)
+    Ok(void)
+}
+
+// Compute a 64-bit FNV-1a hash over the array data, one byte at a time.
+pub fun emit_rt_fnv1a_bytes(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    if has_external("__fnv1a_bytes") {
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val i8ty = llty_for(lib, ctx, cache, TI8)?
+    val ft = Llvm.function_type(lib, i64ty, [ptrty, i64ty], false)?
+    val fnh = Llvm.add_function(lib, module, "__fnv1a_bytes", ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    val entry_blk = Llvm.append_block(lib, ctx, fnh, "entry")?
+    Llvm.position_builder_at_end(lib, builder, entry_blk)?
+    val data = Llvm.get_param(lib, fnh, 0u32)?
+    val len = Llvm.get_param(lib, fnh, 1u32)?
+    val zero = Llvm.const_int(lib, i64ty, 0u64, false)?
+    val one = Llvm.const_int(lib, i64ty, 1u64, false)?
+    val basis = Llvm.const_int(lib, i64ty, 14695981039346656037u64, false)?
+    val prime = Llvm.const_int(lib, i64ty, 1099511628211u64, false)?
+    val hslot = Llvm.build_alloca(lib, builder, i64ty, "h")?
+    Llvm.build_store(lib, builder, basis, hslot)?
+    val islot = Llvm.build_alloca(lib, builder, i64ty, "i")?
+    Llvm.build_store(lib, builder, zero, islot)?
+    val loop_blk = Llvm.append_block(lib, ctx, fnh, "loop")?
+    val body_blk = Llvm.append_block(lib, ctx, fnh, "body")?
+    val done_blk = Llvm.append_block(lib, ctx, fnh, "done")?
+    Llvm.build_br(lib, builder, loop_blk)?
+    Llvm.position_builder_at_end(lib, builder, loop_blk)?
+    val i0 = Llvm.build_load(lib, builder, i64ty, islot, "i")?
+    val more = Llvm.build_icmp(lib, builder, i0, len, 36u32, "more")?
+    Llvm.build_cond_br(lib, builder, more, body_blk, done_blk)?
+    Llvm.position_builder_at_end(lib, builder, body_blk)?
+    val addr = Llvm.build_inbounds_gep2(lib, builder, i8ty, data,
+        [i0], "bp")?
+    val cb = Llvm.build_load(lib, builder, i8ty, addr, "c")?
+    val cw = Llvm.build_zext(lib, builder, cb, i64ty, "cw")?
+    val h0 = Llvm.build_load(lib, builder, i64ty, hslot, "h0")?
+    val h1 = Llvm.build_mul(lib, builder, Llvm.build_xor(lib, builder, h0, cw, "x")?, prime, "h1")?
+    Llvm.build_store(lib, builder, h1, hslot)?
+    Llvm.build_store(lib, builder, Llvm.build_add(lib, builder, i0, one, "i1")?, islot)?
+    Llvm.build_br(lib, builder, loop_blk)?
+    Llvm.position_builder_at_end(lib, builder, done_blk)?
+    val hf = Llvm.build_load(lib, builder, i64ty, hslot, "hf")?
+    Llvm.build_ret(lib, builder, hf)?
+    Llvm.dispose_builder(lib, builder)
+    register_external("__fnv1a_bytes", fnh, ft, [Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)], false)
+    // Both inputs lower to byte spans. The Frond type selects the header size.
+    register_external("__fnv1a_str", fnh, ft, [Arena.from_scalar_name(a, "str")], false)
+    Ok(void)
+}
+
+// Advance by words through equal UTF-8 prefixes, then find the first
+// unequal unsigned byte. Word comparisons are endian independent.
+// The inputs are borrowed spans, so even the word loads use align 1.
+fun emit_byte_compare(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>): Throw<u64, FfiError> {
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val size = llty_for(lib, ctx, cache, TI64)?
+    val byte = llty_for(lib, ctx, cache, TI8)?
+    val int_ty = llty_for(lib, ctx, cache, TI32)?
+    val ft = Llvm.function_type(lib, int_ty, [ptr, ptr, size], false)?
+    val f = Llvm.add_function(lib, module, "frond_byte_compare", ft)?
+    Llvm.set_linkage_private(lib, f)?
+    cache.set("rt:byte_compare", f)
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, f, "entry")?
+    val words = Llvm.append_block(lib, ctx, f, "words")?
+    val word = Llvm.append_block(lib, ctx, f, "word")?
+    val step = Llvm.append_block(lib, ctx, f, "word.step")?
+    val bytes = Llvm.append_block(lib, ctx, f, "bytes")?
+    val single = Llvm.append_block(lib, ctx, f, "byte")?
+    val bump = Llvm.append_block(lib, ctx, f, "byte.step")?
+    val diff = Llvm.append_block(lib, ctx, f, "diff")?
+    val end = Llvm.append_block(lib, ctx, f, "end")?
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val left = Llvm.get_param(lib, f, 0u32)?
+    val right = Llvm.get_param(lib, f, 1u32)?
+    val n = Llvm.get_param(lib, f, 2u32)?
+    val zero = Llvm.const_int(lib, size, 0u64, false)?
+    val eight = Llvm.const_int(lib, size, 8u64, false)?
+    val index = Llvm.build_alloca(lib, b, size, "index")?
+    Llvm.build_store(lib, b, zero, index)?
+    Llvm.build_br(lib, b, words)?
+    Llvm.position_builder_at_end(lib, b, words)?
+    val i = Llvm.build_load(lib, b, size, index, "i")?
+    val remaining = Llvm.build_sub(lib, b, n, i, "remaining")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, remaining, eight, 35u32, "has.word")?, word, bytes)?
+    Llvm.position_builder_at_end(lib, b, word)?
+    val x = Llvm.build_inbounds_gep2(lib, b, byte, left, [i], "left.word")?
+    val y = Llvm.build_inbounds_gep2(lib, b, byte, right, [i], "right.word")?
+    val lx = Llvm.build_load(lib, b, size, x, "lx")?
+    val ly = Llvm.build_load(lib, b, size, y, "ly")?
+    Llvm.set_alignment(lib, lx, 1u32)?
+    Llvm.set_alignment(lib, ly, 1u32)?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, lx, ly, 32u32, "word.equal")?, step, bytes)?
+    Llvm.position_builder_at_end(lib, b, step)?
+    Llvm.build_store(lib, b, Llvm.build_add(lib, b, i, eight, "word.next")?, index)?
+    Llvm.build_br(lib, b, words)?
+    Llvm.position_builder_at_end(lib, b, bytes)?
+    val j = Llvm.build_load(lib, b, size, index, "j")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, j, n, 36u32, "has.byte")?, single, end)?
+    Llvm.position_builder_at_end(lib, b, single)?
+    val xb = Llvm.build_inbounds_gep2(lib, b, byte, left, [j], "left.byte")?
+    val yb = Llvm.build_inbounds_gep2(lib, b, byte, right, [j], "right.byte")?
+    val l = Llvm.build_load(lib, b, byte, xb, "l")?
+    val r = Llvm.build_load(lib, b, byte, yb, "r")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, l, r, 32u32, "byte.equal")?, bump, diff)?
+    Llvm.position_builder_at_end(lib, b, bump)?
+    val one = Llvm.const_int(lib, size, 1u64, false)?
+    Llvm.build_store(lib, b, Llvm.build_add(lib, b, j, one, "byte.next")?, index)?
+    Llvm.build_br(lib, b, bytes)?
+    Llvm.position_builder_at_end(lib, b, diff)?
+    val li = Llvm.build_zext(lib, b, l, int_ty, "lhs")?
+    val ri = Llvm.build_zext(lib, b, r, int_ty, "rhs")?
+    Llvm.build_ret(lib, b, Llvm.build_sub(lib, b, li, ri, "delta")?)?
+    Llvm.position_builder_at_end(lib, b, end)?
+    Llvm.build_ret(lib, b, Llvm.const_int(lib, int_ty, 0u64, false)?)?
+    Llvm.dispose_builder(lib, b)
+    Ok(f)
+}
+
+// __str_bytes_cmp receives two byte spans and returns exactly -1, 0 or 1.
+pub fun emit_rt_str_bytes_cmp(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val size = llty_for(lib, ctx, cache, TI64)?
+    val int_ty = llty_for(lib, ctx, cache, TI32)?
+    val ft = Llvm.function_type(lib, int_ty, [ptr, size, ptr, size], false)?
+    val func = Llvm.add_function(lib, module, "__str_bytes_cmp", ft)?
+    Llvm.set_linkage_private(lib, func)?
+    val b = Llvm.create_builder(lib, ctx)?
+    Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, func, "entry")?)?
+    val x = Llvm.get_param(lib, func, 0u32)?
+    val nx = Llvm.get_param(lib, func, 1u32)?
+    val y = Llvm.get_param(lib, func, 2u32)?
+    val ny = Llvm.get_param(lib, func, 3u32)?
+    val shorter = Llvm.build_icmp(lib, b, nx, ny, 36u32, "shorter")?
+    val n = Llvm.build_select(lib, b, shorter, nx, ny, "common_len")?
+    val cmp_ft = Llvm.function_type(lib, int_ty, [ptr, ptr, size], false)?
+    val compare = emit_byte_compare(lib, ctx, module, cache)?
+    val cmp = Llvm.build_call2(lib, b, cmp_ft, compare, [x, y, n], "prefix_cmp")?
+    val zero = Llvm.const_int(lib, int_ty, 0u64, false)?
+    val one = Llvm.const_int(lib, int_ty, 1u64, false)?
+    val minus_one = Llvm.const_int_str(lib, int_ty, "-1", 10u8)?
+    val same_len = Llvm.build_icmp(lib, b, nx, ny, 32u32, "same_len")?
+    val by_len = Llvm.build_select(lib, b, same_len, zero,
+        Llvm.build_select(lib, b, shorter, minus_one, one, "len_sign")?, "len_cmp")?
+    val negative = Llvm.build_icmp(lib, b, cmp, zero, 40u32, "negative")?
+    val sign = Llvm.build_select(lib, b, negative, minus_one, one, "byte_sign")?
+    val equal_prefix = Llvm.build_icmp(lib, b, cmp, zero, 32u32, "equal_prefix")?
+    Llvm.build_ret(lib, b, Llvm.build_select(lib, b, equal_prefix, by_len, sign, "order")?)?
+    Llvm.dispose_builder(lib, b)
+    val str_h = Arena.from_scalar_name(a, "str")
+    register_external("__str_bytes_cmp", func, ft, [str_h, str_h], false)
+    val byte_array = Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)
+    register_external("__mem_compare_u8", func, ft, [byte_array, byte_array], false)
+    Ok(void)
+}
+
+// Byte search used by std.core.types.Str and builtin.str.Raw.
+// C ABI arrays carry their data pointer and logical element count separately.
+pub fun emit_rt_find_bytes(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena): Throw<void, FfiError> {
+    emit_search(lib, ctx, module, cache, a, "__find_bytes", "u8", true)
+}
+
+// Array search compares elements in their native representation. Floating
+// needles use ordered equality, including for binary128 and binary16.
+pub fun emit_search(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
+    a: TypeArena, name: str, elem: str, with_start: bool): Throw<void, FfiError> {
+    if has_external(name) {
+        return Ok(void)
+    }
+    val ptrty = opaque_ptr(lib, ctx, cache)?
+    val i64ty = llty_for(lib, ctx, cache, TI64)?
+    val scalar = from_type_name(elem)
+    val elem_ty = llty_for(lib, ctx, cache, scalar)?
+    val arr_h = Arena.make_array(a, Arena.from_scalar_name(a, elem), null)
+    val usize_h = Arena.from_scalar_name(a, "usize")
+    var params = [ptrty, i64ty, ptrty, i64ty]
+    var handles = [arr_h, arr_h]
+    if with_start {
+        params = params ++ [i64ty]
+        handles = handles ++ [usize_h]
+    }
+    val ft = Llvm.function_type(lib, i64ty, params, false)?
+    val fnh = Llvm.add_function(lib, module, name, ft)?
+    Llvm.set_linkage_private(lib, fnh)?
+    val b = Llvm.create_builder(lib, ctx)?
+    val entry = Llvm.append_block(lib, ctx, fnh, "entry")?
+    val empty = Llvm.append_block(lib, ctx, fnh, "empty")?
+    val nonempty = Llvm.append_block(lib, ctx, fnh, "nonempty")?
+    val too_short = Llvm.append_block(lib, ctx, fnh, "too_short")?
+    val check_from = Llvm.append_block(lib, ctx, fnh, "check_from")?
+    val start = Llvm.append_block(lib, ctx, fnh, "start")?
+    val scan = Llvm.append_block(lib, ctx, fnh, "scan")?
+    val candidate = Llvm.append_block(lib, ctx, fnh, "candidate")?
+    val compare = Llvm.append_block(lib, ctx, fnh, "compare")?
+    val equal_byte = Llvm.append_block(lib, ctx, fnh, "equal_byte")?
+    val mismatch = Llvm.append_block(lib, ctx, fnh, "mismatch")?
+    val found = Llvm.append_block(lib, ctx, fnh, "found")?
+    val absent = Llvm.append_block(lib, ctx, fnh, "absent")?
+    val hay = Llvm.get_param(lib, fnh, 0u32)?
+    val hay_len = Llvm.get_param(lib, fnh, 1u32)?
+    val needle = Llvm.get_param(lib, fnh, 2u32)?
+    val needle_len = Llvm.get_param(lib, fnh, 3u32)?
+    val from = if with_start { Llvm.get_param(lib, fnh, 4u32)? } else { Llvm.const_null(lib, i64ty)? }
+    val zero = Llvm.const_int(lib, i64ty, 0u64, false)?
+    val one = Llvm.const_int(lib, i64ty, 1u64, false)?
+
+    Llvm.position_builder_at_end(lib, b, entry)?
+    val pos = Llvm.build_alloca(lib, b, i64ty, "pos")?
+    val offset = Llvm.build_alloca(lib, b, i64ty, "offset")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, needle_len, zero, 32u32, "empty_needle")?, empty, nonempty)?
+
+    Llvm.position_builder_at_end(lib, b, empty)?
+    Llvm.build_ret(lib, b, from)?
+
+    Llvm.position_builder_at_end(lib, b, nonempty)?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, hay_len, needle_len, 36u32, "too_short_check")?, too_short, check_from)?
+
+    Llvm.position_builder_at_end(lib, b, too_short)?
+    Llvm.build_br(lib, b, absent)?
+
+    Llvm.position_builder_at_end(lib, b, check_from)?
+    val last = Llvm.build_sub(lib, b, hay_len, needle_len, "last_start")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, from, last, 34u32, "past_last")?, absent, start)?
+
+    Llvm.position_builder_at_end(lib, b, start)?
+    Llvm.build_store(lib, b, from, pos)?
+    Llvm.build_br(lib, b, scan)?
+
+    Llvm.position_builder_at_end(lib, b, scan)?
+    val current = Llvm.build_load(lib, b, i64ty, pos, "current")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, current, last, 37u32, "candidate_in_range")?, candidate, absent)?
+
+    Llvm.position_builder_at_end(lib, b, candidate)?
+    Llvm.build_store(lib, b, zero, offset)?
+    Llvm.build_br(lib, b, compare)?
+
+    Llvm.position_builder_at_end(lib, b, compare)?
+    val index = Llvm.build_load(lib, b, i64ty, offset, "needle_index")?
+    Llvm.build_cond_br(lib, b, Llvm.build_icmp(lib, b, index, needle_len, 36u32, "more_bytes")?, equal_byte, found)?
+
+    Llvm.position_builder_at_end(lib, b, equal_byte)?
+    val hay_index = Llvm.build_add(lib, b, current, index, "hay_index")?
+    val hay_addr = Llvm.build_inbounds_gep2(lib, b, elem_ty, hay, [hay_index], "hay_byte")?
+    val needle_addr = Llvm.build_inbounds_gep2(lib, b, elem_ty, needle, [index], "needle_byte")?
+    val hay_byte = Llvm.build_load(lib, b, elem_ty, hay_addr, "hay_value")?
+    val needle_byte = Llvm.build_load(lib, b, elem_ty, needle_addr, "needle_value")?
+    val same = if ty_kind(scalar) == 1 {
+        Llvm.build_fcmp(lib, b, hay_byte, needle_byte, 1u32, "same")?
+    } else { Llvm.build_icmp(lib, b, hay_byte, needle_byte, 32u32, "same")? }
+    val next = Llvm.append_block(lib, ctx, fnh, "next_byte")?
+    Llvm.build_cond_br(lib, b, same, next, mismatch)?
+
+    Llvm.position_builder_at_end(lib, b, next)?
+    Llvm.build_store(lib, b, Llvm.build_add(lib, b, index, one, "next_index")?, offset)?
+    Llvm.build_br(lib, b, compare)?
+
+    Llvm.position_builder_at_end(lib, b, mismatch)?
+    Llvm.build_store(lib, b, Llvm.build_add(lib, b, current, one, "next_start")?, pos)?
+    Llvm.build_br(lib, b, scan)?
+
+    Llvm.position_builder_at_end(lib, b, found)?
+    Llvm.build_ret(lib, b, current)?
+
+    Llvm.position_builder_at_end(lib, b, absent)?
+    Llvm.build_ret(lib, b, Llvm.const_int_str(lib, i64ty, "-1", 10u8)?)?
+    Llvm.dispose_builder(lib, b)
+    register_external(name, fnh, ft, handles, false)
+    Ok(void)
+}

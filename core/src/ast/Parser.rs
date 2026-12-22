@@ -472,30 +472,35 @@ impl<'a> Lexer<'a> {
     /// On lexical errors, emits an `Err` token and continues scanning (does not abort),
     /// so that the parser can collect more errors.
     pub fn tokenize_into<S: TokenSink<'a>>(&mut self, sink: &mut S) {
+        self.tokenize_spanned(|token, _| sink.emit_token(token));
+    }
+
+    /// Emit the complete source range, including raw block delimiters.
+    pub fn tokenize_spanned(&mut self, mut emit: impl FnMut(Token<'a>, std::ops::Range<usize>)) {
         while self.pos < self.bytes.len() {
             let start = self.pos;
             let start_line = self.line;
             let start_col = self.column;
             match self.scan_token() {
-                Ok(Some(tok)) => sink.emit_token(tok),
+                Ok(Some(tok)) => emit(tok, start..self.pos),
                 Ok(None) => {}
                 Err(_) => {
                     // Emit an error Token covering the consumed range, then continue scanning
-                    sink.emit_token(Token {
+                    emit(Token {
                         kind: TokenKind::Err,
                         lexeme: &self.source[start..self.pos],
                         line: start_line,
                         column: start_col,
-                    });
+                    }, start..self.pos);
                 }
             }
         }
-        sink.emit_token(Token {
+        emit(Token {
             kind: TokenKind::Eof,
             lexeme: "",
             line: self.line,
             column: self.column,
-        });
+        }, self.pos..self.pos);
     }
 
     // --- Basic character operations ---
@@ -1462,10 +1467,11 @@ fn keyword_type(text: &str) -> TokenKind {
 // Recursive-descent parser
 //
 // Parses a Token sequence into an AST. Core features:
+// The accepted source syntax is documented in the repository-root `LANGUAGE.md`.
 // - Recursive descent + Pratt precedence climbing (driven by binary_op_table)
 // - Virtual token splitting (`>>` -> two `>`, `>=` -> `>` + `=`, `>>=` -> `>` + `>=`)
 // - Negative literal folding (`-42` -> IntLit, not Unary)
-// - Two lambda syntaxes (`fun(params) body` and `(params) => expr`)
+// - Lambda syntax: `fun(params): ReturnType body` (also prefixed by `async`)
 // - Three-way backtracking: record literal vs record extend vs grouping
 // - String interpolation (reuses Parser state to parse sub-expressions)
 // - Error recovery (synchronize skips to a declaration boundary)
@@ -1547,10 +1553,9 @@ impl ParseErrorHandler for ErrorCollector {
 
 /// Recursive-descent parser
 pub struct Parser<'a, H: ParseErrorHandler> {
-    tokens: &'a [Token<'a>],
+    tokens: Vec<Token<'a>>,
     current: usize,
-    /// bumpalo arena: used only for allocating dynamically built strings (negative literals,
-    /// unescaped text, int_to_key) and the token array for interpolation sub-expressions.
+    /// Bump arena for dynamically built strings (qualified names, unescaped text, int_to_key).
     /// AST nodes themselves are stored in `ast`.
     arena: &'a Bump,
     /// Unified AST node storage (replaces per-node bumpalo allocation)
@@ -1598,9 +1603,9 @@ macro_rules! impl_parse_comma_list {
 
 impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     /// Creates a parser; an error handler must be passed explicitly
-    pub fn new(tokens: &'a [Token<'a>], arena: &'a Bump, handler: H) -> Self {
+    pub fn new(tokens: impl Into<Vec<Token<'a>>>, arena: &'a Bump, handler: H) -> Self {
         Self {
-            tokens,
+            tokens: tokens.into(),
             current: 0,
             arena,
             ast: AstArena::new(),
@@ -1809,9 +1814,18 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     depth -= 1;
                     if depth == 0 {
                         let next = i + 1;
-                        // `)` followed by a binary operator → parentheses are a sub-expression, not the entire condition
-                        return next >= self.tokens.len()
-                            || lookup_binary_op(self.tokens[next].kind).is_none();
+                        if next >= self.tokens.len() {
+                            return true;
+                        }
+                        let nk = self.tokens[next].kind;
+                        // `)` followed by a binary operator → sub-expression.
+                        if lookup_binary_op(nk).is_some() {
+                            return false;
+                        }
+                        // `)` followed by a POSTFIX continuation (field/method
+                        // access, indexing, cast) → the group is a receiver
+                        // (`if (a ?? b).expr == c`), not a condition wrapper.
+                        return !matches!(nk, TokenKind::Dot | TokenKind::LBracket | TokenKind::KwAs);
                     }
                 }
                 TokenKind::Eof => return false,
@@ -2128,6 +2142,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         let extern_c_body = if self.check(TokenKind::RawBlock) {
             let tok = self.advance();
             Some(tok.lexeme)
+        } else if attributes.iter().any(|a| a.name == "extern") {
+            Some("")
         } else {
             None
         };
@@ -2585,6 +2601,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             None
         };
         Ok(MethodDecl {
+            span: token_span(&name_tok),
             name: name_tok.lexeme,
             type_params,
             params,
@@ -2694,8 +2711,9 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     self.advance();
                 }
                 let trait_name_tok = self.expect(TokenKind::Identifier, "expected trait name")?;
+                let trait_name = self.parse_name_path_tail(trait_name_tok, "expected trait name after '.'")?;
                 bounds.push(TraitBound {
-                    trait_name: trait_name_tok.lexeme,
+                    trait_name,
                     type_args: Vec::new(),
                 });
                 if has_paren {
@@ -2704,8 +2722,9 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                             break;
                         }
                         let next_trait = self.expect(TokenKind::Identifier, "expected trait name")?;
+                        let next_name = self.parse_name_path_tail(next_trait, "expected trait name after '.'")?;
                         bounds.push(TraitBound {
-                            trait_name: next_trait.lexeme,
+                            trait_name: next_name,
                             type_args: Vec::new(),
                         });
                     }
@@ -2775,13 +2794,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
 
     fn parse_trait_bound(&mut self) -> ParseResult<TraitBound<'a>> {
         let name_tok = self.expect(TokenKind::Identifier, "expected trait name")?;
+        let trait_name = self.parse_name_path_tail(name_tok, "expected trait name after '.'")?;
         let mut type_args = Vec::new();
         if self.match_token(TokenKind::Lt) {
             self.parse_type_arg_list(&mut type_args)?;
             let _ = self.expect_close_angle("expected '>'");
         }
         Ok(TraitBound {
-            trait_name: name_tok.lexeme,
+            trait_name,
             type_args,
         })
     }
@@ -2929,6 +2949,25 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     }
 
     /// Parse a primary type: named/generic, with suffix array `[N]`
+    /// Continue a name path after `first` was consumed: `('.' Identifier)*`.
+    ///
+    /// Qualified (multi-segment) names — type annotation paths like `A.Point`,
+    /// trait bounds, constructor patterns — are joined and interned into the
+    /// AST arena; single-segment names return the token's lexeme untouched
+    /// (zero-copy fast path).
+    fn parse_name_path_tail(&mut self, first: Token<'a>, err_msg: &str) -> ParseResult<&'a str> {
+        if !self.check(TokenKind::Dot) {
+            return Ok(first.lexeme);
+        }
+        let mut joined = String::from(first.lexeme);
+        while self.match_token(TokenKind::Dot) {
+            let seg = self.expect(TokenKind::Identifier, err_msg)?;
+            joined.push('.');
+            joined.push_str(seg.lexeme);
+        }
+        Ok(self.arena.alloc_str(&joined))
+    }
+
     fn parse_primary_type(&mut self) -> ParseResult<TypeRef> {
         if self.check(TokenKind::LParen) {
             // Bug #68: support `(type)` parenthesized type expressions (e.g. `((i32) -> i32)[]`).
@@ -2992,6 +3031,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         }
         let name_tok = self.expect(TokenKind::Identifier, "expected type name")?;
         let span = token_span(&name_tok);
+        let name = self.parse_name_path_tail(name_tok, "expected type name after '.'")?;
         let mut ty = if self.match_token(TokenKind::Lt) {
             let mut args = vec![self.parse_type()?];
             while self.match_token(TokenKind::Comma) {
@@ -3004,12 +3044,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             self.alloc_type(
                 span,
                 TypeNode::Generic {
-                    name: name_tok.lexeme,
+                    name,
                     args,
                 },
             )
         } else {
-            self.alloc_type(span, TypeNode::Named { name: name_tok.lexeme })
+            self.alloc_type(span, TypeNode::Named { name })
         };
         // Suffix array type T[N]
         while self.match_token(TokenKind::LBracket) {
@@ -3211,7 +3251,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         } else {
             let name_tok = self.expect(TokenKind::Identifier, "expected type name after 'as'")?;
             let span = token_span(&name_tok);
-            self.alloc_type(span, TypeNode::Named { name: name_tok.lexeme })
+            let name = self.parse_name_path_tail(name_tok, "expected type name after '.'")?;
+            self.alloc_type(span, TypeNode::Named { name })
         };
         // Interleaved suffix chain (`?` / `??` / `[]` / `[N]`), same grammar as
         // parse_nullable_type: supports `x as i32?[]`, `x as i32[]?`, `x as i32??`.
@@ -3463,7 +3504,9 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             return false;
         }
         let mut i = self.current + 1;
-        let mut depth: usize = 1;
+        // Signed depth: a nested close like `A<B<C>>` lexes as GtGt and can
+        // take depth below the Gt-only accounting in one step.
+        let mut depth: i64 = 1;
         let mut steps: usize = 0;
         while i < self.tokens.len() && steps < 256 {
             match self.tokens[i].kind {
@@ -3472,6 +3515,25 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     depth -= 1;
                     if depth == 0 {
                         return i + 1 < self.tokens.len() && self.tokens[i + 1].kind == TokenKind::LParen;
+                    }
+                }
+                TokenKind::GtGt => {
+                    // Virtual split `>>`: two closings in one token.
+                    depth -= 2;
+                    if depth <= 0 {
+                        return i + 1 < self.tokens.len() && self.tokens[i + 1].kind == TokenKind::LParen;
+                    }
+                }
+                TokenKind::GtEq => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        return false;
+                    }
+                }
+                TokenKind::GtGtEq => {
+                    depth -= 2;
+                    if depth <= 0 {
+                        return false;
                     }
                 }
                 TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eq | TokenKind::EqGt | TokenKind::Eof => {
@@ -3515,14 +3577,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             let tok = self.previous();
             return Ok(self.alloc_expr(token_span(&tok), Expr::NullLit));
         }
-        // fun(params) body -> lambda
+        // fun(params): ReturnType body -> lambda
         if self.check(TokenKind::KwFun)
             && self.tokens.len() > self.current + 1
             && self.tokens[self.current + 1].kind == TokenKind::LParen
         {
             return self.parse_lambda_fun(false);
         }
-        // async fun(params) body -> async lambda
+        // async fun(params): ReturnType body -> async lambda
         if self.check(TokenKind::KwAsync)
             && self.tokens.len() > self.current + 1
             && self.tokens[self.current + 1].kind == TokenKind::KwFun
@@ -3812,16 +3874,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         let mut sink = TokenCollector::new();
         lexer.tokenize_into(&mut sink);
         let tokens = sink.into_tokens();
-        let tokens_ref: &'a [Token<'a>] = self.arena.alloc_slice_copy(&tokens);
 
-        let saved_tokens = self.tokens;
+        let saved_tokens = std::mem::replace(&mut self.tokens, tokens);
         let saved_current = self.current;
         let saved_pending_eq = self.pending_eq;
         let saved_pending_gt = self.pending_gt;
         let saved_pending_gt_eq = self.pending_gt_eq;
         let saved_error_count = self.handler.errors().len();
 
-        self.tokens = tokens_ref;
         self.current = 0;
         self.pending_eq = false;
         self.pending_gt = false;
@@ -3971,7 +4031,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     // Special expressions
     // =====================================================================
 
-    /// Parse a lambda starting with the fun keyword: `fun(params) body`
+    /// Parse a lambda: `fun(params): ReturnType body`.
     fn parse_lambda_fun(&mut self, is_async: bool) -> ParseResult<ExprRef> {
         let fun_tok = self.advance(); // 'fun'
         let span = token_span(&fun_tok);
@@ -4381,7 +4441,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
 
     /// Parse a fun statement
     /// Named fun -> LocalDecl(Decl::FunDecl) (unified nested declaration entry point)
-    /// Anonymous fun(params) body -> Expression(Lambda)
+    /// Anonymous fun(params): ReturnType body -> Expression(Lambda)
     fn parse_fun_stmt(&mut self) -> ParseResult<StmtRef> {
         let fun_tok = self.previous();
         let span = token_span(&fun_tok);
@@ -4675,10 +4735,24 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         }
         if self.check(TokenKind::Identifier) {
             let name_tok = self.advance();
+            let span = token_span(&name_tok);
+            if self.check(TokenKind::Dot) {
+                // Qualified constructor path `A.TEf(...)`: a dotted chain can
+                // only name a constructor (variables never carry dots) — with
+                // arguments when followed by '(', else the nullary form.
+                let name = self.parse_name_path_tail(name_tok, "expected pattern name after '.'")?;
+                if self.check(TokenKind::LParen) {
+                    return self.parse_constructor_pattern_at(name, span);
+                }
+                return Ok(self.alloc_pattern(span, Pattern::Constructor {
+                    name,
+                    patterns: Vec::new(),
+                }));
+            }
             if self.check(TokenKind::LParen) {
                 return self.parse_constructor_pattern(name_tok);
             }
-            return Ok(self.alloc_pattern(token_span(&name_tok), Pattern::Variable {
+            return Ok(self.alloc_pattern(span, Pattern::Variable {
                 name: name_tok.lexeme,
             }));
         }
@@ -4688,6 +4762,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
 
     /// Parse a constructor pattern
     fn parse_constructor_pattern(&mut self, name_tok: Token<'a>) -> ParseResult<PatternRef> {
+        self.parse_constructor_pattern_at(name_tok.lexeme, token_span(&name_tok))
+    }
+
+    /// Parse a constructor pattern whose (possibly qualified) name and span
+    /// are already resolved.
+    fn parse_constructor_pattern_at(&mut self, name: &'a str, span: Span) -> ParseResult<PatternRef> {
         self.advance(); // '('
         let mut patterns = Vec::new();
         if !self.check(TokenKind::RParen) {
@@ -4700,8 +4780,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             }
         }
         let _ = self.expect(TokenKind::RParen, "expected ')'");
-        Ok(self.alloc_pattern(token_span(&name_tok), Pattern::Constructor {
-            name: name_tok.lexeme,
+        Ok(self.alloc_pattern(span, Pattern::Constructor {
+            name,
             patterns,
         }))
     }

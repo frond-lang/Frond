@@ -2,18 +2,14 @@
 //! ModuleLoader — the unified module loader.
 //!
 //! Merges loading logic for stdlib and user modules:
-//! - builtin modules are fully preloaded at initialization (visible by default, no import needed)
-//! - std/user modules are loaded on demand via `resolve_and_load` (triggered when an `ImportDecl` is encountered)
+//! - builtin raw modules and default-visible standard modules are preloaded at initialization
+//! - other std/user modules are loaded on demand via `resolve_and_load` when an `ImportDecl` is encountered
 //! - a module cache avoids redundant parse/check work
 //!
 //! ## Lifetime strategy
 //!
-//! `LoadedModule` owns the bump arena (`Box<Bump>`) and source string (`Box<str>`) that back
-//! each `Module<'static>`. The `'static` lifetime on `module` is a soundness fiction maintained
-//! by struct field drop order (reverse declaration): `module` is dropped before `_arena` and
-//! `_source`, so arena-allocated data is never accessed after free. `Module` has no custom
-//! `Drop`, so dropping it only frees `Vec` buffers (on the regular heap) and drops `&str`
-//! references (no-ops). Memory is fully reclaimed when a `LoadedModule` is dropped or replaced.
+//! `LoadedModule` owns the bump arena and source string backing each AST. It exposes the AST
+//! only with a borrow tied to the owner, so source slices and arena strings cannot outlive it.
 //!
 //! ## Module path conventions
 //!

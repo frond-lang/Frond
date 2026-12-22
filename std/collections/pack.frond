@@ -2,8 +2,8 @@
 //
 // Containers. List<T> is the growable sequence (amortized O(1) push — the
 // dynamic counterpart to fixed-length T[]). HashMap/HashSet take fully
-// generic keys: hashing goes through the key's `"{k}"` representation
-// (every value formats) and equality uses engine-level deep `==`, so any
+// generic keys. Map hashes i64 and str directly. Other generic keys use
+// Hash.key. Equality uses engine-level deep `==`, so any
 // type — str, scalars, bool, records, ADTs, arrays — works as a key.
 // IntMap/IntSet are the i64 fast path (direct integer hashing, no per-op
 // string formatting).
@@ -14,8 +14,8 @@
 //   ArrayList<T>(List<T>)  — the array-backed list, explicit name
 //   LinkedList<T>(List<T>) — doubly-linked storage (O(1) ends + push_front)
 //
-// The hash tables are separate-chaining: bucket arrays hold small entry
-// arrays, grow ×2 at load factor 2, and rebuild buckets on remove.
+// Map uses open addressing with linear probing. It compacts or grows
+// after half the cells have been used. Set retains separate chaining.
 pub pack List
 pub pack ArrayList
 pub pack LinkedList
@@ -25,3 +25,4 @@ pub pack HashMap
 pub pack IntMap
 pub pack HashSet
 pub pack IntSet
+pub pack HashIterator

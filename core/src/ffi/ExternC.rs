@@ -132,8 +132,9 @@ fn extract_extern_c_funcs<'a>(module: &Module<'a>) -> Result<Vec<ExternCFunc>, S
                 continue;
             }
 
-            // @extern("C") requires a C function body.
+            // Declaration-only Raw functions are linked by the host adapter registry.
             let c_body = match extern_c_body {
+                Some(body) if body.is_empty() => continue,
                 Some(body) => body.to_string(),
                 None => {
                     eprintln!(

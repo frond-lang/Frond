@@ -1,0 +1,750 @@
+import syntax.Ast
+import sema.Semares
+import sema.Data
+import sema.Mono
+import types.Arena
+import types.Ty
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import backend.instance.Generics.{args_resolvable, inst_param_ty, match_param_arg, match_rt_pattern, subst_ty}
+import backend.instance.Registry.{MFound, instance_row, attach_instance_body, find_method_decl, find_method_decl_mode, register_instance_fn, register_pending_instances, registered_modules, row_instance, row_method_key, row_receiver}
+import backend.layout.Types.{sanitize_arg}
+import backend.lower.ExprTypes.{expr_ty, next_overlay_epoch}
+
+var gu_bind_name: str = ""
+var gu_use_found: bool = false
+var gu_use_method: str = ""
+var gu_use_args: i64[] = []
+var gu_expected_calls: i64[] = []
+var gu_expected_indices: usize[] = []
+var gu_target_eid: i64 = -1
+var cur_gargs: u32[] = []
+
+// Type-parameter bindings for the current function instance, keyed by parameter name.
+// Parameter names are also used to substitute names in unresolved instances.
+var cur_gtps: str[] = []
+
+// ── Infer type arguments from how a factory result is used ──
+// Find the variable that receives the factory call, then find the first method call on it with an explicit type argument.
+// For example, `out.push(x)` can infer the element type after `val out = List.empty()`.
+fun scan_stmt_uses(ast: AstArena, sid: i64, name: str): void {
+    match ast.stmt(sid).node {
+        ValDeclS(n2, _, init, _) | VarDeclS(n2, _, init, _) => {
+            if init == gu_target_eid {
+                gu_bind_name = n2
+            }
+            scan_expr_uses(ast, init, name)
+        },
+        AssignS(t2, v2) => {
+            scan_expr_uses(ast, t2, name)
+            scan_expr_uses(ast, v2, name)
+        },
+        FieldAssignS(o2, _, v3) => {
+            scan_expr_uses(ast, o2, name)
+            scan_expr_uses(ast, v3, name)
+        },
+        CompAssignS(t3, _, v4) => {
+            scan_expr_uses(ast, t3, name)
+            scan_expr_uses(ast, v4, name)
+        },
+        ExprS(e2) => { scan_expr_uses(ast, e2, name) },
+        ReturnS(e3) => {
+            match e3 {
+                null => {}
+                ee => { scan_expr_uses(ast, ee ?? 0, name) }
+            }
+        },
+        DeferS(e4) => { scan_expr_uses(ast, e4, name) },
+        ThrowS(e5) => { scan_expr_uses(ast, e5, name) },
+        ForS(n3, it, body) => {
+            if n3 != name {
+                scan_expr_uses(ast, it, name)
+                scan_expr_uses(ast, body, name)
+            }
+        },
+        WhileS(c2, body2) => {
+            scan_expr_uses(ast, c2, name)
+            scan_expr_uses(ast, body2, name)
+        },
+        LoopS(body3) => { scan_expr_uses(ast, body3, name) },
+        LocalDeclS(_) => {},
+        BreakS => {},
+        ContinueS => {},
+    }
+}
+
+fun scan_expr_uses(ast: AstArena, eid: i64, name: str): void {
+    match ast.expr(eid).node {
+        BlockE(stmts, tail) => {
+            var i: usize = 0
+            while i < stmts.len() {
+                scan_stmt_uses(ast, stmts[i], name)
+                i = i + 1
+            }
+            match tail {
+                null => {}
+                te => { scan_expr_uses(ast, te ?? 0, name) }
+            }
+        },
+        MethodCallE(recv, m, args, _) => {
+            match ast.expr(recv).node {
+                Ident(rn) => {
+                    if rn == name && !gu_use_found && args.len() > 0 {
+                        gu_use_found = true
+                        gu_use_method = m
+                        gu_use_args = args
+                    }
+                },
+                _ => {},
+            }
+            scan_expr_uses(ast, recv, name)
+            var j: usize = 0
+            while j < args.len() {
+                scan_expr_uses(ast, args[j], name)
+                j = j + 1
+            }
+        },
+        SafeMethodCallE(recv2, _, args2, _) => {
+            scan_expr_uses(ast, recv2, name)
+            var j2: usize = 0
+            while j2 < args2.len() {
+                scan_expr_uses(ast, args2[j2], name)
+                j2 = j2 + 1
+            }
+        },
+        CallE(callee, args3, _) => {
+            {
+                match ast.expr(callee).node {
+                    Ident(callee_name) => {
+                        var ai: usize = 0
+                        while ai < args3.len() {
+                            val used = if name == "" { args3[ai] == gu_target_eid } else {
+                                match ast.expr(args3[ai]).node {
+                                    Ident(arg_name) => arg_name == name
+                                    _ => false
+                                }
+                            }
+                            if used {
+                                gu_expected_calls = gu_expected_calls ++ [eid]
+                                gu_expected_indices = gu_expected_indices ++ [ai]
+                            }
+                            ai = ai + 1
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            scan_expr_uses(ast, callee, name)
+            var j3: usize = 0
+            while j3 < args3.len() {
+                scan_expr_uses(ast, args3[j3], name)
+                j3 = j3 + 1
+            }
+        },
+        AssignE(t4, v5) => {
+            scan_expr_uses(ast, t4, name)
+            scan_expr_uses(ast, v5, name)
+        },
+        BinaryE(_, t4, v5) => {
+            scan_expr_uses(ast, t4, name)
+            scan_expr_uses(ast, v5, name)
+        },
+        ElvisE(t4, v5) => {
+            scan_expr_uses(ast, t4, name)
+            scan_expr_uses(ast, v5, name)
+        },
+        CompAssignE(_, t5, v6) => {
+            scan_expr_uses(ast, t5, name)
+            scan_expr_uses(ast, v6, name)
+        },
+        UnaryE(_, u2) => { scan_expr_uses(ast, u2, name) },
+        AsCast(su2, _) => { scan_expr_uses(ast, su2, name) },
+        RefOfE(r3) => { scan_expr_uses(ast, r3, name) },
+        DerefE(d3) => { scan_expr_uses(ast, d3, name) },
+        FieldAccessE(r4, _) => { scan_expr_uses(ast, r4, name) },
+        IndexE(a4, i4) => {
+            scan_expr_uses(ast, a4, name)
+            scan_expr_uses(ast, i4, name)
+        },
+        SliceE(b5, l5, h5, _) => {
+            scan_expr_uses(ast, b5, name)
+            scan_expr_uses(ast, l5, name)
+            scan_expr_uses(ast, h5, name)
+        },
+        SafeAccessE(r5, _) => { scan_expr_uses(ast, r5, name) },
+        PropagateE(p3) => { scan_expr_uses(ast, p3, name) },
+        NonNullAssertE(n4) => { scan_expr_uses(ast, n4, name) },
+        ArrayLitE(elems, fv2, fc2, fill) => {
+            var k2: usize = 0
+            while k2 < elems.len() {
+                scan_expr_uses(ast, elems[k2], name)
+                k2 = k2 + 1
+            }
+            if fill {
+                scan_expr_uses(ast, fv2, name)
+                scan_expr_uses(ast, fc2, name)
+            }
+        },
+        StrInterp(parts) => {
+            var k3: usize = 0
+            while k3 < parts.len() {
+                match parts[k3] {
+                    IpExpr(pe2) => { scan_expr_uses(ast, pe2, name) }
+                    IpLit(_) => {},
+                }
+                k3 = k3 + 1
+            }
+        },
+        IfE(c3, t6, e6) => {
+            scan_expr_uses(ast, c3, name)
+            scan_expr_uses(ast, t6, name)
+            match e6 {
+                null => {}
+                ee2 => { scan_expr_uses(ast, ee2 ?? 0, name) }
+            }
+        },
+        MatchE(scrut, arms) => {
+            scan_expr_uses(ast, scrut, name)
+            var a5: usize = 0
+            while a5 < arms.len() {
+                match arms[a5].guard {
+                    null => {}
+                    g2 => { scan_expr_uses(ast, g2 ?? 0, name) }
+                }
+                scan_expr_uses(ast, arms[a5].body, name)
+                a5 = a5 + 1
+            }
+        },
+        _ => {},
+    }
+}
+
+// Recover the concrete child type from a formal parameter that names one of
+// its generic bases, such as ArrayList<T> passed as List<i64>.
+fun child_type_from_base(a: TypeArena, s: SemaRes, child_name: str,
+    expected: u32): u32? {
+    val resolved = Arena.resolve(a, expected)
+    var base_name = ""
+    var base_args: u32[] = []
+    match Arena.get(a, resolved) {
+        TAdt(_) => {
+            val p = Arena.adt_parts(a, resolved)
+            base_name = p.a
+            base_args = p.b
+        },
+        TGeneric(_) => {
+            val p = Arena.generic_parts(a, resolved)
+            base_name = p.a
+            base_args = p.b
+        },
+        _ => { return null },
+    }
+    val decl = Registry.base_declaration(child_name)
+    val td = Semares.declared_type(s, child_name)
+    if decl == null || td == null { return null }
+    var bi: usize = 0
+    while bi < decl!.bases.len() && bi < td!.bases.len() {
+        val base = decl!.bases[bi]
+        if td!.bases[bi] == base_name && base.type_args.len() == base_args.len() {
+            val bindings = Map.empty<str, u32>()
+            var ai: usize = 0
+            while ai < base.type_args.len() {
+                if !match_rt_pattern(a, s, decl!.ast, base.type_args[ai], base_args[ai],
+                    td!.type_params, decl!.owner, bindings) { return null }
+                ai = ai + 1
+            }
+            val args = collect_factory_args(a, s, td!.type_params, bindings)
+            if args.len() == td!.type_params.len() { return Arena.make_adt(a, child_name, args) }
+        }
+        bi = bi + 1
+    }
+    null
+}
+
+fun map_tp_names(tps: Tp[]): str[] {
+    var names: str[] = []
+    var i: usize = 0
+    while i < tps.len() {
+        names = names ++ [tps[i].name]
+        i = i + 1
+    }
+    names
+}
+
+fun collect_factory_args(a: TypeArena, s: SemaRes, names: str[],
+    bindings: Map<str, u32>): u32[] {
+    var args: u32[] = []
+    var i: usize = 0
+    while i < names.len() {
+        match bindings.get(names[i]) {
+            null => { return [] }
+            h => { args = args ++ [sanitize_arg(a, s, h ?? 0)] }
+        }
+        i = i + 1
+    }
+    if args_resolvable(a, s, args) { args } else { [] }
+}
+
+// A value passed to a typed helper supplies a useful factory result type even
+// when no method on the value itself has type-bearing arguments.
+fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
+    g: Data.Mono, ast: AstArena, caller_module: str,
+    calls: i64[], indices: usize[]): u32[] {
+    val fd = Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+    val factory_ast = Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async)
+    if fd == null || factory_ast == null { return [] }
+    var factory_tps: str[] = []
+    var factory_rt: i64? = null
+    match fd!.decl {
+        FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
+            factory_rt = rt
+            factory_tps = map_tp_names(tps)
+        },
+        _ => { return [] },
+    }
+    val fa = factory_ast!
+    var ci: usize = 0
+    while ci < calls.len() && ci < indices.len() {
+        match ast.expr(calls[ci]).node {
+            CallE(callee, args, _) => {
+                if indices[ci] >= args.len() { ci = ci + 1; continue }
+                var callee_name = ""
+                match ast.expr(callee).node {
+                    Ident(name) => { callee_name = name }
+                    _ => { ci = ci + 1; continue }
+                }
+                val owner = Mono.ftabs_resolve_owner(ftab, callee_name, caller_module)
+                if owner == null { ci = ci + 1; continue }
+                val call_async = s.function_async_calls.get(
+                    Semares.module_expr_key(caller_module, calls[ci])) ?? false
+                val call_sd = Mono.ftabs_decl_mode(ftab, owner!, callee_name, call_async)
+                val call_ast = Mono.ftabs_arena_mode(ftab, owner!, callee_name, call_async)
+                if call_sd == null || call_ast == null { ci = ci + 1; continue }
+                var params: Prm[] = []
+                match call_sd!.decl {
+                    FunDeclD(_, _, _, ps, _, _, _, _, _, _) => { params = ps }
+                    _ => { ci = ci + 1; continue }
+                }
+                if indices[ci] >= params.len() { ci = ci + 1; continue }
+                match params[indices[ci]].ta {
+                    null => { ci = ci + 1; continue }
+                    param_ty => {
+                        val saved = s.current_module_name
+                        s.current_module_name = owner!
+                        val expected = inst_param_ty(a, s, call_ast!, param_ty, [], [])
+                        s.current_module_name = saved
+                        val bindings = Map.empty<str, u32>()
+                        if match_rt_pattern(a, s, fa, factory_rt, expected,
+                            factory_tps, g.module_name, bindings) {
+                            val direct = collect_factory_args(a, s, factory_tps, bindings)
+                            if direct.len() > 0 { return direct }
+                        }
+                        var factory_name = ""
+                        match factory_rt {
+                            null => {}
+                            rt => {
+                                match fa.ty(rt ?? 0).node {
+                                    TGeneric(name, _) => {
+                                        factory_name = Semares.resolve_type_key_in(s, g.module_name, name)
+                                    }
+                                    _ => {}
+                                }
+                            },
+                        }
+                        if factory_name.len() > 0 {
+                            match child_type_from_base(a, s, factory_name, expected) {
+                                null => {}
+                                child => {
+                                    val inherited = Map.empty<str, u32>()
+                                    if match_rt_pattern(a, s, fa, factory_rt, child!,
+                                        factory_tps, g.module_name, inherited) {
+                                        val concrete = collect_factory_args(a, s, factory_tps, inherited)
+                                        if concrete.len() > 0 { return concrete }
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+        ci = ci + 1
+    }
+    []
+}
+
+// A zero-argument generic factory can infer type arguments from the expected return type at the call site.
+fun derive_by_return_type(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
+    g: Data.Mono, mname: str, eid: i64): u32[] {
+    var result_h = 0u32
+    match expr_ty(a, s, mname, eid) {
+        Error(_) => { return [] }
+        Ok(h) => { result_h = h }
+    }
+    match Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
+        null => { return [] }
+        sd0 => {
+            match (sd0 ?? Mono.m_decls_dummy()).decl {
+                FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
+                    match Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
+                        null => { return [] }
+                        ast0 => {
+                            var type_params: str[] = []
+                            var tp_i: usize = 0
+                            while tp_i < tps.len() {
+                                type_params = type_params ++ [tps[tp_i].name]
+                                tp_i = tp_i + 1
+                            }
+                            val bindings = Map.empty<str, u32>()
+                            val astv = ast0 ?? Arena.new_arena()
+                            if !match_rt_pattern(a, s, astv, rt, result_h,
+                                type_params, g.module_name, bindings) {
+                                return []
+                            }
+                            var args: u32[] = []
+                            var i: usize = 0
+                            while i < type_params.len() {
+                                match bindings.get(type_params[i]) {
+                                    null => { return [] }
+                                    h => { args = args ++ [sanitize_arg(a, s, h ?? 0)] }
+                                }
+                                i = i + 1
+                            }
+                            if args_resolvable(a, s, args) { args } else { [] }
+                        },
+                    }
+                },
+                _ => { return [] }
+            }
+        },
+    }
+}
+
+// Infer concrete type arguments for zero-argument factory calls inside an instantiated generic body.
+// First substitute the current instance’s type arguments, then infer from the return type or subsequent method calls.
+// Register the ordinary monomorphized instance when inference succeeds; return null when information is insufficient.
+pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
+    cache: Map<str, u64>, ftab: Mono.FTabs, ghost_id: i64, mname: str, eid: i64,
+    caller_body: i64, caller_ast: AstArena?): i64? {
+    match s.monomorph_instances.get(ghost_id as usize) {
+        null => null
+        g0 => {
+            val g = g0 ?? Data.Mono(0, "", "", [], 0, false, 0)
+            if g.type_args.len() == 0 {
+                return null
+            }
+            if args_resolvable(a, s, g.type_args) {
+                return null
+            }
+            var dargs: u32[] = []
+            // Substitute type parameters from the current instance first.
+            if cur_gargs.len() > 0 {
+                var i: usize = 0
+                while i < g.type_args.len() {
+                    dargs = dargs ++ [sanitize_arg(a, s, subst_ty(a, cur_gtps, cur_gargs, g.type_args[i]))]
+                    i = i + 1
+                }
+                if !args_resolvable(a, s, dargs) {
+                    dargs = []
+                }
+            }
+            if dargs.len() == 0 {
+                dargs = derive_by_return_type(a, s, ftab, g, mname, eid)
+            }
+            // If the return type does not determine the arguments, infer them from uses of the factory result.
+            if dargs.len() == 0 && caller_body != 0 {
+                match caller_ast {
+                    null => {}
+                    fa0 => {
+                        val fa = fa0 ?? (registered_modules().get(0) ?? ModuleAst("", null,
+                            AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), [])).arena
+                        // The first scan finds the binding name; the second finds method calls on that variable.
+                        gu_target_eid = eid
+                        gu_bind_name = ""
+                        gu_use_found = false
+                        gu_use_method = ""
+                        gu_use_args = []
+                        gu_expected_calls = []
+                        gu_expected_indices = []
+                        scan_expr_uses(fa, caller_body, "")
+                        if gu_bind_name != "" {
+                            gu_use_found = false
+                            gu_use_method = ""
+                            gu_use_args = []
+                            gu_expected_calls = []
+                            gu_expected_indices = []
+                            scan_expr_uses(fa, caller_body, gu_bind_name)
+                        }
+                        if gu_expected_calls.len() != 0 {
+                            dargs = derive_by_expected_args(a, s, ftab, g, fa,
+                                mname, gu_expected_calls, gu_expected_indices)
+                        }
+                        if gu_use_found && gu_bind_name != "" {
+                            if dargs.len() == 0 {
+                                dargs = derive_by_use(a, s, ftab, g,
+                                    gu_use_method, gu_use_args, mname)
+                            }
+                        }
+                    },
+                }
+            }
+            // Keep sema's void element for a zero-argument factory only after
+            // trying all the concrete constraints. An empty collection may
+            // be observed through e.g. len() without ever receiving a value.
+            var void_element = false
+            if dargs.len() == 0 && g.type_args.len() == 1 {
+                val rh = Semares.get_expr(s, mname, eid) ?? 0u32
+                match Arena.get(a, Arena.resolve(a, rh)) {
+                    TArray(_) => {
+                        if Arena.get(a, Arena.resolve(a, g.type_args[0])) == TVoid &&
+                            Arena.get(a, Arena.resolve(a, Arena.array_parts(a, Arena.resolve(a, rh)).a)) == TVoid {
+                            void_element = true
+                            dargs = g.type_args
+                        }
+                    },
+                    TAdt(_) | TGeneric(_) => {
+                        val result = sanitize_arg(a, s, rh)
+                        val parts = Arena.adt_parts(a, result)
+                        val decl = Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+                        if decl != null && parts.b.len() == 1 &&
+                            Arena.get(a, Arena.resolve(a, parts.b[0])) == TVoid {
+                            match decl!.decl {
+                                FunDeclD(_, _, _, ps, _, _, _, _, _, _) => {
+                                    if ps.len() == 0 {
+                                        void_element = true
+                                        dargs = parts.b
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            if dargs.len() == 0 || (!void_element && !args_resolvable(a, s, dargs)) {
+                return null
+            }
+            // Ordinary recursive calls can be revisited during replay. Share
+            // one instance for each concrete signature, including derived ones.
+            val cache_key = Mono.mono_cache_key(a, g.module_name, g.func_name, dargs, g.is_async)
+            val previous = s.monomorph_index.get(cache_key)
+            if previous != null && instance_row("{previous!}") != null { return previous }
+            // A shared placeholder such as empty<T> may have differently
+            // constrained uses in this same body. Keep its row unregistered.
+            val vid = if previous != null { previous! } else { s.monomorph_instances.len() as i64 }
+            if previous == null {
+                s.monomorph_instances.push(Data.Mono(vid, g.func_name, g.module_name, dargs, 0u32, g.is_async, 0i64))
+            }
+            match register_instance_fn(lib, ctx, module, a, s, cache, ftab,
+                s.monomorph_instances.get(vid as usize) ?? Data.Mono(0, "", "", [], 0, false, 0)) {
+                Error(_) => null
+                Ok(_) => {
+                    var dmast: ModuleAst? = null
+                    var di: usize = 0
+                    while di < registered_modules().len() {
+                        if (registered_modules().get(di) ?? (registered_modules().get(0) ?? ModuleAst("", null,
+                            AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []))).name == g.module_name {
+                            dmast = if true { registered_modules().get(di) } else { null }
+                        }
+                        di = di + 1
+                    }
+                    match dmast {
+                        null => null
+                        dma => {
+                            match (Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+                                ?? Mono.m_decls_dummy()).decl {
+                                FunDeclD(_, _, _, ips, _, ibody, _, _, _, _) => {
+                                    attach_instance_body(ips, ibody, g.module_name, dma ?? (registered_modules().get(0) ?? ModuleAst("", null,
+                                        AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), [])), vid)
+                                    s.monomorph_index.set(cache_key, vid)
+                                    if true { vid } else { null }
+                                },
+                                _ => null,
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// Infer receiver type parameters from method arguments, then match the factory return type to infer factory arguments.
+fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
+    use_method: str, use_args: i64[], mname: str): u32[] {
+    // Factory declaration: return-type AST node, type-parameter names, and arena.
+    var f_rt: i64? = null
+    var f_tps: str[] = []
+    var f_ast: AstArena? = null
+    match Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
+        null => { return [] }
+        fd0 => {
+            match (fd0 ?? Mono.m_decls_dummy()).decl {
+                FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
+                    var k: usize = 0
+                    while k < tps.len() {
+                        f_tps = f_tps ++ [tps[k].name]
+                        k = k + 1
+                    }
+                    f_rt = rt
+                },
+                _ => { return [] },
+            }
+        },
+    }
+    match Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
+        null => {}
+        fa1 => { f_ast = if true { fa1 } else { null } }
+    }
+    val fav = f_ast ?? (registered_modules().get(0) ?? ModuleAst("", null,
+        AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), [])).arena
+    // Canonical return type of the factory, using the type that declares the method.
+    val head_canon = match f_rt {
+        null => { return [] }
+        r0 => {
+            match fav.ty(r0 ?? 0).node {
+                TGeneric(gn, _) => Semares.resolve_type_key_in(s, g.module_name, gn)
+                TNamed(nn) => Semares.resolve_type_key_in(s, g.module_name, nn)
+                _ => { return [] }
+            }
+        },
+    }
+    // Infer concrete bindings for the declared type parameters from method argument types.
+    match find_method_decl(s, head_canon, use_method) {
+        null => []
+        mf0 => {
+            val mf = mf0 ?? MFound([], Md("", [], [], null, 0i64, false, null, Priv, false),
+                registered_modules().get(0) ?? ModuleAst("", null,
+                    AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []), "")
+            var closed: u32[] = []
+            var ck: usize = 0
+            while ck < mf.tps.len() {
+                closed = closed ++ [0u32]
+                ck = ck + 1
+            }
+            // Parameter 0 is the receiver. Method arguments correspond to parameters starting at index 1.
+            var pj: usize = 1
+            while pj < mf.md.params.len() {
+                if (pj - 1) < use_args.len() {
+                    val saved_method_module = s.current_module_name
+                    s.current_module_name = mf.mname
+                    val ph2 = inst_param_ty(a, s, mf.mast.arena, mf.md.params[pj].ta, [], [])
+                    s.current_module_name = saved_method_module
+                    match expr_ty(a, s, mname, use_args[pj - 1]) {
+                        Ok(ah2) => {
+                            var tk: usize = 0
+                            while tk < mf.tps.len() {
+                                if closed[tk] == 0 {
+                                    val bnd = match_param_arg(a, mf.tps[tk], ph2, ah2)
+                                    if bnd != 0 {
+                                        closed[tk] = bnd
+                                    }
+                                }
+                                tk = tk + 1
+                            }
+                        },
+                        Error(_) => {},
+                    }
+                }
+                pj = pj + 1
+            }
+            var zi: usize = 0
+            while zi < closed.len() {
+                if closed[zi] == 0 {
+                    return []
+                }
+                zi = zi + 1
+            }
+            // Match the concrete receiver type against the factory return type to bind factory type parameters.
+            val recv_h = Arena.make_adt(a, head_canon, closed)
+            val bmap = Map.empty<str, u32>()
+            if !match_rt_pattern(a, s, fav, f_rt, recv_h,
+                f_tps, g.module_name, bmap) {
+                return []
+            }
+            var out: u32[] = []
+            var oi: usize = 0
+            while oi < f_tps.len() {
+                match bmap.get(f_tps[oi]) {
+                    null => { return [] }
+                    b2 => { out = out ++ [sanitize_arg(a, s, b2 ?? 0)] }
+                }
+                oi = oi + 1
+            }
+            out
+        },
+    }
+}
+
+// Replay inference for the concrete instance before registering nested calls discovered during replay.
+pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
+    ftab: Mono.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>, mono_inprog: Map<str, i64>, r: usize): void {
+    cur_gtps = []
+    cur_gargs = []
+    val rid = row_instance(r)
+    if rid >= 0 {
+        next_overlay_epoch()
+        match s.monomorph_instances.get(rid as usize) {
+            null => {}
+            m2 => {
+                val mi2 = m2 ?? Data.Mono(0, "", "", [], 0, false, 0)
+                Mono.replay_instance_types(a, s, mi2, ftab, mono_inprog)
+                match (Mono.ftabs_decl_mode(ftab, mi2.module_name, mi2.func_name, mi2.is_async)
+                    ?? Mono.m_decls_dummy()).decl {
+                    FunDeclD(_, _, gtps2, _, _, _, _, _, _, _) => {
+                        var gn: str[] = []
+                        var gk: usize = 0
+                        while gk < gtps2.len() {
+                            gn = gn ++ [gtps2[gk].name]
+                            gk = gk + 1
+                        }
+                        cur_gtps = gn
+                    },
+                    _ => {},
+                }
+                var ga: u32[] = []
+                var gi: usize = 0
+                while gi < mi2.type_args.len() {
+                    ga = ga ++ [sanitize_arg(a, s, mi2.type_args[gi])]
+                    gi = gi + 1
+                }
+                cur_gargs = ga
+            },
+        }
+        register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)
+    }
+    if rid == -2 {
+        next_overlay_epoch()
+        match row_method_key(r) {
+            null => {}
+            mk0 => {
+                val mk = mk0 ?? ""
+                val mode_pos = Semares.find_last_sub(mk, "\u{0}")
+                if mode_pos >= 0 {
+                    val mode = Str.substring(mk, (mode_pos + 1) as usize, mk.len())
+                    val prefix = Str.substring(mk, 0, mode_pos as usize)
+                    val method_pos = Semares.find_last_sub(prefix, "\u{0}")
+                    val mcanon = Str.substring(prefix, 0, method_pos as usize)
+                    val mname2 = Str.substring(prefix, (method_pos + 1) as usize, prefix.len())
+                    val mrecv = row_receiver(r)
+                    val margs = Arena.adt_parts(a, Arena.resolve(a, mrecv)).b
+                    match find_method_decl_mode(s, mcanon, mname2, mode == "async") {
+                        null => {}
+                        mf0 => {
+                            val mf = mf0 ?? MFound([], Md("", [], [], null, 0i64, false, null, Priv, false),
+                                registered_modules().get(0) ?? ModuleAst("", null, AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []), "")
+                            Mono.replay_method_body(a, s, mf.tps, mf.md.params, mf.md.rt, mf.md.is_async,
+                                mf.md.body ?? 0, margs, mrecv, mf.mast.arena, ftab, mono_inprog, mf.mname)
+                            cur_gtps = mf.tps
+                            cur_gargs = margs
+                            register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)
+                        },
+                    }
+                }
+            },
+        }
+    }
+}

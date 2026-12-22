@@ -1,0 +1,329 @@
+// Cooperative stackful tasks. Only the owning OS thread touches these lists.
+// A cold task handle contains [argument pack, result box, control, outcome,
+// entry, cancel on last waiter, waiter count].
+// A control contains [next, prev, fiber, entry, deadline, dependency,
+// cancellation, cleanup depth, GC frame (one direct handle root)].
+import builtin.address.Raw.{raw_load, raw_store, raw_os_free, raw_os___instant_now_ns, raw_trap}
+import builtin.thread.Raw.{raw_invoke, raw_task_entry, raw_task_io}
+import memory.target.concurrent.Events.{close_waiter, generation, park}
+import memory.target.lxr.Lxr.{rt_frond_gc_pop, rt_frond_gc_push, rt_frond_gc_write}
+import std.core.mem.internal.Storage.{zeroed}
+import std.os.internal.thread.Platform.{scheduler_context, scheduler_close, fiber_new, fiber_switch, fiber_drop}
+
+var tls_scheduler: u64 = 0
+var tls_active: u64 = 0
+var tls_first: u64 = 0
+var tls_last: u64 = 0
+var tls_cancelled: u64 = 0
+var tls_cleanup: u64 = 0
+var tls_failure: u64 = 0
+var tls_io_count: u64 = 0
+
+fun enqueue(control: u64): void {
+    raw_store(control, 0)
+    raw_store(control + 8, tls_last)
+    if tls_last == 0 { tls_first = control } else { raw_store(tls_last, control) }
+    tls_last = control
+}
+
+fun unlink_task(control: u64): void {
+    val prev = raw_load(control + 8)
+    val next = raw_load(control)
+    if prev == 0 { tls_first = next } else { raw_store(prev, next) }
+    if next == 0 { tls_last = prev } else { raw_store(next + 8, prev) }
+}
+
+fun start_task(handle: u64): void {
+    if raw_load(handle + 24) != 0 || raw_load(handle + 16) != 0 { return }
+    // +136 points to a pending I/O completion word while suspended.
+    val control = zeroed(144)
+    raw_store(control + 24, raw_load(handle + 32))
+    raw_store(control + 88, handle)
+    raw_store(handle + 16, control)
+    raw_store(handle + 24, 3)
+    rt_frond_gc_push(control + 64, 0, 1)
+    enqueue(control)
+}
+
+fun rt_frond_task_cancel(handle: u64): void {
+    val control = raw_load(handle + 16)
+    if control == 0 {
+        if raw_load(handle + 24) == 0 {
+            // A cold task has not copied its arguments into a fiber frame.
+            // Release the captured environment as part of cancellation so
+            // resources held by its arguments are dropped promptly.
+            rt_frond_gc_write(handle, handle, 0)
+            raw_store(handle + 24, 2)
+        }
+        return
+    }
+    if raw_load(control + 48) != 0 { return }
+    raw_store(control + 48, 1)
+    if control != tls_active && control != tls_first {
+        unlink_task(control)
+        raw_store(control, tls_first)
+        raw_store(control + 8, 0)
+        raw_store(tls_first + 8, control)
+        tls_first = control
+    }
+}
+
+// External cancellation is masked while cleaning up. A cancelled await
+// inside a defer must still abort that defer before any result is read.
+// Nested cleanups save this distinction independently of the outer task.
+fun cancel_current(): void {
+    if tls_active == 0 {
+        tls_cancelled = 1
+        if tls_cleanup != 0 { tls_failure = tls_failure | 1 }
+    } else {
+        raw_store(tls_active + 48, 1)
+        if raw_load(tls_active + 56) != 0 {
+            raw_store(tls_active + 128, raw_load(tls_active + 128) | 1)
+        }
+    }
+}
+
+fun rt_frond_task_cancelled(): u64 {
+    if tls_active == 0 { return if tls_cleanup == 0 { tls_cancelled } else { tls_failure & 1 } }
+    if raw_load(tls_active + 56) != 0 { return raw_load(tls_active + 128) & 1 }
+    raw_load(tls_active + 48)
+}
+
+fun cleanup_state(state: u64, delta: u64): u64 {
+    if delta == 1 { return state << 1 }
+    if delta == 0 { return state & 0xfffffffffffffffeu64 }
+    state >> 1
+}
+
+fun rt_frond_task_cleanup(delta: u64): void {
+    if tls_active == 0 {
+        tls_cleanup = tls_cleanup + delta
+        tls_failure = cleanup_state(tls_failure, delta)
+    } else {
+        raw_store(tls_active + 56, raw_load(tls_active + 56) + delta)
+        raw_store(tls_active + 128, cleanup_state(raw_load(tls_active + 128), delta))
+    }
+}
+
+fun finish_task(control: u64, result: u64): void {
+    val handle = raw_load(control + 88)
+    // The environment is only needed until the task body returns. Clear it
+    // for both completion and cancellation, including captured JoinHandles.
+    rt_frond_gc_write(handle, handle, 0)
+    raw_store(handle + 16, 0)
+    if raw_load(control + 48) == 0 {
+        rt_frond_gc_write(handle, handle + 8, result)
+        raw_store(handle + 24, 1)
+    } else {
+        raw_store(handle + 24, 2)
+    }
+}
+
+fun run_task(): void {
+    val control = tls_active
+    val handle = raw_load(control + 88)
+    val result = raw_invoke(raw_load(control + 24), raw_load(handle))
+    finish_task(control, result)
+    fiber_switch(raw_load(control + 16), tls_scheduler)
+    raw_trap()
+}
+
+fun now_ns(): u64 { raw_os___instant_now_ns() as u64 }
+
+fun ready(control: u64): bool {
+    if raw_load(control + 48) != 0 && raw_load(control + 56) == 0 { return true }
+    val dep = raw_load(control + 40)
+    if dep != 0 && (raw_load(dep + 24) == 0 || raw_load(dep + 24) == 3) { return false }
+    val deadline = raw_load(control + 32)
+    val io = raw_load(control + 136)
+    if io != 0 { return raw_load(io) != 0 || (deadline != 0 && deadline <= now_ns()) }
+    val observed = raw_load(control + 120)
+    if observed != 0 && generation() == observed { return deadline != 0 && deadline <= now_ns() }
+    observed != 0 || deadline == 0 || deadline <= now_ns()
+}
+
+// The root stack is the dispatcher. A fiber always switches back to it,
+// so awaiting a long dependency chain never recurses on the native stack.
+fun dispatch(): bool {
+    if tls_io_count != 0 { raw_task_io(0) }
+    var control = tls_first
+    while control != 0 && !ready(control) { control = raw_load(control) }
+    if control == 0 { return false }
+    unlink_task(control)
+    val handle = raw_load(control + 88)
+    var fiber = raw_load(control + 16)
+    if fiber == 0 && raw_load(control + 48) != 0 {
+        finish_task(control, 0)
+    } else {
+        if tls_scheduler == 0 {
+            tls_scheduler = scheduler_context()
+            if tls_scheduler == 0 { raw_trap() }
+        }
+        if fiber == 0 {
+            fiber = fiber_new(raw_task_entry())
+            if fiber == 0 { raw_trap() }
+            raw_store(control + 16, fiber)
+        }
+        tls_active = control
+        fiber_switch(tls_scheduler, fiber)
+        tls_active = 0
+    }
+    val outcome = raw_load(handle + 24)
+    // 3 marks a live task. It stays queued while its fiber waits for an event.
+    if outcome == 0 || outcome == 3 {
+        enqueue(control)
+    } else {
+        if fiber != 0 { fiber_drop(fiber) }
+        rt_frond_gc_pop(control + 64)
+        raw_os_free(control)
+    }
+    true
+}
+
+// Park only after a full ready scan and wake for the earliest timer.
+fun idle(observed: u64, deadline: u64, root_channel: bool): void {
+    var next = deadline
+    var channels = false
+    var t = tls_first
+    while t != 0 {
+        val due = raw_load(t + 32)
+        if raw_load(t + 120) != 0 { channels = true }
+        if due != 0 && (next == 0 || due < next) { next = due }
+        t = raw_load(t)
+    }
+    if tls_io_count != 0 {
+        // I/O readiness wakes poll immediately. A channel signal uses
+        // another OS primitive, so bound mixed waits and recheck its epoch.
+        if observed != generation() { return }
+        var ms = 2147483647u64
+        if next != 0 {
+            val now = now_ns()
+            if next <= now { return }
+            val delay = 1u64 + (next - now - 1) / 1000000
+            if delay < ms { ms = delay }
+        }
+        if channels || root_channel {
+            if ms > 8 { ms = 8 }
+        }
+        raw_task_io(ms as i32)
+        return
+    }
+    if next == 0 { park(observed, 0) }
+    else {
+        val now = now_ns()
+        if next > now { park(observed, next - now) }
+    }
+}
+
+fun suspend_task(deadline: u64, dep: u64): void {
+    if tls_active == 0 {
+        val observed = generation()
+        if !dispatch() { idle(observed, deadline, false) }
+    } else {
+        val control = tls_active
+        raw_store(control + 32, deadline)
+        raw_store(control + 40, dep)
+        fiber_switch(raw_load(control + 16), tls_scheduler)
+        raw_store(control + 32, 0)
+        raw_store(control + 40, 0)
+    }
+}
+
+// The provider owns the completion word until this call returns. A root
+// wait must recheck it after dispatch polls and before parking the thread.
+fun wait_io(signal: u64, deadline: u64): i64 {
+    val control = tls_active
+    tls_io_count = tls_io_count + 1
+    if control != 0 { raw_store(control + 136, signal) }
+    while raw_load(signal) == 0 && rt_frond_task_cancelled() == 0 {
+        if deadline != 0 && now_ns() >= deadline { break }
+        if control != 0 { suspend_task(deadline, 0) }
+        else {
+            val observed = generation()
+            if !dispatch() && raw_load(signal) == 0 { idle(observed, deadline, false) }
+        }
+    }
+    if control != 0 { raw_store(control + 136, 0) }
+    tls_io_count = tls_io_count - 1
+    if rt_frond_task_cancelled() != 0 { return -1i64 }
+    raw_load(signal) as i64
+}
+
+fun rt_frond_task_wait(handle: u64): u64 {
+    start_task(handle)
+    if raw_load(handle + 40) != 0 {
+        raw_store(handle + 48, raw_load(handle + 48) + 1)
+    }
+    while raw_load(handle + 24) == 0 || raw_load(handle + 24) == 3 {
+        if rt_frond_task_cancelled() != 0 { break }
+        suspend_task(0, handle)
+    }
+    val caller_cancelled = rt_frond_task_cancelled() != 0
+    if raw_load(handle + 40) != 0 {
+        val waiters = raw_load(handle + 48)
+        if waiters != 0 {
+            raw_store(handle + 48, waiters - 1)
+            if caller_cancelled && waiters == 1 { rt_frond_task_cancel(handle) }
+        }
+    }
+    if caller_cancelled { return 0u64 }
+    if raw_load(handle + 24) == 2 { cancel_current() }
+    raw_load(handle + 8)
+}
+
+fun rt_frond_task_deadline(ns: i64): u64 {
+    now_ns() + (if ns > 0 { ns as u64 } else { 0u64 })
+}
+
+fun rt_frond_task_expired(deadline: u64): u64 {
+    if now_ns() >= deadline { 1u64 } else { 0u64 }
+}
+
+// Bound CPU-only loops as well as explicit blocking operations.
+fun rt_frond_task_poll(): void {
+    if tls_active == 0 { return }
+    val ticks = raw_load(tls_active + 104) + 1
+    raw_store(tls_active + 104, ticks)
+    if (ticks & 1023) == 0 { suspend_task(0, 0) }
+}
+
+fun rt_frond_task_timer(ns: i64): void {
+    val deadline = rt_frond_task_deadline(ns)
+    while rt_frond_task_cancelled() == 0 && now_ns() < deadline {
+        suspend_task(deadline, 0)
+    }
+}
+
+fun rt_frond_task_shutdown(): void {
+    // A task already awaited by an active cleanup must finish first.
+    // Mark its dependency chain, then cancel only unprotected tasks.
+    while tls_first != 0 {
+        var control = tls_first
+        while control != 0 {
+            if raw_load(control + 56) != 0 {
+                var dep = raw_load(control + 40)
+                while dep != 0 && raw_load(dep + 16) != 0 {
+                    val child = raw_load(dep + 16)
+                    if raw_load(child + 112) != 0 { break }
+                    raw_store(child + 112, 1)
+                    dep = raw_load(child + 40)
+                }
+            }
+            control = raw_load(control)
+        }
+        control = tls_first
+        while control != 0 {
+            if raw_load(control + 112) == 0 { raw_store(control + 48, 1) }
+            raw_store(control + 112, 0)
+            control = raw_load(control)
+        }
+        val observed = generation()
+        if !dispatch() { idle(observed, 0, false) }
+    }
+    if tls_scheduler != 0 {
+        scheduler_close(tls_scheduler)
+        tls_scheduler = 0
+    }
+    close_waiter()
+    tls_cancelled = 0
+}

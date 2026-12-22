@@ -6,136 +6,169 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build and release (e.g. v0.1.0)'
+        description: 'Tag to build and release (e.g. v0.3.0-beta)'
         required: true
+      seed_tag:
+        description: 'Existing native release used to bootstrap this release'
+        required: false
+        default: 'v0.2.0-beta'
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  # Each release is bootstrapped by the matching native compiler from the
+  # previous release. Rust is not installed or used in this workflow.
+  native:
+    name: native (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            artifact: frond
             archive: tar.gz
-            cc: clang
-            cxx: clang++
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            artifact: frond
             archive: tar.gz
-            cc: clang
-            cxx: clang++
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
-            artifact: frond
             archive: tar.gz
-            cc: clang
-            cxx: clang++
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
-            artifact: frond
             archive: tar.gz
-            cc: clang
-            cxx: clang++
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: frond.exe
+          - os: windows-2025
+            target: x86_64-w64-windows-gnu
             archive: zip
-            cc: cl
-            cxx: cl
+          - os: windows-11-vs2026-arm
+            target: aarch64-w64-windows-gnu
+            archive: zip
 
     runs-on: ${{ matrix.os }}
-    env:
-      CC: ${{ matrix.cc }}
-      CXX: ${{ matrix.cxx }}
+    timeout-minutes: 240
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          path: Frond
+          ref: ${{ inputs.tag || github.ref }}
 
-      # ── C/C++ toolchain setup ─────────────────────────────────────────
-      - name: Install C toolchain (Linux)
-        if: runner.os == 'Linux'
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/llvm
+          ref: d011b746219a5a770aeb1616a4236e438bfc61db
+          path: llvm
+          sparse-checkout: |
+            llvm/LICENSE.TXT
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Download native bootstrap package
+        id: seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_TAG: ${{ inputs.seed_tag || 'v0.2.0-beta' }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm build-essential
-          clang --version
+          set -euxo pipefail
+          archive="fronc-${{ matrix.target }}.${{ matrix.archive }}"
+          seed_root="$RUNNER_TEMP/frond-native-seed"
+          mkdir -p "$seed_root/archive" "$seed_root/tree"
+          gh release download "$SEED_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" \
+            --dir "$seed_root/archive"
+          python - "$seed_root/archive/$archive" "$seed_root/tree" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
 
-      - name: Verify C toolchain (macOS)
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2])
+          if archive.name.endswith('.tar.gz'):
+              with tarfile.open(archive) as package:
+                  package.extractall(destination, filter='data')
+          elif archive.name.endswith('.zip'):
+              with zipfile.ZipFile(archive) as package:
+                  package.extractall(destination)
+          else:
+              raise SystemExit(f'unsupported native seed archive: {archive}')
+          PY
+          suffix=''
+          if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
+          test -s "$seed_root/tree/bin/fronc$suffix"
+          test -s "$seed_root/tree/assets/toolchain/VERSION"
+          echo "fronc=$seed_root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$seed_root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"
+
+      - name: Select macOS SDK for native linking
         if: runner.os == 'macOS'
-        run: |
-          clang --version
-          xcrun --find clang
-
-      - name: Setup MSVC (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Verify C toolchain (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          cl 2>&1 | head -1
-          where cl
         shell: bash
+        run: |
+          if [ ! -f "${{ steps.seed.outputs.toolchain }}/linkview/libSystem.tbd" ]; then
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Build standalone native compiler
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python Frond/.github/scripts/build-native-release.py \
+            --seed-fronc "${{ steps.seed.outputs.fronc }}" \
+            --toolchain "${{ steps.seed.outputs.toolchain }}" \
+            --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
+            --target "${{ matrix.target }}" \
+            --source-root "$GITHUB_WORKSPACE/Frond" \
+            --output "$GITHUB_WORKSPACE/dist/fronc-${{ matrix.target }}" \
+            --version "${{ inputs.tag || github.ref_name }}"
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package (unix)
+      - name: Package native compiler (unix)
         if: matrix.archive == 'tar.gz'
-        run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../frond-${{ matrix.target }}.tar.gz ${{ matrix.artifact }}
+        shell: bash
+        run: tar czf "fronc-${{ matrix.target }}.tar.gz" -C "dist/fronc-${{ matrix.target }}" .
 
-      - name: Package (windows)
+      - name: Package native compiler (windows)
         if: matrix.archive == 'zip'
-        run: |
-          cd target/${{ matrix.target }}/release
-          7z a ../../../frond-${{ matrix.target }}.zip ${{ matrix.artifact }}
+        shell: pwsh
+        run: Compress-Archive -Path "dist/fronc-${{ matrix.target }}/*" -DestinationPath "fronc-${{ matrix.target }}.zip"
 
-      - name: Generate checksum
+      - name: Generate native checksum
+        shell: bash
         run: |
+          set -euxo pipefail
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            shasum -a 256 frond-${{ matrix.target }}.tar.gz > frond-${{ matrix.target }}.tar.gz.sha256
+            shasum -a 256 "fronc-${{ matrix.target }}.tar.gz" > "fronc-${{ matrix.target }}.tar.gz.sha256"
           else
-            sha256sum frond-${{ matrix.target }}.zip > frond-${{ matrix.target }}.zip.sha256
+            sha256sum "fronc-${{ matrix.target }}.zip" > "fronc-${{ matrix.target }}.zip.sha256"
           fi
-        shell: bash
 
-      # ── 上传当前平台产物到 Release ────────────────────────────────────
-      # 每个 matrix job 成功后立即上传自己的 artifact；
-      # softprops/action-gh-release@v2 会在 release 不存在时自动创建，
-      # 已存在时只追加 files，内置并发冲突重试，无需独立 release job。
-      - name: Extract tag name
-        id: tag
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "name=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "name=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-        shell: bash
+      - name: Upload native compiler artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}-release
+          path: fronc-${{ matrix.target }}.*
+          if-no-files-found: error
 
-      - name: Upload to release
+  publish:
+    name: Publish release assets
+    needs: [native]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-release'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish one GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
-          prerelease: ${{ contains(steps.tag.outputs.name, '-') }}
-          files: |
-            frond-${{ matrix.target }}.*
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+          files: release-assets/*

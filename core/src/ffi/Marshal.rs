@@ -27,7 +27,7 @@
 //! pointer before other parameters keep their slot positions.
 
 use crate::ffi::Abi::{AbiSig, AbiSlot, AbiType, RetSlot};
-use crate::value::{HeapObj, OpaquePointer, PtrKind, Value, ValueTag};
+use crate::value::{ArrayValue, HeapObj, OpaquePointer, PtrKind, Value, ValueTag};
 
 /// Keepalive buffer backing one marshaled str / array argument.
 pub enum ArgBuf {
@@ -105,42 +105,50 @@ pub fn encode_args(sig: &AbiSig, args: &[Value]) -> Result<MarshalArgs, String> 
         // Anything else falls through to the generic pointer slot (raw handle
         // passthrough — integers/OpaquePtr, `0u64` yields a NULL pointer).
         if matches!(param, AbiType::Ptr) && sig.raw_ptr_params.contains(&param_idx) {
+            if let Some(sval) = arg.as_str() {
+                let bytes = sval;
+                let mut buf = bytes.as_bytes().to_vec();
+                buf.push(0);
+                let ptr = buf.as_ptr();
+                buffers.push(ArgBuf::Str { buf, len: bytes.len() });
+                buf_owners.push(core::ptr::null());
+                slots.push(AbiSlot::Ptr(ptr as *mut core::ffi::c_void));
+                param_idx += 1;
+                arg_idx += 1;
+                continue;
+            }
             match arg.heap_obj() {
-                Some(HeapObj::Str(s)) => {
-                    let bytes = s.bytes();
-                    let mut buf = bytes.as_bytes().to_vec();
-                    buf.push(0);
-                    let ptr = buf.as_ptr();
-                    buffers.push(ArgBuf::Str { buf, len: bytes.len() });
-                    buf_owners.push(core::ptr::null());
-                    slots.push(AbiSlot::Ptr(ptr as *mut core::ffi::c_void));
-                    param_idx += 1;
-                    arg_idx += 1;
-                    continue;
-                }
                 Some(HeapObj::Array(arr)) => {
+                    if arr.len() == 0 && arr.scalar_soa.is_none() {
+                        // Empty cbuf: a per-call keepalive word, NOT a read-only
+                        // static — out-parameter APIs write through the pointer,
+                        // and C mutating a `*const` static is UB (an access
+                        // violation on .rodata pages). Nothing to serialize,
+                        // nothing to write back.
+                        buffers.push(ArgBuf::Array { words: vec![0u64], nbytes: 0 });
+                        let ptr = match buffers.last() {
+                            Some(ArgBuf::Array { words, .. }) => words.as_ptr(),
+                            _ => unreachable!(),
+                        };
+                        buf_owners.push(core::ptr::null());
+                        slots.push(AbiSlot::Ptr(ptr as *mut core::ffi::c_void));
+                        param_idx += 1;
+                        arg_idx += 1;
+                        continue;
+                    }
                     let tag = arr.scalar_marshal_tag().ok_or_else(|| {
                         "encode_args: cbuf argument is not a marshalable scalar array \
                          (non-scalar or mixed elements)"
                             .to_string()
                     })?;
-                    if arr.len() == 0 && arr.scalar_soa.is_none() {
-                        static EMPTY_ELEMS: u64 = 0;
-                        slots.push(AbiSlot::Ptr(&EMPTY_ELEMS as *const u64 as *mut core::ffi::c_void));
-                        buf_owners.push(core::ptr::null());
-                        param_idx += 1;
-                        arg_idx += 1;
-                        continue;
-                    }
-                    let (bytes, ser_tag) = arr.collect_scalar_bytes().ok_or_else(|| {
+                    let (words, nbytes, ser_tag) = array_to_aligned_words(arr).ok_or_else(|| {
                         "encode_args: cbuf argument is not a marshalable scalar array \
                          (non-scalar or mixed elements)"
                             .to_string()
                     })?;
                     debug_assert_eq!(ser_tag, tag);
-                    let words = bytes_to_aligned_words(&bytes);
                     let ptr = words.as_ptr();
-                    buffers.push(ArgBuf::Array { words, nbytes: bytes.len() });
+                    buffers.push(ArgBuf::Array { words, nbytes });
                     buf_owners.push(core::ptr::null());
                     slots.push(AbiSlot::Ptr(ptr as *mut core::ffi::c_void));
                     writebacks.push((arg.clone(), buffers.len() - 1, tag));
@@ -181,8 +189,16 @@ pub fn encode_args(sig: &AbiSig, args: &[Value]) -> Result<MarshalArgs, String> 
                 // an empty operand), so hand C a non-null aligned pointer with
                 // element count 0. Nothing to serialize, nothing to write back.
                 if arr.len() == 0 && arr.scalar_soa.is_none() {
-                    static EMPTY_ELEMS: u64 = 0;
-                    slots.push(AbiSlot::Ptr(&EMPTY_ELEMS as *const u64 as *mut core::ffi::c_void));
+                    // Same per-call empty-buffer rule as the cbuf arm: writable,
+                    // 8-aligned, non-null — a legal C shape for zero-length
+                    // calls (never a read-only static handed out as *mut).
+                    buffers.push(ArgBuf::Array { words: vec![0u64], nbytes: 0 });
+                    let ptr = match buffers.last() {
+                        Some(ArgBuf::Array { words, .. }) => words.as_ptr(),
+                        _ => unreachable!(),
+                    };
+                    buf_owners.push(owner);
+                    slots.push(AbiSlot::Ptr(ptr as *mut core::ffi::c_void));
                     slots.push(AbiSlot::Int(0));
                     param_idx += 2;
                     arg_idx += 1;
@@ -201,14 +217,13 @@ pub fn encode_args(sig: &AbiSig, args: &[Value]) -> Result<MarshalArgs, String> 
                 let buf_idx = match existing {
                     Some(i) => i,
                     None => {
-                        let (bytes, ser_tag) = arr.collect_scalar_bytes().ok_or_else(|| {
+                        let (words, nbytes, ser_tag) = array_to_aligned_words(arr).ok_or_else(|| {
                             "encode_args: array argument is not a marshalable scalar array \
                              (non-scalar or mixed elements)"
                                 .to_string()
                         })?;
                         debug_assert_eq!(ser_tag, tag);
-                        let words = bytes_to_aligned_words(&bytes);
-                        buffers.push(ArgBuf::Array { words, nbytes: bytes.len() });
+                        buffers.push(ArgBuf::Array { words, nbytes });
                         buf_owners.push(owner);
                         buffers.len() - 1
                     }
@@ -238,14 +253,10 @@ pub fn encode_args(sig: &AbiSig, args: &[Value]) -> Result<MarshalArgs, String> 
         if matches!(param, AbiType::Ptr)
             && param_idx + 1 < sig.params.len()
             && matches!(sig.params[param_idx + 1], AbiType::Int { .. })
-            && matches!(arg.heap_obj(), Some(HeapObj::Str(_)))
+            && arg.is_str()
         {
             // str → (NULL-ended data_ptr, len)
-            let s = match arg.heap_obj() {
-                Some(HeapObj::Str(s)) => s,
-                _ => unreachable!(),
-            };
-            let bytes = s.bytes();
+            let bytes = arg.as_str().unwrap();
             // Build a NULL-terminated copy so C functions (strlen/printf/etc.) see a valid C string.
             let mut buf = bytes.as_bytes().to_vec();
             buf.push(0);
@@ -268,7 +279,15 @@ pub fn encode_args(sig: &AbiSig, args: &[Value]) -> Result<MarshalArgs, String> 
                 slots.push(AbiSlot::Int(arg.as_i64() as u64));
             }
             AbiType::Float32 => {
-                slots.push(AbiSlot::Float(arg.as_f32() as f64));
+                // f32 params cross in the LOW 32 BITS of the SSE register:
+                // every x64/aarch64 C ABI has the callee read `float` from the
+                // low half. Widening numerically to f64 leaves the DOUBLE
+                // encoding's low half there (1.5f32 → low32 = 0 → the callee
+                // reads 0.0f — verified against an MSVC-compiled callee). Pack
+                // the f32 BITS into the f64 transport word instead; the high
+                // half is a denormal garbage tail the callee never reads.
+                let bits = arg.as_f32().to_bits() as u64;
+                slots.push(AbiSlot::Float(f64::from_bits(bits)));
             }
             AbiType::Float64 => {
                 slots.push(AbiSlot::Float(arg.as_f64()));
@@ -335,16 +354,143 @@ pub fn apply_writebacks(m: &mut MarshalArgs) {
     }
 }
 
-/// Pack bytes into u64-word storage (little copying, 8-byte-aligned pointer).
+/// Copy scalar bytes directly from SoA storage into the C keepalive buffer.
+/// AoS arrays retain their native serialization and legacy mixed-integer path.
+fn array_to_aligned_words(array: &ArrayValue) -> Option<(Vec<u64>, usize, ValueTag)> {
+    if let Some((bytes, tag)) = array.scalar_soa_bytes() {
+        return Some((bytes_to_aligned_words(bytes), bytes.len(), tag));
+    }
+    let (bytes, tag) = array.collect_scalar_bytes()?;
+    let nbytes = bytes.len();
+    Some((bytes_to_aligned_words(&bytes), nbytes, tag))
+}
+
+/// Pack bytes into u64-word storage (one copy, 8-byte-aligned pointer).
 /// Trailing bytes occupy the final (zero-padded) word.
 fn bytes_to_aligned_words(bytes: &[u8]) -> Vec<u64> {
-    let mut words = vec![0u64; bytes.len().div_ceil(8)];
-    // SAFETY: copying exactly `bytes.len()` into storage of
-    // `words.len() * 8 >= bytes.len()` bytes.
+    let word_count = bytes.len().div_ceil(8);
+    let mut words = Vec::<u64>::with_capacity(word_count);
+    let destination = words.as_mut_ptr().cast::<u8>();
+    // SAFETY: the allocation has room for the complete source and up to seven
+    // padding bytes. Both ranges are initialized before the length is set.
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr() as *mut u8, bytes.len());
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
+        }
+        let padding = word_count * 8 - bytes.len();
+        if padding != 0 {
+            std::ptr::write_bytes(destination.add(bytes.len()), 0, padding);
+        }
+        words.set_len(word_count);
     }
     words
+}
+
+#[cfg(test)]
+mod marshal_tests {
+    use super::*;
+    use crate::value::{F16, F128};
+
+    #[test]
+    fn aligned_word_packing_copies_bytes_and_zeroes_padding() {
+        for len in 0usize..=33 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 17) as u8).collect();
+            let words = bytes_to_aligned_words(&bytes);
+            assert_eq!((words.as_ptr() as usize) % 8, 0);
+            assert_eq!(words.len(), len.div_ceil(8));
+            let packed: Vec<u8> = words.into_iter().flat_map(u64::to_ne_bytes).collect();
+            assert_eq!(&packed[..len], bytes.as_slice());
+            assert!(packed[len..].iter().all(|byte| *byte == 0));
+        }
+    }
+
+    #[test]
+    fn scalar_array_encoding_preserves_all_tags_and_float_bits() {
+        let values = [
+            Value::i8(-3), Value::i16(-300), Value::i32(-70000),
+            Value::i64(i64::MIN), Value::i128(i128::MIN),
+            Value::u8(255), Value::u16(65000), Value::u32(u32::MAX),
+            Value::u64(u64::MAX), Value::u128(u128::MAX),
+            Value::isize_val(isize::MIN), Value::usize_val(usize::MAX),
+            Value::bool_val(true), Value::char_val('雪'),
+            Value::f16(F16(0x7c01)), Value::f32(f32::from_bits(0x7fc01234)),
+            Value::f64(f64::from_bits(0x7ff8000000001234)), Value::f128(F128([0xff; 16])),
+        ];
+        let expanded = AbiSig::new(
+            vec![AbiType::Ptr, AbiType::Int { bits: 64, signed: false }], AbiType::Void,
+        );
+        let mut raw = AbiSig::new(vec![AbiType::Ptr], AbiType::Void);
+        raw.raw_ptr_params.push(0);
+        for value in values {
+            let generic = ArrayValue {
+                elements: vec![value.clone(); 3], fixed_size: None,
+                elem_is_ref: false, scalar_soa: None,
+            };
+            let (expected, tag) = generic.collect_scalar_bytes().unwrap();
+            for array in [ArrayValue::filled(value, 3), generic] {
+                for sig in [&expanded, &raw] {
+                    let arg = Value::ref_val(HeapObj::Array(array.clone()));
+                    let mut encoded = encode_args(sig, &[arg.clone()]).unwrap();
+                    assert_eq!(encoded.writebacks[0].2, tag);
+                    if sig.raw_ptr_params.is_empty() {
+                        assert!(matches!(encoded.slots[1], AbiSlot::Int(3)));
+                    }
+                    let ArgBuf::Array { words, nbytes } = &encoded._keepalive[0] else {
+                        panic!("expected array buffer");
+                    };
+                    assert_eq!(*nbytes, expected.len());
+                    assert_eq!((words.as_ptr() as usize) % 8, 0);
+                    let packed: Vec<u8> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                    assert_eq!(&packed[..*nbytes], expected.as_slice());
+                    assert!(packed[*nbytes..].iter().all(|byte| *byte == 0));
+                    apply_writebacks(&mut encoded);
+                    let Some(HeapObj::Array(array)) = arg.heap_obj() else { unreachable!() };
+                    assert_eq!(array.collect_scalar_bytes().unwrap(), (expected.clone(), tag));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aliased_array_arguments_share_mutations_and_writeback() {
+        let array = Value::ref_val(HeapObj::Array(ArrayValue::new(vec![
+            Value::i32(1), Value::i32(2), Value::i32(3),
+        ])));
+        let int = AbiType::Int { bits: 64, signed: false };
+        let sig = AbiSig::new(vec![AbiType::Ptr, int, AbiType::Ptr, int], AbiType::Void);
+        let mut encoded = encode_args(&sig, &[array.clone(), array.clone()]).unwrap();
+        assert_eq!(encoded._keepalive.len(), 1);
+        let (AbiSlot::Ptr(first), AbiSlot::Ptr(second)) = (encoded.slots[0], encoded.slots[2]) else {
+            panic!("expected pointer slots");
+        };
+        assert_eq!(first, second);
+        // SAFETY: both pointer slots refer to the same aligned three-i32 buffer.
+        // `copy` permits the overlap of a memmove-style C call.
+        unsafe { std::ptr::copy(first.cast::<i32>(), second.cast::<i32>().add(1), 2) };
+        apply_writebacks(&mut encoded);
+        let Some(HeapObj::Array(array)) = array.heap_obj() else { unreachable!() };
+        assert_eq!((0..3).map(|i| array.get(i).unwrap().as_i32()).collect::<Vec<_>>(), [1, 1, 2]);
+    }
+
+    #[test]
+    fn empty_array_buffers_are_writable_for_both_pointer_shapes() {
+        let array = Value::ref_val(HeapObj::Array(ArrayValue::new(vec![])));
+        let expanded = AbiSig::new(
+            vec![AbiType::Ptr, AbiType::Int { bits: 64, signed: false }], AbiType::Void,
+        );
+        let mut raw = AbiSig::new(vec![AbiType::Ptr], AbiType::Void);
+        raw.raw_ptr_params.push(0);
+        for sig in [&expanded, &raw] {
+            let mut encoded = encode_args(sig, &[array.clone()]).unwrap();
+            let ArgBuf::Array { words, nbytes } = &mut encoded._keepalive[0] else {
+                panic!("expected array buffer");
+            };
+            assert_eq!(*nbytes, 0);
+            words[0] = 1;
+            assert!(encoded.writebacks.is_empty());
+            apply_writebacks(&mut encoded);
+        }
+    }
 }
 
 /// Decode `RetSlot` back into a `Value` according to `ret_type`.

@@ -34,12 +34,20 @@ pub struct InferContext<'a> {
     pub pending_implicit_this: Option<(ExprId, crate::sema::Sema::ImplicitThisAccess)>,
     /// Expected return type of the current function (used for reverse inference of throw expressions, etc.).
     pub expected_return: Option<TypeHandle>,
+    /// True while inferring a defer body. Propagation failure exits the cleanup body
+    /// without replacing the enclosing function's already computed return value.
+    pub in_defer: bool,
+    pub(super) pending_return_requirements: Vec<(
+        TypeHandle,
+        PropagationReturnRequirement,
+        u32,
+        u32,
+    )>,
+    pub(super) pending_propagation_operands: Vec<DeferredPropagation>,
     /// sema v2: constraint solver (lazy solving + snapshot/rollback).
     pub solver: ConstraintSolver,
     /// sema v2: flow-sensitive narrowing context (path-sensitive type refinement).
     pub flow_ctx: FlowContext,
-    /// sema v2: witness table (static dispatch table for trait implementations).
-    pub witness_table: WitnessTable,
     /// Logical path of the module currently being checked (e.g. "Math.Geometry"), used to register mangled names.
     /// Set at the start of check_module_with_env for use by methods like infer_stmt that do not take a module parameter.
     pub current_module_logical_path: Option<String>,
@@ -52,8 +60,7 @@ pub struct InferContext<'a> {
     /// Prevents ExprIds from different modules from colliding in the global expr_types.
     pub current_module_name: String,
     /// Diagnostic trace table: records (TypeHandle, Span) for each expression's inference result, used to trace unresolved TypeVars back to their source locations.
-    /// Only populated when FROND_SEMA_TRACE is enabled, to avoid memory overhead during normal compilation.
-    pub type_trace: Vec<(TypeHandle, crate::ast::Ast::Span)>,
+    /// (Unresolved-TypeVar tracing; the recorder was removed 2026-09-03.)
     /// Constructor short name → module EnvId where the type is defined (Zig-style @This semantics).
     ///
     /// When `import std.time.Duration` and the module defines `pub type Duration`,
@@ -76,6 +83,24 @@ pub struct InferContext<'a> {
     /// resolution: super statically targets the bound trait-default layer of the
     /// enclosing type (explicit delegate or unique provider).
     pub current_type_decl_traits: Option<Vec<Box<str>>>,
+    /// The direct call expression awaited by an enclosing `.await()`. This
+    /// selects an async overload without affecting calls nested in arguments.
+    pub async_call_target: Option<ExprId>,
+    /// Whether the method lookup in progress should prefer the async overload.
+    pub prefer_async_method: bool,
+    /// S5 (ambiguity hardening): true while inferring the RECEIVER of a
+    /// member access (recv.method / recv.field / field-assign target).
+    /// Receiver position is adjudicated loudly downstream (path 0a/0b,
+    /// lookup_method_type / lookup_field_type all error on miss), so the
+    /// bare-ctor ambiguity diagnostic is suppressed there — it targets the
+    /// SILENT consumers (comparisons, plain value flows) instead.
+    pub in_recv_position: bool,
+    /// Deferred method dispatch (case #1 root cure): method calls whose receiver
+    /// was a bare TypeVar/Unknown at inference time. Path-0's free-function
+    /// fallback must not eagerly bind those (first-wins hijack); the calls are
+    /// re-inferred after constraint solving, when the receivers are typically
+    /// bound (see check_module_with_env step 9.2).
+    pub deferred_method_calls: Vec<(crate::ast::Ast::ExprId, EnvId)>,
 }
 
 /// Checks whether a type references any unresolved TypeVar (in unresolved_set).
@@ -90,52 +115,29 @@ impl<'a> InferContext<'a> {
             this_binding_stack: ThisBindingStack::new(),
             pending_implicit_this: None,
             expected_return: None,
+            in_defer: false,
+            pending_return_requirements: Vec::new(),
+            pending_propagation_operands: Vec::new(),
             solver: ConstraintSolver::new(),
             flow_ctx: FlowContext::new(),
-            witness_table: WitnessTable::new(),
             current_module_logical_path: None,
             current_module_env: None,
             current_module_name: String::new(),
-            type_trace: Vec::new(),
             ctor_module_envs: FxHashMap::default(),
+            in_recv_position: false,
+            deferred_method_calls: Vec::new(),
             instantiation_ctx: None,
             local_mutability: FxHashMap::default(),
             current_trait_name: None,
             current_type_decl_traits: None,
+            async_call_target: None,
+            prefer_async_method: false,
         }
     }
 
     /// Construct from existing TypeArena and SemaResult (for incremental recheck).
-    /// Preserves global state (witness_table) from previous run.
-    /// Unlike `new()`, this clones the witness_table from sema_result to preserve
-    /// clean modules' witness entries.
-    pub fn from_existing(
-        arena: &'a mut TypeArena,
-        sema_result: &'a mut SemaResult,
-    ) -> Self {
-        // Clone witness_table before moving sema_result into the struct to avoid
-        // a simultaneous mutable + immutable borrow conflict.
-        let witness_table = sema_result.witness_table.clone();
-        InferContext {
-            arena,
-            sema_result,
-            type_binding_stack: TypeBindingStack::new(),
-            this_binding_stack: ThisBindingStack::new(),
-            pending_implicit_this: None,
-            expected_return: None,
-            solver: ConstraintSolver::new(),
-            flow_ctx: FlowContext::new(),
-            witness_table,
-            current_module_logical_path: None,
-            current_module_env: None,
-            current_module_name: String::new(),
-            type_trace: Vec::new(),
-            ctor_module_envs: FxHashMap::default(),
-            instantiation_ctx: None,
-            local_mutability: FxHashMap::default(),
-            current_trait_name: None,
-            current_type_decl_traits: None,
-        }
+    pub fn from_existing(arena: &'a mut TypeArena, sema_result: &'a mut SemaResult) -> Self {
+        Self::new(arena, sema_result)
     }
 
     // ── Type binding stack operations ──
@@ -388,11 +390,6 @@ impl<'a> InferContext<'a> {
                 info.implicit_this = Some(access);
             }
         }
-        // Diagnostic trace: only record (TypeHandle, Span) when FROND_SEMA_TRACE is enabled.
-        if std::env::var("FROND_SEMA_TRACE").is_ok() {
-            let span = ast.expr(expr).span;
-            self.type_trace.push((ty, span));
-        }
         ty
     }
 
@@ -430,15 +427,12 @@ impl<'a> InferContext<'a> {
         populate_module(self.arena, self.sema_result, module, all_modules);
 
         // 1b. Check for cyclic type aliases (Bug #80).
-        self.check_alias_cycles();
+        self.check_alias_cycles(module.name);
 
         // 1c. Duplicate constructor names across types are now allowed at the
         // definition level (disambiguated by type context or `Type.Ctor`).
         // Ambiguity is reported only at use sites when disambiguation fails
         // (see infer_call). (Bug #81.)
-
-        // 1d. Check for duplicate named fields within a constructor (Bug #82).
-        self.check_duplicate_ctor_fields();
 
         // 2. Reset state (do not reset env; preserve the shared root_env).
         self.reset_state();
@@ -446,7 +440,6 @@ impl<'a> InferContext<'a> {
         // Snapshot current type_vars/types length: arena is shared across modules and not reset;
         // diagnostics only count the TypeVars newly added by this module.
         let type_vars_baseline = self.arena.type_vars_len();
-        let types_baseline = self.arena.len();
         self.current_module_logical_path = module_logical_path(module.name);
         self.current_module_name = module.name.to_string();
         // Sync the SemaResult-side module context used by the free-function
@@ -457,7 +450,7 @@ impl<'a> InferContext<'a> {
         self.process_import_decls(module, root_env);
 
         // 4. Predeclare functions and type constructors (including extern functions).
-        self.predeclare_declarations(module, root_env);
+        self.predeclare_module(module, root_env, true);
 
         // 5. Populate the witness table (iterate trait impls).
         self.populate_witness_table(module);
@@ -480,8 +473,11 @@ impl<'a> InferContext<'a> {
 
         // 9. Solve deferred constraints (with witness table support for trait bound solving).
         // Split borrows of self's different fields: arena as mutable borrow, witness_table as shared borrow.
-        let InferContext { arena, solver, witness_table, type_trace, .. } = self;
-        solver.solve_with_witness(arena, Some(witness_table));
+        // Scoped so the borrows end before the 9.2 retry pass, which needs the
+        // whole InferContext (re-inference).
+        {
+        let InferContext { arena, solver, sema_result, .. } = self;
+        solver.solve_with_witness(arena, Some(&sema_result.witness_table));
 
         // 9.1 Report solver ambiguity errors (Bug #83: generic parameter type
         // unification failures were silently dropped — solver.errors() was never
@@ -491,7 +487,7 @@ impl<'a> InferContext<'a> {
         // to bind to multiple distinct concrete types). "type mismatch" errors from
         // the fixpoint loop are NOT reported — they are often false positives because
         // `unify_or_constrain` does strict unify only, while other paths use
-        // `try_widen_unify` (widening/nullable/async unfolding) which accepts those
+        // `try_widen_unify` (widening/nullable conversions) which accepts those
         // same type pairs.
         {
             let solver_errors: Vec<ConstraintError> = solver.errors().to_vec();
@@ -514,6 +510,41 @@ impl<'a> InferContext<'a> {
             }
         }
 
+        }
+
+        // 9.2 Deferred method dispatch retry (case #1 root cure): method
+        // calls whose receiver was a bare TypeVar/Unknown at inference time
+        // were recorded instead of being eagerly bound by the Path-0
+        // free-function fallback (first-wins hijack: a pending
+        // w.method_slots chain bound to types.Arena.get(a, h) and poisoned
+        // every downstream use). Constraint solving (9) has now bound those
+        // receivers; re-infer the deferred calls so they take the
+        // type-driven path and their ExprInfos (and the re-inferred
+        // receiver chains) get the REAL types. Still-pending calls
+        // re-record themselves; the loop stops when nothing resolves or the
+        // round cap is hit (they then keep the fresh-var fallback and are
+        // defaulted below, matching the pre-fix end state for genuinely
+        // unresolvable receivers).
+        {
+            let mut rounds: usize = 0;
+            loop {
+                if self.deferred_method_calls.is_empty() || rounds >= 8 {
+                    break;
+                }
+                rounds += 1;
+                let deferred = std::mem::take(&mut self.deferred_method_calls);
+                for (dexpr, denv) in deferred {
+                    let _ = self.infer_expr(dexpr, &module.arena, denv, None);
+                }
+            }
+            self.deferred_method_calls.clear();
+        }
+
+        // Resolve return requirements whose inferred return type became
+        // concrete. In particular this lets a propagated error bind an open
+        // Throw error parameter before unconstrained variables default to void.
+        self.resolve_concrete_pending_return_requirements();
+
         // 9.4 Default unbound non-rigid TypeVars to void (root cause F).
         //
         // Having unbound non-rigid TypeVars after constraint solving is a normal type inference
@@ -528,13 +559,23 @@ impl<'a> InferContext<'a> {
         // error fallback.
         // Real type errors are caught by unify failures and ambiguity detection, independent of
         // this diagnostic.
-        let void_ty = arena.make(Type::Void);
-        for i in type_vars_baseline..arena.type_vars.len() {
-            let tv = &mut arena.type_vars[i];
-            if !tv.is_rigid && tv.bound.is_none() {
-                tv.bound = Some(void_ty);
+        {
+            let arena = &mut *self.arena;
+            let void_ty = arena.make(Type::Void);
+            for i in type_vars_baseline..arena.type_vars.len() {
+                let tv = &mut arena.type_vars[i];
+                if !tv.is_rigid && tv.bound.is_none() {
+                    tv.bound = Some(void_ty);
+                }
             }
         }
+
+        // Propagation requirements can refer to an inferred return TypeVar.
+        // Validate only after solving and defaulting so a return that resolves
+        // to Throw/Nullable/Void is judged from its final type.
+        self.validate_pending_return_requirements();
+
+        let arena = &mut *self.arena;
 
         // 9.5 Global residual TypeVar diagnostic: unbound non-rigid TypeVars after solving indicate
         // type inference failure.
@@ -546,83 +587,15 @@ impl<'a> InferContext<'a> {
             .map(|(i, _)| i as u32)
             .collect();
 
-        // Verbose logging (controlled by FROND_SEMA_TRACE env var): print unresolved TypeVar details
         // for easier diagnosis.
-        if !unresolved.is_empty() && std::env::var("FROND_SEMA_TRACE").is_ok() {
-            let unresolved_set: FxHashSet<u32> = unresolved.iter().copied().collect();
-            eprintln!(
-                "[sema] {} unresolved type variable(s) after constraint solving:",
-                unresolved.len()
-            );
-            for &idx in unresolved.iter().take(50) {
-                let tv = &arena.type_vars[idx as usize];
-                eprintln!("  TypeVar({}) kind={:?}", idx, tv.kind);
-            }
-            if unresolved.len() > 50 {
-                eprintln!("  ... and {} more", unresolved.len() - 50);
-            }
-            // Print a sample of type slots containing unresolved TypeVars (up to 30).
-            // Only iterate over type slots newly added by this module (entries before baseline
-            // belong to prior modules).
-            eprintln!("  sample referencing types (baseline={}):", types_baseline);
-            let mut shown = 0u32;
-            for i in types_baseline..arena.types.len() {
-                let h = TypeHandle(i as u32);
-                let s = format!("{}", arena.display(h));
-                if s.contains("'_") {
-                    eprintln!("    types[{}] = {}", i, s);
-                    shown += 1;
-                    if shown >= 30 { break; }
-                }
-            }
-            // Reverse lookup: iterate type_trace to find expression spans referencing unresolved TypeVars.
-            eprintln!("  referencing expression spans:");
-            let mut span_shown = 0u32;
-            for &(ty, span) in type_trace.iter() {
-                if type_contains_any_unresolved(ty, arena, &unresolved_set) {
-                    let s = format!("{}", arena.display(ty));
-                    eprintln!("    {}:{}  {}", span.line, span.column, s);
-                    span_shown += 1;
-                    if span_shown >= 50 { break; }
-                }
-            }
-            if span_shown == 0 {
-                eprintln!("    (no direct expression references found — TypeVar may be inside fn signature)");
-            }
-        }
 
         // 9z. ExprInfo type_name backfill: fixpoint stores snapshot the type
         // BEFORE the solver finalizes; entries whose stored type_name is None
         // but whose ty handle NOW resolves to a concrete named type get the
         // name backfilled (method-sugar dispatch reads the name — without
         // this, zero-arg ctor receivers degrade to `_` and lose dispatch).
-        {
-            let keys: Vec<u64> = self
-                .sema_result
-                .expr_types
-                .iter()
-                .filter(|(_, info)| info.type_name.is_none())
-                .map(|(k, _)| *k)
-                .collect();
-            for k in keys {
-                let ty = self.sema_result.expr_types[&k].ty;
-                if let Some(name) = self.arena.type_name_concrete(self.arena.resolve(ty)) {
-                    if let Some(info) = self.sema_result.expr_types.get_mut(&k) {
-                        info.type_name = Some(name.into_boxed_str());
-                    }
-                }
-            }
-        }
+        self.sema_result.backfill_expr_names(arena);
 
-        // 10. Mirror witness_table into sema_result (so the IR layer can access trait method
-        // dispatch info).
-        // witness_table accumulates across modules; sync the latest state after each check.
-        self.sema_result.witness_table = witness_table.clone();
-
-        // 10a. Validate the override/delegate bindings of this module's type
-        // declarations (override keyword semantics, ambiguous inherited
-        // defaults, delegate targets), then collect trait default-method
-        // monomorphization instances (depends on the mirrored witness_table).
         crate::sema::Monomorph::validate_trait_method_bindings(module, self.sema_result);
         crate::sema::Monomorph::validate_trait_inheritance(module, self.sema_result);
         crate::sema::Monomorph::collect_trait_default_instances(module, self.sema_result);
@@ -641,11 +614,13 @@ impl<'a> InferContext<'a> {
     /// Resets the check state (env is not reset; the shared root_env is preserved).
     pub fn reset_state(&mut self) {
         self.expected_return = None;
+        self.in_defer = false;
+        self.pending_return_requirements.clear();
+        self.pending_propagation_operands.clear();
         self.type_binding_stack = TypeBindingStack::new();
         self.this_binding_stack = ThisBindingStack::new();
         self.solver.reset();
         self.flow_ctx.reset();
-        self.type_trace.clear();
         // witness_table is not reset (accumulates across modules, supports multi-module trait impls).
     }
 

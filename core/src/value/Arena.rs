@@ -9,11 +9,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use wide::{i32x4, i64x4, CmpEq};
+use wide::{i32x4, i64x4};
 
 pub use super::Tag::ValueTag;
 
 use super::value::*;
+use super::{AtomicValue, ChannelValue, ReceiverValue, SenderValue};
 use super::Ops::SIMD_LANES;
 use super::Ops::PARALLEL_THRESHOLD;
 use super::Ops::par_chunk_size;
@@ -140,7 +141,7 @@ pub struct ValueArena {
     f32_bucket: Bucket<f32>,
     f64_bucket: Bucket<f64>,
     f128_bucket: Bucket<[u64; 2]>,
-    ref_bucket: Bucket<Arc<HeapObj>>,
+    ref_bucket: Bucket<Value>,
 }
 
 macro_rules! impl_scalar_bucket_methods {
@@ -201,7 +202,10 @@ impl ValueArena {
         if handle.tag() != ValueTag::Ref {
             return None;
         }
-        Some(Self::with_global(|arena| arena.get_ref(handle).clone()))
+        Self::with_global(|arena| match arena.get_ref(handle) {
+            Value::Ref(r) => Some(r.clone()),
+            _ => None,
+        })
     }
 
     /// Validates whether a handle points to a legal slot in the arena (FFI boundary defense).
@@ -282,16 +286,23 @@ impl ValueArena {
     // ---- Heap object allocation ----
     #[inline]
     pub fn alloc_ref(&mut self, obj: HeapObj) -> ValueHandle {
-        let idx = self.ref_bucket.alloc(Arc::new(obj));
+        let idx = self.ref_bucket.alloc(Value::Ref(Arc::new(obj)));
         ValueHandle::new(ValueTag::Ref, idx as usize)
     }
     #[inline]
     pub fn alloc_ref_rc(&mut self, r: Arc<HeapObj>) -> ValueHandle {
-        let idx = self.ref_bucket.alloc(r);
+        let idx = self.ref_bucket.alloc(Value::Ref(r));
+        ValueHandle::new(ValueTag::Ref, idx as usize)
+    }
+    /// Stores any heap-kind Value (Ref or Str) in the ref bucket and returns
+    /// its handle (the ValueTag::Ref tag now covers "heap slot" generally).
+    #[inline]
+    pub fn alloc_heap_value(&mut self, v: Value) -> ValueHandle {
+        let idx = self.ref_bucket.alloc(v);
         ValueHandle::new(ValueTag::Ref, idx as usize)
     }
     #[inline]
-    pub fn get_ref(&self, h: ValueHandle) -> &Arc<HeapObj> {
+    pub fn get_ref(&self, h: ValueHandle) -> &Value {
         self.ref_bucket.get(h.index() as u32)
     }
 
@@ -326,10 +337,10 @@ impl ValueArena {
         match v {
             Value::Null => ValueHandle::NULL,
             Value::Void => ValueHandle::VOID,
-            Value::Scalar(sv, tag) => unsafe {
-                match tag {
-                    ValueTag::Bool => if sv.bool_val { ValueHandle::TRUE } else { ValueHandle::FALSE },
-                    ValueTag::Char => self.alloc_char(sv.char_val),
+            Value::Scalar(sv) => unsafe {
+                match sv.tag() {
+                    ValueTag::Bool => if v.as_bool() { ValueHandle::TRUE } else { ValueHandle::FALSE },
+                    ValueTag::Char => self.alloc_char(v.as_char() as u32),
                     ValueTag::I8 => self.alloc_i8(sv.i8_val),
                     ValueTag::I16 => self.alloc_i16(sv.i16_val),
                     ValueTag::I32 => self.alloc_i32(sv.i32_val),
@@ -346,9 +357,11 @@ impl ValueArena {
                     ValueTag::F32 => self.alloc_f32(sv.f32_val),
                     ValueTag::F64 => self.alloc_f64(sv.f64_val),
                     ValueTag::F128 => self.alloc_f128(F128(std::mem::transmute(sv.f128_val))),
-                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", tag),
+                    _ => unreachable!("non-scalar tag {:?} in ScalarValue", sv.tag()),
                 }
             },
+            Value::Str(s) => self.alloc_heap_value(Value::Str(s.clone())),
+            Value::Record(r) => self.alloc_heap_value(Value::Record(r.clone())),
             Value::Ref(r) => self.alloc_ref_rc(r.clone()),
         }
     }
@@ -359,7 +372,7 @@ impl ValueArena {
             ValueTag::Null => Value::Null,
             ValueTag::Void => Value::Void,
             ValueTag::Bool => Value::bool_val(self.get_bool(h)),
-            ValueTag::Char => Value::char_val(unsafe { char::from_u32_unchecked(self.get_char(h)) }),
+            ValueTag::Char => Value::char_val(char::from_u32(self.get_char(h)).unwrap_or('\0')),
             ValueTag::I8 => Value::i8(self.get_i8(h)),
             ValueTag::I16 => Value::i16(self.get_i16(h)),
             ValueTag::I32 => Value::i32(self.get_i32(h)),
@@ -376,22 +389,22 @@ impl ValueArena {
             ValueTag::F32 => Value::f32(self.get_f32(h)),
             ValueTag::F64 => Value::f64(self.get_f64(h)),
             ValueTag::F128 => Value::f128(self.get_f128(h)),
-            ValueTag::Ref => Value::Ref(self.get_ref(h).clone()),
+            ValueTag::Ref => self.get_ref(h).clone(),
         }
     }
 
     // ---- Heap object convenience constructors ----
     pub fn alloc_str(&mut self, s: impl Into<String>) -> ValueHandle {
-        self.alloc_ref(HeapObj::Str(Str::new(s)))
+        self.alloc_heap_value(Value::str_from_string(s.into()))
     }
     pub fn alloc_str_from(&mut self, s: &str) -> ValueHandle {
-        self.alloc_ref(HeapObj::Str(Str::from_rust_str(s)))
+        self.alloc_heap_value(Value::str_val(s))
     }
     pub fn alloc_array(&mut self, arr: ArrayValue) -> ValueHandle {
         self.alloc_ref(HeapObj::Array(arr))
     }
-    pub fn alloc_record(&mut self, r: RecordValue) -> ValueHandle {
-        self.alloc_ref(HeapObj::Record(r))
+    pub fn alloc_record(&mut self, r: crate::value::RecordRef) -> ValueHandle {
+        self.alloc_heap_value(Value::Record(r))
     }
 
     /// In-place modification of a record field (via Arc::make_mut; zero-copy when refcount==1).
@@ -402,23 +415,37 @@ impl ValueArena {
         field_name: &str,
         new_value: Value,
     ) {
-        let rc = self.ref_bucket.get_mut(handle.index() as u32);
-        if let HeapObj::Record(ref mut r) = Arc::make_mut(rc) {
-            for (i, name) in r.field_names.iter().enumerate() {
-                if name.as_deref() == Some(field_name) {
-                    if i < r.fields.len() {
-                        r.fields[i] = new_value;
-                    }
-                    return;
-                }
+        let slot = self.ref_bucket.get_mut(handle.index() as u32);
+        let r = match slot { Value::Record(r) => r, _ => return };
+        let idx = r.shape().field_names.position(field_name);
+        if let Some(i) = idx {
+            if i < r.field_count() {
+                let mut fields: Vec<Value> =
+                    (0..r.field_count()).map(|i| r.field(i)).collect();
+                fields[i] = new_value;
+                *slot = Value::Record(crate::value::RecordRef::new(r.shape().clone(), fields));
             }
         }
     }
-    pub fn alloc_adt(&mut self, a: AdtValue) -> ValueHandle {
-        self.alloc_ref(HeapObj::Adt(a))
-    }
-    pub fn alloc_newtype(&mut self, type_name: impl Into<String>, inner: ValueHandle) -> ValueHandle {
-        self.alloc_ref(HeapObj::Newtype(NewtypeValue { type_name: type_name.into(), inner }))
+    pub fn alloc_newtype(&mut self, type_name: impl Into<String>, inner: Value) -> ValueHandle {
+        self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
+            {
+                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&[0xFF; 1]);
+                let tn: Box<str> = type_name.into().into();
+                let disc = crate::value::ctor_disc(&tn, "");
+                std::sync::Arc::new(crate::value::RecordShape {
+                    type_name: tn,
+                    constructor: "".into(),
+                    field_names: Vec::new().into(),
+                    kind: crate::value::ShapeKind::Newtype,
+                    field_packs: fp,
+                    pack_offsets: po,
+                    value_region_bytes: vr,
+                    disc,
+                })
+            },
+            vec![inner],
+        )))
     }
     pub fn alloc_cell(&mut self, val: Value) -> ValueHandle {
         self.alloc_ref(HeapObj::Cell(Cell::new(val)))
@@ -495,7 +522,11 @@ impl ValueArena {
     /// (arena handles are opaque to the collector's edge walk, so the
     /// arena itself conservatively keeps them alive).
     pub fn collect_ref_arcs(&self, out: &mut Vec<std::sync::Arc<HeapObj>>) {
-        out.extend(self.ref_bucket.data.iter().cloned());
+        for v in &self.ref_bucket.data {
+            if let Value::Ref(r) = v {
+                out.push(r.clone());
+            }
+        }
     }
 
 pub fn optimize_array_soa(&mut self, arr: &mut ArrayValue) {
@@ -527,11 +558,11 @@ pub fn optimize_array_soa(&mut self, arr: &mut ArrayValue) {
             ValueTag::Usize => ScalarSoA::Usize(arr.elements.iter().map(|h| h.as_usize()).collect()),
             // F16/F128: read the union bit pattern directly, without f64 intermediate (preserves NaN bit exactness)
             ValueTag::F16 => ScalarSoA::F16(arr.elements.iter().map(|h| {
-                let Value::Scalar(sv, _) = h else { unreachable!("tag checked above") };
+                let Value::Scalar(sv) = h else { unreachable!("tag checked above") };
                 unsafe { sv.f16_val }
             }).collect()),
             ValueTag::F128 => ScalarSoA::F128(arr.elements.iter().map(|h| {
-                let Value::Scalar(sv, _) = h else { unreachable!("tag checked above") };
+                let Value::Scalar(sv) = h else { unreachable!("tag checked above") };
                 unsafe { F128(std::mem::transmute(sv.f128_val)) }
             }).collect()),
             _ => return,
@@ -606,9 +637,10 @@ fn arena_display(arena: &ValueArena, h: ValueHandle, f: &mut fmt::Formatter) -> 
         ValueTag::F32 => write!(f, "{}", arena.get_f32(h)),
         ValueTag::F64 => write!(f, "{}", arena.get_f64(h)),
         ValueTag::F128 => write!(f, "{}", arena.get_f128(h).to_f64()),
-        ValueTag::Ref => match arena.get_ref(h).as_ref() {
-            HeapObj::Str(s) => write!(f, "{}", s),
-            other => write!(f, "{:?}", other),
+        ValueTag::Ref => match arena.get_ref(h) {
+            Value::Str(s) => write!(f, "{}", s),
+            Value::Ref(r) => write!(f, "{:?}", r.as_ref()),
+            _ => write!(f, "?"),
         },
     }
 }
@@ -635,7 +667,7 @@ fn arena_debug(arena: &ValueArena, h: ValueHandle, f: &mut fmt::Formatter) -> fm
         ValueTag::F32 => write!(f, "{}f32", arena.get_f32(h)),
         ValueTag::F64 => write!(f, "{}", arena.get_f64(h)),
         ValueTag::F128 => write!(f, "{:?}", arena.get_f128(h)),
-        ValueTag::Ref => write!(f, "{:?}", arena.get_ref(h).as_ref()),
+        ValueTag::Ref => write!(f, "{:?}", arena.get_ref(h)),
     }
 }
 
@@ -690,11 +722,9 @@ pub trait ValueTrait: Sized + Clone + Copy + PartialEq + Eq + Hash {
     fn as_f128(&self, arena: &ValueArena) -> Option<F128>;
 
     // ---- Heap accessors ----
-    fn as_str<'a>(&self, arena: &'a ValueArena) -> Option<&'a Str>;
+    fn as_str<'a>(&self, arena: &'a ValueArena) -> Option<&'a str>;
     fn as_array<'a>(&self, arena: &'a ValueArena) -> Option<&'a ArrayValue>;
-    fn as_record<'a>(&self, arena: &'a ValueArena) -> Option<&'a RecordValue>;
-    fn as_adt<'a>(&self, arena: &'a ValueArena) -> Option<&'a AdtValue>;
-    fn as_newtype<'a>(&self, arena: &'a ValueArena) -> Option<&'a NewtypeValue>;
+    fn as_record<'a>(&self, arena: &'a ValueArena) -> Option<&'a crate::value::RecordRef>;
     fn as_cell<'a>(&self, arena: &'a ValueArena) -> Option<&'a Cell>;
     fn as_range<'a>(&self, arena: &'a ValueArena) -> Option<&'a Range>;
     fn as_closure<'a>(&self, arena: &'a ValueArena) -> Option<&'a Closure>;
@@ -773,7 +803,7 @@ impl ValueTrait for ValueHandle {
     // ---- Heap predicates (need arena to dereference HeapObj) ----
     #[inline]
     fn is_string(&self, arena: &ValueArena) -> bool {
-        matches!(arena.heap_obj_opt(*self), Some(HeapObj::Str(_)))
+        matches!(arena.get_ref(*self), Value::Str(_))
     }
     #[inline]
     fn is_array(&self, arena: &ValueArena) -> bool {
@@ -781,11 +811,12 @@ impl ValueTrait for ValueHandle {
     }
     #[inline]
     fn is_record(&self, arena: &ValueArena) -> bool {
-        matches!(arena.heap_obj_opt(*self), Some(HeapObj::Record(_)))
+        arena.get_ref(*self).is_record()
     }
     #[inline]
     fn is_adt(&self, arena: &ValueArena) -> bool {
-        matches!(arena.heap_obj_opt(*self), Some(HeapObj::Adt(_)))
+        matches!(arena.get_ref(*self),
+            Value::Record(r) if r.shape().kind == crate::value::ShapeKind::Adt)
     }
     #[inline]
     fn is_closure(&self, arena: &ValueArena) -> bool {
@@ -804,7 +835,11 @@ impl ValueTrait for ValueHandle {
         match self.tag() {
             ValueTag::Null => "null",
             ValueTag::Void => "void",
-            ValueTag::Ref => arena.get_ref(*self).type_name(),
+            ValueTag::Ref => match arena.get_ref(*self) {
+                Value::Str(_) => "str",
+                Value::Ref(r) => r.type_name(),
+                _ => unreachable!("non-heap slot in ref bucket"),
+            },
             t => t.name(),
         }
     }
@@ -966,11 +1001,8 @@ impl ValueTrait for ValueHandle {
 
     // ---- Heap accessors ----
     #[inline]
-    fn as_str<'a>(&self, arena: &'a ValueArena) -> Option<&'a Str> {
-        match arena.heap_obj_opt(*self)? {
-            HeapObj::Str(s) => Some(s),
-            _ => None,
-        }
+    fn as_str<'a>(&self, arena: &'a ValueArena) -> Option<&'a str> {
+        arena.get_ref(*self).as_str()
     }
     #[inline]
     fn as_array<'a>(&self, arena: &'a ValueArena) -> Option<&'a ArrayValue> {
@@ -980,25 +1012,8 @@ impl ValueTrait for ValueHandle {
         }
     }
     #[inline]
-    fn as_record<'a>(&self, arena: &'a ValueArena) -> Option<&'a RecordValue> {
-        match arena.heap_obj_opt(*self)? {
-            HeapObj::Record(r) => Some(r),
-            _ => None,
-        }
-    }
-    #[inline]
-    fn as_adt<'a>(&self, arena: &'a ValueArena) -> Option<&'a AdtValue> {
-        match arena.heap_obj_opt(*self)? {
-            HeapObj::Adt(a) => Some(a),
-            _ => None,
-        }
-    }
-    #[inline]
-    fn as_newtype<'a>(&self, arena: &'a ValueArena) -> Option<&'a NewtypeValue> {
-        match arena.heap_obj_opt(*self)? {
-            HeapObj::Newtype(n) => Some(n),
-            _ => None,
-        }
+    fn as_record<'a>(&self, arena: &'a ValueArena) -> Option<&'a crate::value::RecordRef> {
+        arena.get_ref(*self).as_record()
     }
     #[inline]
     fn as_cell<'a>(&self, arena: &'a ValueArena) -> Option<&'a Cell> {
@@ -1100,10 +1115,9 @@ impl ValueTrait for ValueHandle {
     }
     #[inline]
     fn as_ref<'a>(&self, arena: &'a ValueArena) -> Option<&'a HeapRef> {
-        if self.tag() == ValueTag::Ref {
-            Some(arena.get_ref(*self))
-        } else {
-            None
+        match arena.get_ref(*self) {
+            Value::Ref(r) => Some(r),
+            _ => None,
         }
     }
     #[inline]
@@ -1186,9 +1200,12 @@ impl ValueTrait for ValueHandle {
             }
             ValueTag::F128 => arena.get_f128(*self).ieee_eq(&arena.get_f128(*other)),
             ValueTag::Ref => {
-                let a = arena.get_ref(*self);
-                let b = arena.get_ref(*other);
-                Arc::ptr_eq(a, b) || heap_equals(a, b, arena)
+                let (a, b) = (arena.get_ref(*self), arena.get_ref(*other));
+                match (a, b) {
+                    (Value::Str(x), Value::Str(y)) => x == y,
+                    (Value::Ref(x), Value::Ref(y)) => Arc::ptr_eq(x, y) || heap_equals(x, y, arena),
+                    _ => false,
+                }
             }
         }
     }
@@ -1270,7 +1287,7 @@ fn simd_eq_i32_chunk(a: &[i32], b: &[i32]) -> bool {
     {
         let va = i32x4::new(ca.try_into().unwrap());
         let vb = i32x4::new(cb.try_into().unwrap());
-        let mask = va.cmp_eq(vb);
+        let mask = va.simd_eq(vb);
         let arr = mask.to_array();
         if arr.contains(&0) {
             return false;
@@ -1310,7 +1327,7 @@ fn simd_eq_i64_chunk(a: &[i64], b: &[i64]) -> bool {
     {
         let va = i64x4::new(ca.try_into().unwrap());
         let vb = i64x4::new(cb.try_into().unwrap());
-        let mask = va.cmp_eq(vb);
+        let mask = va.simd_eq(vb);
         let arr = mask.to_array();
         if arr.contains(&0) {
             return false;
@@ -1320,108 +1337,6 @@ fn simd_eq_i64_chunk(a: &[i64], b: &[i64]) -> bool {
         .iter()
         .zip(&b[simd_len..])
         .all(|(&x, &y)| x == y)
-}
-
-/// f32 bitwise comparison (avoids NaN inequality issues).
-#[inline]
-fn simd_eq_f32_bits(a: &[f32], b: &[f32]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let n = a.len();
-    if n == 0 {
-        return true;
-    }
-    if n >= PARALLEL_THRESHOLD {
-        let chunk = par_chunk_size(n);
-        return a.par_chunks(chunk)
-            .zip(b.par_chunks(chunk))
-            .all(|(ca, cb)| simd_eq_f32_bits_chunk(ca, cb));
-    }
-    simd_eq_f32_bits_chunk(a, b)
-}
-
-#[inline]
-fn simd_eq_f32_bits_chunk(a: &[f32], b: &[f32]) -> bool {
-    let n = a.len();
-    let simd_len = (n / SIMD_LANES) * SIMD_LANES;
-    for (ca, cb) in a[..simd_len]
-        .chunks_exact(SIMD_LANES)
-        .zip(b[..simd_len].chunks_exact(SIMD_LANES))
-    {
-        let va = i32x4::new([
-            ca[0].to_bits() as i32,
-            ca[1].to_bits() as i32,
-            ca[2].to_bits() as i32,
-            ca[3].to_bits() as i32,
-        ]);
-        let vb = i32x4::new([
-            cb[0].to_bits() as i32,
-            cb[1].to_bits() as i32,
-            cb[2].to_bits() as i32,
-            cb[3].to_bits() as i32,
-        ]);
-        let mask = va.cmp_eq(vb);
-        let arr = mask.to_array();
-        if arr.contains(&0) {
-            return false;
-        }
-    }
-    a[simd_len..]
-        .iter()
-        .zip(&b[simd_len..])
-        .all(|(&x, &y)| x.to_bits() == y.to_bits())
-}
-
-/// f64 bitwise comparison (avoids NaN inequality issues).
-#[inline]
-fn simd_eq_f64_bits(a: &[f64], b: &[f64]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let n = a.len();
-    if n == 0 {
-        return true;
-    }
-    if n >= PARALLEL_THRESHOLD {
-        let chunk = par_chunk_size(n);
-        return a.par_chunks(chunk)
-            .zip(b.par_chunks(chunk))
-            .all(|(ca, cb)| simd_eq_f64_bits_chunk(ca, cb));
-    }
-    simd_eq_f64_bits_chunk(a, b)
-}
-
-#[inline]
-fn simd_eq_f64_bits_chunk(a: &[f64], b: &[f64]) -> bool {
-    let n = a.len();
-    let simd_len = (n / SIMD_LANES) * SIMD_LANES;
-    for (ca, cb) in a[..simd_len]
-        .chunks_exact(SIMD_LANES)
-        .zip(b[..simd_len].chunks_exact(SIMD_LANES))
-    {
-        let va = i64x4::new([
-            ca[0].to_bits() as i64,
-            ca[1].to_bits() as i64,
-            ca[2].to_bits() as i64,
-            ca[3].to_bits() as i64,
-        ]);
-        let vb = i64x4::new([
-            cb[0].to_bits() as i64,
-            cb[1].to_bits() as i64,
-            cb[2].to_bits() as i64,
-            cb[3].to_bits() as i64,
-        ]);
-        let mask = va.cmp_eq(vb);
-        let arr = mask.to_array();
-        if arr.contains(&0) {
-            return false;
-        }
-    }
-    a[simd_len..]
-        .iter()
-        .zip(&b[simd_len..])
-        .all(|(&x, &y)| x.to_bits() == y.to_bits())
 }
 
 // -------------------- SoA SIMD batch hash --------------------
@@ -1553,9 +1468,8 @@ fn simd_soa_deep_clone(soa: &ScalarSoA) -> Vec<Value> {
 
 pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
     match (a, b) {
-        (HeapObj::Str(x), HeapObj::Str(y)) => x.equals(y),
         (HeapObj::Array(x), HeapObj::Array(y)) => {
-            if x.fixed_size != y.fixed_size || x.elements.len() != y.elements.len() {
+            if x.fixed_size != y.fixed_size || x.len() != y.len() {
                 return false;
             }
             // SoA SIMD fast path: both sides have scalar_soa of the same type
@@ -1564,30 +1478,16 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
                     return result;
                 }
             }
+            if x.scalar_soa.is_some() || y.scalar_soa.is_some() {
+                return (0..x.len()).all(|i| {
+                    value_equals_with_arena(&x.get(i).unwrap(), &y.get(i).unwrap(), arena)
+                });
+            }
             // Fall back: element-wise comparison (elements are Values)
             x.elements
                 .iter()
                 .zip(&y.elements)
                 .all(|(p, q)| value_equals_with_arena(p, q, arena))
-        }
-        (HeapObj::Record(x), HeapObj::Record(y)) => {
-            x.type_name == y.type_name
-                && x.field_names == y.field_names
-                && x.fields.len() == y.fields.len()
-                && x.fields.iter().zip(&y.fields).all(|(p, q)| value_equals_with_arena(p, q, arena))
-        }
-        (HeapObj::Adt(x), HeapObj::Adt(y)) => {
-            x.type_name == y.type_name
-                && x.constructor == y.constructor
-                && x.fields.len() == y.fields.len()
-                && x
-                    .fields
-                    .iter()
-                    .zip(&y.fields)
-                    .all(|(xf, yf)| value_equals_with_arena(&xf.value, &yf.value, arena))
-        }
-        (HeapObj::Newtype(x), HeapObj::Newtype(y)) => {
-            x.type_name == y.type_name && x.inner.equals(&y.inner, arena)
         }
         (HeapObj::Cell(x), HeapObj::Cell(y)) => {
             let xb = x.get();
@@ -1656,6 +1556,9 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
             }
         }
         (HeapObj::AtomicVal(x), HeapObj::AtomicVal(y)) => {
+            if x.same_storage(y) {
+                return true;
+            }
             let xv = x.load();
             let yv = y.load();
             value_equals_with_arena(&xv, &yv, arena)
@@ -1663,11 +1566,12 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
         // AsyncVal: each AsyncHandle represents an independent async operation; two distinct instances are never equal
         // (equality of the same instance is guaranteed by the upper-layer Arc::ptr_eq)
         (HeapObj::AsyncVal(_), HeapObj::AsyncVal(_)) => false,
-        // Arc-wrapped shared resources: compared by pointer identity (semantically correct—only the same channel is equal)
-        (HeapObj::ChannelVal(x), HeapObj::ChannelVal(y)) => std::sync::Arc::ptr_eq(x, y),
-        (HeapObj::SenderVal(x), HeapObj::SenderVal(y)) => std::sync::Arc::ptr_eq(&x.channel, &y.channel),
-        (HeapObj::ReceiverVal(x), HeapObj::ReceiverVal(y)) => std::sync::Arc::ptr_eq(&x.channel, &y.channel),
+        // A round trip through another heap reconstructs the wrappers.
+        (HeapObj::ChannelVal(x), HeapObj::ChannelVal(y)) => x.id() == y.id(),
+        (HeapObj::SenderVal(x), HeapObj::SenderVal(y)) => x.channel.id() == y.channel.id(),
+        (HeapObj::ReceiverVal(x), HeapObj::ReceiverVal(y)) => x.channel.id() == y.channel.id(),
         (HeapObj::CoroutineFrame, HeapObj::CoroutineFrame) => false,
+        (HeapObj::ThreadHandle(x), HeapObj::ThreadHandle(y)) => x.same_handle(y),
         // FFI opaque pointers: equal iff raw pointer value matches
         (HeapObj::OpaquePtr(x), HeapObj::OpaquePtr(y)) => x.ptr == y.ptr,
         // Lib/ForeignFn: identity via the shared handle (Arc ptr_eq), like ChannelVal
@@ -1690,7 +1594,9 @@ pub fn value_equals(a: &Value, b: &Value) -> bool {
 pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) | (Value::Void, Value::Void) => true,
-        (Value::Scalar(av, at), Value::Scalar(bv, bt)) => {
+        (Value::Scalar(av), Value::Scalar(bv)) => {
+            let at = av.tag();
+            let bt = bv.tag();
             if at != bt {
                 // Cross-tag scalar pair: `i64? == 42` routes through this
                 // generic eq (the nullable dispatch in the IR builder sends
@@ -1698,14 +1604,16 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
                 // The dedicated scalar comparison paths promote numerically;
                 // this generic path must compare by numeric value too, not
                 // silently return false.
-                return scalar_cross_tag_eq(av, *at, bv, *bt);
+                return scalar_cross_tag_eq(av, at, bv, bt);
             }
             // Compare the union field bit pattern by tag.
             // Note: when a match arm body starts with `unsafe {}`, Rust parses it as an "expression block"
             // and treats it as the entire arm body; a subsequent `==` would be parsed as the next arm's
             // pattern. The comparison expression must be wrapped in parentheses.
             match at {
-                ValueTag::Bool => (unsafe { av.bool_val } == unsafe { bv.bool_val }),
+                ValueTag::Bool => {
+                    (unsafe { av.u8_val != 0 } == unsafe { bv.u8_val != 0 })
+                }
                 ValueTag::Char => (unsafe { av.char_val } == unsafe { bv.char_val }),
                 ValueTag::I8 => (unsafe { av.i8_val } == unsafe { bv.i8_val }),
                 ValueTag::I16 => (unsafe { av.i16_val } == unsafe { bv.i16_val }),
@@ -1730,8 +1638,8 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
                 // flip to IEEE false (NaN != NaN), aligning deep equality
                 // with bare NaN semantics.
                 ValueTag::F16 | ValueTag::F32 | ValueTag::F64 => {
-                    let va = Value::Scalar(av.clone(), *at);
-                    let vb = Value::Scalar(bv.clone(), *bt);
+                    let va = Value::Scalar(av.clone());
+                    let vb = Value::Scalar(bv.clone());
                     va.as_float_f64() == vb.as_float_f64()
                 }
                 // F128: byte-wise for now — F128's PartialEq is byte-derived
@@ -1758,6 +1666,18 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
                 _ => unreachable!("non-scalar tag in ScalarValue"),
             }
         }
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Record(x), Value::Record(y)) => {
+            // Shape Arc identity is a FAST PATH for structural compatibility
+            // (same constructor) only — the shape is shared per construction
+            // site, so ptr_eq must never short-circuit the equality itself:
+            // two instances of the same constructor carry different field
+            // values and are NOT equal.
+            (std::sync::Arc::ptr_eq(x.shape(), y.shape()) || *x.shape() == *y.shape())
+                && x.field_count() == y.field_count()
+                && (0..x.field_count())
+                    .all(|i| value_equals_with_arena(&x.field(i), &y.field(i), arena))
+        }
         (Value::Ref(ax), Value::Ref(bx)) => heap_equals(ax.as_ref(), bx.as_ref(), arena),
         _ => false,
     }
@@ -1767,7 +1687,7 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
 /// the dedicated scalar comparison paths apply: integers compare exactly
 /// (signed/unsigned mixed by magnitude), floats compare by value (f128
 /// involved → compare as f128 to keep full precision).
-fn scalar_cross_tag_eq(av: &crate::value::ScalarValue, at: ValueTag, bv: &crate::value::ScalarValue, bt: ValueTag) -> bool {
+fn scalar_cross_tag_eq(av: &crate::value::Scalar, at: ValueTag, bv: &crate::value::Scalar, bt: ValueTag) -> bool {
     use crate::value::ValueTag;
     let unsigned = |t: ValueTag| {
         matches!(
@@ -1775,8 +1695,8 @@ fn scalar_cross_tag_eq(av: &crate::value::ScalarValue, at: ValueTag, bv: &crate:
             ValueTag::U8 | ValueTag::U16 | ValueTag::U32 | ValueTag::U64 | ValueTag::U128 | ValueTag::Usize
         )
     };
-    let a = Value::Scalar(av.clone(), at);
-    let b = Value::Scalar(bv.clone(), bt);
+    let a = Value::Scalar(av.clone());
+    let b = Value::Scalar(bv.clone());
     match (at.is_int(), bt.is_int()) {
         (true, true) => match (unsigned(at), unsigned(bt)) {
             (false, false) => a.as_int_i128() == b.as_int_i128(),
@@ -1801,16 +1721,28 @@ fn scalar_cross_tag_eq(av: &crate::value::ScalarValue, at: ValueTag, bv: &crate:
 /// preventing infinite recursion from reference cycles (e.g. Cell). The two paths' caches are
 /// independent because HeapObj fields are partially migrated (some are Values, some remain ValueHandles).
 struct DeepCloneCache {
-    handle: FxHashMap<*const HeapObj, ValueHandle>,
-    value: FxHashMap<*const HeapObj, Value>,
+    handle: FxHashMap<usize, ValueHandle>,
+    value: FxHashMap<usize, Value>,
 }
 
 /// Value-path deep clone: scalars/nulls clone directly (cheap); Ref recursively clones the HeapObj.
 fn deep_clone_value(v: &Value, arena: &mut ValueArena, cache: &mut DeepCloneCache) -> Value {
     match v {
-        Value::Null | Value::Void | Value::Scalar(_, _) => v.clone(),
+        Value::Null | Value::Void | Value::Scalar(_) | Value::Str(_) => v.clone(),
+        Value::Record(r) => {
+            let key = crate::value::record_tagged_ptr(r);
+            if let Some(cached) = cache.value.get(&key) {
+                return cached.clone();
+            }
+            let fields: Vec<Value> = (0..r.field_count())
+                .map(|i| deep_clone_value(&r.field(i), arena, cache))
+                .collect();
+            let new_v = Value::Record(crate::value::RecordRef::new(r.shape().clone(), fields));
+            cache.value.insert(key, new_v.clone());
+            new_v
+        }
         Value::Ref(rc) => {
-            let key = Arc::as_ptr(rc);
+            let key = Arc::as_ptr(rc) as usize;
             if let Some(cached) = cache.value.get(&key) {
                 return cached.clone();
             }
@@ -1848,17 +1780,20 @@ fn deep_clone_handle(
         ValueTag::F32 => arena.alloc_f32(arena.get_f32(h)),
         ValueTag::F64 => arena.alloc_f64(arena.get_f64(h)),
         ValueTag::F128 => arena.alloc_f128(arena.get_f128(h)),
-        ValueTag::Ref => {
-            let rc = arena.get_ref(h).clone();
-            let key = Arc::as_ptr(&rc);
-            if let Some(&cached) = cache.handle.get(&key) {
-                return cached;
+        ValueTag::Ref => match arena.get_ref(h).clone() {
+            Value::Str(s) => arena.alloc_heap_value(Value::Str(s)),
+            Value::Ref(rc) => {
+                let key = Arc::as_ptr(&rc) as usize;
+                if let Some(&cached) = cache.handle.get(&key) {
+                    return cached;
+                }
+                let new_obj = deep_clone_heap(&rc, arena, cache);
+                let new_h = arena.alloc_ref_rc(Arc::new(new_obj));
+                cache.handle.insert(key, new_h);
+                new_h
             }
-            let new_obj = deep_clone_heap(&rc, arena, cache);
-            let new_h = arena.alloc_ref_rc(Arc::new(new_obj));
-            cache.handle.insert(key, new_h);
-            new_h
-        }
+            _ => unreachable!("non-heap slot in ref bucket"),
+        },
     }
 }
 
@@ -1868,7 +1803,6 @@ fn deep_clone_heap(
     cache: &mut DeepCloneCache,
 ) -> HeapObj {
     match obj {
-        HeapObj::Str(s) => HeapObj::Str(s.clone()),
         HeapObj::Array(a) => {
             // SoA fast path: scalars are Copy; clone SoA directly and rebuild elements via Value
             if let Some(soa) = &a.scalar_soa {
@@ -1893,42 +1827,6 @@ fn deep_clone_heap(
                 scalar_soa: a.scalar_soa.clone(),
             })
         }
-        HeapObj::Record(r) => {
-            // fields have been migrated to Value
-            let fields: Vec<Value> = r
-                .fields
-                .iter()
-                .map(|e| deep_clone_value(e, arena, cache))
-                .collect();
-            HeapObj::Record(RecordValue {
-                type_name: r.type_name.clone(),
-                fields,
-                field_names: r.field_names.clone(),
-                field_ref_bits: r.field_ref_bits,
-            })
-        }
-        HeapObj::Adt(a) => {
-            // AdtField.value has been migrated to Value
-            let fields: Vec<AdtField> = a
-                .fields
-                .iter()
-                .map(|f| AdtField {
-                    name: f.name.clone(),
-                    value: deep_clone_value(&f.value, arena, cache),
-                })
-                .collect();
-            HeapObj::Adt(AdtValue {
-                type_name: a.type_name.clone(),
-                constructor: a.constructor.clone(),
-                fields,
-                field_ref_bits: a.field_ref_bits,
-            })
-        }
-        HeapObj::Newtype(n) => HeapObj::Newtype(NewtypeValue {
-            type_name: n.type_name.clone(),
-            // inner is still a ValueHandle
-            inner: deep_clone_handle(n.inner, arena, cache),
-        }),
         HeapObj::Cell(c) => {
             let inner = c.get();
             HeapObj::Cell(Cell::new(deep_clone_value(&inner, arena, cache)))
@@ -1979,6 +1877,7 @@ fn deep_clone_heap(
                 self_upvalue_idx: c.self_upvalue_idx,
                 upvalue_ref_bits: c.upvalue_ref_bits,
                 cell_upvalues: c.cell_upvalues,
+                detached: c.detached,
             })
         }
         HeapObj::Partial(p) => {
@@ -1998,6 +1897,7 @@ fn deep_clone_heap(
                 bound_args,
                 remaining_arity: p.remaining_arity,
                 self_upvalue_idx: p.self_upvalue_idx,
+                detached: p.detached,
             })
         }
         HeapObj::ThrowVal(t) => match &t.payload {
@@ -2013,13 +1913,14 @@ fn deep_clone_heap(
         HeapObj::TraitVal(t) => HeapObj::TraitVal(t.clone()),
         HeapObj::LazyVal(l) => HeapObj::LazyVal(l.clone()),
         HeapObj::ErrorVal(e) => HeapObj::ErrorVal(e.clone()),
-        // AtomicValue.data is a Value; deep-copy recursively
+        // Explicit deep copies start with an independent atomic.
         HeapObj::AtomicVal(a) => HeapObj::AtomicVal(AtomicValue::new(deep_clone_value(&a.load(), arena, cache))),
         HeapObj::AsyncVal(a) => HeapObj::AsyncVal(a.clone()),
         HeapObj::ChannelVal(c) => HeapObj::ChannelVal(c.clone()),
         HeapObj::SenderVal(s) => HeapObj::SenderVal(s.clone()),
         HeapObj::ReceiverVal(r) => HeapObj::ReceiverVal(r.clone()),
         HeapObj::CoroutineFrame => HeapObj::CoroutineFrame,
+        HeapObj::ThreadHandle(h) => HeapObj::ThreadHandle(h.clone()),
         HeapObj::OpaquePtr(op) => HeapObj::OpaquePtr(op.clone()),
         HeapObj::LibVal(l) => HeapObj::LibVal(l.clone()),
         HeapObj::ForeignFnVal(f) => HeapObj::ForeignFnVal(f.clone()),
@@ -2035,7 +1936,10 @@ impl ValueArena {
     #[inline]
     pub fn heap_obj_opt(&self, h: ValueHandle) -> Option<&HeapObj> {
         if h.tag() == ValueTag::Ref {
-            Some(self.get_ref(h).as_ref())
+            match self.get_ref(h) {
+                Value::Ref(r) => Some(r.as_ref()),
+                _ => None,
+            }
         } else {
             None
         }
@@ -2124,13 +2028,10 @@ impl ValueArena {
 
     // ---- Heap object convenience constructors ----
     pub fn str(&mut self, s: impl Into<String>) -> ValueHandle {
-        self.alloc_ref(HeapObj::Str(Str::new(s)))
+        self.alloc_heap_value(Value::str_from_string(s.into()))
     }
     pub fn str_from(&mut self, s: &str) -> ValueHandle {
-        self.alloc_ref(HeapObj::Str(Str::from_rust_str(s)))
-    }
-    pub fn from_str(&mut self, s: Str) -> ValueHandle {
-        self.alloc_ref(HeapObj::Str(s))
+        self.alloc_heap_value(Value::str_val(s))
     }
     pub fn heap(&mut self, obj: HeapObj) -> ValueHandle {
         self.alloc_ref(obj)
@@ -2150,29 +2051,75 @@ impl ValueArena {
         fields: Vec<Value>,
         field_names: Vec<Option<String>>,
     ) -> ValueHandle {
-        self.alloc_ref(HeapObj::Record(RecordValue::new(
-            type_name.into(),
+        self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
+            {
+                let n = fields.len();
+                let (fp, po, vr) =
+                    crate::value::RecordShape::compute_layout(&vec![0xFF; n]);
+                let tn_owned: String = type_name.into();
+                let disc = crate::value::ctor_disc(&tn_owned, &tn_owned);
+                std::sync::Arc::new(crate::value::RecordShape {
+                    type_name: tn_owned.into(),
+                    constructor: "".into(),
+                    field_names: field_names
+                        .into_iter()
+                        .map(|n| n.map(|s| s.into_boxed_str()))
+                        .collect(),
+                    kind: crate::value::ShapeKind::Record,
+                    field_packs: fp,
+                    pack_offsets: po,
+                    value_region_bytes: vr,
+                    disc,
+                })
+            },
             fields,
-            field_names,
         )))
     }
     pub fn adt(
         &mut self,
         type_name: impl Into<String>,
         constructor: impl Into<String>,
-        fields: Vec<AdtField>,
+        fields: Vec<Value>,
     ) -> ValueHandle {
-        self.alloc_ref(HeapObj::Adt(AdtValue::new(
-            type_name.into(),
-            constructor.into(),
+        self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
+            {
+                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&vec![0xFF; fields.len()]);
+                let tn_owned: String = type_name.into();
+                let ct_owned: String = constructor.into();
+                let disc = crate::value::ctor_disc(&tn_owned, &ct_owned);
+                std::sync::Arc::new(crate::value::RecordShape {
+                    type_name: tn_owned.into(),
+                    constructor: ct_owned.into(),
+                    field_names: Vec::new().into(),
+                    kind: crate::value::ShapeKind::Adt,
+                    field_packs: fp,
+                    pack_offsets: po,
+                    value_region_bytes: vr,
+                    disc,
+                })
+            },
             fields,
         )))
     }
-    pub fn newtype(&mut self, type_name: impl Into<String>, inner: ValueHandle) -> ValueHandle {
-        self.alloc_ref(HeapObj::Newtype(NewtypeValue {
-            type_name: type_name.into(),
-            inner,
-        }))
+    pub fn newtype(&mut self, type_name: impl Into<String>, inner: Value) -> ValueHandle {
+        self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
+            {
+                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&[0xFF; 1]);
+                let tn: Box<str> = type_name.into().into();
+                let disc = crate::value::ctor_disc(&tn, "");
+                std::sync::Arc::new(crate::value::RecordShape {
+                    type_name: tn,
+                    constructor: "".into(),
+                    field_names: Vec::new().into(),
+                    kind: crate::value::ShapeKind::Newtype,
+                    field_packs: fp,
+                    pack_offsets: po,
+                    value_region_bytes: vr,
+                    disc,
+                })
+            },
+            vec![inner],
+        )))
     }
     pub fn cell(&mut self, val: Value) -> ValueHandle {
         self.alloc_ref(HeapObj::Cell(Cell::new(val)))
@@ -2341,7 +2288,11 @@ impl ValueArena {
 /// of the resource it refers to.
 pub fn deep_clone_data_value(v: &Value) -> Value {
     match v {
-        Value::Null | Value::Void | Value::Scalar(_, _) => v.clone(),
+        Value::Null | Value::Void | Value::Scalar(_) | Value::Str(_) => v.clone(),
+        Value::Record(r) => Value::Record(crate::value::RecordRef::new(
+            r.shape().clone(),
+            (0..r.field_count()).map(|i| deep_clone_data_value(&r.field(i))).collect(),
+        )),
         Value::Ref(rc) => match rc.as_ref() {
             HeapObj::Array(a) => {
                 // Single-source: an SoA array clones ONLY the contiguous
@@ -2364,27 +2315,6 @@ pub fn deep_clone_data_value(v: &Value) -> Value {
                     }))))
                 }
             }
-            HeapObj::Record(r) => Value::Ref(crate::value::Value::register_arc(std::sync::Arc::new(HeapObj::Record(RecordValue {
-                type_name: r.type_name.clone(),
-                fields: r.fields.iter().map(deep_clone_data_value).collect(),
-                field_names: r.field_names.clone(),
-                field_ref_bits: r.field_ref_bits,
-            })))),
-            // `type X = X(...)` positional constructors are Adts (kind() == "Adt"),
-            // the most common user-declared shape — they deep-clone too.
-            HeapObj::Adt(a) => Value::Ref(crate::value::Value::register_arc(std::sync::Arc::new(HeapObj::Adt(AdtValue {
-                type_name: a.type_name.clone(),
-                constructor: a.constructor.clone(),
-                fields: a
-                    .fields
-                    .iter()
-                    .map(|f| AdtField {
-                        name: f.name.clone(),
-                        value: deep_clone_data_value(&f.value),
-                    })
-                    .collect(),
-                field_ref_bits: a.field_ref_bits,
-            })))),
             _ => v.clone(),
         },
     }

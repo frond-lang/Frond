@@ -1,0 +1,161 @@
+// Target code uses scalar signatures, explicit storage and direct calls.
+// Predeclare all signatures and typed globals before resolving selective
+// imports so mutually recursive collector phases keep separate namespaces.
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import syntax.Ast
+import types.Arena
+import sema.Envs
+import sema.Semares
+import sema.Modenv.{predeclare_declarations}
+import sema.Populate.{populate_module}
+import sema.Typeast.{type_from_ast}
+import backend.Symbols.{env_of_module, fn_key}
+import std.ffi.FfiError
+
+fun check_target(m: ModuleAst, s: SemaRes): Throw<void, FfiError> {
+    var i: usize = 0
+    while i < m.arena.types.len() {
+        match m.arena.ty(i as i64).node {
+            TNamed(name) => {
+                if name != "u64" && name != "i64" && name != "u32" && name != "i32" &&
+                    name != "u8" && name != "bool" && name != "void" {
+                    throw FfiError(Other, "{m.name}: unsupported target type " + name)
+                }
+            },
+            _ => throw FfiError(Other, "{m.name}: target code requires scalar types")
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < m.arena.exprs.len() {
+        val e = m.arena.expr(i as i64)
+        match e.node {
+            ArrayLitE(_, _, _, _) | StrInterp(_) | StrLit(_) | RecordLitE(_) | RecordExtendE(_, _) =>
+                throw FfiError(Other, "{m.name}:{e.span.line}: implicit heap allocation in the private runtime"),
+            CallE(callee, _, type_args) => {
+                if type_args.len() != 0 {
+                    throw FfiError(Other, "{m.name}:{e.span.line}: generic target call")
+                }
+                match m.arena.expr(callee).node {
+                    Ident(name) => {
+                        if Semares.get_func_sig_in(s, m.name, name) == null &&
+                            Semares.imported_func_sig(s, m.name, name) == null {
+                            throw FfiError(Other, "{m.name}:{e.span.line}:{e.span.column}: unbound target call " + name)
+                        }
+                    }
+                    _ => throw FfiError(Other, "{m.name}:{e.span.line}: indirect target call")
+                }
+            },
+            IntLit(_, _) | BoolLit(_) | VoidLit | Ident(_) | AssignE(_, _) | CompAssignE(_, _, _) |
+                BinaryE(_, _, _) | UnaryE(_, _) | AsCast(_, _) | IfE(_, _, _) | BlockE(_, _) => {}
+            _ => throw FfiError(Other, "{m.name}:{e.span.line}: target code requires scalar expressions and direct calls")
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < m.arena.stmts.len() {
+        val stmt = m.arena.stmt(i as i64)
+        match stmt.node {
+            VarDeclS(_, _, _, _) | ValDeclS(_, _, _, _) | AssignS(_, _) | CompAssignS(_, _, _) |
+                ExprS(_) | ReturnS(_) | DeferS(_) | BreakS | ContinueS | WhileS(_, _) | LoopS(_) => {}
+            _ => throw FfiError(Other, "{m.name}:{stmt.span.line}: unsupported target statement")
+        }
+        i = i + 1
+    }
+    Ok(void)
+}
+
+pub fun bind_modules(infer: ICtx, a: TypeArena, s: SemaRes, env: u32,
+    modules: List<ModuleAst>, entry: ModuleAst): Throw<void, FfiError> {
+    val scopes = Map.empty<str, u32>()
+    var i: usize = 0
+    while i < modules.len() {
+        val m = modules.get(i) ?? entry
+        populate_module(a, s, m, modules)
+        predeclare_declarations(infer, a, s, m, env)
+        val scope = env_of_module(s, m.name, env)
+        scopes.set(m.name, scope)
+        var j: usize = 0
+        while j < m.decls.len() {
+            match m.decls[j].decl {
+                ExprDeclD(_, stmt) => {
+                    if stmt == null { throw FfiError(Other, "invalid target initializer in " + m.name) }
+                    match m.arena.stmt(stmt ?? 0).node {
+                        VarDeclS(name, ta, _, _) | ValDeclS(name, ta, _, _) => {
+                            if ta == null || !Envs.define(s.env, scope, name, type_from_ast(infer, a, s, ta ?? 0, m.arena)) {
+                                throw FfiError(Other, "{m.name}: duplicate or untyped global " + name)
+                            }
+                        },
+                        _ => throw FfiError(Other, "invalid target initializer in " + m.name)
+                    }
+                },
+                FunDeclD(_, name, params, _, _, _, async_fn, _, attrs, external) => {
+                    if name == "main" || params.len() != 0 || async_fn || external != null || attrs.len() != 0 {
+                        throw FfiError(Other, "{m.name}: unsupported target declaration " + name)
+                    }
+                    if Str.starts_with(name, "raw_") && !Str.starts_with(m.name, "builtin/") {
+                        throw FfiError(Other, "{m.name}: misplaced target primitive " + name)
+                    }
+                },
+                ImportDeclD(_, _, _) => {}
+                _ => throw FfiError(Other, "unsupported target declaration in " + m.name)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < modules.len() {
+        val m = modules.get(i) ?? entry
+        val scope = scopes.get(m.name) ?? env
+        var j: usize = 0
+        while j < m.decls.len() {
+            match m.decls[j].decl {
+                ImportDeclD(path, items, _) => {
+                    val owner = Str.join(path, "/") + ".frond"
+                    if !scopes.has(owner) || Str.starts_with(m.name, "builtin/") ||
+                        (Str.starts_with(m.name, "std/") && Str.starts_with(owner, "memory/")) ||
+                        (Str.starts_with(m.name, "std/core/") && Str.starts_with(owner, "std/os/")) {
+                        throw FfiError(Other, "{m.name}: invalid target dependency " + owner)
+                    }
+                    val imported = scopes.get(owner) ?? env
+                    match items {
+                        NoItems => throw FfiError(Other, "expected selective target import from " + owner)
+                        Items(names) => {
+                            var k: usize = 0
+                            while k < names.len() {
+                                val name = names[k].name
+                                val local = names[k].alias ?? name
+                                val ty = Envs.lookup_local(s.env, imported, name)
+                                if ty == null {
+                                    if owner == "memory/target/lxr/Lxr.frond" && Str.starts_with(name, "rt_frond_gc_") {
+                                        throw FfiError(Other, "missing runtime definition for __" + Str.substring(name, 3, name.len()))
+                                    }
+                                    throw FfiError(Other, "{m.name}: missing target import {owner}.{name}")
+                                }
+                                if s.import_alias_targets.has(fn_key(owner, name)) ||
+                                    !Envs.define(s.env, scope, local, ty ?? 0) {
+                                    throw FfiError(Other, "{m.name}: missing or conflicting import {owner}.{name}")
+                                }
+                                val target_key = if Semares.func_sig_idx_of(s, owner, name) != null {
+                                    Semares.func_sig_binding_key(s, owner, name)
+                                } else {
+                                    fn_key(owner, name)
+                                }
+                                s.import_alias_targets.set(fn_key(m.name, local), target_key)
+                                k = k + 1
+                            }
+                        },
+                    }
+                },
+                _ => {}
+            }
+            j = j + 1
+        }
+        check_target(m, s)?
+        i = i + 1
+    }
+    Ok(void)
+}

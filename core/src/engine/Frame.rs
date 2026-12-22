@@ -14,19 +14,44 @@ use crate::value::{Value, HeapObj, ArrayValue};
 /// function, the node offset equals the parent function's node_offset, and only ready values
 /// outside the branch range are copied (nodes inside the branch range are recomputed by the
 /// branch frame itself).
-fn copy_outer_ready_values(dst: &mut Frame, src: &Frame, count: usize, branch_start: u32, branch_end: u32) {
+pub(super) fn copy_outer_ready_values(dst: &mut Frame, src: &Frame, count: usize, branch_start: u32, branch_end: u32) {
     let offset = src.node_offset;
-    for i in 0..count {
-        let gid = (offset as usize + i) as u32;
-        if gid >= branch_start && gid < branch_end {
-            continue;
-        }
-        if src.value_table.is_ready(i) {
-            dst.value_table.values[i] = src.value_table.values[i].clone();
-            dst.value_table.set_ready(i);
-            dst.value_table.refcounts[i] = 0;
+    for (byte, &ready) in src.value_table.ready[..count.div_ceil(8)].iter().enumerate() {
+        let mut bits = ready;
+        while bits != 0 {
+            let slot = byte * 8 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let gid = offset as usize + slot;
+            if slot < count && !(branch_start as usize..branch_end as usize).contains(&gid) {
+                dst.value_table.values[slot] = src.value_table.values[slot].clone();
+                dst.value_table.set_ready(slot);
+            }
         }
     }
+}
+
+/// A fresh branch owns only unready slots in its range. Edges from outside
+/// that range never contribute to its pending counts, so it can use the
+/// same graph template as a fresh function, shifted into its parent's layout.
+pub(super) fn prepare_fresh_branch(frame: &mut Frame, graph: &DataFlowGraph) {
+    let sg = frame.subgraph_id.0 as usize;
+    let (start, end) = graph.subgraphs[sg].node_range;
+    let table_len = frame.value_table.len();
+    if let Some(template) = graph.sg_initial_pending.get(sg) {
+        if start.0 >= frame.node_offset && end.0.wrapping_sub(frame.node_offset) as usize <= table_len {
+            let base = (start.0 - frame.node_offset) as usize;
+            let limit = base + template.len();
+            let pending = &mut frame.pending_inputs[..table_len];
+            pending[..base].fill(PENDING_EXTERNAL);
+            pending[base..limit].copy_from_slice(template);
+            pending[limit..].fill(PENDING_EXTERNAL);
+            for &seed in &graph.sg_initial_seed[sg] {
+                frame.push_ready(NodeId(base as u32 + seed.0));
+            }
+            return;
+        }
+    }
+    prepare_same_function_frame_sync(frame, graph);
 }
 
 /// Sets up pending_inputs + enqueues 0-input nodes for a same_function branch frame.
@@ -46,19 +71,27 @@ pub fn prepare_same_function_frame_sync(frame: &mut Frame, graph: &DataFlowGraph
     // the cached pending_inputs + seed list (memcpy instead of a per-node nested-range scan).
     // Loop iterations with a stable outer-ready set hit this every round.
     if let Some(cache) = frame.same_fn_prep_cache.take() {
-        let (snap_ready, snap_pending, snap_seed) = *cache;
-        let hit = snap_ready.len() == frame.value_table.ready.len()
+        let (snap_sg, snap_ready, snap_pending, snap_seed) = cache.as_ref();
+        // The snapshot is a pure function of (sg, ready bitmap, graph). A
+        // frame that changed subgraph_id (pool/hot-body/cached-child reuse)
+        // may still carry the previous sg's snapshot; a bitmap-only check can
+        // coincidentally match and replay pendings derived for a DIFFERENT
+        // branch — stamping PENDING_EXTERNAL onto this sg's OWN nodes, which
+        // notify_downstream never decrements: the node never arms and its
+        // statements are silently dropped. sg identity is part of the key.
+        let hit = *snap_sg == sg_id.0
+            && snap_ready.len() == frame.value_table.ready.len()
             && snap_pending.len() == parent_node_count
             && frame.pending_inputs.len() >= parent_node_count
             && snap_ready[..] == frame.value_table.ready[..];
         if hit {
-            frame.pending_inputs[..parent_node_count].copy_from_slice(&snap_pending);
-            for &local in &snap_seed {
+            frame.pending_inputs[..parent_node_count].copy_from_slice(snap_pending);
+            for &local in snap_seed {
                 if !frame.value_table.is_ready(local.0 as usize) {
                     frame.push_ready(local);
                 }
             }
-            frame.same_fn_prep_cache = Some(Box::new((snap_ready, snap_pending, snap_seed)));
+            frame.same_fn_prep_cache = Some(cache);
             return;
         }
         // Miss: fall through to re-derive; the tail stores a fresh snapshot.
@@ -72,11 +105,13 @@ pub fn prepare_same_function_frame_sync(frame: &mut Frame, graph: &DataFlowGraph
         let gid = (parent_start as usize + i) as u32;
         let in_branch = gid >= branch_start && gid < branch_end;
         if !in_branch || is_nested(gid) {
+
             frame.pending_inputs[i] = PENDING_EXTERNAL;
             continue;
         }
         let node = graph.node(gid as usize);
         if node.kind == NodeKind::EventSource {
+
             frame.pending_inputs[i] = PENDING_EXTERNAL;
         } else {
             let inputs = graph.inputs(node.inputs_offset, node.input_count);
@@ -114,6 +149,7 @@ pub fn prepare_same_function_frame_sync(frame: &mut Frame, graph: &DataFlowGraph
     }
 
     frame.same_fn_prep_cache = Some(Box::new((
+        sg_id.0,
         frame.value_table.ready.clone(),
         frame.pending_inputs[..parent_node_count].to_vec(),
         seed,
@@ -146,7 +182,7 @@ pub fn prepare_defer_frame_sync(
     copy_outer_ready_values(&mut frame, parent_frame, parent_node_count, branch_start.0, branch_end.0);
 
     // Set pending_inputs + prefill Const + enqueue 0-input nodes.
-    prepare_same_function_frame_sync(&mut frame, graph);
+    prepare_fresh_branch(&mut frame, graph);
 
     // Frame-chain pointers: the defer body accesses outer variables through the frame chain.
     let parent_ptr = parent_frame as *const Frame as *mut Frame;
@@ -175,8 +211,10 @@ impl<S: LockStrategy> Engine<S> {
         id
     }
 
-    /// Frame-pool capacity cap (prevents unbounded growth).
+    /// Maximum number of retained frames.
     const FRAME_POOL_MAX: usize = 32;
+    /// Bound retained frame storage so large graphs cannot pin hundreds of megabytes.
+    const FRAME_POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
 
     /// Acquires a reusable frame from the pool, or creates a new one.
     /// On reuse the Vec capacity is retained (resize does not reallocate), eliminating frequent
@@ -194,7 +232,6 @@ impl<S: LockStrategy> Engine<S> {
             frame.subgraph_id = subgraph_id;
             frame.graph = self.graph.clone();
             frame.value_table.resize(node_count);
-            frame.value_table.reset_all();
             // E6: re-targeted pooled frame — dirty tracking belongs to the previous
             // loop-boundary pairing only.
             frame.value_table.disable_dirty_tracking();
@@ -228,39 +265,50 @@ impl<S: LockStrategy> Engine<S> {
 
     /// Returns a frame to the pool for reuse (dropped if the pool is full).
     pub(super) fn release_frame(&self, frame_box: Box<Frame>) {
+        let mut frame_box = frame_box;
+        frame_box.prepare_for_pool();
         let mut pool = self.frame_pool.lock();
-        if pool.len() < Self::FRAME_POOL_MAX {
+        let frame_bytes = frame_box.retained_capacity_bytes();
+        let retained_bytes: usize = pool.iter().map(|frame| frame.retained_capacity_bytes()).sum();
+        if pool.len() < Self::FRAME_POOL_MAX
+            && frame_bytes <= Self::FRAME_POOL_MAX_BYTES.saturating_sub(retained_bytes)
+        {
+            frame_box.value_table.reset_all();
             pool.push(frame_box);
         }
         // else: pool full, frame_box drops
     }
 
-    /// Initializes the entry frame (main function) with default argument injection.
+    /// Initializes the entry frame from task captures or default main arguments.
     ///
     /// The base frame allocation leaves Param nodes unset (expecting the caller to inject
     /// them via `start_subgraph`). But main has no caller — its Param slots are never
     /// filled, so accessing them (e.g. `args.len()`) reads uninitialised memory and
     /// crashes silently.
     ///
-    /// This method injects a default value (empty array) into each Param slot so that
+    /// In main, inject a default value (empty array) into each Param slot so that
     /// `main(args: str[])` receives a valid empty array when no CLI args are provided.
-    pub(super) fn init_entry_frame(&self, subgraph_id: SubGraphId) -> FrameId {
+    pub(super) fn init_entry_frame(&self, subgraph_id: SubGraphId, args: Option<Vec<Value>>) -> FrameId {
         let (node_start, node_end) = self.graph.subgraphs[subgraph_id.0 as usize].node_range;
         let node_count = (node_end.0 - node_start.0) as usize;
         let fid = self.alloc_frame_id();
         let mut frame = self.acquire_frame(fid, subgraph_id, node_count);
         self.prepare_frame(&mut frame);
 
-        // Inject default entry arguments — main has no caller to inject them.
+        // Spawned tasks pass their captured parameters. Only main gets
+        // default arguments when there is no caller to supply them.
+        let mut args = args.map(Vec::into_iter);
         let param_count = self.graph.subgraphs[subgraph_id.0 as usize].param_count as usize;
         let offset = node_start.0 as usize;
         for i in 0..param_count {
             let local_id = NodeId(i as u32);
             let global_id = NodeId((offset + i) as u32);
             let consumer_count = self.graph.downstream_count(offset + i);
-            // Default: empty array (main's `args: str[]` receives an empty array).
-            let default_arg = Value::ref_val(HeapObj::Array(ArrayValue::new(Vec::new())));
-            frame.set_value(local_id, default_arg, consumer_count);
+            let arg = match &mut args {
+                Some(args) => args.next().expect("missing task argument"),
+                None => Value::ref_val(HeapObj::Array(ArrayValue::new(Vec::new()))),
+            };
+            frame.set_value(local_id, arg, consumer_count);
             notify_downstream(&mut frame, &self.graph, local_id, global_id, node_start);
         }
 
@@ -282,9 +330,10 @@ impl<S: LockStrategy> Engine<S> {
     /// local variables.
     pub(super) fn init_defer_frame(
         &self,
-        body_subgraph: SubGraphId,
+        entry: RuntimeDefer,
         parent_frame: &Frame,
-    ) -> FrameId {
+    ) -> Box<Frame> {
+        let body_subgraph = entry.body_subgraph;
         let parent_start = parent_frame.node_offset;
         let parent_node_count = parent_frame.value_table.len();
         let child_sg = &self.graph.subgraphs[body_subgraph.0 as usize];
@@ -297,8 +346,15 @@ impl<S: LockStrategy> Engine<S> {
         // Copy the parent frame's ready values (skipping nodes inside the defer body range).
         copy_outer_ready_values(&mut frame, parent_frame, parent_node_count, branch_start.0, branch_end.0);
 
-        // Set pending_inputs + prefill Const + enqueue 0-input nodes.
-        self.prepare_same_function_frame(&mut frame);
+        // Loop defers capture each iteration's values when registered.
+        for (node, value) in entry.captured_nodes.iter().zip(entry.captured_values) {
+            let local = node.0.wrapping_sub(parent_start) as usize;
+            if local < parent_node_count {
+                frame.value_table.values[local] = value;
+                frame.value_table.set_ready(local);
+            }
+        }
+        prepare_fresh_branch(&mut frame, &self.graph);
 
         // Frame-chain pointers: the defer body accesses outer variables through the frame chain (Bug #47).
         let parent_ptr = parent_frame as *const Frame as *mut Frame;
@@ -310,23 +366,17 @@ impl<S: LockStrategy> Engine<S> {
         frame.parent_frame_ptr = parent_ptr;
         frame.root_frame_ptr = parent_root;
 
-        // Bug #77: set caller to the parent frame so that when this defer frame completes (in
-        // process_frame's Completed/Failed branch) the parent frame can be woken. The call_node
-        // value is unused for defer frames (defer frames are identified via `defer_frames`), so
-        // NodeId(0) is a safe placeholder.
-        frame.caller = Some((parent_frame.id, crate::ir::Ir::NodeId(0)));
-
-        self.frames.lock().insert(fid, frame);
-        // Bug #77: register this frame as a defer frame so process_frame can distinguish it from
-        // ordinary child frames and route its completion to defer_waiter wakeup.
-        self.defer_frames.lock().insert(fid);
-        fid
+        // The parent's WaitingDefer state distinguishes cleanup from an
+        // ordinary call. It stays alive until this body has finished.
+        frame.caller = Some((parent_frame.id, NodeId(0)));
+        frame
     }
 
-    /// Frame node initialization: reset + prefill.
+    /// Frame node initialization: prefill a newly acquired clean frame.
     pub(super) fn prepare_frame(&self, frame: &mut Frame) {
-        // Reset frame state (mandatory on reuse to avoid stale values).
-        frame.value_table.reset_all();
+        // acquire_frame returns either a new, empty table or a pooled table
+        // that release_frame already cleared. Clearing here as well would
+        // scan the full value table twice for every pooled frame reuse.
         frame.ready_queue.clear();
         frame.control_signal = ControlSignal::None;
         // E5: fresh cross-function frame — eligible for one linear run.
@@ -348,9 +398,10 @@ impl<S: LockStrategy> Engine<S> {
         // iteration can never disturb a later one.
         {
             let body_fid = body_frame.id;
-            self.event_waiters
-                .lock()
-                .retain(|(_, wf)| *wf != loop_fid && *wf != body_fid);
+            let mut ew = self.event_waiters.lock();
+            for bucket in ew.values_mut() {
+                bucket.retain(|wf| *wf != loop_fid && *wf != body_fid);
+            }
         }
         let loop_sg_id = loop_frame.subgraph_id;
         // Borrow the plan from the graph instead of cloning: reset_plan stays immutable for the
@@ -467,9 +518,7 @@ impl<S: LockStrategy> Engine<S> {
         // First boundary runs the legacy full reset + full copy, which leaves the two frames
         // value-synchronized; tracking is enabled there, so from the second boundary on the
         // delta path has a complete dirty history.
-        let delta_eligible = reset_plan.is_some()
-            && !super::env_flag("FROND_NO_DELTA_RESET")
-            && !super::env_flag("FROND_NO_REUSECHAIN");
+        let delta_eligible = reset_plan.is_some();
         let delta_reset = delta_eligible && loop_frame.value_table.dirty_tracking_enabled();
         let body_offset = body_frame.node_offset;
         let body_len = body_frame.value_table.len();
@@ -477,9 +526,7 @@ impl<S: LockStrategy> Engine<S> {
             let clear_start = body_branch_start.0.wrapping_sub(body_offset) as usize;
             let clear_end = body_branch_end.0.wrapping_sub(body_offset) as usize;
             let clear_end = clear_end.min(body_len);
-            for i in clear_start..clear_end {
-                body_frame.value_table.reset_slot(i);
-            }
+            body_frame.value_table.reset_ready_range(clear_start, clear_end);
         } else {
             body_frame.value_table.reset_all();
         }
@@ -599,7 +646,7 @@ impl<S: LockStrategy> Engine<S> {
         if self.graph.linear_plan(body_frame.subgraph_id.0 as usize).is_some() {
             body_frame.linear_fresh = true;
         } else {
-            self.prepare_same_function_frame(body_frame);
+            prepare_fresh_branch(body_frame, &self.graph);
         }
 
         // Rebind the body_sg frame's caller.
@@ -624,17 +671,6 @@ impl<S: LockStrategy> Engine<S> {
         loop_frame.state = FrameState::Ready;
         loop_frame.suspend_state = SuspendState::NotSuspended;
         loop_frame.suspend_event = None;
-    }
-
-    /// same_function branch frame reset: keeps node_offset (= parent function node_start) and sets
-    /// up pending_inputs + prefills Const + enqueues 0-input nodes.
-    ///
-    /// Difference from prepare_frame_nodes: prepare_frame_nodes resets node_offset to the subgraph's
-    /// own node_range.0, which suits cross-function call frames. A same_function branch frame's
-    /// node_offset is the parent function's node_start (value table sized to the parent function)
-    /// and must be left unchanged.
-    fn prepare_same_function_frame(&self, frame: &mut Frame) {
-        prepare_same_function_frame_sync(frame, &self.graph);
     }
 
     /// Recursively resets the condition dependency tree (While/Loop per-iteration reset).
@@ -802,6 +838,20 @@ impl<S: LockStrategy> Engine<S> {
             return;
         }
 
+        // Self-recursion: a frame running the function BODY subgraph called
+        // from the same function has equal fn_ids but is a CROSS-FUNCTION
+        // call semantically — every level owns an independent call frame
+        // (Bug #102 family). The fn_id-only check used to send self-recursion
+        // into the root walk below, walking the ENTIRE recursion chain to the
+        // top — O(depth) per frame, O(depth²) for a deep async chain, and
+        // wiring parent/root pointers across independent call frames. Only
+        // branch-subgraph frames (sg != the function body) get chain pointers.
+        if frame.subgraph_id.0 == frame_fn_id || frame.closure_val.as_ref()
+            .and_then(Value::heap_obj).is_some_and(crate::value::HeapObj::is_detached_closure)
+        {
+            return;
+        }
+
         let caller_ptr = caller_box.as_ref() as *const Frame as *mut Frame;
         frame.parent_frame_ptr = caller_ptr;
 
@@ -809,6 +859,11 @@ impl<S: LockStrategy> Engine<S> {
         let mut root_ptr = caller_ptr;
         let mut current_box = caller_box;
         loop {
+            if current_box.closure_val.as_ref().and_then(Value::heap_obj)
+                .is_some_and(crate::value::HeapObj::is_detached_closure)
+            {
+                break;
+            }
             match current_box.caller {
                 Some((grandparent_fid, _)) => {
                     match frames.get(&grandparent_fid) {

@@ -557,6 +557,16 @@ impl<'a> IrBuilder<'a> {
                         self.in_tail_position = prev_tail;
                         r
                     }
+                    None if self.fn_returns_throw => {
+                        let payload = self.compile_void_const();
+                        let inputs_offset = self.graph.inputs_pool.push(&[payload]);
+                        self.graph.add_node(Node {
+                            kind: NodeKind::Call,
+                            input_count: 1,
+                            inputs_offset,
+                            compute_fn: CF_THROW_OK,
+                        })
+                    }
                     None => self.compile_void_const(),
                 };
                 // CF_RETURN: inputs[0] = return value, inputs[1] = prior side-effect dependency (optional)
@@ -674,9 +684,11 @@ impl<'a> IrBuilder<'a> {
                     // Defer barrier: the body runs at exit time — its reads
                     // must LOAD (no forwarding of compile-time values) and its
                     // stores must not leak into subsequent forwarding.
+                    let prior = self.current_effect.take();
                     let defer_barrier = self.cell_barrier_enter();
-                    let (body_sg, _captured_inputs) = self.compile_branch_subgraph(*expr);
+                    let (body_sg, _) = self.compile_branch_subgraph(*expr);
                     self.cell_barrier_exit_defer(defer_barrier);
+                    self.current_effect = prior;
                     // Unified capture model: snapshot the loop variable (if any)
                     // and any Snapshot-mode captures, so each defer body reads
                     // per-iteration values rather than final values.
@@ -701,6 +713,23 @@ impl<'a> IrBuilder<'a> {
                             if !inputs.contains(&node) {
                                 inputs.push(node);
                             }
+                        }
+                    }
+                    // A loop-body frame is reused before these defers run.
+                    // Capture direct references to iteration-local slots too
+                    // (including interpolated expressions and temporaries).
+                    let (start, end) = self.graph.subgraphs[body_sg.0 as usize].node_range;
+                    for node in &self.graph.nodes[start.0 as usize..end.0 as usize] {
+                        for &input in self.graph.inputs_pool.get(node.inputs_offset, node.input_count) {
+                            if (self.current_sg_start..start.0).contains(&input.0) && !inputs.contains(&input) {
+                                inputs.push(input);
+                            }
+                        }
+                    }
+                    // Registration itself must wait for earlier statements.
+                    if let Some(effect) = prior {
+                        if !inputs.contains(&effect) {
+                            inputs.push(effect);
                         }
                     }
                     let inputs_off = self.graph.inputs_pool.push(&inputs);
@@ -783,7 +812,9 @@ impl<'a> IrBuilder<'a> {
                         // Register nested type fields into the current scope (unified with top-level types via type_scope_stack lookup).
                         // Canonical type name (module-qualified for user modules) —
                         // matches registration and the runtime identity.
-                        let canonical: String = self.sema.resolve_type_key(name);
+                        let canonical: String = self
+                            .sema
+                            .resolve_type_key_in(self.current_module().name, name);
                         match def {
                             crate::ast::Ast::TypeDef::Record { fields } => {
                                 let field_names: Vec<String> = fields.iter().map(|f| f.name.to_string()).collect();
@@ -791,7 +822,8 @@ impl<'a> IrBuilder<'a> {
                                     field_names,
                                     type_name: canonical.clone(),
                                     kind: RecordLitKind::Record,
-                                });
+                                field_tags: Vec::new(),
+});
                             }
                             crate::ast::Ast::TypeDef::Adt { constructors } => {
                                 // Register the type name + each constructor name (mapped to the type name)
@@ -799,7 +831,8 @@ impl<'a> IrBuilder<'a> {
                                     field_names: Vec::new(),
                                     type_name: canonical.clone(),
                                     kind: RecordLitKind::Adt,
-                                });
+                                field_tags: Vec::new(),
+});
                                 for ctor in constructors {
                                     let field_names: Vec<String> = ctor.fields.iter()
                                         .map(|f| f.name.unwrap_or("_").to_string())
@@ -808,7 +841,8 @@ impl<'a> IrBuilder<'a> {
                                         field_names,
                                         type_name: canonical.clone(),
                                         kind: RecordLitKind::Adt,
-                                    });
+                                    field_tags: Vec::new(),
+});
                                 }
                             }
                             crate::ast::Ast::TypeDef::Newtype { name: nt_name, .. } => {
@@ -816,7 +850,8 @@ impl<'a> IrBuilder<'a> {
                                     field_names: Vec::new(),
                                     type_name: canonical.clone(),
                                     kind: RecordLitKind::Newtype,
-                                });
+                                field_tags: Vec::new(),
+});
                             }
                             crate::ast::Ast::TypeDef::Alias { .. } => {}
                         }

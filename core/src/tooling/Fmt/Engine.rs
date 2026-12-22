@@ -1,6 +1,6 @@
 //! Formatter engine: trivia-preserving lexer + token-stream reformatting.
 
-use crate::ast::Parser::{Lexer, Token, TokenCollector, TokenKind};
+use crate::ast::Parser::{Lexer, TokenKind};
 use super::Rules::{Action, decide_spacing};
 
 /// Trivia: comments, blank lines, whitespace between significant tokens.
@@ -32,66 +32,20 @@ pub struct FmtToken<'a> {
 /// Uses the existing Lexer for token classification, then walks the source
 /// to extract trivia between tokens.
 pub fn tokenize_with_trivia(source: &str) -> Vec<FmtToken<'_>> {
-    // Step 1: Run existing lexer to get tokens
-    let mut lexer = Lexer::new(source);
-    let mut sink = TokenCollector::new();
-    lexer.tokenize_into(&mut sink);
-    let raw_tokens: Vec<Token<'_>> = sink.into_tokens();
-
-    // Step 2: Walk the source between token positions to extract trivia
-    let mut fmt_tokens = Vec::with_capacity(raw_tokens.len());
-    let mut byte_cursor = 0usize;
-
-    for tok in &raw_tokens {
-        // Find the byte offset of this token by matching line/col
-        let tok_byte_start = find_byte_offset(source, byte_cursor, tok.line, tok.column);
-
-        // Extract trivia between byte_cursor and tok_byte_start
-        let leading = extract_trivia(source, byte_cursor, tok_byte_start);
-
-        fmt_tokens.push(FmtToken {
-            kind: tok.kind,
-            lexeme: tok.lexeme,
-            line: tok.line,
-            col: tok.column,
+    let mut tokens = Vec::new();
+    let mut previous_end = 0;
+    Lexer::new(source).tokenize_spanned(|token, range| {
+        let leading = extract_trivia(source, previous_end, range.start);
+        previous_end = range.end;
+        tokens.push(FmtToken {
+            kind: token.kind,
+            lexeme: &source[range],
+            line: token.line,
+            col: token.column,
             leading,
         });
-
-        byte_cursor = tok_byte_start + tok.lexeme.len();
-    }
-
-    fmt_tokens
-}
-
-/// Find the byte offset of a (line, col) position starting from `from`.
-fn find_byte_offset(source: &str, from: usize, target_line: u32, target_col: u32) -> usize {
-    let bytes = source.as_bytes();
-    let mut line = 1u32;
-    let mut col = 1u32;
-    let mut i = 0usize;
-
-    // Scan from 0 to `from` to correctly track (line, col) at `from`.
-    while i < from && i < bytes.len() {
-        if bytes[i] == b'\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-        i += 1;
-    }
-
-    // Continue from `from` to the target (line, col).
-    while i < bytes.len() && (line < target_line || col < target_col) {
-        if bytes[i] == b'\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-        i += 1;
-    }
-    i
+    });
+    tokens
 }
 
 /// Extract trivia from source[range_start..range_end].

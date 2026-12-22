@@ -3,6 +3,72 @@
 use super::*;
 
 impl<'a> InferContext<'a> {
+    /// Ordered distinct unbound TypeVar idxs (traversal: Fn params in order,
+    /// then return type; children left-to-right). This is the positional
+    /// order predeclare used when binding generic params, so hint[i] of a
+    /// turbofish call maps to var[i].
+    pub(super) fn collect_unbound_vars_ordered(&self, ty: TypeHandle, out: &mut Vec<u32>) {
+        let resolved = self.arena.resolve(ty);
+        match self.arena.get(resolved) {
+            Type::TypeVar(idx) => {
+                if !out.contains(&idx) {
+                    out.push(idx);
+                }
+            }
+            _ => {
+                let mut children: Vec<TypeHandle> = Vec::new();
+                self.arena.for_each_child(resolved, |c| children.push(c));
+                for c in children {
+                    self.collect_unbound_vars_ordered(c, out);
+                }
+            }
+        }
+    }
+
+    /// Turbofish instantiation: like `instantiate_fn_type`, but the first
+    /// `hints.len()` unbound vars (declaration order) bind to the EXPLICIT
+    /// type args instead of fresh vars. Rationale (silent-void case):
+    /// `List.empty<str>()` used to leave T unbound in HM — the 9.4 default
+    /// pass turned it into void and downstream binders degraded silently.
+    /// Rigid vars refuse unify by design, so binding happens here, on the
+    /// fresh substitution, not by mutating the shared env signature.
+    pub(super) fn instantiate_fn_type_with_hints(
+        &mut self,
+        fn_ty: TypeHandle,
+        hints: &[AstTypeRef],
+        ast: &AstArena<'_>,
+    ) -> TypeHandle {
+        let resolved = self.arena.resolve(fn_ty);
+        if !matches!(self.arena.get(resolved), Type::Fn(_)) {
+            return resolved;
+        }
+        let mut vars: Vec<u32> = Vec::new();
+        {
+            let (params, return_type) = self.arena.fn_parts(resolved);
+            for &p in params.iter() {
+                self.collect_unbound_vars_ordered(p, &mut vars);
+            }
+            self.collect_unbound_vars_ordered(return_type, &mut vars);
+        }
+        if vars.is_empty() {
+            return resolved;
+        }
+        let mut hint_handles: Vec<TypeHandle> = Vec::with_capacity(hints.len());
+        for &tn in hints.iter() {
+            hint_handles.push(self.type_from_ast(tn, ast));
+        }
+        let mut subst: FxHashMap<u32, TypeHandle> = FxHashMap::default();
+        for (i, idx) in vars.iter().enumerate() {
+            let h = if i < hint_handles.len() {
+                hint_handles[i]
+            } else {
+                self.arena.fresh_type_var()
+            };
+            subst.insert(*idx, h);
+        }
+        self.substitute_type(resolved, &subst)
+    }
+
     /// Recursively collects every TypeVar idx in a type, inserting it into subst (with a placeholder value TypeHandle(0); only the key matters).
     pub(super) fn collect_type_vars(&self, ty: TypeHandle, subst: &mut FxHashMap<u32, TypeHandle>) {
         let resolved = self.arena.resolve(ty);
@@ -110,8 +176,13 @@ impl<'a> InferContext<'a> {
             }
             Type::Array(_) => {
                 let (element_type, size) = self.arena.array_parts(resolved);
+                let fixed = self.arena.array_is_fixed(resolved);
                 let new_elem = self.substitute_type(element_type, subst);
-                self.arena.make_array(new_elem, size)
+                if fixed {
+                    self.arena.make_fixed_array(new_elem, size)
+                } else {
+                    self.arena.make_array(new_elem, size)
+                }
             }
             Type::Throw(_) => {
                 let (value_type, error_type) = self.arena.throw_parts(resolved);
@@ -249,8 +320,13 @@ impl<'a> InferContext<'a> {
             }
             Type::Array(_) => {
                 let (element_type, size) = self.arena.array_parts(resolved);
+                let fixed = self.arena.array_is_fixed(resolved);
                 let new_elem = self.substitute_named_adts(element_type, pairs);
-                self.arena.make_array(new_elem, size)
+                if fixed {
+                    self.arena.make_fixed_array(new_elem, size)
+                } else {
+                    self.arena.make_array(new_elem, size)
+                }
             }
             Type::Throw(_) => {
                 let (value_type, error_type) = self.arena.throw_parts(resolved);
@@ -378,60 +454,3 @@ impl<'a> InferContext<'a> {
     // ── types_structurally_equal ──
 
 }
-
-/// Checks whether a type references any unresolved TypeVar (in unresolved_set).
-/// Used during diagnostics to trace unresolved TypeVars back to their expression locations.
-pub(super) fn type_contains_any_unresolved(
-    ty: TypeHandle,
-    arena: &TypeArena,
-    unresolved_set: &FxHashSet<u32>,
-) -> bool {
-    let resolved = arena.resolve(ty);
-    match arena.get(resolved) {
-        Type::TypeVar(idx) => unresolved_set.contains(&idx),
-        Type::Fn(_) => {
-            let (params, return_type) = arena.fn_parts(resolved);
-            params.iter().any(|&p| type_contains_any_unresolved(p, arena, unresolved_set))
-                || type_contains_any_unresolved(return_type, arena, unresolved_set)
-        }
-        Type::Record(_) => arena.record_fields(resolved)
-            .iter()
-            .any(|f| type_contains_any_unresolved(f.ty, arena, unresolved_set)),
-        Type::Adt(_) => {
-            let (_, type_args) = arena.adt_parts(resolved);
-            type_args
-                .iter()
-                .any(|&a| type_contains_any_unresolved(a, arena, unresolved_set))
-        }
-        Type::Nullable(_) => {
-            let inner = arena.nullable_inner(resolved);
-            type_contains_any_unresolved(inner, arena, unresolved_set)
-        }
-        Type::Ref(_) => {
-            let (inner, _) = arena.ref_parts(resolved);
-            type_contains_any_unresolved(inner, arena, unresolved_set)
-        }
-        Type::Generic(_) => {
-            let (_, args) = arena.generic_parts(resolved);
-            args.iter()
-                .any(|&a| type_contains_any_unresolved(a, arena, unresolved_set))
-        }
-        Type::Array(_) => {
-            let (element_type, _) = arena.array_parts(resolved);
-            type_contains_any_unresolved(element_type, arena, unresolved_set)
-        }
-        Type::Throw(_) => {
-            let (value_type, error_type) = arena.throw_parts(resolved);
-            type_contains_any_unresolved(value_type, arena, unresolved_set)
-                || type_contains_any_unresolved(error_type, arena, unresolved_set)
-        }
-        Type::Trait(_) => {
-            let (_, type_args) = arena.trait_parts(resolved);
-            type_args
-                .iter()
-                .any(|&a| type_contains_any_unresolved(a, arena, unresolved_set))
-        }
-        _ => false,
-    }
-}
-

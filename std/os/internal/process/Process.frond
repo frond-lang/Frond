@@ -1,0 +1,28 @@
+import builtin.address.Raw.{raw_load8, raw_os_exit}
+import builtin.process.Raw.{raw_os_memchr}
+import std.os.internal.process.Platform.{spawn_child}
+
+// The Raw process ABI passes length-delimited UTF-8 and packed NUL-terminated
+// arguments. The standard library owns these buffers for the duration of spawn.
+
+fun rt_os_spawn(prog: u64, pn: u64, args: u64, an: u64, dir: u64, dn: u64, env: u64, en: u64): u64 {
+    spawn_child(prog, pn, args, an, dir, dn, env, en, false)
+}
+
+fun rt_os_capture_spawn(prog: u64, pn: u64, args: u64, an: u64, dir: u64, dn: u64, env: u64, en: u64): u64 {
+    spawn_child(prog, pn, args, an, dir, dn, env, en, true)
+}
+
+fun spawn_valid(prog: u64, pn: u64, args: u64, an: u64, dir: u64, dn: u64, env: u64, en: u64): bool {
+    if pn == 0 || raw_os_memchr(prog, 0, pn) != 0 { return false }
+    if dn != 0 && raw_os_memchr(dir, 0, dn) != 0 { return false }
+    if an != 0 && raw_load8(args + an - 1) != 0 { return false }
+    en == 0 || raw_load8(env + en - 1) == 0
+}
+
+fun rt_os_exit(code: i32): void { raw_os_exit(code) }
+
+// A Frond string may contain NUL. Never change a different (truncated) key.
+fun valid_env_key(key: u64, n: u64): bool {
+    n > 0 && raw_os_memchr(key, 0, n) == 0 && raw_os_memchr(key, 61, n) == 0
+}

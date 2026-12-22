@@ -1,5 +1,55 @@
 //! ModuleEnv — Module-level checking: builtins, imports, predeclare, check_decl. Mechanically split from Inference.rs (no logic changes).
 
+/// 方案 B 环境面(用户裁决 2026-09-05):root 层(全模块裸可见)的
+/// 函数 = 声明位打 `@export` 的函数(显式意图,环境面 = grep @export)。
+/// print 族/跨家族内部内核(@export 或 __ 前缀约定)由此声明;其余
+/// 一律模块内可见或显式选择性导入(S2c 优先级格)。
+pub fn is_ambient_exported(attributes: &[crate::ast::Ast::Attribute<'_>]) -> bool {
+    attributes.iter().any(|a| a.name == "export")
+}
+
+fn function_pair_signature_matches<'a>(
+    left_type_params: &[crate::ast::Ast::TypeParam<'a>],
+    left_params: &[crate::ast::Ast::Param<'a>],
+    right_type_params: &[crate::ast::Ast::TypeParam<'a>],
+    right_params: &[crate::ast::Ast::Param<'a>],
+    ast: &crate::ast::Ast::AstArena<'a>,
+) -> bool {
+    if left_type_params.len() != right_type_params.len() || left_params.len() != right_params.len() {
+        return false;
+    }
+    for (left, right) in left_type_params.iter().zip(right_type_params) {
+        if left.name != right.name
+            || left.kind != right.kind
+            || left.bounds.len() != right.bounds.len()
+        {
+            return false;
+        }
+        for (lb, rb) in left.bounds.iter().zip(&right.bounds) {
+            if lb.trait_name != rb.trait_name || lb.type_args.len() != rb.type_args.len() {
+                return false;
+            }
+            for (&la, &ra) in lb.type_args.iter().zip(&rb.type_args) {
+                let lrepr = crate::sema::Sema::type_node_to_repr(&ast.ty(la).node, ast);
+                let rrepr = crate::sema::Sema::type_node_to_repr(&ast.ty(ra).node, ast);
+                if lrepr != rrepr {
+                    return false;
+                }
+            }
+        }
+    }
+    left_params.iter().zip(right_params).all(|(left, right)| {
+        match (left.type_annotation, right.type_annotation) {
+            (None, None) => true,
+            (Some(lt), Some(rt)) => {
+                crate::sema::Sema::type_node_to_repr(&ast.ty(lt).node, ast)
+                    == crate::sema::Sema::type_node_to_repr(&ast.ty(rt).node, ast)
+            }
+            _ => false,
+        }
+    })
+}
+
 use super::*;
 
 impl<'a> InferContext<'a> {
@@ -102,6 +152,21 @@ impl<'a> InferContext<'a> {
         parent_env
     }
 
+    pub(super) fn private_std_function(&self, scope: EnvId, name: &str) -> bool {
+        !self.current_module_name.starts_with("std/")
+            && !self.current_module_name.starts_with("builtin/")
+            && self.sema_result.private_std_functions.get(&scope)
+                .is_some_and(|names| names.contains(name))
+    }
+
+    pub(super) fn private_function_error(&mut self, name: &str, line: u32, column: u32) {
+        self.add_error_at(
+            &format!("'{name}' is @internal (a stdlib implementation primitive)"),
+            line,
+            column,
+        );
+    }
+
     /// Directory module semantics: look up a function in sibling modules' envs.
     ///
     /// When `sqrt` in `Math.sqrt` is defined in `Power.frond` (rather than `Math.frond`),
@@ -128,8 +193,8 @@ impl<'a> InferContext<'a> {
             if path == mod_path {
                 continue; // Skip self.
             }
-            if env_id == self_env {
-                continue; // Skip self env.
+            if env_id == self_env || self.private_std_function(env_id, method) {
+                continue;
             }
             if let Some(ty) = self.sema_result.env.lookup_local(env_id, method) {
                 return Some(ty);
@@ -160,7 +225,7 @@ impl<'a> InferContext<'a> {
             if path.is_empty() {
                 continue;
             }
-            let is_std = path == "std" || path.starts_with("std.");
+            let is_std = path == "std" || path.starts_with("std.") || path.starts_with("builtin.");
             // The hierarchy is anchored on the std layer for std paths (its
             // intermediate ModuleRefs live there too) and on root for locals.
             let anchor = if is_std { std_env } else { root_env };
@@ -216,6 +281,32 @@ impl<'a> InferContext<'a> {
                 // Ensure the imported module's hierarchy env exists (including intermediate path
                 // prefixes and first-segment ModuleRef registration).
                 let module_env = self.ensure_module_env(&full_path, env);
+                // 方案 B(2026-09-05):用户模块导入获得与 std 层同款的
+                // "显式可见性授予"——历史路径是整模块导入的成员裸调经
+                // ROOT 预declare glob 解析(`import Helper; helper_value()`),
+                // 环境面收缩到 @export 后,导入语句成为唯一通道:把被导入
+                // 模块 env 的全部绑定再输出进导入方 env(导入即真理的
+                // 裸名臂;selective 条目随后的 redefine 保持 S2c 优先级)。
+                if let Some(&target_env) = self.sema_result.module_envs.get(&full_path) {
+                    if target_env != env {
+                        let names: Vec<String> = self
+                            .sema_result
+                            .env
+                            .snapshot_names(target_env)
+                            .into_iter()
+                            .collect();
+                        for name in names {
+                            if self.private_std_function(target_env, &name) {
+                                continue;
+                            }
+                            if let Some(sym_ty) =
+                                self.sema_result.env.lookup_local(target_env, &name)
+                            {
+                                self.sema_result.env.define(env, &name, sym_ty);
+                            }
+                        }
+                    }
+                }
                 // Bug #103 layering: the std layer is invisible to user code,
                 // so the import statement is the channel that re-exports it.
                 // Re-export every std-layer binding whose origin module lies
@@ -256,10 +347,6 @@ impl<'a> InferContext<'a> {
                         .collect();
                     origins.sort();
                     origins.dedup();
-                    if std::env::var("FROND_DEBUG_IMPORT").is_ok() {
-                        let po = self.sema_result.std_binding_origins.get("parse").cloned();
-                        eprintln!("[import-reexport] import={} origins={:?} parse={:?}", full_path, origins, po);
-                    }
                     // First path segment ModuleRef (`std.` qualified chains):
                     // the hierarchy anchor lives on the std layer, invisible
                     // to user code — re-register it into the importing env.
@@ -282,19 +369,19 @@ impl<'a> InferContext<'a> {
                             let names: Vec<String> =
                                 self.sema_result.env.snapshot_names(origin_env).into_iter().collect();
                             for name in names {
+                                if self.private_std_function(origin_env, &name) {
+                                    continue;
+                                }
                                 if let Some(sym_ty) =
                                     self.sema_result.env.lookup_local(origin_env, &name)
                                 {
-                                    if std::env::var("FROND_TRACE_CTOR").is_ok()
-                                        && (name == "HashMap" || name == "Map" || name == "empty")
-                                    {
-                                        eprintln!(
-                                            "[import-reexport] import={} origin={} name={} -> {:?}",
-                                            full_path, origin, name,
-                                            self.arena.get(self.arena.resolve(sym_ty))
-                                        );
+                                    if !self.sema_result.env.define(env, &name, sym_ty) {
+                                        if let Some(old_ty) = self.sema_result.env.lookup_local(env, &name) {
+                                            if matches!(self.arena.get(old_ty), Type::ModuleRef(_)) {
+                                                self.sema_result.env.redefine(env, &name, sym_ty);
+                                            }
+                                        }
                                     }
-                                    self.sema_result.env.define(env, &name, sym_ty);
                                 }
                             }
                             // Trailing short-name ModuleRef (e.g. `Hash` for
@@ -312,14 +399,29 @@ impl<'a> InferContext<'a> {
                     }
                 }
 
+
                 // Selective import: look up symbols in the target module env and register them
                 // into the current env.
                 if let Some(items) = items {
                     for item in items.iter() {
+                        if self.private_std_function(module_env, item.name) {
+                            self.private_function_error(item.name, decl.span.line, decl.span.column);
+                            continue;
+                        }
                         // Look up the symbol by bare name in the module env (does not traverse
                         // the parent env, to avoid importing global symbols).
                         if let Some(sym_ty) = self.sema_result.env.lookup_local(module_env, item.name) {
-                            self.sema_result.env.define(env, item.alias.unwrap_or(item.name), sym_ty);
+                            // S2c precedence at the env layer: a selective
+                            // import item is an EXPLICIT binding — when the
+                            // target env already holds the name (std
+                            // predeclares at a shared root), first-wins
+                            // `define` would silently drop the item and bare
+                            // calls resolve to the ambient binding instead.
+                            // Redefine: explicit beats ambient.
+                            let local_name = item.alias.unwrap_or(item.name);
+                            if !self.sema_result.env.define(env, local_name, sym_ty) {
+                                self.sema_result.env.redefine(env, local_name, sym_ty);
+                            }
                             // Register the alias for the IR binding layer
                             // (sema.import_aliases → IrBuilder's func_subgraphs /
                             // global_var_slots alias keys). Without this the
@@ -337,7 +439,16 @@ impl<'a> InferContext<'a> {
                                     let prev_desc = match &prev {
                                         crate::sema::Sema::AliasTarget::Symbol(m) => {
                                             if m.as_ref() == target_mangled {
-                                                continue; // same target re-imported: idempotent
+                                                // Same target re-imported: idempotent for
+                                                // the GLOBAL alias map, but ownership must
+                                                // still be recorded for THIS module (the
+                                                // bare-call zero-silence exemption consults
+                                                // per-module alias_keys).
+                                                self.sema_result.module_ownership.alias_keys
+                                                    .entry(module.name.to_string())
+                                                    .or_default()
+                                                    .insert(local.to_string());
+                                                continue;
                                             }
                                             format!("'{}'", m)
                                         }
@@ -390,11 +501,8 @@ impl<'a> InferContext<'a> {
                 // Look up type_id (using type_def_index + FIRST_DYNAMIC_TYPE_ID offset).
                 // The AST name resolves to its module-scoped canonical key.
                 let canonical = self.sema_result.resolve_type_key(name);
-                let type_id = self
-                    .sema_result
-                    .type_def_index
-                    .get(canonical.as_str())
-                    .map(|&idx| dynamic_type_id(idx));
+                let type_id = self.sema_result.type_def_idx(canonical.as_str())
+                    .map(|idx| dynamic_type_id(idx));
 
                 if let Some(tid) = type_id {
                     // Register a witness entry for each implemented trait
@@ -420,7 +528,10 @@ impl<'a> InferContext<'a> {
                         let method_slots: Vec<(String, u16)> = methods
                             .iter()
                             .enumerate()
-                            .map(|(i, m)| (m.name.to_string(), i as u16))
+                            .map(|(i, m)| {
+                                let mode = if m.is_async { "async" } else { "sync" };
+                                (format!("{}\0{}", m.name, mode), i as u16)
+                            })
                             .collect();
                         impls.push((trait_name.clone(), name.to_string(), method_slots.clone()));
                         // Witness transitivity (trait inheritance): implementing
@@ -441,17 +552,14 @@ impl<'a> InferContext<'a> {
             // Re-query type_id (the previous borrow has been released);
             // module-scoped canonical key.
             let canonical = self.sema_result.resolve_type_key(&type_name);
-            let type_id = self
-                .sema_result
-                .type_def_index
-                .get(canonical.as_str())
-                .map(|&idx| dynamic_type_id(idx));
+            let type_id = self.sema_result.type_def_idx(canonical.as_str())
+                .map(|idx| dynamic_type_id(idx));
             if let Some(tid) = type_id {
                 let mut slots = FxHashMap::default();
                 for (method_name, method_idx) in method_slots_vec {
                     slots.insert(method_name.into_boxed_str(), method_idx);
                 }
-                self.witness_table
+                self.sema_result.witness_table
                     .register(&trait_name, tid, &canonical, slots);
                 // Record module ownership for incremental purge (witness key).
                 let mod_name = self.current_module_name.clone();
@@ -532,6 +640,32 @@ impl<'a> InferContext<'a> {
     }
 
     pub fn predeclare_declarations(&mut self, module: &Module<'_>, root_env: EnvId) {
+        self.predeclare_module(module, root_env, false);
+    }
+
+    // Preparation populates bindings for all modules. Only the per-module
+    // check has the right diagnostic context and runs once per declaration.
+    pub(super) fn predeclare_module(&mut self, module: &Module<'_>, root_env: EnvId, checking: bool) {
+        // Module context for name canonicalization (mirrors populate_module).
+        // The pipeline-level predeclare rounds run BEFORE any populate, so
+        // without this the type-ctor pre-binding resolves against a stale/
+        // empty current module: user dep modules mint BARE Adt names ('Ctx')
+        // that never match the canonical registration keys ('Mut.Ctx'), and
+        // the first-wins define keeps that stale binding even after the
+        // check-time re-predeclare — field access and self-type unification
+        // inside sibling modules then fail. Entry modules were immune (their
+        // first predeclare happens inside check, context already set) and so
+        // were std/builtin modules (they keep bare names by design).
+        self.sema_result.current_module_name = module.name.to_string();
+        self.sema_result.pending_own_types = collect_module_type_names(module);
+        self.sema_result.pending_own_traits = collect_module_trait_names(module);
+        for decl in &module.declarations {
+            if let crate::ast::Ast::Decl::ImportDecl { module_path, .. } = &decl.node {
+                if !module_path.is_empty() {
+                    record_module_import(self.sema_result, module.name, &module_path.join("."));
+                }
+            }
+        }
         let module_path = module_logical_path(module.name);
         // Get or create the module-dedicated env (idempotent: ensure_module_env reuses existing envs).
         let module_env = match &module_path {
@@ -540,20 +674,62 @@ impl<'a> InferContext<'a> {
         };
         // Record the current module env for use by check_decl (e.g. let-bindings).
         self.current_module_env = Some(module_env);
-        // Same-module duplicate function definitions: `define` is first-wins and
-        // silently ignores the second registration, so a redefinition used to
-        // compile quietly with confusing resolution (Bug #94). Track names within
-        // this predeclare pass (immune to any module being processed twice).
-        let mut seen_fns: FxHashSet<&str> = FxHashSet::default();
-        for decl in module.declarations.iter() {
-            match &decl.node {
-                Decl::FunDecl { name, type_params, params, return_type, is_async, .. } => {
-                    if !seen_fns.insert(name) {
+        // Top-level functions may pair one sync and one async declaration.
+        // Same-mode duplicates remain errors, and paired declarations must
+        // agree on every parameter and generic constraint.
+        let mut seen_fns: FxHashMap<&str, (Option<usize>, Option<usize>)> = FxHashMap::default();
+        for (decl_idx, decl) in module.declarations.iter().enumerate() {
+            if let Decl::FunDecl { name, type_params, params, is_async, .. } = &decl.node {
+                let modes = seen_fns.entry(name).or_insert((None, None));
+                let already_defined = if *is_async { modes.1.is_some() } else { modes.0.is_some() };
+                if already_defined {
+                    if checking {
                         self.add_error_at(
                             &format!("duplicate definition of function '{}' in this module", name),
                             decl.span.line,
                             decl.span.column,
                         );
+                    }
+                } else {
+                    let other_idx = if *is_async { modes.0 } else { modes.1 };
+                    if let Some(other_idx) = other_idx.filter(|_| checking) {
+                        let other_decl = &module.declarations[other_idx].node;
+                        if let Decl::FunDecl { type_params: other_tps, params: other_params, .. } = other_decl {
+                            if !function_pair_signature_matches(
+                                type_params, params, other_tps, other_params, &module.arena,
+                            ) {
+                                self.add_error_at(
+                                    &format!("sync and async overloads of function '{name}' must have matching parameter and generic signatures"),
+                                    decl.span.line,
+                                    decl.span.column,
+                                );
+                            }
+                        }
+                        if *name == "main" {
+                            self.add_error_at(
+                                "entry function 'main' cannot have sync and async overloads",
+                                decl.span.line,
+                                decl.span.column,
+                            );
+                        }
+                    }
+                    if *is_async {
+                        modes.1 = Some(decl_idx);
+                    } else {
+                        modes.0 = Some(decl_idx);
+                    }
+                }
+            }
+        }
+        let mut async_members: Vec<(&str, TypeHandle)> = Vec::new();
+        for decl in module.declarations.iter() {
+            match &decl.node {
+                Decl::FunDecl { name, type_params, params, return_type, is_async, attributes, visibility, .. } => {
+                    if (module.name.starts_with("std/") && !matches!(visibility, crate::ast::Ast::Visibility::Public))
+                        || crate::module::StdlibEmbed::is_primitive(module.name)
+                    {
+                        self.sema_result.private_std_functions.entry(module_env)
+                            .or_default().insert(name.to_string());
                     }
                     // Top-level functions disallow a self parameter (detected via the ThisType
                     // type node, not by parameter name).
@@ -597,13 +773,28 @@ impl<'a> InferContext<'a> {
                         param_types.into_boxed_slice(),
                         ret_ty,
                     );
-                    // Register into the module-dedicated env (bare name); ModuleRef lookup uses
-                    // lookup_local in this env.
-                    // Also register into root_env to make it globally visible (cross-module
-                    // bare-name reference compatibility):
-                    //   define does not overwrite existing bindings; the first registration wins.
-                    self.sema_result.env.define(module_env, name, fn_ty);
-                    self.sema_result.env.define(root_env, name, fn_ty);
+                    let paired = seen_fns.get(name)
+                        .is_some_and(|(sync, asynchronous)| sync.is_some() && asynchronous.is_some());
+                    if paired && *is_async {
+                        async_members.push((name, fn_ty));
+                    } else {
+                        // A pair's visible bare binding always uses its sync member,
+                        // independent of declaration order. Async-only functions keep
+                        // their existing cold-handle binding.
+                        self.sema_result.env.define(module_env, name, fn_ty);
+                    }
+                    // Raw declarations stay on the std layer. Applications
+                    // receive only the exported prelude bindings at the root.
+                    if is_ambient_exported(attributes) && crate::module::StdlibEmbed::is_default(module.name) {
+                        let target = if crate::module::StdlibEmbed::is_primitive(module.name) {
+                            self.sema_result.module_envs.get("std.layer").copied().unwrap_or(root_env)
+                        } else {
+                            root_env
+                        };
+                        if !(paired && *is_async) {
+                            self.sema_result.env.define(target, name, fn_ty);
+                        }
+                    }
                     // Generic function: pop type_bindings (symmetric with check_decl).
                     if !type_params.is_empty() {
                         self.pop_type_bindings();
@@ -643,12 +834,6 @@ impl<'a> InferContext<'a> {
                     // env binding is callable with the full signature.
                     let merged_ctor_reprs: Option<Vec<TypeRepr>> = if base_types.is_empty() {
                         None
-                    } else if std::env::var("FROND_TRACE_CTOR").is_ok() {
-                        eprintln!("[predeclare-merge] type {} bases={:?}", name, base_types.iter().map(|b| b.trait_name).collect::<Vec<_>>());
-                        self.sema_result
-                            .get_type_def(*name)
-                            .and_then(|d| d.constructors.first())
-                            .map(|c| c.field_type_reprs.to_vec())
                     } else {
                         self.sema_result
                             .get_type_def(*name)
@@ -674,8 +859,7 @@ impl<'a> InferContext<'a> {
                                 let ctor_fn_ty = match &merged_ctor_reprs {
                                     Some(reprs) => {
                                         // Merged view: (inherited + own fields) -> Child.
-                                        // Return is always a plain Adt (matches
-                                        // build_ctor_fn_type — a rigid-var self_ty here
+                                        // Return is always a plain Adt. A rigid-var self_ty here
                                         // defeats Path 0b's ctor-receiver module-fn
                                         // fallback for generic children).
                                         let child_adt = self.arena.make_adt(canonical.clone(), Box::new([]));
@@ -711,14 +895,11 @@ impl<'a> InferContext<'a> {
                                     }
                                 };
                                 if is_stdlib_mod {
+                                    self.sema_result.env.redefine(module_env, ctor.name, ctor_fn_ty);
                                     self.sema_result.env.redefine(root_env, ctor.name, ctor_fn_ty);
                                 } else {
                                     self.sema_result.env.define(module_env, ctor.name, ctor_fn_ty);
                                     self.sema_result.env.define(root_env, ctor.name, ctor_fn_ty);
-                                }
-                                if std::env::var("FROND_TRACE_CTOR").is_ok() {
-                                    let back = self.sema_result.env.lookup(root_env, ctor.name);
-                                    eprintln!("[predeclare-bind] {} -> {:?}", ctor.name, back.map(|t| self.arena.get(self.arena.resolve(t))));
                                 }
                                 // Record constructor short name → module env (Zig @This semantics),
                                 // so `TypeName.free_func(args)` can fall back to lookup a
@@ -734,6 +915,7 @@ impl<'a> InferContext<'a> {
                                 self_ty,
                             );
                             if is_stdlib_mod {
+                                self.sema_result.env.redefine(module_env, ctor_name, ctor_fn_ty);
                                 self.sema_result.env.redefine(root_env, ctor_name, ctor_fn_ty);
                             } else {
                                 self.sema_result.env.define(module_env, ctor_name, ctor_fn_ty);
@@ -754,35 +936,26 @@ impl<'a> InferContext<'a> {
                 _ => {}
             }
         }
-    }
-
-    /// Builds the function type for a constructor.
-    pub(super) fn build_ctor_fn_type(
-        &mut self,
-        ctor: &crate::ast::Ast::ConstructorDef<'_>,
-        type_name: &str,
-        ast: &AstArena<'_>,
-    ) -> TypeHandle {
-        let param_types: Vec<TypeHandle> = ctor
-            .fields
-            .iter()
-            .map(|f| self.type_from_ast(f.ty, ast))
-            .collect();
-        let ret_ty = match ctor.return_type {
-            Some(rt) => self.type_from_ast(rt, ast),
-            None => self.arena.make_adt(type_name.into(), Box::new([])),
-        };
-        // Zero-argument variants are values, not functions: Leaf's type should be Tree, not
-        // () -> Tree.
-        if param_types.is_empty() {
-            return ret_ty;
+        let async_prefix = module_path.as_deref().map(|path| format!("{}.", path));
+        if let Some(prefix) = async_prefix.as_deref() {
+            self.sema_result.function_pairs.retain(|_, (_, target)| !target.starts_with(prefix));
         }
-        self.arena.make_fn(param_types.into_boxed_slice(), ret_ty)
+        for (name, async_ty) in async_members {
+            if let Some(sync_ty) = self.sema_result.env.lookup_local(module_env, name) {
+                let target = module_path.as_deref()
+                    .map(|path| format!("{}.{}$async", path, name))
+                    .unwrap_or_else(|| format!("{}$async", name));
+                self.sema_result.function_pairs.insert(
+                    sync_ty,
+                    (async_ty, target.into_boxed_str()),
+                );
+            }
+        }
     }
 
     /// Check for cyclic type aliases (Bug #80).
     ///
-    /// Iterates through all type definitions; for each alias, follows the `target_type_name`
+    /// For each alias defined in this module, follows the canonical `target_type_name`
     /// chain to detect cycles. The existing `visiting`-based cycle detection in
     /// `resolve_name_to_type` / `resolve_named_type_resolved` is ineffective because the
     /// `target_type` short-circuit (returning the pre-resolved TypeHandle directly) bypasses
@@ -790,107 +963,69 @@ impl<'a> InferContext<'a> {
     ///
     /// This function reports a `cyclic type alias` error for each cycle found, e.g.:
     /// `type A = B` + `type B = A` → `cyclic type alias: A -> B -> A`.
-    pub(super) fn check_alias_cycles(&mut self) {
-        use std::collections::HashSet;
-        // Collect already-reported cycle messages to avoid duplicates across modules
-        // (sema_result.type_defs is cumulative across all modules).
-        let existing: HashSet<String> = self.sema_result.errors.iter()
-            .filter_map(|e| {
-                e.message.as_ref().strip_prefix("cyclic type alias: ").map(String::from)
-            })
-            .collect();
-        let mut reported: HashSet<String> = existing;
-        let mut cycles_to_report: Vec<String> = Vec::new();
-        for td in self.sema_result.type_defs.values() {
-            if td.kind != crate::sema::Sema::TypeDefKind::Alias {
-                continue;
-            }
-            let mut chain: Vec<String> = Vec::new();
-            let mut visiting: HashSet<String> = HashSet::new();
-            let start_name = td.name.to_string();
-            chain.push(start_name.clone());
-            visiting.insert(start_name.clone());
-            let mut current = td.target_type_name.as_deref().map(String::from);
-            loop {
-                match current {
-                    None => break, // No target_name: not a cycle (or target is a non-named type).
-                    Some(ref target_name) => {
-                        if visiting.contains(target_name) {
-                            // Cycle detected: build the cycle path for the error message.
-                            chain.push(target_name.clone());
-                            let cycle_start = chain.iter().position(|n| n == target_name)
-                                .unwrap_or(0);
-                            let cycle_path = chain[cycle_start..].join(" -> ");
-                            if reported.insert(cycle_path.clone()) {
-                                cycles_to_report.push(cycle_path);
-                            }
-                            break;
-                        }
-                        // Look up the target's type def to continue the chain.
-                        let target_td = self.sema_result.get_type_def(target_name);
-                        match target_td {
-                            Some(t) if t.kind == crate::sema::Sema::TypeDefKind::Alias => {
-                                visiting.insert(target_name.clone());
-                                chain.push(target_name.clone());
-                                current = t.target_type_name.as_deref().map(String::from);
-                            }
-                            _ => break, // Target is not an alias: no cycle.
-                        }
-                    }
+    pub(super) fn check_alias_cycles(&mut self, module: &str) {
+        use crate::sema::Sema::TypeDefKind;
+        let Some(owned) = self.sema_result.module_ownership.type_def_indices.get(module) else {
+            return;
+        };
+        let mut checked = FxHashSet::default();
+        let mut cycles = Vec::new();
+        for &root in owned {
+            let mut idx = root;
+            let mut chain = Vec::new();
+            let mut positions = FxHashMap::default();
+            while let Some(def) = self.sema_result.type_defs.get(&idx) {
+                if def.kind != TypeDefKind::Alias || checked.contains(&idx) {
+                    break;
                 }
+                if let Some(&start) = positions.get(&idx) {
+                    let cycle: &mut [&str] = &mut chain[start..];
+                    // Use the same path in diagnostics for every entry into a cycle.
+                    let first = cycle.iter().enumerate().min_by_key(|(_, name)| *name).unwrap().0;
+                    cycle.rotate_left(first);
+                    cycles.push(format!("cyclic type alias: {} -> {}", cycle.join(" -> "), cycle[0]));
+                    break;
+                }
+                positions.insert(idx, chain.len());
+                chain.push(def.name.as_ref());
+                // Alias targets were resolved in the defining module during populate.
+                let Some(target) = def.target_type_name.as_deref().and_then(|n| self.sema_result.type_def_idx(n)) else {
+                    break;
+                };
+                idx = target;
             }
+            checked.extend(positions.into_keys());
         }
-        for cycle_path in cycles_to_report {
-            self.sema_result.add_error(crate::sema::Sema::SemaError::new(
-                &format!("cyclic type alias: {}", cycle_path),
-                0, 0,
-            ));
+        for message in cycles {
+            if !self.sema_result.errors.iter().any(|err| err.message.as_ref() == message) {
+                self.sema_result.add_error(crate::sema::Sema::SemaError::new_with_path(
+                    &message, module, 0, 0,
+                ));
+            }
         }
     }
 
-    /// Check for duplicate named fields within a single constructor (Bug #82).
-    ///
-    /// ADT/record constructors may have positional (unnamed) fields, which are
-    /// allowed to repeat; only named fields must be unique. Pattern matching and
-    /// field access rely on unique names to disambiguate.
-    pub(super) fn check_duplicate_ctor_fields(&mut self) {
-        use std::collections::HashSet;
-        // Collect (ctor_name, field_name) pairs already reported, to dedupe across
-        // modules (type_defs is cumulative).
-        let mut reported: HashSet<(String, String)> = self.sema_result.errors.iter()
-            .filter_map(|e| {
-                e.message.as_ref().strip_prefix("duplicate field '").and_then(|s| {
-                    let mut it = s.split("' in constructor ");
-                    let field = it.next()?.to_string();
-                    let ctor = it.next()?.to_string();
-                    Some((field, ctor))
-                })
-            })
-            .collect();
-        let mut new_errors: Vec<String> = Vec::new();
-        for td in self.sema_result.type_defs.values() {
-            for ctor in td.constructors.iter() {
-                let mut seen: HashSet<String> = HashSet::new();
-                for fname_opt in ctor.field_names.iter() {
-                    if let Some(fname) = fname_opt {
-                        let fname_s = fname.to_string();
-                        let key = (fname_s.clone(), ctor.name.to_string());
-                        if reported.contains(&key) {
-                            continue;
-                        }
-                        if !seen.insert(fname_s.clone()) {
-                            new_errors.push(format!(
-                                "duplicate field '{}' in constructor {}",
-                                fname_s, ctor.name
-                            ));
-                            reported.insert(key);
-                        }
-                    }
-                }
+    // Type and trait registration can run several times, including before
+    // module diagnostics are collected. Validate each pair here in source order.
+    fn check_method_pairs(
+        &mut self,
+        kind: &str,
+        methods: &[crate::ast::Ast::MethodDecl<'_>],
+        ast: &AstArena<'_>,
+    ) {
+        for (i, method) in methods.iter().enumerate() {
+            let Some(other) = methods[..i].iter().find(|m| {
+                m.name == method.name && m.is_async != method.is_async
+            }) else { continue };
+            if !function_pair_signature_matches(
+                &method.type_params, &method.params, &other.type_params, &other.params, ast,
+            ) {
+                self.add_error_at(
+                    &format!("sync and async overloads of {kind} '{}' must have matching parameter and generic signatures", method.name),
+                    method.span.line,
+                    method.span.column,
+                );
             }
-        }
-        for msg in new_errors {
-            self.sema_result.add_error(crate::sema::Sema::SemaError::new(&msg, 0, 0));
         }
     }
 
@@ -902,21 +1037,17 @@ impl<'a> InferContext<'a> {
     pub(super) fn check_decl(&mut self, decl: &Decl<'_>, decl_span: crate::ast::Ast::Span, ast: &AstArena<'_>, env: EnvId) {
         match decl {
             Decl::FunDecl { name, type_params, params, return_type, body, extern_c_body, is_async, attributes, .. } => {
-                // ── FFI permission check ──
-                // `@extern` / `@c_include` / `#{ }#` are only allowed in builtin (stdlib) modules;
-                // `@internal` marks stdlib implementation primitives (callable only from
-                // `builtin/**` / `std/**` — enforced at call binding in the IR builder) and may
-                // be declared anywhere inside the stdlib, but never in user code.
-                // The builtin check is based on the module-name path prefix
-                // (`current_module_name` is set from `module.name` in `check_module_with_env`;
-                // builtin module names look like "builtin/io/Raw.frond").
-                let is_builtin = self.current_module_name.starts_with("builtin/");
-                let is_stdlib = is_builtin || self.current_module_name.starts_with("std/");
+                // Prelude visibility does not grant privileges. Only Raw
+                // declarations on the embedded manifest may use host attributes.
+                let is_builtin = crate::module::StdlibEmbed::is_primitive(&self.current_module_name);
                 if !is_builtin {
                     for attr in attributes {
                         match attr.name {
-                            crate::ffi::ATTR_INTERNAL if !is_stdlib => self.add_error_at(
-                                "attribute '@internal' is reserved for the standard library implementation",
+                            // Phase 2c(2026-09-05):tag 收紧 builtin-only —— std 本体
+                            // 的 @internal 已清标(私有函数由 IR 规则统一守卫:
+                            // std 非 pub 一律用户禁调),打标即错。
+                            crate::ffi::ATTR_INTERNAL if !is_builtin => self.add_error_at(
+                                "attribute '@internal' is reserved for builtin modules",
                                 decl_span.line,
                                 decl_span.column,
                             ),
@@ -928,7 +1059,7 @@ impl<'a> InferContext<'a> {
                             _ => {}
                         }
                     }
-                    if extern_c_body.is_some() {
+                    if extern_c_body.is_some_and(|body| !body.is_empty()) {
                         self.add_error_at(
                             "inline C body (#{ }#) is only allowed in builtin (stdlib) modules",
                             decl_span.line,
@@ -955,8 +1086,16 @@ impl<'a> InferContext<'a> {
                         }).collect::<Vec<_>>(),
                     );
                 }
-                // @extern("C") function: register the signature but skip body type checking
-                // (the body is C code, not a Frond expression).
+                self.check_async_return_annotation(
+                    &format!("function '{}'", name),
+                    *is_async,
+                    *return_type,
+                    ast,
+                    decl_span.line,
+                    decl_span.column,
+                );
+                // Both external declarations and inline C bodies have a synthetic
+                // VoidLit in the AST. Only the declared signature has a Frond type.
                 if extern_c_body.is_some() {
                     if !type_params.is_empty() {
                         self.pop_type_bindings();
@@ -991,25 +1130,35 @@ impl<'a> InferContext<'a> {
                     param_types.into_boxed_slice(),
                     ret_ty,
                 );
-                self.sema_result.env.define(fn_env, *name, fn_ty);
+                let recursive_binding = self.sema_result.env.lookup_local(env, name)
+                    .filter(|ty| self.sema_result.function_pairs.contains_key(ty))
+                    .unwrap_or(fn_ty);
+                self.sema_result.env.define(fn_env, *name, recursive_binding);
                 self.sema_result.env.define(env, *name, fn_ty);
                 // Set the expected return type.
                 let prev_return = self.expected_return;
-                self.expected_return = Some(ret_ty);
+                // The callable's signature stores Async<T>, while expressions
+                // inside its body produce T. Keep a nested Async<T> intact.
+                let body_return_ty = self.return_body_type(ret_ty, *is_async);
+                self.expected_return = Some(body_return_ty);
                 // Infer the function body.
                 let body_ty = self.infer_expr(*body, ast, fn_env, self.expected_return);
+                self.check_async_body_task_result(
+                    &format!("function '{}'", name), ret_ty, body_ty, *is_async,
+                    decl_span.line, decl_span.column,
+                );
                 // Restore.
                 self.expected_return = prev_return;
                 // Unify the return type with the body type:
                 // - Unannotated return type: ret_ty is a fresh TypeVar; bind via unify_or_constrain.
-                // - Annotated return type: unify via unify_return_type, handling async unfolding
-                //   (declared Async<Throw<T, E>>, body returns Throw<T', E'> directly; must unfold
-                //   the Async layer to unify the inner Throw so TypeVars in E' get solved).
+                // - Annotated return type: unify via unify_return_type. A deferred
+                //   constraint retries against the async body result, not its signature wrapper.
                 //   On failure, register an Equality constraint for the solver to retry later.
                 if return_type.is_none() {
                     self.unify_or_constrain(ret_ty, body_ty);
                 } else if self.unify_return_type(ret_ty, body_ty, decl_span.line, decl_span.column).is_err() {
-                    self.solver.add_equality(ret_ty, body_ty);
+                    let body_result_ty = self.return_body_type(ret_ty, *is_async);
+                    self.solver.add_equality(body_result_ty, body_ty);
                 }
                 // Non-void declared return type with no trailing expression and no
                 // return/throw would silently return garbage at runtime — reject it.
@@ -1018,6 +1167,7 @@ impl<'a> InferContext<'a> {
                         &format!("function '{}'", name),
                         ret_ty,
                         *body,
+                        body_ty,
                         ast,
                         decl_span.line,
                         decl_span.column,
@@ -1030,6 +1180,17 @@ impl<'a> InferContext<'a> {
                         ret_ty,
                         *body,
                         body_ty,
+                        ast,
+                        decl_span.line,
+                        decl_span.column,
+                    );
+                }
+                if !is_async {
+                    self.check_sync_fun_async_return(
+                        &format!("function '{}'", name),
+                        ret_ty,
+                        body_ty,
+                        *body,
                         ast,
                         decl_span.line,
                         decl_span.column,
@@ -1054,6 +1215,7 @@ impl<'a> InferContext<'a> {
                 // Register methods into TypeDefInfo.methods (indexed by method_idx).
                 // This mirrors what `populate_module` does for top-level TypeDecls. Without this,
                 // `lookup_method_idx` cannot find local-type methods and IR dispatch returns void.
+                self.check_method_pairs("method", methods, ast);
                 for method in methods.iter() {
                     crate::sema::Sema::ast_method_to_func_sig_pub(self.arena, self.sema_result, *name, method, ast);
                 }
@@ -1168,6 +1330,14 @@ impl<'a> InferContext<'a> {
                 // call syntax `method(recv, args)`), then check method bodies (avoids
                 // forward-reference issues).
                 for method in methods.iter() {
+                    self.check_async_return_annotation(
+                        &format!("method '{}'", method.name),
+                        method.is_async,
+                        method.return_type,
+                        ast,
+                        decl_span.line,
+                        decl_span.column,
+                    );
                     let m_param_types: Vec<TypeHandle> = method.params.iter().map(|p| {
                         if self.is_this_param(p.type_annotation, ast) {
                             self_ty
@@ -1211,8 +1381,15 @@ impl<'a> InferContext<'a> {
                         // root cause D); unify_return_type unfolds the Async layer to unify the
                         // inner type with the body type.
                         let ret_ty = ret_ty_raw.map(|t| self.wrap_async_return(t, method.is_async));
-                        self.expected_return = ret_ty;
-                        let body_ty = self.infer_expr(body, ast, method_env, ret_ty);
+                        let body_return_ty = ret_ty.map(|t| self.return_body_type(t, method.is_async));
+                        self.expected_return = body_return_ty;
+                        let body_ty = self.infer_expr(body, ast, method_env, body_return_ty);
+                        if let Some(ret) = ret_ty {
+                            self.check_async_body_task_result(
+                                &format!("method '{}'", method.name), ret, body_ty,
+                                method.is_async, decl_span.line, decl_span.column,
+                            );
+                        }
                         self.expected_return = prev_return;
                         // Non-void declared return type with no trailing expression and no
                         // return/throw would silently return garbage at runtime — reject it.
@@ -1221,6 +1398,7 @@ impl<'a> InferContext<'a> {
                                 &format!("method '{}'", method.name),
                                 r,
                                 body,
+                                body_ty,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,
@@ -1240,7 +1418,8 @@ impl<'a> InferContext<'a> {
                         if method.return_type.is_none() {
                             self.unify_or_constrain(ret, body_ty);
                         } else if self.unify_return_type(ret, body_ty, decl_span.line, decl_span.column).is_err() {
-                            self.solver.add_equality(ret, body_ty);
+                            let body_result_ty = self.return_body_type(ret, method.is_async);
+                            self.solver.add_equality(body_result_ty, body_ty);
                         }
                         // Sync Throw-returning method with a bare non-Throw tail
                         // (the from_datetime_utc/scanln leak class). ret_ty arrives
@@ -1251,6 +1430,17 @@ impl<'a> InferContext<'a> {
                                 r,
                                 body,
                                 body_ty,
+                                ast,
+                                decl_span.line,
+                                decl_span.column,
+                            );
+                        }
+                        if !method.is_async {
+                            self.check_sync_fun_async_return(
+                                &format!("method '{}'", method.name),
+                                ret,
+                                body_ty,
+                                body,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,
@@ -1267,6 +1457,7 @@ impl<'a> InferContext<'a> {
             Decl::TraitDecl { name, type_params, parents, methods, .. } => {
                 // Register the nested trait definition into sema_result (so trait type
                 // annotations are recognized).
+                self.check_method_pairs("trait method", methods, ast);
                 ast_trait_decl_to_trait_def(self.arena, self.sema_result, name, parents, methods, ast, &self.current_module_name);
                 // Type parameter bindings (including kind registration): so references to
                 // generic parameters inside the trait block can be resolved from
@@ -1285,6 +1476,14 @@ impl<'a> InferContext<'a> {
                     self.sema_result.resolve_trait_key(name).into_boxed_str(),
                 );
                 for method in methods.iter() {
+                    self.check_async_return_annotation(
+                        &format!("trait method '{}'", method.name),
+                        method.is_async,
+                        method.return_type,
+                        ast,
+                        decl_span.line,
+                        decl_span.column,
+                    );
                     if let Some(body) = method.body {
                         let method_env = self.sema_result.env.child(env);
                         for param in method.params.iter() {
@@ -1304,8 +1503,15 @@ impl<'a> InferContext<'a> {
                         // FunDecl; root cause D); unify_return_type unfolds the Async layer to
                         // unify the inner type with the body type.
                         let ret_ty = ret_ty_raw.map(|t| self.wrap_async_return(t, method.is_async));
-                        self.expected_return = ret_ty;
-                        let body_ty = self.infer_expr(body, ast, method_env, ret_ty);
+                        let body_return_ty = ret_ty.map(|t| self.return_body_type(t, method.is_async));
+                        self.expected_return = body_return_ty;
+                        let body_ty = self.infer_expr(body, ast, method_env, body_return_ty);
+                        if let Some(ret) = ret_ty {
+                            self.check_async_body_task_result(
+                                &format!("trait method '{}'", method.name), ret, body_ty,
+                                method.is_async, decl_span.line, decl_span.column,
+                            );
+                        }
                         self.expected_return = prev_return;
                         // Non-void declared return type with no trailing expression and no
                         // return/throw would silently return garbage at runtime — reject it.
@@ -1314,6 +1520,7 @@ impl<'a> InferContext<'a> {
                                 &format!("method '{}'", method.name),
                                 r,
                                 body,
+                                body_ty,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,
@@ -1333,7 +1540,8 @@ impl<'a> InferContext<'a> {
                         if method.return_type.is_none() {
                             self.unify_or_constrain(ret, body_ty);
                         } else if self.unify_return_type(ret, body_ty, decl_span.line, decl_span.column).is_err() {
-                            self.solver.add_equality(ret, body_ty);
+                            let body_result_ty = self.return_body_type(ret, method.is_async);
+                            self.solver.add_equality(body_result_ty, body_ty);
                         }
                         // Sync Throw-returning method with a bare non-Throw tail
                         // (the from_datetime_utc/scanln leak class). ret_ty arrives
@@ -1344,6 +1552,17 @@ impl<'a> InferContext<'a> {
                                 r,
                                 body,
                                 body_ty,
+                                ast,
+                                decl_span.line,
+                                decl_span.column,
+                            );
+                        }
+                        if !method.is_async {
+                            self.check_sync_fun_async_return(
+                                &format!("method '{}'", method.name),
+                                ret,
+                                body_ty,
+                                body,
                                 ast,
                                 decl_span.line,
                                 decl_span.column,

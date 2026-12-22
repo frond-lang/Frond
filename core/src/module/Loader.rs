@@ -1,7 +1,7 @@
 //! Module loader core: module cache, search paths, and transitive dependency loading.
 //!
 //! Merges the stdlib embed table and the filesystem as two backends, transparently to the caller.
-//! builtin modules are fully preloaded in `new()`.
+//! Raw and prelude modules are preloaded in `new()`.
 
 use bumpalo::Bump;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -11,12 +11,12 @@ use crate::ast::Ast::{Decl, ImportItem, Module, Visibility};
 use crate::ast::Parser::{ErrorCollector, Lexer, ParseError, Parser, Token, TokenCollector};
 
 use super::Error::{LoadError, LoadedModule};
-use super::StdlibEmbed::{BUILTIN_FILES, STD_FILES, find};
+use super::StdlibEmbed::{defaults, STD_FILES, find};
 
 /// The unified module loader.
 ///
 /// Merges the stdlib embed table and the filesystem as two backends, transparently to the caller.
-/// builtin modules are fully preloaded in `new()`.
+/// Raw and prelude modules are preloaded in `new()`.
 pub struct ModuleLoader {
     /// Module cache: relative path (e.g. `"std/io/File.frond"`) → `LoadedModule`.
     modules: FxHashMap<String, LoadedModule>,
@@ -33,7 +33,7 @@ pub struct ModuleLoader {
 }
 
 impl ModuleLoader {
-    /// Creates a new loader and fully preloads the builtin modules.
+    /// Creates a new loader and preloads the default modules.
     pub fn new() -> Self {
         let mut loader = Self {
             modules: FxHashMap::default(),
@@ -52,26 +52,12 @@ impl ModuleLoader {
         self.search_paths.push(path.into());
     }
 
-    /// Preloads the builtin modules (visible by default, no import needed).
-    ///
-    /// Iterates over `BUILTIN_FILES`, parsing and caching each `.frond` file.
-    /// builtin modules are ordered by dependency (error → io → iter), ensuring dependencies
-    /// are ready when subsequent checks run. Parse failures are recorded in `load_errors`
-    /// to avoid silently swallowing errors.
+    /// Parse Raw declarations, then the shared prelude in dependency order.
     fn preload_builtins(&mut self) {
-        for (path, source) in BUILTIN_FILES {
+        for (path, source) in defaults() {
             match parse_source(path, source) {
-                Ok((arena, source_owned, module)) => {
-                    let exports = collect_exports(&module);
-                    self.modules.insert(
-                        path.to_string(),
-                        LoadedModule {
-                            _arena: arena,
-                            _source: source_owned,
-                            module,
-                            exports,
-                        },
-                    );
+                Ok(loaded) => {
+                    self.modules.insert(path.to_string(), loaded);
                 }
                 Err(err) => {
                     self.failed_paths.insert(path.to_string());
@@ -94,12 +80,18 @@ impl ModuleLoader {
     /// Returns a reference to the loaded `Module`. On load failure (module not found /
     /// parse failed) returns `None`; the failure reason is recorded structurally in
     /// `load_errors` for the caller to report via `load_errors()`.
-    pub fn resolve_and_load(&mut self, path: &[&str]) -> Option<&Module<'static>> {
+    pub fn resolve_and_load<'a>(&'a mut self, path: &[&str]) -> Option<&'a Module<'a>> {
         let path_str = module_path_to_file(path);
 
+        if restricted_path(&path_str) {
+            if self.failed_paths.insert(path_str.clone()) {
+                self.load_errors.push(LoadError::ModuleNotFound { path: path_str });
+            }
+            return None;
+        }
         // 1. Check the cache (already successfully loaded)
         if self.modules.contains_key(&path_str) {
-            return self.modules.get(&path_str).map(|m| &m.module);
+            return self.modules.get(&path_str).map(LoadedModule::module_ref);
         }
 
         // 2. Known-failed path: do not record a duplicate error, just return None
@@ -110,18 +102,12 @@ impl ModuleLoader {
         // 3. Look up the stdlib embed table
         if let Some(source) = find(&path_str) {
             match parse_source(&path_str, source) {
-                Ok((arena, source_owned, module)) => {
-                    let exports = collect_exports(&module);
+                Ok(loaded) => {
                     self.modules.insert(
                         path_str.clone(),
-                        LoadedModule {
-                            _arena: arena,
-                            _source: source_owned,
-                            module,
-                            exports,
-                        },
+                        loaded,
                     );
-                    return self.modules.get(&path_str).map(|m| &m.module);
+                    return self.modules.get(&path_str).map(LoadedModule::module_ref);
                 }
                 Err(err) => {
                     self.failed_paths.insert(path_str.clone());
@@ -137,24 +123,18 @@ impl ModuleLoader {
         }
 
         // 4. Look up the filesystem (user modules)
-        for base in &self.search_paths {
+        for base in self.search_paths.iter().filter(|_| !path_str.starts_with("std/")) {
             let full = base.join(&path_str);
             if full.exists() {
                 match std::fs::read_to_string(&full) {
                     Ok(source) => {
                         match parse_source(&path_str, &source) {
-                            Ok((arena, source_owned, module)) => {
-                                let exports = collect_exports(&module);
+                            Ok(loaded) => {
                                 self.modules.insert(
                                     path_str.clone(),
-                                    LoadedModule {
-                                        _arena: arena,
-                                        _source: source_owned,
-                                        module,
-                                        exports,
-                                    },
+                                    loaded,
                                 );
-                                return self.modules.get(&path_str).map(|m| &m.module);
+                                return self.modules.get(&path_str).map(LoadedModule::module_ref);
                             }
                             Err(err) => {
                                 self.failed_paths.insert(path_str.clone());
@@ -183,7 +163,7 @@ impl ModuleLoader {
         {
             let pack_path_key = format!("{}/pack.frond", dir_name);
             if let Some(pack_source) = find(&pack_path_key) {
-                let (pack_arena, pack_source_owned, pack_module) =
+                let pack_loaded =
                     match parse_source(&pack_path_key, pack_source) {
                         Ok(result) => result,
                         Err(err) => {
@@ -202,7 +182,7 @@ impl ModuleLoader {
                 // `pub pack types`). Recursing through resolve_and_load covers
                 // both with one path: it finds the file directly or re-enters
                 // the directory-module branch, and its cache keys line up.
-                for sub_name in collect_pack_submodules(&pack_module) {
+                for sub_name in collect_pack_submodules(pack_loaded.module_ref()) {
                     let sub_cache_key = format!("{}/{}.frond", dir_name, sub_name);
                     if self.modules.contains_key(&sub_cache_key) {
                         continue;
@@ -211,24 +191,15 @@ impl ModuleLoader {
                     let segs: Vec<&str> = sub_path.split('/').collect();
                     let _ = self.resolve_and_load(&segs);
                 }
-                let pack_exports = collect_exports(&pack_module);
-                self.modules.insert(
-                    path_str.clone(),
-                    LoadedModule {
-                        _arena: pack_arena,
-                        _source: pack_source_owned,
-                        module: pack_module,
-                        exports: pack_exports,
-                    },
-                );
-                return self.modules.get(&path_str).map(|m| &m.module);
+                self.modules.insert(path_str.clone(), pack_loaded);
+                return self.modules.get(&path_str).map(LoadedModule::module_ref);
             }
         }
 
         // 4b. Directory module detection: `path` refers not to a file but to a directory (containing pack.frond).
         // e.g. `import Store` → Store.frond does not exist, but Store/pack.frond does.
         // Load pack.frond to obtain submodule declarations, then load each submodule file.
-        for base in &self.search_paths {
+        for base in self.search_paths.iter().filter(|_| !path_str.starts_with("std/")) {
             let pack_file = base.join(dir_name).join("pack.frond");
             if !pack_file.exists() {
                 continue;
@@ -238,7 +209,7 @@ impl ModuleLoader {
                 Err(_) => continue,
             };
             let pack_path_key = format!("{}/pack.frond", dir_name);
-            let (pack_arena, pack_source_owned, pack_module) =
+            let pack_loaded =
                 match parse_source(&pack_path_key, &pack_source) {
                     Ok(result) => result,
                     Err(err) => {
@@ -255,7 +226,7 @@ impl ModuleLoader {
             // Load each submodule declared by the pack. Like the embed branch
             // (4a) above, recursion through resolve_and_load lets a declared
             // submodule be a file OR a nested directory with its own pack.frond.
-            for sub_name in collect_pack_submodules(&pack_module) {
+            for sub_name in collect_pack_submodules(pack_loaded.module_ref()) {
                 let sub_cache_key = format!("{}/{}.frond", dir_name, sub_name);
                 if self.modules.contains_key(&sub_cache_key) {
                     continue;
@@ -265,15 +236,9 @@ impl ModuleLoader {
                 let _ = self.resolve_and_load(&segs);
             }
             // Register the pack module as the directory module representative (key is the original path_str, e.g. "Store.frond")
-            let pack_exports = collect_exports(&pack_module);
             self.modules
-                .insert(path_str.clone(), LoadedModule {
-                    _arena: pack_arena,
-                    _source: pack_source_owned,
-                    module: pack_module,
-                    exports: pack_exports,
-                });
-            return self.modules.get(&path_str).map(|m| &m.module);
+                .insert(path_str.clone(), pack_loaded);
+            return self.modules.get(&path_str).map(LoadedModule::module_ref);
         }
 
         // 5. Neither stdlib nor the filesystem matched: check whether this is a type/symbol
@@ -299,7 +264,7 @@ impl ModuleLoader {
             // 5b. Check sibling modules in the stdlib embed table that have not yet been loaded.
             // Iterate over all files in BUILTIN_FILES and STD_FILES sharing the same parent directory,
             // find the file that exports this symbol, and load it.
-            for (sibling_file, _) in BUILTIN_FILES.iter().chain(STD_FILES.iter()) {
+            for (sibling_file, _) in defaults().chain(STD_FILES.iter()) {
                 if !sibling_file.starts_with(&parent_prefix) || *sibling_file == path_str {
                     continue;
                 }
@@ -313,19 +278,11 @@ impl ModuleLoader {
                 }
                 // Unloaded sibling module: load it and check its exports
                 if let Some(source) = find(sibling_file) {
-                    if let Ok((sib_arena, sib_source_owned, module)) =
-                        parse_source(sibling_file, source)
-                    {
-                        let exports = collect_exports(&module);
-                        if exports.contains(&symbol_name) {
+                    if let Ok(loaded) = parse_source(sibling_file, source) {
+                        if loaded.exports.contains(&symbol_name) {
                             self.modules.insert(
                                 sibling_file.to_string(),
-                                LoadedModule {
-                                    _arena: sib_arena,
-                                    _source: sib_source_owned,
-                                    module,
-                                    exports,
-                                },
+                                loaded,
                             );
                             self.failed_paths.insert(path_str);
                             return None;
@@ -341,10 +298,12 @@ impl ModuleLoader {
         None
     }
 
-    /// Returns the loaded builtin modules (in `BUILTIN_FILES` order).
-    pub fn builtin_modules(&self) -> impl Iterator<Item = (&str, &Module<'static>)> {
-        BUILTIN_FILES.iter().filter_map(|(path, _)| {
-            self.modules.get(*path).map(|m| (*path, &m.module))
+    /// Returns the Raw declarations and prelude in manifest order.
+    pub fn builtin_modules<'a>(
+        &'a self,
+    ) -> impl Iterator<Item = (&'static str, &'a Module<'a>)> + 'a {
+        defaults().filter_map(|(path, _)| {
+            self.modules.get(*path).map(|m| (*path, m.module_ref()))
         })
     }
 
@@ -431,7 +390,7 @@ impl ModuleLoader {
         let all_keys: Vec<String> = self.modules.keys().cloned().collect();
         for key in &all_keys {
             if let Some(loaded) = self.modules.get(key) {
-                let imports = collect_imports(&loaded.module);
+                let imports = collect_imports(loaded.module_ref());
                 let mut new_deps: FxHashSet<String> = FxHashSet::default();
                 for (path, _) in imports {
                     new_deps.insert(module_path_to_file(&path));
@@ -458,8 +417,8 @@ impl ModuleLoader {
     }
 
     /// Returns the loaded module by cache key (key is the return value of `module_path_to_file`, e.g. `"std/io/File.frond"`).
-    pub fn get_module_by_key(&self, key: &str) -> Option<&Module<'static>> {
-        self.modules.get(key).map(|m| &m.module)
+    pub fn get_module_by_key<'a>(&'a self, key: &str) -> Option<&'a Module<'a>> {
+        self.modules.get(key).map(LoadedModule::module_ref)
     }
 
     /// Returns the cache keys of all loaded modules (in file-path form, e.g. `"std/io/File.frond"`).
@@ -500,10 +459,13 @@ impl ModuleLoader {
     /// Used by LSP didChange to update a single module without reloading everything.
     /// Returns true if the module was successfully parsed and cached.
     pub fn replace_module(&mut self, key: &str, source: &str) -> bool {
+        if key.starts_with("std/") || key.starts_with("builtin/") || restricted_path(key) {
+            return false;
+        }
         match parse_source(key, source) {
-            Ok((arena, source_owned, module)) => {
+            Ok(loaded) => {
+                let imports = collect_imports(loaded.module_ref());
                 // Update dep graph
-                let imports = collect_imports(&module);
                 let mut new_deps: FxHashSet<String> = FxHashSet::default();
                 for (path, _) in imports {
                     new_deps.insert(module_path_to_file(&path));
@@ -531,15 +493,9 @@ impl ModuleLoader {
 
                 // Compute exports and replace in cache.
                 // The old LoadedModule (if any) is dropped here, reclaiming its arena and source.
-                let exports = collect_exports(&module);
                 self.modules.insert(
                     key.to_string(),
-                    LoadedModule {
-                        _arena: arena,
-                        _source: source_owned,
-                        module,
-                        exports,
-                    },
+                    loaded,
                 );
                 true
             }
@@ -585,11 +541,8 @@ fn parent_directory(path: &str) -> String {
     }
 }
 
-/// Parses source code into a `Module<'static>`, owning the backing arena and source string.
-///
-/// Returns `(arena, source, module)` so the caller can keep them alive together — typically
-/// stored in a `LoadedModule` whose field drop order (reverse declaration) drops `module`
-/// before `_arena` and `_source`.
+/// Parses source code into an owned module entry. The AST lifetime is erased only
+/// while its source and bump arena are transferred into the same `LoadedModule`.
 ///
 /// On a fatal parse error, a `ParseError` is returned and all allocations are freed.
 /// Non-fatal parse errors (already recovered by the parser) are emitted to stderr as warnings
@@ -597,7 +550,7 @@ fn parent_directory(path: &str) -> String {
 fn parse_source(
     path: &str,
     source: &str,
-) -> Result<(Box<Bump>, Box<str>, Module<'static>), ParseError> {
+) -> Result<LoadedModule, ParseError> {
     let arena: Box<Bump> = Box::new(Bump::new());
     let source_owned: Box<str> = source.into();
 
@@ -610,9 +563,7 @@ fn parse_source(
         let mut sink = TokenCollector::new();
         lexer.tokenize_into(&mut sink);
         let tokens: Vec<Token> = sink.into_tokens();
-        let tokens_ref = arena_ref.alloc_slice_copy(&tokens);
-
-        let mut parser = Parser::new(tokens_ref, arena_ref, ErrorCollector::new());
+        let mut parser = Parser::new(tokens, arena_ref, ErrorCollector::new());
 
         match parser.parse_module(path_ref) {
             Ok(module) => {
@@ -626,7 +577,7 @@ fn parse_source(
                 // Safety: `module` contains `&'a str` references that point into `arena`
                 // (dynamically built strings, copied path) and `source_owned` (token lexemes).
                 // Both are returned alongside `module` and stored in the same `LoadedModule`,
-                // which drops fields in reverse declaration order — `module` is dropped before
+                // which drops fields in declaration order — `module` is dropped before
                 // `_arena` and `_source`. `Module` has no custom `Drop`; dropping it only
                 // frees `Vec` buffers (on the regular heap, not the arena) and drops `&str`
                 // references (no-ops), never dereferencing arena-allocated data.
@@ -636,7 +587,10 @@ fn parse_source(
         }
     };
 
-    Ok((arena, source_owned, module))
+    let exports = collect_exports(&module);
+    // SAFETY: the AST was parsed from arena and source_owned above, and both
+    // allocations are moved into the same owner that stores the erased AST.
+    Ok(unsafe { LoadedModule::from_parts(module, arena, source_owned, exports) })
 }
 
 /// Collects the public export symbols of a module.
@@ -714,4 +668,15 @@ pub fn collect_imports<'a>(
         }
     }
     imports
+}
+
+fn restricted_path(path: &str) -> bool {
+    let key = path.to_ascii_lowercase();
+    let module = key.strip_suffix(".frond").unwrap_or(&key);
+    module == "builtin" || module.starts_with("builtin/")
+        || module == "memory/target" || module.starts_with("memory/target/")
+        || module == "std/prelude" || module.starts_with("std/prelude/")
+        || module == "std/builtin" || module.starts_with("std/builtin/")
+        || (module.starts_with("std/")
+            && (!path.starts_with("std/") || module.split('/').any(|part| part == "internal")))
 }

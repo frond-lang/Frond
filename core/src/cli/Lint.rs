@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::process;
 
-use crate::tooling::Lint::{lint_file, LintConfig};
+use crate::tooling::Lint::{lint_file, lint_source, LintConfig};
 use crate::tooling::Lint::Report;
 
 use super::Manifest::find_project_root;
@@ -13,14 +13,13 @@ pub fn cmd_lint(path: Option<String>, format: Option<String>, deny: Option<Strin
     let config = LintConfig::default();
     let format_str = format.as_deref().unwrap_or("human");
 
-    let (diagnostics, _source_file) = if stdin {
+    let diagnostics = if stdin {
         let mut source = String::new();
         if io::stdin().read_to_string(&mut source).is_err() {
             eprintln!("error: failed to read from stdin");
             process::exit(1);
         }
-        let diags = lint_file_string("<stdin>", &source, &config);
-        (diags, "<stdin>".to_string())
+        lint_source("<stdin>", &source, &config)
     } else {
         // find_project_root() returns the project root directory (containing Root.toml),
         // so join "src" directly to get the default lint target (same as fmt).
@@ -35,15 +34,14 @@ pub fn cmd_lint(path: Option<String>, format: Option<String>, deny: Option<Strin
                 .unwrap_or_else(|| "src".to_string())
         });
         let target_path = std::path::Path::new(&target);
-        let all_diags = if target_path.is_file() {
+        if target_path.is_file() {
             lint_file(&target, &config)
         } else if target_path.is_dir() {
             lint_dir(&target, &config)
         } else {
             eprintln!("error: path not found: {}", target);
             process::exit(1);
-        };
-        (all_diags, target)
+        }
     };
 
     // Output
@@ -78,18 +76,4 @@ fn lint_dir(dir: &str, config: &LintConfig) -> Vec<crate::tooling::Common::Diagn
         }
     }
     all
-}
-
-/// Lint a source string directly (for --stdin).
-fn lint_file_string(filename: &str, source: &str, config: &LintConfig) -> Vec<crate::tooling::Common::Diagnostic::Diagnostic> {
-    // Write to a temp file, then lint it
-    let temp_path = format!("/tmp/lint_{}.frond", std::process::id());
-    let _ = fs::write(&temp_path, source);
-    let result = lint_file(&temp_path, config);
-    let _ = fs::remove_file(&temp_path);
-    // Fix source_file in diagnostics
-    result.into_iter().map(|mut d| {
-        d.source_file = filename.to_string();
-        d
-    }).collect()
 }

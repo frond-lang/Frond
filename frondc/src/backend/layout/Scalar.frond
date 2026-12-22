@@ -1,0 +1,381 @@
+import backend.Llvm
+import backend.Target.{current_module, target_aarch64, target_windows}
+import backend.runtime.Trap
+import backend.runtime.Externals.{external_fn}
+import syntax.Ast
+import types.Arena
+import types.Ty
+import std.collections.Map
+import std.ffi.FfiError
+
+pub fun ty_kind(t: Ty): i64 {
+    match t {
+        TBool => 2
+        TChar => 3
+        TI8 | TI16 | TI32 | TI64 | TI128 => 0
+        TU8 | TU16 | TU32 | TU64 | TU128 => 0
+        TIsize | TUsize => 0
+        TF16 | TF32 | TF64 | TF128 => 1
+        TVoid => 4
+        TStr => 5
+        TArray(_) => 6
+        TRecord(_) => 7
+        _ => -1
+    }
+}
+
+// Integer widths. char uses 32 bits.
+pub fun ty_bits(t: Ty): i64 {
+    match t {
+        TBool => 1
+        TChar => 32
+        TI8 | TU8 => 8
+        TI16 | TU16 => 16
+        TI32 | TU32 => 32
+        TI64 | TU64 | TIsize | TUsize => 64
+        _ => 128
+    }
+}
+
+pub fun ty_signed(t: Ty): bool {
+    match t {
+        TU8 | TU16 | TU32 | TU64 | TU128 | TUsize => false
+        TBool | TChar => false
+        _ => true
+    }
+}
+
+pub fun scalar_float_bits(t: Ty): i64 {
+    match t {
+        TF16 => 16
+        TF32 => 32
+        TF64 => 64
+        _ => 128
+    }
+}
+
+// All integer widths, including unsigned char code points, use the same integer conversion path.
+fun is_intish(t: Ty): bool {
+    val k = ty_kind(t)
+    k == 0 || k == 3
+}
+
+// LLVM types are context-scoped and interned by LLVM. The map only avoids repeated FFI calls.
+// Use the display name as the cache key and store handles through the map value channel.
+pub fun llty_key(t: Ty): str {
+    val k = ty_kind(t)
+    if k == 2 {
+        "i1"
+    } else if k == 3 {
+        "i32c"
+    } else if k == 0 {
+        "i{ty_bits(t)}"
+    } else if k == 1 {
+        "f{scalar_float_bits(t)}"
+    } else {
+        "?"
+    }
+}
+
+pub fun llty_for(lib: Lib, ctx: u64, cache: Map<str, u64>, t: Ty): Throw<u64, FfiError> {
+    val key = llty_key(t)
+    match cache.get(key) {
+        null => {}
+        h => { return Ok(h ?? 0) }
+    }
+    val k0 = ty_kind(t)
+    val built = if k0 == 2 {
+        Llvm.int_type(lib, ctx, 1u32)?
+    } else if k0 == 3 {
+        Llvm.int_type(lib, ctx, 32u32)?
+    } else if k0 == 0 {
+        Llvm.int_type(lib, ctx, ty_bits(t) as u32)?
+    } else if k0 == 1 {
+        if scalar_float_bits(t) == 16 {
+            Llvm.half_type(lib, ctx)?
+        } else if scalar_float_bits(t) == 32 {
+            Llvm.float_type(lib, ctx)?
+        } else if scalar_float_bits(t) == 64 {
+            Llvm.double_type(lib, ctx)?
+        } else {
+            Llvm.fp128_type(lib, ctx)?
+        }
+    } else {
+        throw FfiError(Other, "slice 0: unsupported type for LLVM lowering: {ty_variant_name(t)}")
+    }
+    cache.set(key, built)
+    Ok(built)
+}
+
+// Return a variant name for diagnostics when llty_for_h receives a non-scalar type.
+pub fun ty_variant_name(t: Ty): str {
+    match t {
+        TVoid => "TVoid"
+        TStr => "TStr"
+        TNull => "TNull"
+        TLib => "TLib"
+        TThrow(_) => "TThrow"
+        TChannel(_) => "TChannel"
+        TAsync(_) => "TAsync"
+        TLazy(_) => "TLazy"
+        TAtomic(_) => "TAtomic"
+        TSender(_) => "TSender"
+        TReceiver(_) => "TReceiver"
+        TForeignFn(_) => "TForeignFn"
+        TTimer(_) => "TTimer"
+        TArray(_) => "TArray"
+        TRef(_) => "TRef"
+        TFn(_) => "TFn"
+        TNullable(_) => "TNullable"
+        TAdt(_) => "TAdt"
+        TRecord(_) => "TRecord"
+        TTrait(_) => "TTrait"
+        TTraitObject(_) => "TTraitObject"
+        TModuleRef(_) => "TModuleRef"
+        TGeneric(_) => "TGeneric"
+        TNever => "TNever"
+        TTypeVar(_) => "TTypeVar"
+        TUnknown => "TUnknown"
+        _ => "?"
+    }
+}
+
+// ── Aggregate type mapping ──
+
+// Strings, arrays, records, multi-constructor ADTs, and nullable values use opaque pointers.
+pub fun is_agg_kind(k: i64): bool {
+    k >= 5 && k <= 16
+}
+
+pub fun opaque_ptr(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<u64, FfiError> {
+    match cache.get("ptr") {
+        null => {
+            val p = Llvm.ptr_type(lib, ctx)?
+            cache.set("ptr", p)
+            Ok(p)
+        }
+        h => Ok(h ?? 0)
+    }
+}
+
+pub fun tmp(): str {
+    // LLVM names temporary values in IR dumps when the builder receives an
+    // empty name. Formatting unique names is wasted work in normal emission.
+    ""
+}
+
+// Throw<u64, FfiError> must carry a valid LLVMValueRef even when the
+// expression has no value or control flow has already terminated.
+pub fun void_ir_value(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<u64, FfiError> {
+    Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, 0u64, false)
+}
+
+// Choose integer comparison predicates from operand signedness. Floating-point comparisons use ordered predicates,
+// so comparisons involving NaN return false.
+pub fun cmp_build(lib: Lib, builder: u64, operand_raw: Ty, lvc: u64, rvc: u64,
+    signed_pred: u32, float_pred: u32): Throw<u64, FfiError> {
+    if ty_kind(operand_raw) == 1 {
+        Llvm.build_fcmp(lib, builder, lvc, rvc, float_pred, tmp())
+    } else {
+        if ty_signed(operand_raw) {
+            Llvm.build_icmp(lib, builder, lvc, rvc, signed_pred, tmp())
+        } else {
+            val upred = if signed_pred == 40u32 {
+                36u32
+            } else if signed_pred == 38u32 {
+                34u32
+            } else if signed_pred == 41u32 {
+                37u32
+            } else if signed_pred == 39u32 {
+                35u32
+            } else {
+                signed_pred
+            }
+            Llvm.build_icmp(lib, builder, lvc, rvc, upred, tmp())
+        }
+    }
+}
+
+// NaN compares unequal to zero, including in a boolean conversion.
+pub fun conv_to_bool(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, v: u64, from_h: u32, name: str): Throw<u64, FfiError> {
+    val from = Arena.get(a, from_h)
+    val k = ty_kind(from)
+    if k == 2 {
+        Ok(v)
+    } else if k == 0 || k == 3 {
+        val zero = Llvm.const_int_str(lib, llty_for(lib, ctx, cache, from)?, "0", 10u8)?
+        Llvm.build_icmp(lib, builder, v, zero, 33u32, name)
+    } else if k == 1 {
+        val zero = Llvm.const_real_str(lib, llty_for(lib, ctx, cache, from)?, "0")?
+        Llvm.build_fcmp(lib, builder, v, zero, 14u32, name)
+    } else {
+        throw FfiError(Other, "slice 0: condition must be bool/int/float")
+    }
+}
+
+// The main return value uses the i32 ABI. Narrow integers are widened without sign extension; float returns are rejected.
+pub fun conv_to_i32(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
+    a: TypeArena, v: u64, from_h: u32, name: str): Throw<u64, FfiError> {
+    val from = Arena.get(a, from_h)
+    val k4 = ty_kind(from)
+    if k4 == 0 || k4 == 3 || k4 == 2 {
+        if ty_bits(from) == 32 {
+            return Ok(v)
+        }
+        val i32ty = llty_for(lib, ctx, cache, TI32)?
+        if ty_bits(from) < 32 {
+            Llvm.build_zext(lib, builder, v, i32ty, name)
+        } else {
+            Llvm.build_trunc(lib, builder, v, i32ty, name)
+        }
+    } else {
+        throw FfiError(Other, "slice 0: main must return an integer type (exit code) or void")
+    }
+}
+
+// Binary operations and compound assignments share scalar arithmetic emission.
+// LLVM sdiv and srem are both undefined for MIN / -1. Substituting
+// +1 in just that pair gives the wrapping quotient and a zero remainder.
+fun signed_divisor(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
+    lhs: u64, rhs: u64, raw: Ty): Throw<u64, FfiError> {
+    val ty = llty_for(lib, ctx, cache, raw)?
+    val one = Llvm.const_int(lib, ty, 1u64, false)?
+    val high = Llvm.const_int(lib, ty, (ty_bits(raw) - 1) as u64, false)?
+    val min = Llvm.build_shl(lib, b, one, high, "")?
+    val minus_one = Llvm.build_sub(lib, b, Llvm.const_null(lib, ty)?, one, "")?
+    val at_min = Llvm.build_icmp(lib, b, lhs, min, 32u32, "")?
+    val neg = Llvm.build_icmp(lib, b, rhs, minus_one, 32u32, "")?
+    val wrap = Llvm.build_and(lib, b, at_min, neg, "div.wrap")?
+    Llvm.build_select(lib, b, wrap, one, rhs, "divisor")
+}
+
+fun trap_if(lib: Lib, ctx: u64, builder: u64, fref: u64, condition: u64,
+    name: str): Throw<void, FfiError> {
+    val invalid = Llvm.append_block(lib, ctx, fref, "{name}.invalid")?
+    val valid = Llvm.append_block(lib, ctx, fref, "{name}.valid")?
+    Llvm.build_cond_br(lib, builder, condition, invalid, valid)?
+    Llvm.position_builder_at_end(lib, builder, invalid)?
+    Trap.emit_trap(lib, builder)?
+    Llvm.build_unreachable(lib, builder)?
+    Llvm.position_builder_at_end(lib, builder, valid)?
+    Ok(void)
+}
+
+// MinGW x86-64 libgcc returns TFmode via a hidden first parameter.
+// LLVM's generic fp128 libcalls expect xmm0 and omit the destination.
+pub fun indirect_quad(t: Ty): bool {
+    target_windows() && !target_aarch64() && match t { TF128 => true, _ => false }
+}
+
+fun quad_call(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, symbol: str,
+    params: u64[], args: u64[]): Throw<u64, FfiError> {
+    val ty = llty_for(lib, ctx, cache, TF128)?
+    val out = Llvm.build_alloca(lib, b, ty, "quad.out")?
+    val ft = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [opaque_ptr(lib, ctx, cache)?] ++ params, false)?
+    val callee = external_fn(lib, current_module(), cache, symbol, ft)?
+    Llvm.build_call2(lib, b, ft, callee, [out] ++ args, "")?
+    Llvm.build_load(lib, b, ty, out, "quad")
+}
+
+pub fun to_quad(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, v: u64, from: Ty): Throw<u64, FfiError> {
+    if ty_kind(from) == 1 {
+        val ty = llty_for(lib, ctx, cache, TF64)?
+        val arg = if scalar_float_bits(from) == 64 { v } else { Llvm.build_fpext(lib, b, v, ty, "double")? }
+        return quad_call(lib, ctx, b, cache, "__extenddftf2", [ty], [arg])
+    }
+    val prefix = if ty_signed(from) { "__float" } else { "__floatun" }
+    if ty_bits(from) == 128 {
+        val slot = Llvm.build_alloca(lib, b, llty_for(lib, ctx, cache, from)?, "quad.int")?
+        Llvm.build_store(lib, b, v, slot)?
+        return quad_call(lib, ctx, b, cache, prefix + "titf", [opaque_ptr(lib, ctx, cache)?], [slot])
+    }
+    val ty = llty_for(lib, ctx, cache, TI64)?
+    val arg = if ty_bits(from) == 64 { v } else if ty_signed(from) {
+        Llvm.build_sext(lib, b, v, ty, "")?
+    } else { Llvm.build_zext(lib, b, v, ty, "")? }
+    quad_call(lib, ctx, b, cache, prefix + "ditf", [ty], [arg])
+}
+
+pub fun cop_apply(lib: Lib, ctx: u64, builder: u64, fref: u64,
+    cache: Map<str, u64>, op: COp,
+    old: u64, rv: u64, ty_raw: Ty, shift_amount: u64, shift_raw: Ty,
+    name: str): Throw<u64, FfiError> {
+    val k = ty_kind(ty_raw)
+    if (op == DivA || op == ModA) && k != 1 {
+        val ty = llty_for(lib, ctx, cache, ty_raw)?
+        val invalid = Llvm.build_icmp(lib, builder, rv, Llvm.const_null(lib, ty)?, 32u32,
+            if op == DivA { "div.zero" } else { "mod.zero" })?
+        trap_if(lib, ctx, builder, fref, invalid, "arith.zero")?
+    }
+    if op == ShlA || op == ShrA {
+        val shift_ty = llty_for(lib, ctx, cache, shift_raw)?
+        val limit = Llvm.const_int(lib, shift_ty, ty_bits(ty_raw) as u64, false)?
+        val invalid = Llvm.build_icmp(lib, builder, shift_amount, limit, 35u32, "shift.range")?
+        trap_if(lib, ctx, builder, fref, invalid, "shift.range")?
+    }
+    cop_apply_unchecked(lib, ctx, builder, cache, op, old, rv, ty_raw, shift_amount, shift_raw, name)
+}
+
+// The caller has emitted the appropriate failure path before reaching this
+// operation. Keeping checks here would duplicate branches in generated code.
+pub fun cop_apply_unchecked(lib: Lib, ctx: u64, builder: u64,
+    cache: Map<str, u64>, op: COp,
+    old: u64, rv: u64, ty_raw: Ty, shift_amount: u64, shift_raw: Ty,
+    name: str): Throw<u64, FfiError> {
+    val k = ty_kind(ty_raw)
+    if k == 1 && indirect_quad(ty_raw) {
+        val symbol = match op {
+            AddA => "__addtf3", SubA => "__subtf3", MulA => "__multf3", DivA => "__divtf3", _ => ""
+        }
+        if symbol != "" {
+            val ty = llty_for(lib, ctx, cache, ty_raw)?
+            val ptr = opaque_ptr(lib, ctx, cache)?
+            val lhs = Llvm.build_alloca(lib, builder, ty, "quad.lhs")?
+            val rhs = Llvm.build_alloca(lib, builder, ty, "quad.rhs")?
+            Llvm.build_store(lib, builder, old, lhs)?
+            Llvm.build_store(lib, builder, rv, rhs)?
+            return quad_call(lib, ctx, builder, cache, symbol, [ptr, ptr], [lhs, rhs])
+        }
+    }
+    match op {
+        AddA => {
+            if k == 1 { Llvm.build_fadd(lib, builder, old, rv, name) }
+            else { Llvm.build_add(lib, builder, old, rv, name) }
+        },
+        SubA => {
+            if k == 1 { Llvm.build_fsub(lib, builder, old, rv, name) }
+            else { Llvm.build_sub(lib, builder, old, rv, name) }
+        },
+        MulA => {
+            if k == 1 { Llvm.build_fmul(lib, builder, old, rv, name) }
+            else { Llvm.build_mul(lib, builder, old, rv, name) }
+        },
+        DivA => {
+            if k == 1 { Llvm.build_fdiv(lib, builder, old, rv, name) }
+            else {
+                if ty_signed(ty_raw) {
+                    Llvm.build_sdiv(lib, builder, old,
+                        signed_divisor(lib, ctx, builder, cache, old, rv, ty_raw)?, name)
+                } else { Llvm.build_udiv(lib, builder, old, rv, name) }
+            }
+        },
+        ModA => {
+            if k == 1 { Llvm.build_frem(lib, builder, old, rv, name) }
+            else {
+                if ty_signed(ty_raw) {
+                    Llvm.build_srem(lib, builder, old,
+                        signed_divisor(lib, ctx, builder, cache, old, rv, ty_raw)?, name)
+                } else { Llvm.build_urem(lib, builder, old, rv, name) }
+            }
+        },
+        BitAndA => Llvm.build_and(lib, builder, old, rv, name),
+        BitOrA => Llvm.build_or(lib, builder, old, rv, name),
+        BitXorA => Llvm.build_xor(lib, builder, old, rv, name),
+        ShlA => Llvm.build_shl(lib, builder, old, rv, name),
+        ShrA => {
+            if ty_signed(ty_raw) { Llvm.build_ashr(lib, builder, old, rv, name) }
+            else { Llvm.build_lshr(lib, builder, old, rv, name) }
+        },
+    }
+}

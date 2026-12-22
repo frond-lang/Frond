@@ -1,18 +1,18 @@
 // Instant.frond — monotonic clock (synchronous)
 //
 // Design doc §5.4: Instant newtype + monotonic clock operations
-// Instant is based on CLOCK_MONOTONIC, suitable for measuring time intervals (unaffected by system time adjustments).
+// Uses QueryPerformanceCounter on Windows and CLOCK_MONOTONIC on Linux and macOS.
 // Synchronous implementation (cheap syscall, making it async would be more verbose) — decision S04.
 // When passing across coroutines, deep copying the i128 internal value is legal — decision S12.
 
 pub type Instant = Instant(nanos: i128) {
     // ─── Time intervals ──────────────────────────────────────────────────────
 
-    // The length of time from now to this
-    /// Raw nanoseconds since the epoch clock (perf harnesses / external
-    /// interop); the positional field stays private.
+    /// Nanoseconds from the monotonic clock's unspecified origin.
+    /// Compare readings from the same clock to measure an interval.
     pub fun ns(): i128 { nanos }
 
+    // Time since this instant.
     pub fun elapsed(): Duration {
         Duration(__instant_now_ns() - nanos)
     }

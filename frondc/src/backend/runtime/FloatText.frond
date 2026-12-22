@@ -1,0 +1,151 @@
+import backend.Llvm
+import backend.Target.{current_module, target_windows}
+import backend.layout.Scalar.{llty_for, opaque_ptr, scalar_float_bits}
+import backend.runtime.Alloc.{alloc_buffer, call_alloc_dyn, check_range, release_buffer}
+import backend.runtime.Externals.{external_fn, has_external, register_external, runtime_fn}
+import backend.runtime.Tracing.{root_value}
+import std.collections.Map
+import types.Arena
+import types.Ty
+import std.ffi.FfiError
+
+// Raw.str passes a length-delimited string and a one-byte status array.
+// A private NUL-terminated copy is needed even for slices of string literals.
+pub fun emit_float_parser(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, name: str): Throw<void, FfiError> {
+    if has_external(name) { return Ok(void) }
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val byte = llty_for(lib, ctx, cache, TU8)?
+    val zero = Llvm.const_null(lib, word)?
+    val one = Llvm.const_int(lib, word, 1u64, false)?
+    val b = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, b)
+    if name == "__fp_f128_from_bits" {
+        val ft = Llvm.function_type(lib, Llvm.void_type(lib, ctx)?, [word, word, ptr, word], false)?
+        val func = Llvm.add_function(lib, current_module(), name, ft)?
+        Llvm.set_linkage_private(lib, func)?
+        Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, func, "entry")?)?
+        check_range(lib, ctx, b, func, Llvm.get_param(lib, func, 3u32)?, zero, one)?
+        val out = Llvm.get_param(lib, func, 2u32)?
+        val wide = Llvm.int_type(lib, ctx, 128u32)?
+        val hi = Llvm.build_zext(lib, b, Llvm.get_param(lib, func, 0u32)?, wide, "hi")?
+        val lo = Llvm.build_zext(lib, b, Llvm.get_param(lib, func, 1u32)?, wide, "lo")?
+        val upper = Llvm.build_shl(lib, b, hi, Llvm.const_int(lib, wide, 64u64, false)?, "upper")?
+        Llvm.build_store(lib, b, Llvm.build_or(lib, b, upper, lo, "quad.bits")?, out)?
+        Llvm.build_ret_void(lib, b)?
+        val u = Arena.from_scalar_name(a, "u64")
+        register_external(name, func, ft, [u, u, Arena.make_array(a, Arena.from_scalar_name(a, "f128"), null)], true)
+        return Ok(void)
+    }
+    val single = name == "__fp_parse_f32"
+    val half = name == "__fp_parse_f16"
+    if !single && !half && name != "__fp_parse_f64" { throw FfiError(Other, "unknown float primitive " + name) }
+    val real = llty_for(lib, ctx, cache, if single { TF32 } else { TF64 })?
+    val ret = if half { llty_for(lib, ctx, cache, TU16)? } else { real }
+    val ft = Llvm.function_type(lib, ret, [ptr, word, ptr, word], false)?
+    val func = Llvm.add_function(lib, current_module(), name, ft)?
+    Llvm.set_linkage_private(lib, func)?
+    Llvm.position_builder_at_end(lib, b, Llvm.append_block(lib, ctx, func, "entry")?)?
+    val src = Llvm.get_param(lib, func, 0u32)?
+    val n = Llvm.get_param(lib, func, 1u32)?
+    val status = Llvm.get_param(lib, func, 2u32)?
+    check_range(lib, ctx, b, func, Llvm.get_param(lib, func, 3u32)?, zero, one)?
+    val end_slot = Llvm.build_alloca(lib, b, ptr, "parse.end")?
+    val buf = alloc_buffer(lib, b, Llvm.build_add(lib, b, n, one, "terminated.size")?)?
+    Llvm.build_memcpy(lib, b, buf, src, n)?
+    val limit = Llvm.build_inbounds_gep2(lib, b, byte, buf, [n], "limit")?
+    Llvm.build_store(lib, b, Llvm.const_null(lib, byte)?, limit)?
+    // The legacy Windows CRT lacks C99 hex floats. Use the implementation
+    // provided by the target MinGW toolchain, including its direct strtof.
+    val prefix = if target_windows() { "__mingw_" } else { "" }
+    val symbol = prefix + (if single { "strtof" } else { "strtod" })
+    val sig = Llvm.function_type(lib, real, [ptr, ptr], false)?
+    val parse = external_fn(lib, current_module(), cache, symbol, sig)?
+    val value = Llvm.build_call2(lib, b, sig, parse, [buf, end_slot], "parsed")?
+    val end = Llvm.build_load(lib, b, ptr, end_slot, "parsed.end")?
+    val complete = Llvm.build_icmp(lib, b, end, limit, 32u32, "complete")?
+    val first = Llvm.build_load(lib, b, byte, buf, "first")?
+    val token = Llvm.build_icmp(lib, b, first, Llvm.const_int(lib, byte, 32u64, false)?, 34u32, "token")?
+    val valid = Llvm.build_and(lib, b, complete, token, "valid")?
+    val plus = Llvm.build_icmp(lib, b, first, Llvm.const_int(lib, byte, 43u64, false)?, 32u32, "plus")?
+    val minus = Llvm.build_icmp(lib, b, first, Llvm.const_int(lib, byte, 45u64, false)?, 32u32, "minus")?
+    val pos = Llvm.build_select(lib, b, Llvm.build_or(lib, b, plus, minus, "signed")?, one, zero, "start")?
+    val start = Llvm.build_inbounds_gep2(lib, b, byte, buf, [pos], "unsigned")?
+    val c = Llvm.build_load(lib, b, byte, start, "initial")?
+    val lower = Llvm.build_or(lib, b, c, Llvm.const_int(lib, byte, 32u64, false)?, "lower")?
+    val numeric = Llvm.build_icmp(lib, b, lower, Llvm.const_int(lib, byte, 105u64, false)?, 33u32, "not.inf")?
+    release_buffer(lib, ctx, b, cache, buf)?
+    val width = if half { 16u32 } else if single { 32u32 } else { 64u32 }
+    val it = Llvm.int_type(lib, ctx, width)?
+    val rounded = if half { Llvm.build_fptrunc(lib, b, value, llty_for(lib, ctx, cache, TF16)?, "half")? } else { value }
+    val bits = Llvm.build_bitcast(lib, b, rounded, it, "bits")?
+    val mask = if half { 0x7fffu64 } else if single { 0x7fffffffu64 } else { 0x7fffffffffffffffu64 }
+    val inf = if half { 0x7c00u64 } else if single { 0x7f800000u64 } else { 0x7ff0000000000000u64 }
+    val mag = Llvm.build_and(lib, b, bits, Llvm.const_int(lib, it, mask, false)?, "magnitude")?
+    val infinite = Llvm.build_icmp(lib, b, mag, Llvm.const_int(lib, it, inf, false)?, 32u32, "infinite")?
+    val overflow = Llvm.build_and(lib, b, numeric, infinite, "overflow")?
+    val code = Llvm.build_select(lib, b, overflow, Llvm.const_int(lib, byte, 2u64, false)?,
+        Llvm.const_int(lib, byte, 1u64, false)?, "code")?
+    Llvm.build_store(lib, b, Llvm.build_select(lib, b, valid, code, Llvm.const_null(lib, byte)?, "status")?, status)?
+    Llvm.build_ret(lib, b, if half { bits } else { value })?
+    register_external(name, func, ft, [Arena.from_scalar_name(a, "str"),
+        Arena.make_array(a, Arena.from_scalar_name(a, "u8"), null)], false)
+    Ok(void)
+}
+
+// Keep scratch space in one private formatter per width. The target module
+// receives the original IEEE bits, so no target needs a quad-precision C ABI.
+pub fun float_string_ir(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
+    v: u64, source: Ty): Throw<u64, FfiError> {
+    val width = scalar_float_bits(source)
+    val key = "frond_decimal_f{width}"
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val ft = Llvm.function_type(lib, ptr, [llty_for(lib, ctx, cache, source)?], false)?
+    var func = cache.get(key) ?? 0u64
+    if func == 0 {
+        func = emit_formatter(lib, ctx, cache, key, ft, width, ptr)?
+        cache.set(key, func)
+    }
+    val result = Llvm.build_call2(lib, b, ft, func, [v], "float.text")?
+    root_value(lib, result)?
+    Ok(result)
+}
+
+fun emit_formatter(lib: Lib, ctx: u64, cache: Map<str, u64>, key: str, ft: u64,
+    width: i64, ptr: u64): Throw<u64, FfiError> {
+    val func = Llvm.add_function(lib, current_module(), key, ft)?
+    Llvm.set_linkage_private(lib, func)?
+    val builder = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, builder)
+    Llvm.position_builder_at_end(lib, builder, Llvm.append_block(lib, ctx, func, "entry")?)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val byte = llty_for(lib, ctx, cache, TU8)?
+    val it = Llvm.int_type(lib, ctx, width as u32)?
+    val bits = Llvm.build_bitcast(lib, builder, Llvm.get_param(lib, func, 0u32)?, it, "bits")?
+    var lo = bits
+    var hi = Llvm.const_null(lib, word)?
+    if width < 64 { lo = Llvm.build_zext(lib, builder, bits, word, "lo")? }
+    if width == 128 {
+        lo = Llvm.build_trunc(lib, builder, bits, word, "lo")?
+        val upper = Llvm.build_lshr(lib, builder, bits, Llvm.const_int(lib, it, 64u64, false)?, "upper")?
+        hi = Llvm.build_trunc(lib, builder, upper, word, "hi")?
+    }
+    // 4*m+2 times 5^(-e) takes at most 11566 decimal digits for
+    // binary128, 770 for binary64, 114 for binary32 and 23 for binary16.
+    val stride = match width { 128 => 5184u64, 64 => 352u64, 32 => 64u64, _ => 16u64 }
+    val capacity = match width { 128 => 5024u64, 64 => 352u64, 32 => 64u64, _ => 24u64 }
+    val work = Llvm.build_alloca(lib, builder, Llvm.array_type2(lib, word, stride * 3 / 8)?, "limbs")?
+    val out = Llvm.build_alloca(lib, builder, Llvm.array_type2(lib, byte, capacity)?, "digits")?
+    val sig = Llvm.function_type(lib, word, [ptr, ptr, word, word, word, word], false)?
+    val format = runtime_fn(lib, current_module(), "__frond_float_text", sig)?
+    val n = Llvm.build_call2(lib, builder, sig, format,
+        [out, work, Llvm.const_int(lib, word, stride, false)?, lo, hi,
+            Llvm.const_int(lib, word, width as u64, false)?], "length")?
+    val header = Llvm.const_int(lib, word, 8u64, false)?
+    val result = call_alloc_dyn(lib, builder, cache, Llvm.build_add(lib, builder, n, header, "size")?)?
+    Llvm.build_store(lib, builder, n, result)?
+    val payload = Llvm.build_inbounds_gep2(lib, builder, byte, result, [header], "payload")?
+    Llvm.build_memcpy(lib, builder, payload, out, n)?
+    Llvm.build_ret(lib, builder, result)?
+    Ok(func)
+}

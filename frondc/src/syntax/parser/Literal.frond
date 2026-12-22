@@ -1,0 +1,392 @@
+// Numeric suffixes, character decoding, and string-interpolation detection.
+import std.collections.List
+
+// ── Numeric and character-literal helpers ──
+
+fun is_du(ch: u8): bool { (ch >= (48 as u8) && ch <= (57 as u8)) || ch == (95 as u8) }
+
+fun is_hu(ch: u8): bool {
+    is_du(ch) || (ch >= (97 as u8) && ch <= (102 as u8)) || (ch >= (65 as u8) && ch <= (70 as u8))
+}
+
+pub type SplitRes = SplitRes(pub num: str, pub suffix: str?)
+
+pub fun split_int_suffix(raw: str): SplitRes {
+    val b = raw.bytes()
+    val blen = b.len() as i64
+    var i: i64 = 0
+    if blen > 2 && b[0 as usize] == (48 as u8) {
+        val p = b[1 as usize]
+        if p == (120 as u8) || p == (88 as u8) || p == (111 as u8) || p == (79 as u8)
+            || p == (98 as u8) || p == (66 as u8) {
+            i = 2
+        }
+    }
+    while i < blen && is_du(b[i as usize]) {
+        i = i + 1
+    }
+    if i < blen && blen > 2 && b[0 as usize] == (48 as u8) {
+        val p = b[1 as usize]
+        if p == (120 as u8) || p == (88 as u8) {
+            while i < blen && is_hu(b[i as usize]) {
+                i = i + 1
+            }
+        }
+    }
+    val num = (b[0 as usize..i as usize]) as str
+    val suffix = if i < blen { (b[i as usize..blen as usize]) as str } else { null }
+    SplitRes(num, suffix)
+}
+
+pub fun split_float_suffix(raw: str): SplitRes {
+    val b = raw.bytes()
+    val n = b.len() as i64
+    var i: i64 = 0
+    if n > 2 && b[0] == (48 as u8) && (b[1] == (120 as u8) || b[1] == (88 as u8)) {
+        i = 2
+        while i < n && is_hu(b[i as usize]) {
+            i = i + 1
+        }
+        if i < n && b[i as usize] == (46 as u8) {
+            i = i + 1
+            while i < n && is_hu(b[i as usize]) {
+                i = i + 1
+            }
+        }
+        if i < n && (b[i as usize] == (112 as u8) || b[i as usize] == (80 as u8)) {
+            i = i + 1
+            if i < n && (b[i as usize] == (43 as u8) || b[i as usize] == (45 as u8)) {
+                i = i + 1
+            }
+            while i < n && is_du(b[i as usize]) {
+                i = i + 1
+            }
+        }
+    } else {
+        while i < n && is_du(b[i as usize]) {
+            i = i + 1
+        }
+        if i < n && b[i as usize] == (46 as u8) {
+            i = i + 1
+            while i < n && is_du(b[i as usize]) {
+                i = i + 1
+            }
+        }
+        if i < n && (b[i as usize] == (101 as u8) || b[i as usize] == (69 as u8)) {
+            i = i + 1
+            if i < n && (b[i as usize] == (43 as u8) || b[i as usize] == (45 as u8)) {
+                i = i + 1
+            }
+            while i < n && is_du(b[i as usize]) {
+                i = i + 1
+            }
+        }
+    }
+    if i < n {
+        SplitRes((b[0 as usize..i as usize]) as str, (b[i as usize..n as usize]) as str)
+    } else {
+        SplitRes(raw, null)
+    }
+}
+
+// Parse an unsigned decimal integer. Return null for empty input or a non-digit.
+pub fun parse_u64(s: str): i64? {
+    val b = s.bytes()
+    if b.len() == 0 {
+        return null
+    }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < b.len() as i64 {
+        val c = b[i as usize]
+        if (c as i64) < 48 || (c as i64) > 57 {
+            return null
+        }
+        v = v * 10 + (c as i64) - 48
+        i = i + 1
+    }
+    v
+}
+
+fun hex_val(ch: u8): i64 {
+    if ch >= (48 as u8) && ch <= (57 as u8) {
+        (ch as i64) - 48
+    } else if ch >= (97 as u8) && ch <= (102 as u8) {
+        (ch as i64) - 87
+    } else {
+        (ch as i64) - 55
+    }
+}
+
+// Decode the first UTF-8 scalar in b starting at pos. Return its code point and byte length.
+pub type U8Dec = U8Dec(pub cp: i64, pub len: i64)
+
+pub fun decode_utf8(b: u8[], pos: i64): U8Dec {
+    val c = b[pos as usize]
+    if c < (128 as u8) {
+        return U8Dec(c as i64, 1)
+    }
+    if c < (224 as u8) {
+        return U8Dec(((c as i64) - 192) * 64 + ((b[(pos + 1) as usize] as i64) - 128), 2)
+    }
+    if c < (240 as u8) {
+        return U8Dec(((c as i64) - 224) * 4096 + ((b[(pos + 1) as usize] as i64) - 128) * 64 + ((b[(pos + 2) as usize] as i64) - 128), 3)
+    }
+    U8Dec(((c as i64) - 240) * 262144 + ((b[(pos + 1) as usize] as i64) - 128) * 4096 + ((b[(pos + 2) as usize] as i64) - 128) * 64 + ((b[(pos + 3) as usize] as i64) - 128), 4)
+}
+
+// Encode a scalar as UTF-8 and append the bytes to the list.
+fun push_codepoint(out: List<u8>, cp: i64): void {
+    if cp < 128 {
+        out.push((cp as u8))
+    } else if cp < 2048 {
+        out.push(((192 + cp / 64) as u8))
+        out.push(((128 + cp % 64) as u8))
+    } else if cp < 65536 {
+        out.push(((224 + cp / 4096) as u8))
+        out.push(((128 + (cp / 64) % 64) as u8))
+        out.push(((128 + cp % 64) as u8))
+    } else {
+        out.push(((240 + cp / 262144) as u8))
+        out.push(((128 + (cp / 4096) % 64) as u8))
+        out.push(((128 + (cp / 64) % 64) as u8))
+        out.push(((128 + cp % 64) as u8))
+    }
+}
+
+// Decode a character-literal lexeme into a Unicode scalar value.
+pub fun parse_char_value(lexeme: str): i64 {
+    val lb = lexeme.bytes()
+    if lb.len() < 3 {
+        return 0
+    }
+    val content = lb[1 as usize..(lb.len() - 1) as usize]
+    if content.len() == 0 {
+        return 0
+    }
+    val b = content
+    if b[0 as usize] == (92 as u8) {
+        if content.len() < 2 {
+            return 0
+        }
+        val e = b[1 as usize]
+        if e == (110 as u8) { return 10 }
+        if e == (116 as u8) { return 9 }
+        if e == (114 as u8) { return 13 }
+        if e == (92 as u8) { return 92 }
+        if e == (39 as u8) { return 39 }
+        if e == (48 as u8) { return 0 }
+        if e == (117 as u8) {
+            // \uXXXX or \u{XXXX}
+            if content.len() > 2 && b[2 as usize] == (123 as u8) {
+                var close: i64 = 3
+                while close < content.len() as i64 && b[close as usize] != (125 as u8) {
+                    close = close + 1
+                }
+                if close > 3 {
+                    var v: i64 = 0
+                    var k: i64 = 3
+                    while k < close {
+                        v = v * 16 + hex_val(b[k as usize])
+                        k = k + 1
+                    }
+                    return v
+                }
+                return 0
+            } else if content.len() >= 6 {
+                var v: i64 = 0
+                var k: i64 = 2
+                while k < 6 {
+                    v = v * 16 + hex_val(b[k as usize])
+                    k = k + 1
+                }
+                return v
+            }
+            return 0
+        }
+        if e == (120 as u8) {
+            if content.len() >= 4 {
+                return hex_val(b[2 as usize]) * 16 + hex_val(b[3 as usize])
+            }
+            return 0
+        }
+        return e as i64
+    }
+    // For non-ASCII input, decode the first complete UTF-8 scalar.
+    decode_utf8(b, 0).cp
+}
+
+// Check whether a string-literal lexeme contains an interpolation expression.
+pub fun contains_interpolation(raw: str): bool {
+    val b = raw.bytes()
+    val n = b.len() as i64
+    if n < 2 {
+        return false
+    }
+    var i: i64 = 1
+    while i < n - 1 {
+        if b[i as usize] == (92 as u8) {
+            if i + 1 < n && b[(i + 1) as usize] == (117 as u8) {
+                i = i + 2
+                if i < n && b[i as usize] == (123 as u8) {
+                    while i < n && b[i as usize] != (125 as u8) {
+                        i = i + 1
+                    }
+                    if i < n {
+                        i = i + 1
+                    }
+                } else {
+                    i = i + 4
+                }
+                continue
+            }
+            if i + 1 < n && b[(i + 1) as usize] == (120 as u8) {
+                i = i + 4
+                continue
+            }
+            i = i + 2
+            continue
+        }
+        if b[i as usize] == (123 as u8) {
+            if i + 1 < n - 1 && b[(i + 1) as usize] == (123 as u8) {
+                i = i + 2
+                continue
+            }
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Convert a scalar to str for error-literal previews and similar diagnostics.
+pub fun codepoint_to_str(cp: i64): str {
+    val out = List.empty()
+    push_codepoint(out, cp)
+    out.as_array() as str
+}
+
+// Return whether a string is empty or contains only whitespace.
+pub fun is_trim_empty(s: str): bool {
+    val b = s.bytes()
+    var i: i64 = 0
+    while i < b.len() as i64 {
+        val c = b[i as usize]
+        if !(c == (32 as u8) || c == (9 as u8) || c == (10 as u8) || c == (13 as u8)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fun unescape_string(text: str): str {
+    val b = text.bytes()
+    val blen = b.len() as i64
+    // Fast path: no escapes and no {{ }} sequences.
+    var i: i64 = 0
+    var slow = false
+    while i < blen {
+        if b[i as usize] == (92 as u8) {
+            slow = true
+            break
+        }
+        if b[i as usize] == (123 as u8) && i + 1 < blen && b[(i + 1) as usize] == (123 as u8) {
+            slow = true
+            break
+        }
+        if b[i as usize] == (125 as u8) && i + 1 < blen && b[(i + 1) as usize] == (125 as u8) {
+            slow = true
+            break
+        }
+        i = i + 1
+    }
+    if !slow {
+        return text
+    }
+    // Slow path for strings that need escape or interpolation processing.
+    val out = List.empty()
+    var j: i64 = 0
+    while j < blen {
+        if b[j as usize] == (92 as u8) && j + 1 < blen {
+            val e = b[(j + 1) as usize]
+            if e == (110 as u8) {
+                out.push((10 as u8))
+                j = j + 2
+            } else if e == (116 as u8) {
+                out.push((9 as u8))
+                j = j + 2
+            } else if e == (114 as u8) {
+                out.push((13 as u8))
+                j = j + 2
+            } else if e == (92 as u8) {
+                out.push((92 as u8))
+                j = j + 2
+            } else if e == (34 as u8) {
+                out.push((34 as u8))
+                j = j + 2
+            } else if e == (123 as u8) {
+                out.push((123 as u8))
+                j = j + 2
+            } else if e == (125 as u8) {
+                out.push((125 as u8))
+                j = j + 2
+            } else if e == (48 as u8) {
+                out.push((0 as u8))
+                j = j + 2
+            } else if e == (117 as u8) {
+                j = j + 2
+                if j < blen && b[j as usize] == (123 as u8) {
+                    j = j + 1
+                    var cp: i64 = 0
+                    while j < blen && b[j as usize] != (125 as u8) {
+                        cp = cp * 16 + hex_val(b[j as usize])
+                        j = j + 1
+                    }
+                    j = j + 1
+                    push_codepoint(out, cp)
+                } else {
+                    var cp: i64 = 0
+                    var k: i64 = 0
+                    val lim = if j + 4 < blen { j + 4 } else { blen }
+                    while j < lim && k < 4 {
+                        cp = cp * 16 + hex_val(b[j as usize])
+                        j = j + 1
+                        k = k + 1
+                    }
+                    push_codepoint(out, cp)
+                }
+            } else if e == (120 as u8) {
+                j = j + 2
+                var cp: i64 = 0
+                var k: i64 = 0
+                val lim = if j + 2 < blen { j + 2 } else { blen }
+                while j < lim && k < 2 {
+                    cp = cp * 16 + hex_val(b[j as usize])
+                    j = j + 1
+                    k = k + 1
+                }
+                push_codepoint(out, cp)
+            } else {
+                out.push(b[j as usize])
+                j = j + 1
+            }
+        } else if b[j as usize] == (123 as u8) && j + 1 < blen && b[(j + 1) as usize] == (123 as u8) {
+            out.push((123 as u8))
+            j = j + 2
+        } else if b[j as usize] == (125 as u8) && j + 1 < blen && b[(j + 1) as usize] == (125 as u8) {
+            out.push((125 as u8))
+            j = j + 2
+        } else {
+            // Pass through the complete UTF-8 scalar unchanged.
+            val d = decode_utf8(b, j)
+            var k: i64 = 0
+            while k < d.len && j + k < blen {
+                out.push(b[(j + k) as usize])
+                k = k + 1
+            }
+            j = j + d.len
+        }
+    }
+    out.as_array() as str
+}

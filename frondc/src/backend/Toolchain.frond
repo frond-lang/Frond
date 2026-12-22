@@ -1,0 +1,157 @@
+// Resolve LLVM and linker resources for local compilation.
+// FRONDC_TOOLCHAIN can override the default assets/toolchain directory.
+//
+// Use the lld flavor argument to select the target linker. The default linkview is bundled with the toolchain;
+// use --linkview to provide CRT and system-library directories for another target.
+import std.io.Console.{println}
+import std.io.Fs
+import std.io.Path
+import std.os.Env
+import std.os.Info
+import std.os.Proc
+import std.core.types.Str
+import backend.runtime.System.{uses_network_runtime}
+import std.ffi.FfiError
+
+fun is_standalone_compiler(exe: Path): bool {
+    match exe.filename() {
+        "fronc" => true,
+        "fronc.exe" => true,
+        "fronc.bin" => true,
+        _ => false,
+    }
+}
+
+pub fun toolchain_dir(): str {
+    val env = Env.get("FRONDC_TOOLCHAIN")
+    if env != "" {
+        return env
+    }
+    // Standalone releases contain `bin/fronc` and `assets/toolchain` at the
+    // package root. Resolve that location from the executable so callers do
+    // not need to run the compiler from the distribution directory.
+    match Proc.executable() {
+        Ok(exe) => {
+            if is_standalone_compiler(exe) {
+                match exe.parent() {
+                    null => {}
+                    bin => match bin.parent() {
+                        null => {}
+                        root => { return root.join_str("assets/toolchain").to_str() }
+                    }
+                }
+            }
+        }
+        Error(_) => {}
+    }
+    "assets/toolchain"
+}
+
+// The LLVM shared library is a toolchain asset with a stable logical name and a platform-specific extension under lib/.
+// Lib identifies it by contents, so the extension does not matter. Development and release use the same path; in release,
+// Assets.extract first places the asset in the resolved directory.
+pub fun open_llvm(): Throw<Lib, FfiError> {
+    val os = Info.os_name()
+    val file = if os == "windows" {
+        "llvm.dll"
+    } else if os == "macos" {
+        "llvm.dylib"
+    } else {
+        "llvm.so"
+    }
+    Lib.open(toolchain_dir() + "/lib/" + file)
+}
+
+// Neither libSystem nor the Windows ARM64 MinGW runtime provides every
+// binary128 helper. Smaller link views can omit this archive when unused.
+async fun float_builtins(view: str): Async<str[]> {
+    val archive = view + "/libcompiler_builtins.a"
+    match Fs.exists(Path.from(archive)).await() {
+        Ok(true) => [archive],
+        _ => [],
+    }
+}
+
+async fun link_args(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): Async<str[]> {
+    val view = if linkview == "" { tc + "/linkview" } else { linkview }
+    val os = if Str.contains(target, "windows") { "windows" }
+        else if Str.contains(target, "apple") { "macos" } else { "linux" }
+    if target == "x86_64-pc-windows-msvc" {
+        return ["-flavor", "link", obj,
+                "/libpath:" + view,
+                "libcmt.lib", "libvcruntime.lib", "libucrt.lib", "kernel32.lib",
+                "/entry:mainCRTStartup", "/subsystem:console", "/out:" + exe]
+    }
+    if os == "macos" {
+        val a = if arch == "aarch64" { "arm64" } else { "x86_64" }
+        // Older toolchain packages only contain a README in linkview.
+        val sdk = Env.get("SDKROOT")
+        val sdk_args: str[] = if sdk == "" { [] } else { ["-syslibroot", sdk] }
+        val builtins = float_builtins(view).await()
+        return ["-flavor", "darwin", obj,
+                "-arch", a, "-platform_version", "macos", "11.0", "15.0"]
+                ++ sdk_args ++ ["-L", view, "-lSystem"] ++ builtins ++ ["-o", exe]
+    }
+    if os == "windows" {
+        val sockets: str[] = if uses_network_runtime() { [view + "/libws2_32.a"] } else { [] }
+        val builtins: str[] = if arch == "aarch64" { float_builtins(view).await() } else { [] }
+        // MinGW startup code expects lld to define the constructor and destructor lists.
+        return ["-flavor", "link", "/lldmingw", obj,
+                view + "/crt2.o",
+                view + "/libmingw32.a",
+                view + "/libmingwex.a",
+                view + "/libgcc.a",
+                view + "/libmsvcrt.a",
+                view + "/libkernel32.a"] ++ builtins ++ sockets ++ [
+                "/entry:mainCRTStartup", "/subsystem:console",
+                "/out:" + exe]
+    }
+    val loader = if arch == "aarch64" {
+        "/lib/ld-linux-aarch64.so.1"
+    } else {
+        "/lib64/ld-linux-x86-64.so.2"
+    }
+    return ["-flavor", "gnu", obj,
+            view + "/Scrt1.o",
+            view + "/crti.o",
+            view + "/crtn.o",
+            view + "/libc.so.6",
+            view + "/libc_nonshared.a",
+            view + "/libgcc.a",
+            "--as-needed", view + "/libdl.so.2",
+            "-pie",
+            "-dynamic-linker", loader,
+            "-o", exe]
+}
+
+// Print each lld diagnostic line after a link failure to help locate problems in the object file or linker arguments.
+pub async fun link(tc: str, target: str, arch: str, obj: str, exe: str, linkview: str): Async<Throw<i32, str>> {
+    val args = link_args(tc, target, arch, obj, exe, linkview).await()
+    val out = match Proc.capture(tc + "/bin/lld", args) {
+        Ok(o) => o,
+        Error(e) => throw "spawn lld failed: {e.message}",
+    }
+    if out.exit_code != 0 {
+        val lines = Str.split(out.output, "\n")
+        var li: usize = 0
+        while li < lines.len() && li < 12 {
+            val line = lines[li]
+            if line.len() > 0 {
+                println("lld| {line}")
+            }
+            li = li + 1
+        }
+    }
+    Ok(out.exit_code)
+}
+
+pub fun run(exe: str): Throw<i32, str> {
+    val proc = match Proc.spawn("./" + exe, []) {
+        Ok(p) => p,
+        Error(e) => throw "spawn {exe} failed: {e.message}",
+    }
+    match proc.wait() {
+        Ok(rc) => Ok(rc),
+        Error(e) => throw "wait {exe} failed: {e.message}",
+    }
+}

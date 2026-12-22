@@ -22,11 +22,54 @@ impl<'a> InferContext<'a> {
             for e in errors {
                 self.sema_result.add_error(e);
             }
+            // 方案 B 零静默收尾(check 期局部注解位):裸类型名既未注册
+            // 也不在本模块 pending 集(前向引用)时,历史上静默造成 Adt
+            // (`val t: Fmt` 无声通过)—— 报 unknown type。只在局部注解
+            // 位检查:predeclare/早期 populate 的签名解析存在合法的跨
+            // 模块时序前向引用,不能上解析干道。
+            if let crate::ast::Ast::TypeNode::Named { name } = &ast.ty(ta).node {
+                if !name.contains('.') {
+                    // 内建豁免:标量/str/void/Lib 经 concrete 表解析,
+                    // trait 在 trait 注册表 —— 均不落 type_defs。
+                    let builtin_like = super::Helpers::name_to_concrete(&**name).is_some()
+                        || &**name == "Lib"
+                        || &**name == "str"
+                        || &**name == "void"
+                        || &**name == "null"
+                        || self.sema_result.get_trait_def(&**name).is_some();
+                    if !builtin_like {
+                    let canonical = self.sema_result.resolve_type_key(&**name);
+                    let registered =
+                        self.sema_result.get_type_def(canonical.as_str()).is_some();
+                    let pending_own = self
+                        .sema_result
+                        .pending_own_types
+                        .iter()
+                        .any(|t| t == &**name);
+                    if !registered && !pending_own {
+                        let span = ast.ty(ta).span;
+                        self.add_error_at(
+                            &format!("unknown type '{}'", &**name),
+                            span.line,
+                            span.column,
+                        );
+                    }
+                    }
+                }
+            }
         }
         let expected_ty = type_annotation.map(|ta| self.type_from_ast(ta, ast));
         let val_ty = self.infer_expr(value, ast, env, expected_ty);
         let bind_ty = if let Some(ta) = type_annotation {
             let annot_ty = self.type_from_ast(ta, ast);
+            if let Some(mismatch) = self.fixed_array_length_mismatch(annot_ty, val_ty) {
+                let span = ast.ty(ta).span;
+                self.add_error_at(
+                    &format!("type annotation mismatch: {}", mismatch),
+                    span.line,
+                    span.column,
+                );
+            }
             // Unwrap-leak guard: a Nullable/Throw value bound to a plain
             // annotation would compile but leak null/Err into the slot
             // (the runtime then reads it as 0). Unwrapping must be explicit.
@@ -150,6 +193,14 @@ impl<'a> InferContext<'a> {
                 // order.
                 let target_ty = self.infer_expr(*target, ast, env, None);
                 let val_ty = self.infer_expr(*value, ast, env, Some(target_ty));
+                if let Some(mismatch) = self.fixed_array_length_mismatch(target_ty, val_ty) {
+                    let span = ast.stmt(stmt).span;
+                    self.add_error_at(
+                        &format!("assignment type mismatch: {}", mismatch),
+                        span.line,
+                        span.column,
+                    );
+                }
                 if self.arena.unify(target_ty, val_ty).is_err() {
                     let target_str = format!("{}", self.arena.display(target_ty));
                     let val_str = format!("{}", self.arena.display(val_ty));
@@ -166,7 +217,10 @@ impl<'a> InferContext<'a> {
                 None
             }
             Stmt::FieldAssignment { object, value, .. } => {
+                let saved_recv_pos = self.in_recv_position;
+                self.in_recv_position = true;
                 let _ = self.infer_expr(*object, ast, env, None);
+                self.in_recv_position = saved_recv_pos;
                 let _ = self.infer_expr(*value, ast, env, None);
                 None
             }
@@ -220,8 +274,9 @@ impl<'a> InferContext<'a> {
                     let val_ty = self.infer_expr(*v, ast, env, expected);
                     if let Some(fn_ret) = self.expected_return {
                         let ret_span = ast.stmt(stmt).span;
+                        self.check_missing_return_value("return", fn_ret, *v, val_ty, ast, ret_span.line, ret_span.column);
                         if self
-                            .unify_return_type(fn_ret, val_ty, ret_span.line, ret_span.column)
+                            .unify_body_return_type(fn_ret, val_ty, ret_span.line, ret_span.column)
                             .is_err()
                         {
                             let ret_str = format!("{}", self.arena.display(fn_ret));
@@ -267,11 +322,27 @@ impl<'a> InferContext<'a> {
                     }
                     Some(val_ty)
                 } else {
+                    if let Some(mut ret) = self.expected_return {
+                        if matches!(self.arena.get(self.arena.resolve(ret)), Type::Async(_)) {
+                            ret = self.arena.async_value(self.arena.resolve(ret));
+                        }
+                        // Throw<void, E> also permits a successful early return without a payload.
+                        if matches!(self.arena.get(self.arena.resolve(ret)), Type::Throw(_)) {
+                            ret = self.arena.throw_parts(self.arena.resolve(ret)).0;
+                        }
+                        if !matches!(self.arena.get(self.arena.resolve(ret)), Type::Void | Type::TypeVar(_) | Type::Unknown) {
+                            let span = ast.stmt(stmt).span;
+                            self.add_error_at("missing return value: bare return in a non-void function", span.line, span.column);
+                        }
+                    }
                     Some(self.make_builtin(Type::Void))
                 }
             }
             Stmt::Defer { expr } => {
+                let prev_in_defer = self.in_defer;
+                self.in_defer = true;
                 let _ = self.infer_expr(*expr, ast, env, None);
+                self.in_defer = prev_in_defer;
                 // Record the defer's capture list. Defer semantics require
                 // observing values at function/block exit, so ALL captures are
                 // forced to Reference mode (this directly resolves Bug #49:
@@ -287,7 +358,7 @@ impl<'a> InferContext<'a> {
             Stmt::Throw { expr } => {
                 let thrown_ty = self.infer_expr(*expr, ast, env, None);
                 let span = ast.stmt(stmt).span;
-                self.check_throw_stmt(thrown_ty, span.line, span.column);
+                self.check_throw_stmt(thrown_ty, self.expected_return, span.line, span.column);
                 None
             }
             Stmt::Break | Stmt::Continue => None,
@@ -321,7 +392,7 @@ impl<'a> InferContext<'a> {
                                 .arena
                                 .type_name_concrete(resolved)
                                 .unwrap_or_else(|| "array".to_string()),
-                            _ => ct.name().to_string(),
+                            _ => ct.source_name().to_string(),
                         };
                         self.add_error_at(
                             &format!(
@@ -381,11 +452,12 @@ impl<'a> InferContext<'a> {
                     );
                 }
                 let _ = self.infer_expr(*body, ast, env, None);
-                None
+                (matches!(ast.expr(*condition).node, Expr::BoolLit(true)) && !loop_can_break(ast, *body))
+                    .then(|| self.make_builtin(Type::Never))
             }
             Stmt::Loop { body } => {
                 let _ = self.infer_expr(*body, ast, env, None);
-                None
+                (!loop_can_break(ast, *body)).then(|| self.make_builtin(Type::Never))
             }
             Stmt::LocalDecl { decl } => {
                 // Route through check_decl uniformly: nested function/type/trait declarations
@@ -403,7 +475,10 @@ impl<'a> InferContext<'a> {
                         self.sema_result.put_captures(key, &self.current_module_name, captures);
                     }
                 }
+                let prev_in_defer = self.in_defer;
+                self.in_defer = false;
                 self.check_decl(decl.as_ref(), ast.stmt(stmt).span, ast, env);
+                self.in_defer = prev_in_defer;
                 None
             }
 

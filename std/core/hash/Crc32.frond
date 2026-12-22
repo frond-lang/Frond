@@ -4,11 +4,11 @@
 // Bitwise implementation: no 256-entry table, 8 shift rounds per byte;
 // correct byte-for-byte against zlib.crc32. Not cryptographic.
 
+import std.core.reflect.Reflect
 val POLY: u32 = 0xEDB88320
 val MASK: u32 = 0xFFFFFFFF
 
 // Fold one byte into the reflected CRC register (8 polynomial steps).
-@internal
 fun step_byte(crc: u32, b: u8): u32 {
     var c = crc ^ (b as u32)
     var i = 0 as u8

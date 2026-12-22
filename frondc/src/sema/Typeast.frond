@@ -1,0 +1,195 @@
+// Convert type AST nodes to type handles, resolving type parameters, builtins, traits, and aliases by scope.
+
+import std.collections.List
+import std.collections.Map
+import std.core.types.Str
+import syntax.Ast
+import types.Arena.{make, make_adt, make_fixed_array, make_fn, make_generic, make_nullable, make_record, make_ref, make_trait}
+import types.Ty
+
+import sema.Data
+import sema.Semares.{get_type_def, is_trait_annotation, list_has_str, list_remove_str, resolve_trait_key, resolve_type_key}
+import sema.Ictx.{current_this_type, is_builtin_generic_type, lookup_type_binding, make_builtin_generic}
+import sema.Populate.{expand_type_alias, from_type_name_full}
+
+// Resolve a named type and expand aliases. Track visiting names to detect alias cycles.
+pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
+    param_map: Map<str, u32>, visiting: List<str>): u32 {
+    // Resolve type parameters before looking up names in outer scopes.
+    match param_map.get(name) {
+        null => {}
+        ty => { return ty }
+    }
+    // Look up a binding in the current generic scope.
+    match lookup_type_binding(ctx, name) {
+        null => {}
+        ty => { return ty }
+    }
+    // Resolve builtin type names.
+    match from_type_name_full(name) {
+        null => {}
+        t => { return make(a, t) }
+    }
+    // Resolve trait names.
+    if is_trait_annotation(s, name) {
+        val canonical = resolve_trait_key(s, name)
+        return make_trait(a, canonical, [])
+    }
+    val canonical = resolve_type_key(s, name)
+    if list_has_str(visiting, canonical) {
+        return make_adt(a, canonical, [])
+    }
+    visiting.push(canonical)
+    // Expand an alias, preferring its already-resolved target type.
+    var alias_target_ty: u32? = null
+    var alias_target_name: str? = null
+    var param_count: i64 = 0
+    match get_type_def(s, canonical) {
+        null => {}
+        td => {
+            if td.kind == TAlias {
+                alias_target_ty = td.target_type
+                alias_target_name = td.target_type_name
+                param_count = td.type_params.len() as i64
+            }
+        },
+    }
+    if alias_target_ty != null || alias_target_name != null {
+        if param_count > 0 {
+            Semares.add_error(s, new_err(
+                "generic type alias '{name}' requires type arguments (e.g. '{name}<arg>)", 0, 0))
+            list_remove_str(visiting, canonical)
+            return make(a, TUnknown)
+        }
+        match alias_target_ty {
+            null => {}
+            inner => {
+                list_remove_str(visiting, canonical)
+                return inner
+            },
+        }
+        match alias_target_name {
+            null => {}
+            target => {
+                val result = resolve_name_to_type(ctx, a, s, target, param_map, visiting)
+                list_remove_str(visiting, canonical)
+                return result
+            },
+        }
+    }
+    list_remove_str(visiting, canonical)
+    // Treat other names as user types after canonicalization.
+    make_adt(a, canonical, [])
+}
+
+// Convenience form of type_from_ast without a param_map.
+pub fun type_from_ast(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref: i64, ast: AstArena): u32 {
+    type_from_ast_with_params(ctx, a, s, type_ref, ast, Map.empty<str, u32>())
+}
+
+pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref: i64,
+    ast: AstArena, param_map: Map<str, u32>): u32 {
+    val st = ast.ty(type_ref)
+    match st.node {
+        TNamed(name) => {
+            val visiting = List.empty<str>()
+            resolve_name_to_type(ctx, a, s, name, param_map, visiting)
+        },
+        TThis => {
+            match current_this_type(ctx) {
+                null => {
+                    Semares.add_error(s, new_err(
+                        "This type can only be used within type or trait methods", st.span.line, st.span.column))
+                    make(a, TVoid)
+                },
+                ty => { ty },
+            }
+        },
+        TGeneric(name, args) => {
+            var new_args: u32[] = []
+            var i: usize = 0
+            while i < args.len() {
+                new_args = new_args ++ [type_from_ast_with_params(ctx, a, s, args[i], ast, param_map)]
+                i = i + 1
+            }
+            // For a type parameter, use its bound handle from param_map first.
+            match param_map.get(name) {
+                null => {}
+                param_handle => {
+                    return make_generic(a, name, new_args)
+                },
+            }
+            // Construct dedicated variants for builtin generic types such as Throw and Async.
+            if is_builtin_generic_type(name) {
+                return make_builtin_generic(a, name, new_args)
+            }
+            // Convert a trait definition to Trait(canonical).
+            if is_trait_annotation(s, name) {
+                val canonical = resolve_trait_key(s, name)
+                return make_trait(a, canonical, new_args)
+            }
+            val canonical = resolve_type_key(s, name)
+            val td = Semares.declared_type(s, canonical)
+            if td != null {
+                if td!.kind == TAlias && td!.target_type != null {
+                    val alias = expand_type_alias(a, td!, new_args)
+                    if alias != null { return alias! }
+                    Semares.add_error(s, new_err(
+                        "generic type alias '{name}' takes {td!.type_params.len()} type argument(s), got {new_args.len()}",
+                        st.span.line, st.span.column))
+                    return make(a, TUnknown)
+                }
+                if td!.type_params.len() > 0 { return make_adt(a, canonical, new_args) }
+            }
+            // Preserve undefined and forward-referenced names so later type checking can report an error.
+            make_generic(a, name, new_args)
+        },
+        TNullable(inner) => {
+            // Reject a nested nullable spelling T??. This syntactic check is skipped during instantiation.
+            if ctx.inst == null {
+                match ast.ty(inner).node {
+                    TNullable(_) => {
+                        Semares.add_error(s, new_err(
+                            "double nullable 'T??' is not allowed: nullable has no Some-constructor, so nesting adds no meaning. Use a single '?', or an ADT for two-level absence (e.g. `type Hit<T> = | Missing | Found(T?)`)",
+                            st.span.line, st.span.column))
+                    },
+                    _ => {}
+                }
+            }
+            make_nullable(a, type_from_ast_with_params(ctx, a, s, inner, ast, param_map))
+        },
+        TRef(inner) => {
+            make_ref(a, type_from_ast_with_params(ctx, a, s, inner, ast, param_map), false)
+        },
+        TRawPtr(inner) => {
+            make_ref(a, type_from_ast_with_params(ctx, a, s, inner, ast, param_map), true)
+        },
+        TFunction(params, rt) => {
+            var ps: u32[] = []
+            var i: usize = 0
+            while i < params.len() {
+                ps = ps ++ [type_from_ast_with_params(ctx, a, s, params[i], ast, param_map)]
+                i = i + 1
+            }
+            make_fn(a, ps, type_from_ast_with_params(ctx, a, s, rt, ast, param_map))
+        },
+        TRecord(fields) => {
+            if fields.len() == 0 {
+                return make(a, TVoid)
+            }
+            var fs: FT[] = []
+            var i: usize = 0
+            while i < fields.len() {
+                fs = fs ++ [FT(fields[i].name, type_from_ast_with_params(ctx, a, s, fields[i].ty, ast, param_map))]
+                i = i + 1
+            }
+            make_record(a, fs, null)
+        },
+        TArray(elem, size) => {
+            make_fixed_array(a, type_from_ast_with_params(ctx, a, s, elem, ast, param_map), size)
+        },
+        TKindAnn(inner, _) => {
+            type_from_ast_with_params(ctx, a, s, inner, ast, param_map)
+        },
+    }
+}

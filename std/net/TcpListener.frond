@@ -6,8 +6,8 @@
 // Underlying @extern("C") primitives (__net_tcp_listen_v4 / __net_tcp_close_raw)
 // are declared in builtin/net/Raw.frond. __net_tcp_listen is a Frond wrapper.
 // __net_tcp_close is defined in TcpStream.frond (shared by TCP/UDP).
-// async function bodies currently call synchronous primitives directly; spawn semantics
-// will be added once the IR/Engine async model is ready.
+// Native operations use nonblocking sockets and suspend the current task while
+// the listener is not ready. The host implementation retains its own behavior.
 //
 // AcceptResult layout (aligned with syscall/net.zig makeRecordWithNames):
 //   fields = [__tag=0, stream_fd=i64, peer_addr=SocketAddr]
@@ -16,7 +16,11 @@
 // ─── Frond wrapper: @extern("C") raw return value → Throw ──────────────
 
 // __net_tcp_listen(ip: IpAddr, port: u16, reuse_addr: bool): Throw<i64, IOError>
-@internal
+import std.net.Addr.{__net_decode_endpoint, __net_bound_addr}
+import std.net.TcpStream.{__net_tcp_close}
+import std.time.Timer
+import std.io.IOError
+
 fun __net_tcp_listen(ip: IpAddr, port: u16, reuse_addr: bool): Throw<i64, IOError> {
     match ip {
         V4(v4_addr) => {
@@ -43,27 +47,28 @@ pub type AcceptResult = AcceptResult(pub stream_fd: i64, pub peer_addr: SocketAd
 
 // TcpListener: newtype, fd is cross-platform i64 storage handle
 pub type TcpListener = TcpListener(fd: i64, local_addr: SocketAddr, is_closed: bool) {
-    // Returns the listen address (local address passed in at construction)
+    // Returns the listen address including the port assigned by the OS
     pub fun local_addr(): SocketAddr {
         local_addr
     }
 
-    // Accepts a TCP connection.
-    // Currently calls synchronous C primitive directly; will switch to spawn + channel
-    // mode once the IR/Engine async model is ready.
-    // Returns AcceptResult(stream_fd, peer_addr).
-    // Note: __net_tcp_accept currently does not return peer_addr; an extra call is needed
-    // to get the peer address.
-    // Temporarily uses local_addr as a placeholder; the syscall layer will add getpeername later.
+    // Accepts a TCP connection and returns the peer address from accept().
+    // Retry a nonblocking host accept after yielding to the task scheduler.
     pub async fun accept(): Async<Throw<AcceptResult, IOError>> {
-        if is_closed {
-            throw IOError(InvalidInput, "listener closed", 0, null)
+        val peer: u8[] = [0u8, ..19]
+        loop {
+            if is_closed {
+                throw IOError(InvalidInput, "listener closed", 0, null)
+            }
+            val client_fd = __net_tcp_accept(fd, peer)
+            if client_fd == -3 {
+                Timer(1000000i64).await()
+            } else if client_fd < 0 {
+                throw IOError(ConnectionRefused, "tcp accept failed", 0, null)
+            } else {
+                return Ok(AcceptResult(client_fd, __net_decode_endpoint(peer)))
+            }
         }
-        val client_fd = __net_tcp_accept(fd)
-        if client_fd < 0 {
-            throw IOError(ConnectionRefused, "tcp accept failed", 0, null)
-        }
-        Ok(AcceptResult(client_fd, local_addr))
     }
 
     // Closes the listener. Idempotent: repeated close does not error.
@@ -83,5 +88,6 @@ pub type TcpListener = TcpListener(fd: i64, local_addr: SocketAddr, is_closed: b
 // Binds and listens on a TCP address. reuse_addr controls SO_REUSEADDR.
 pub async fun bind(addr: SocketAddr, reuse_addr: bool): Async<Throw<TcpListener, IOError>> {
     val fd = __net_tcp_listen(addr.ip, addr.port, reuse_addr)?
-    Ok(TcpListener(fd, addr, false))
+    val local = __net_bound_addr(fd, addr)?
+    Ok(TcpListener(fd, local, false))
 }

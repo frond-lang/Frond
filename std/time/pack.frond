@@ -7,3 +7,4 @@ pub pack SystemTime
 pub pack DateTime
 pub pack Calendar
 pub pack Timer
+pub pack TimeError
