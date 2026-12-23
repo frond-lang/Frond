@@ -51,7 +51,7 @@ jobs:
           - name: macos-x64
             runner: macos-15-intel
             # Leave time for all three compiler generations on slower Intel runners.
-            timeout-minutes: 210
+            timeout-minutes: 240
             cc: clang
             cxx: clang++
             llvm: x86_64-apple-darwin
