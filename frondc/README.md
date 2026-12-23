@@ -27,9 +27,9 @@ libdir="$(rustc --print target-libdir --target "$target")"
 cp "$libdir"/libcompiler_builtins-*.rlib "$view/libcompiler_builtins.a"
 ```
 
-Windows x86_64 已验证两条三代自举链。Linux ARM64 的 QEMU 验证覆盖了 O0/O2 算术、数组、异步、线程和错误传播，以及 ARM64 编译器的启动、词法、语法和完整源码类型检查。使用官方 LLVM 21.1.8 和 lld 21.1.8，在 O0、O2 两个优化级别完成三代自举固定点，第二代与第三代 `Main` 和 `Main.o` 均逐字节一致。各平台的自举记录见[自举计划](BOOTSTRAP_PLAN.md)。
+六个平台均已在 CI 完成原生回归、第三代固定点和源码自检。Windows ARM64 还逐代检查 PE 与 COFF 架构，Linux ARM64 有 QEMU Alpine 下的 O0/O2 复验记录。最新 CI 的逐分支结果与 runner 容量取消记录见[自举计划](BOOTSTRAP_PLAN.md)。
 
-Rust 宿主负责旧 `.fndo` 的运行路径和首个历史种子。当前原生发行包可以用上一版 `fronc` 继续自举，因此后续发行不需要 Rust。计算函数表已增至 357 项，solidify schema 为 8，旧 `.fndo` 需重新构建。Frond 编写的编译器从 AST 直接生成 LLVM IR。
+Rust 宿主仍负责旧 `.fndo` 的运行，并用于常规 CI 的功能测试、差分对照和自举种子生成。发布工作流已直接从上一版原生 `fronc` 自举，原生发行构建不需要 Rust。当前发行包可不安装 Rust 单独运行。计算函数表已增至 357 项，solidify schema 为 8，旧 `.fndo` 需重新构建。Frond 编写的编译器从 AST 直接生成 LLVM IR。
 
 ## 进程、线程和协程
 
