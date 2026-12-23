@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Every platform runs the host, native regression suites and three generations of frondc.
+  # Every platform runs the Rust host checks and validates native frondc from a matching release seed.
   platform:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -32,16 +32,22 @@ jobs:
             cc: clang
             cxx: clang++
             llvm: x86_64-unknown-linux-gnu
+            native-target: x86_64-unknown-linux-gnu
+            native-archive: tar.gz
           - name: linux-arm64
             runner: ubuntu-24.04-arm
             cc: clang
             cxx: clang++
             llvm: aarch64-unknown-linux-gnu
+            native-target: aarch64-unknown-linux-gnu
+            native-archive: tar.gz
           - name: macos-arm64
             runner: macos-15
             cc: clang
             cxx: clang++
             llvm: aarch64-apple-darwin
+            native-target: aarch64-apple-darwin
+            native-archive: tar.gz
           - name: macos-x64
             runner: macos-15-intel
             # Leave time for all three compiler generations on slower Intel runners.
@@ -49,17 +55,23 @@ jobs:
             cc: clang
             cxx: clang++
             llvm: x86_64-apple-darwin
+            native-target: x86_64-apple-darwin
+            native-archive: tar.gz
           - name: windows-x64
             runner: windows-2025
             cc: cl
             cxx: cl
             llvm: x86_64-pc-windows-msvc
+            native-target: x86_64-w64-windows-gnu
+            native-archive: zip
           - name: windows-arm64
             runner: windows-11-vs2026-arm
             cc: cl
             cxx: cl
             msvc-arch: amd64_arm64
             llvm: aarch64-w64-windows-gnu
+            native-target: aarch64-w64-windows-gnu
+            native-archive: zip
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -80,6 +92,59 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+
+      - name: Download matching native compiler seed
+        id: native-seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_TAG: v0.2.0-beta
+          NATIVE_TARGET: ${{ matrix.native-target }}
+          NATIVE_ARCHIVE: ${{ matrix.native-archive }}
+        run: |
+          set -euo pipefail
+          package="fronc-${NATIVE_TARGET}.${NATIVE_ARCHIVE}"
+          seed_root="$RUNNER_TEMP/frond-native-seed"
+          mkdir -p "$seed_root/archive" "$seed_root/tree"
+          gh release download "$SEED_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$package" \
+            --pattern "$package.sha256" \
+            --dir "$seed_root/archive"
+          (
+            cd "$seed_root/archive"
+            sha256sum --check "$package.sha256"
+          )
+          python - "$seed_root/archive/$package" "$seed_root/tree" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2])
+          if archive.name.endswith('.tar.gz'):
+              with tarfile.open(archive) as package:
+                  package.extractall(destination, filter='data')
+          elif archive.name.endswith('.zip'):
+              with zipfile.ZipFile(archive) as package:
+                  package.extractall(destination)
+          else:
+              raise SystemExit(f'unsupported native seed archive: {archive}')
+          PY
+          (
+            cd "$seed_root/tree"
+            sha256sum --check MANIFEST.sha256
+          )
+          suffix=''
+          if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
+          compiler="$seed_root/tree/bin/fronc$suffix"
+          toolchain="$seed_root/tree/assets/toolchain"
+          test -s "$compiler"
+          test -s "$toolchain/VERSION"
+          grep -Fx "target: $NATIVE_TARGET" "$seed_root/tree/VERSION"
+          echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
 
       - name: Rust tests
         working-directory: Frond/core
@@ -118,15 +183,11 @@ jobs:
       - name: Self-hosting fixed point
         shell: bash
         env:
-          FROND: ${{ steps.setup.outputs.frond-bin }}
+          FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
         run: |
           set -euo pipefail
-          seed_dir="$(mktemp -d)"
-          trap 'rm -rf "$seed_dir"' EXIT
-          seed="$seed_dir/frondc.fndo"
-          (cd Frond/frondc && "$FROND" build -O 2 -o "$seed")
-          test -s "$seed"
-          python tests/scripts/native_selfhost.py "$seed" --host-frond "$FROND" --functional
+          python tests/scripts/native_selfhost.py \
+            "${{ steps.native-seed.outputs.compiler }}" --functional
 
   # Exercise the archive layout before a tag is created. The release builder
   # checks three native compiler generations, then this job extracts the
