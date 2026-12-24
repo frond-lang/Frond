@@ -140,20 +140,48 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
           compiler="$seed_root/tree/bin/fronc$suffix"
           toolchain="$seed_root/tree/assets/toolchain"
+          std="$seed_root/tree/std"
           test -s "$compiler"
           test -s "$toolchain/VERSION"
+          test -d "$std"
           grep -Fx "target: $NATIVE_TARGET" "$seed_root/tree/VERSION"
           echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
           echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "std=$std" >> "$GITHUB_OUTPUT"
+
+      - name: Clean-room native compiler smoke
+        shell: bash
+        env:
+          FRONC: ${{ steps.native-seed.outputs.compiler }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/frond-clean-room"
+          rm -rf "$work"
+          mkdir -p "$work"
+          cat > "$work/Main.frond" <<'EOF'
+          import std.io.Console.{println}
+          fun main(): void { println("clean-room native compiler") }
+          EOF
+          (
+            cd "$work"
+            env -u FRONDC_TOOLCHAIN -u FRONDC_STD_ROOT \
+              "$FRONC" native Main.frond
+            test -s Main.o
+            test -f Main || test -f Main.exe
+            if [ -f Main ]; then ./Main; else ./Main.exe; fi
+          )
 
       - name: Rust tests
         working-directory: Frond/core
         run: cargo test --release
 
-      - name: Functional tests
+      - name: Native functional tests
         env:
-          FROND: ${{ steps.setup.outputs.frond-bin }}
-        run: bash tests/scripts/run_functional.sh
+          FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
+        run: |
+          python tests/scripts/native_functional.py \
+            "${{ steps.native-seed.outputs.compiler }}" \
+            --std "${{ steps.native-seed.outputs.std }}"
 
       - name: Negative tests
         env:
@@ -177,8 +205,19 @@ jobs:
 
       - name: Native backend regression suite
         env:
-          FROND: ${{ steps.setup.outputs.frond-bin }}
+          FRONC: ${{ steps.native-seed.outputs.compiler }}
+          FRONDC_STD_ROOT: ${{ steps.native-seed.outputs.std }}
+          FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
         run: bash Frond/.github/scripts/native-backend-suite.sh
+
+      - name: O0 native functional regressions
+        env:
+          FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
+        run: |
+          python tests/scripts/native_functional.py \
+            "${{ steps.native-seed.outputs.compiler }}" \
+            --std "${{ steps.native-seed.outputs.std }}" --opt 0 \
+            edge_os_proc net_basic cast_f128 std_types_ieee
 
       - name: Self-hosting fixed point
         shell: bash
@@ -189,7 +228,9 @@ jobs:
         run: |
           set -euo pipefail
           # The native seed builds generation 1. The host checks source and .fndo arithmetic parity.
-          python tests/scripts/native_selfhost.py "$FRONC" --host-frond "$FROND" --functional
+          python tests/scripts/native_selfhost.py "$FRONC" \
+            --std "${{ steps.native-seed.outputs.std }}" \
+            --host-frond "$FROND" --functional
 
   # Exercise the archive layout before a tag is created. The release builder
   # checks three native compiler generations, then this job extracts the
@@ -254,14 +295,17 @@ jobs:
           tar xzf "$archive" -C "$extracted"
           (cd "$extracted" && sha256sum --check MANIFEST.sha256)
           compiler="$extracted/bin/fronc"
+          test -d "$extracted/std"
+          test -s "$extracted/assets/toolchain/VERSION"
           printf 'fun main(): void { }\n' > "$work/Main.frond"
           (
             cd "$work"
-            "$compiler" native Main.frond
+            env -i PATH="$PATH" HOME="$HOME" TMPDIR=/tmp \
+              "$compiler" native Main.frond
           )
           test -s "$work/Main.o"
           test -x "$work/Main"
-          "$work/Main"
+          env -i PATH="$PATH" HOME="$HOME" TMPDIR=/tmp "$work/Main"
 
   differential-heavy:
     name: Differential checks (Linux x64)
@@ -287,6 +331,21 @@ jobs:
         env:
           FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/scripts/diff_sema.sh
+
+  fndo-compatibility:
+    name: .fndo compatibility window
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+
+      - id: setup
+        uses: ./Frond/.github/actions/setup-frond
+
+      - name: Check current and rejected .fndo artifacts
+        run: python tests/scripts/fndo_compatibility.py "${{ steps.setup.outputs.frond-bin }}"
 
   linux-musl:
     name: Linux x64 musl
