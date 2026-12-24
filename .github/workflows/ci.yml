@@ -178,10 +178,7 @@ jobs:
       - name: Native functional tests
         env:
           FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
-        run: |
-          python tests/scripts/native_functional.py \
-            "${{ steps.native-seed.outputs.compiler }}" \
-            --std "${{ steps.native-seed.outputs.std }}"
+        run: python tests/scripts/native_functional.py "${{ steps.native-seed.outputs.compiler }}" --std "${{ steps.native-seed.outputs.std }}"
 
       - name: Negative tests
         env:
@@ -213,11 +210,7 @@ jobs:
       - name: O0 native functional regressions
         env:
           FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
-        run: |
-          python tests/scripts/native_functional.py \
-            "${{ steps.native-seed.outputs.compiler }}" \
-            --std "${{ steps.native-seed.outputs.std }}" --opt 0 \
-            edge_os_proc net_basic cast_f128 std_types_ieee
+        run: python tests/scripts/native_functional.py "${{ steps.native-seed.outputs.compiler }}" --std "${{ steps.native-seed.outputs.std }}" --opt 0 edge_os_proc net_basic cast_f128 std_types_ieee
 
       - name: Self-hosting fixed point
         shell: bash
