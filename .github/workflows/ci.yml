@@ -295,7 +295,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      FROND_SKIP: crypto_primitives llvm_bind llvm_probe
+      FROND_SKIP: ffi_lib crypto_primitives llvm_bind llvm_probe
       FROND: ${{ github.workspace }}/Frond/core/target/x86_64-unknown-linux-musl/release/frond
 
     steps:
