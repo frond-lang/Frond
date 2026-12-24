@@ -183,11 +183,13 @@ jobs:
       - name: Self-hosting fixed point
         shell: bash
         env:
+          FRONC: ${{ steps.native-seed.outputs.compiler }}
           FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
+          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: |
           set -euo pipefail
-          python tests/scripts/native_selfhost.py \
-            "${{ steps.native-seed.outputs.compiler }}" --functional
+          # The native seed builds generation 1. The host checks source and .fndo arithmetic parity.
+          python tests/scripts/native_selfhost.py "$FRONC" --host-frond "$FROND" --functional
 
   # Exercise the archive layout before a tag is created. The release builder
   # checks three native compiler generations, then this job extracts the
