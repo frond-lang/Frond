@@ -18,7 +18,7 @@
 
 Windows 上的 Rust 宿主使用 MSVC。原生后端默认选择 `x86_64-w64-windows-gnu` 或 `aarch64-w64-windows-gnu`，两个架构的网络程序都需要 `libws2_32.a`。从 [LLVM 21.1.8 发行版](https://github.com/frond-lang/llvm/releases/tag/llvm-static-21.1.8) 获取工具链时，x86_64 使用 `llvm-static-x86_64-pc-windows-msvc.tar.gz`，ARM64 使用 `llvm-static-aarch64-w64-windows-gnu.tar.gz`。将 `FRONDC_TOOLCHAIN` 指向解包后包含 `bin`、`lib` 和 `linkview` 的目录。
 
-macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。CI 从目标 Rust 工具链复制该静态库，生成的程序无需安装 Rust。旧版 LLVM 工具链缺少该文件时，可用以下命令补齐。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
+macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。原生发行包包含该静态库和许可证。CI 从已经校验的匹配原生 seed 复制这份资产，平台验收不需要安装 Rust。旧版 LLVM 工具链缺少该文件时，可用以下命令补齐。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
 
 ```bash
 target="$(rustc -vV | sed -n 's/^host: //p')"
@@ -29,8 +29,10 @@ cp "$libdir"/libcompiler_builtins-*.rlib "$view/libcompiler_builtins.a"
 
 六个平台均已在 CI 完成原生回归、第三代固定点和源码自检。Windows ARM64 还逐代检查 PE 与 COFF 架构，Linux ARM64 有 QEMU Alpine 下的 O0/O2 复验记录。最新 CI 的逐分支结果与 runner 容量取消记录见[自举计划](BOOTSTRAP_PLAN.md)。
 
-Rust 宿主仍负责过渡期 `.fndo` 的运行，并用于差分对照和兼容性验证。`.fndo` 的
-版本窗口和 Stage 4c 退出条件见 [`.fndo` 兼容政策](FNDO_COMPATIBILITY.md)。
+Rust 宿主仍用于差分对照和 `.fndo` 维护验证。`.fndo` 从 `v0.3.0-beta`
+发布时结束兼容窗口，当前 schema/ABI 的维护门禁仍保留。Stage 4c 退役评估和
+剩余 Rust CI 路径见 [退役评估](STAGE4C_RETIREMENT_ASSESSMENT.md) 与
+[`.fndo` 兼容政策](FNDO_COMPATIBILITY.md)。
 常规功能回归和原生后端回归使用匹配的原生 `fronc` 发行包。发布工作流已直接
 从上一版原生 `fronc` 自举，原生发行构建不需要 Rust。当前发行包可不安装 Rust
 单独运行。计算函数表已增至 357 项，solidify schema 为 8，旧 `.fndo` 需重新
