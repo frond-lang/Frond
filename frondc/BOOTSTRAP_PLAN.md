@@ -8,7 +8,7 @@ Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。�
 
 Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与 O2 三代自举。两种优化级别下，第二、三代的 `Main` 和 `Main.o` 均逐字节一致。进程路径、网络、TLS 握手和四倍精度测试也在两个优化级别下运行通过。
 
-[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。Stage 4b 与 Stage 4c 均已完成，最新完整验收见 [Stage 4c 退役记录](STAGE4C_RETIREMENT_ASSESSMENT.md)。GitHub 默认分支是 `main`，日常开发和 CI 入口是 `dev`，旧的 `bootstrap` 分支已退役。Rust 宿主仍用于单测、差分、当前 schema `.fndo` 和 Linux musl 维护。
+[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。Stage 4b 与 Stage 4c 均已完成；[main 合入 CI](https://github.com/frond-lang/Frond/actions/runs/51819001795) 和 [dev 合入 CI](https://github.com/frond-lang/Frond/actions/runs/51793807005) 均为 8/8 全绿。完整验收见 [Stage 4c 退役记录](STAGE4C_RETIREMENT_ASSESSMENT.md)。GitHub 默认分支是 `main`，日常开发和 CI 入口是 `dev`，旧的 `bootstrap` 分支已退役。Rust 宿主仍用于单测、差分、当前 schema `.fndo` 和 Linux musl 维护。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
