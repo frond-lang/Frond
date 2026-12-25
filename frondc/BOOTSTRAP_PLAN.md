@@ -8,7 +8,7 @@ Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。�
 
 Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与 O2 三代自举。两种优化级别下，第二、三代的 `Main` 和 `Main.o` 均逐字节一致。进程路径、网络、TLS 握手和四倍精度测试也在两个优化级别下运行通过。
 
-[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。2026-12-23 的 [dev CI](https://github.com/frond-lang/Frond/actions/runs/51237431800) 九项全部通过。[同提交的 main CI](https://github.com/frond-lang/Frond/actions/runs/51237433573) 有八项通过，macOS ARM64 因 GitHub runner 容量无法分配而取消；前一提交的 [main CI](https://github.com/frond-lang/Frond/actions/runs/51125100031) 九项全部通过。GitHub 默认分支是 `main`，日常开发和 CI 入口是 `dev`，旧的 `bootstrap` 分支已退役。Stage 4 的 Rust 宿主完全退役尚未开始。
+[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。2026-12-23 的 [dev CI](https://github.com/frond-lang/Frond/actions/runs/51237431800) 九项全部通过。[同提交的 main CI](https://github.com/frond-lang/Frond/actions/runs/51237433573) 有八项通过，macOS ARM64 因 GitHub runner 容量无法分配而取消；前一提交的 [main CI](https://github.com/frond-lang/Frond/actions/runs/51125100031) 九项全部通过。GitHub 默认分支是 `main`，日常开发和 CI 入口是 `dev`，旧的 `bootstrap` 分支已退役。Stage 4b 已完成，Stage 4c 正在评估，当前 Rust 宿主仍保留在维护和差分路径中。详细准入标准见 [`STAGE4C_RETIREMENT_ASSESSMENT.md`](STAGE4C_RETIREMENT_ASSESSMENT.md)。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
@@ -37,9 +37,9 @@ Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与
 | **Stage 1** | frondc 跑在 Rust 引擎上:词法+语法+全套 sema(含 monomorph)。**不碰 LLVM**——验证"Frond 语言表达力足以承载自己的语义系统" | ✓ **完成(2026-08-31:全节差分绿 + 终局验收三级)** |
 | **Stage 2** | 后端使用 LLVM C API 生成目标文件，调用工具链中的 lld 链接 | `native` 已支持 Windows、Linux 和 macOS 的 x86_64 与 ARM64，工具链布局见第四节 |
 | **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 六个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
-| **Stage 4a** | 原生 `fronc` 发行物包含自托管编译器、标准库和 LLVM/lld 资产，运行时不依赖 Rust | **完成**：release workflow 已发布六个平台的 `fronc-<target>`、SHA-256 清单和许可证。`v0.2.0-beta` 的发布任务全部通过，发行包来自原生编译器并通过固定点和解压冒烟验证 |
-| **Stage 4b** | 开发与 CI 切换到原生编译器，Rust 暂留 `.fndo` 兼容、功能回归和差分验证 | **进行中**：发布工作流已从上一版原生 `fronc` 起步，`main` 是默认和发布分支，`dev` 是开发分支。平台 CI 已下载匹配目标的原生发行包，并将常规功能、原生后端回归和 clean-room 冒烟切换到该发行包；Rust 仍保留单测、差分 oracle、负向兼容和 `.fndo` 验证。`.fndo` 兼容窗口与退出条件见 [`FNDO_COMPATIBILITY.md`](FNDO_COMPATIBILITY.md) |
-| **Stage 4c** | Rust 引擎退役，`fronc` 成为唯一编译器 | **未开始**：目标是在 `v0.3.0-beta` 前满足兼容政策的退出条件，确认干净环境下的编译、回归和发行流程不再需要 Rust，再从默认 CI 矩阵移除 Rust 宿主 |
+| **Stage 4a** | 原生 `fronc` 发行物包含自托管编译器、标准库和 LLVM/lld 资产，运行时不依赖 Rust | **完成**：release workflow 已发布六个平台的 `fronc-<target>`、SHA-256 清单和许可证。`v0.3.0-beta` 发布任务全部通过，发行包由上一版原生编译器构建，并通过固定点和解包冒烟验证 |
+| **Stage 4b** | 开发与 CI 切换到原生编译器，Rust 暂留 `.fndo` 兼容和差分验证 | **完成，进入维护期**：六个平台的常规功能、原生后端回归和 clean-room 冒烟使用匹配目标的原生发行包；`v0.3.0-beta` 已发布，发布工作流不安装或调用 Rust。Rust 仍用于单测、负向测试、差分 oracle、`.fndo` 门禁、部分自举对照和 Linux musl 作业 |
+| **Stage 4c** | Rust 引擎从默认编译与发布路径退役，`fronc` 成为唯一常规编译器 | **评估中，尚未退役**：`v0.3.0-beta` 已发布，原先“发布前退出”的日期条件已过期。默认 CI 仍有 Rust 负向、musl 和自举对照路径，PR 发行包检查仍可通过 Rust `--host` 构建。准入标准、迁移顺序和回滚点见 [`Stage 4c 退役评估`](STAGE4C_RETIREMENT_ASSESSMENT.md)；`.fndo` 兼容状态见 [兼容政策](FNDO_COMPATIBILITY.md) |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
 (经 std.llvm),不用先写 Rust 后端再移植(双写税 ×2);std.llvm 已趟平

@@ -18,7 +18,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Every platform runs the Rust host checks and validates native frondc from a matching release seed.
+  # Every platform validates native frondc from a matching release seed. Rust host
+  # checks remain in this matrix while Stage 4c evaluates their retirement.
   platform:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -326,7 +327,7 @@ jobs:
         run: bash tests/scripts/diff_sema.sh
 
   fndo-compatibility:
-    name: .fndo compatibility window
+    name: .fndo compatibility maintenance
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
