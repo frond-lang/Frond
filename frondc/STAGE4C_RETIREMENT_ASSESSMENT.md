@@ -25,12 +25,12 @@ Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 par
 
 | 用途 | 当前入口 | 评估分类 | Stage 4c 要求 |
 | --- | --- | --- | --- |
-| Rust 编译器单元测试 | `cargo test --release` | 保留为宿主维护测试 | 已从六平台默认验收矩阵拆到 `differential-heavy` 维护作业 |
+| Rust 编译器单元测试 | `cargo test --release` | 保留为宿主维护测试 | 已从六平台默认验收矩阵拆到 `Rust host and differential maintenance (Linux x64)` job |
 | 负向测试 | `tests/negative/run.sh` | native 为默认验收，Rust 保留 parity | native runner 在发行包和六平台固定点中执行，Rust runner 仅在维护作业对照 |
-| 词法、语法、模块加载、类型和语义差分 | `diff_lex.sh`、`diff_ast.sh`、`diff_load.sh`、`diff_tyops.sh`、`diff_sema.sh` | 保留为差分 oracle | 已集中到 `differential-heavy` 维护作业，结果不能替代 native 功能验收 |
-| `.fndo` 兼容性 | `maintenance-fndo.yml` / `fndo_compatibility.py` | 保留为手动维护作业 | 继续验证当前 artifact 和旧 schema/ABI 拒绝，已从默认 CI 移出 |
+| 词法、语法、模块加载、类型和语义差分 | `diff_lex.sh`、`diff_ast.sh`、`diff_load.sh`、`diff_tyops.sh`、`diff_sema.sh` | 保留为差分 oracle | 已集中到 `Rust host and differential maintenance (Linux x64)` job，结果不能替代 native 功能验收 |
+| `.fndo` 兼容性 | `maintenance-fndo.yml` / `fndo_compatibility.py` | 保留为手动维护作业 | 验证当前 schema/ABI fixture 可运行，并验证旧 schema/ABI 被拒绝；已从默认 CI 移出 |
 | 自举算术和 `Throw` 对照 | `native_selfhost.py --native-only`、`native_arithmetic.py` | 已拆分 | 默认固定点、负向和源码自检走 native-only，Rust 对照已移动到维护作业 |
-| macOS LLVM 工具链缺失的 compiler builtins | 匹配 `v0.3.0-beta` native seed 中的 `libcompiler_builtins.a` | 已迁移到原生资产 | 发行包包含静态库和许可证，六平台 CI 从已校验的 seed 复制资产，不再安装 Rust |
+| macOS 原生运行时 compiler builtins | 匹配 `v0.3.0-beta` native seed 中的 `libcompiler_builtins.a` | 已迁移到原生资产 | 发行包包含静态库和许可证，六平台 CI 从已校验的 seed 复制资产，不再安装 Rust |
 | Linux musl 功能和负向测试 | `.github/workflows/maintenance-musl.yml` 手动 workflow | 已从默认 CI 移出 | 保留 Rust 宿主覆盖；当前没有 native musl 发行目标 |
 | PR 发行包构建检查 | `native-distribution` job 的 `build-native-release.py --seed-fronc` | 已迁移到 native seed | PR 发行包验收不再构建或调用 Rust 宿主 |
 
@@ -52,19 +52,19 @@ Stage 4c 的最终验收条件和结果如下。
 2. 负向测试已经有 native runner，并且退出码、关键诊断和拒绝范围有稳定 fixture。
 3. CI 和 Release 默认使用最新已发布的 native seed；`native-distribution` 使用上一版 native seed，PR 发行包构建不再通过 `--host` 拉入 Rust。
 4. 自举固定点在 native-only 模式通过，Rust 算术和 `.fndo` 对照单独记录，不阻塞 native 发布路径。
-5. Linux musl 已有 native 发行包覆盖，或明确从默认平台矩阵移除并记录为宿主维护作业。仅保留一个默认 Rust musl job 不满足退役条件。
+5. Linux musl 已有 native 发行包覆盖，或明确从默认平台矩阵移除并记录为宿主维护作业。Rust musl 检查不在默认平台矩阵运行。
 6. `.fndo` 兼容政策、README 和 CI job 名称都明确说明兼容期已结束以及维护范围。
 7. 发行工作流继续在无 Rust 环境下完成六个平台打包和发布，并有至少一个 clean-room 解包验收。
 
-## 建议的实施顺序
+## 已完成的实施步骤
 
-### 4c-0 更新 native seed 并移除 PR 发行验收中的 Rust（已落地）
+### 4c-0 更新 native seed 并移除 PR 发行验收中的 Rust（已完成）
 
-当前 CI 和 Release workflow 仍把 seed 固定为 `v0.2.0-beta`，而 `v0.3.0-beta` 已发布。将跨平台 CI 的 `SEED_TAG` 和 Release workflow 的默认 `seed_tag` 更新到 `v0.3.0-beta`。PR 的 `native-distribution` 作业下载 Linux x64 的 `v0.3.0-beta` 发行包，并把 `build-native-release.py --host` 改为 `--seed-fronc`。这样既验证当前发行物，也移除 PR 发行包验收中的 Rust 构建依赖。
+CI 和 Release workflow 已更新到 `v0.3.0-beta` native seed。PR 的 `native-distribution` job 下载 Linux x64 原生发行包，并以 `build-native-release.py --seed-fronc` 构建当前发行包，不再要求 Rust host 构建。
 
-### 4c-1 迁移 native 负向测试（已落地）
+### 4c-1 迁移 native 负向测试（已完成）
 
-新增 native 负向 runner，调用 `fronc check --std` 检查用例，断言失败状态和 `// EXPECT:` 诊断子串。当前提交重建的 Windows 原生包已覆盖 86/86 用例，Rust runner 仍保留作 parity 对照。CI 在 `native-distribution` 中针对当前提交构建的发行包运行该 runner，并在六平台固定点中对最终自举编译器运行；Rust runner 留在维护作业。
+native 负向 runner 调用 `fronc check --std`，检查失败状态和 `// EXPECT:` 诊断片段。CI 从 standalone distribution 和六平台 fixed point 生成的原生编译器运行 native runner；Rust runner 留在 Linux maintenance job 做 parity 对照。
 
 ### 4c-2 处理 musl（已落地）
 
@@ -72,7 +72,7 @@ Stage 4c 的最终验收条件和结果如下。
 
 ### 4c-3 收缩 Rust 默认矩阵（已落地）
 
-Rust 单测和差分 oracle 已集中到 `differential-heavy`，`.fndo` 兼容性已移到 `maintenance-fndo.yml`，默认平台矩阵只保留 native compiler 验收。保留手动入口，便于宿主变更时重新生成 `.fndo` 并运行完整对照。
+Rust 单测和差分 oracle 已集中到 `Rust host and differential maintenance (Linux x64)`，`.fndo` 兼容性已移到 `maintenance-fndo.yml`，默认平台矩阵只保留 native compiler 验收。保留手动入口，便于宿主变更时重新生成 `.fndo` 并运行完整对照。
 
 ### 4c-4 复验并关闭阶段（已完成）
 
@@ -93,7 +93,7 @@ Rust 单测和差分 oracle 已集中到 `differential-heavy`，`.fndo` 兼容�
 
 - `dev` 合入提交 `1cd9e42f` 的 CI run [51793807005](https://github.com/frond-lang/Frond/actions/runs/51793807005) 为 8/8 全绿。
 - `dev` 到 `main` 的 PR #11 [51797929450](https://github.com/frond-lang/Frond/actions/runs/51797929450) 为 8/8 全绿，并已合入 `main`，合并提交为 `d9056c06`。
-- `main` 合入后的 CI run [51801846134](https://github.com/frond-lang/Frond/actions/runs/51801846134) 为 8/8 全绿。
+- `main` 合入后的 CI run [51801846134](https://github.com/frond-lang/Frond/actions/runs/51801846134) 和最终记录提交 CI run [51819001795](https://github.com/frond-lang/Frond/actions/runs/51819001795) 均为 8/8 全绿。
 - `main` 上手动 `.fndo` 维护 run [51801969627](https://github.com/frond-lang/Frond/actions/runs/51801969627) 通过。
 - `main` 上手动 Linux musl 维护 run [51802018689](https://github.com/frond-lang/Frond/actions/runs/51802018689) 通过。
 
