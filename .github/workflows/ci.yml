@@ -440,5 +440,3 @@ jobs:
 
       - name: Check current and rejected .fndo artifacts
         run: python tests/scripts/fndo_compatibility.py "${{ steps.setup.outputs.frond-bin }}"
-
-\r\n
