@@ -2,9 +2,9 @@
 
 ## 评估结论
 
-Stage 4c 已进入评估阶段，当前不能标记为完成。`v0.3.0-beta` 已发布，六个平台的原生发行包、常规功能回归、原生后端回归和 clean-room 冒烟均已通过。发布工作流也已经完全使用上一版原生 `fronc`，没有安装或调用 Rust。
+Stage 4c 已完成退役验收。`v0.3.0-beta` 已发布，六个平台的原生发行包、常规功能回归、原生后端回归、clean-room 冒烟、native 负向测试和 native-only fixed point 均已通过。发布工作流继续从上一版原生 `fronc` 自举，没有安装或调用 Rust。
 
-Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 parity、差分 oracle 和自举算术对照。`.fndo` 兼容性和 Linux musl 已移到独立的手动维护 workflow。六平台 native CI 已完成远端复验并全绿。Stage 4c 仍受 macOS 工具链资产回退和正式发布分支复验约束，因此尚不满足最终退役条件。
+Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 parity、差分 oracle 和自举算术对照。`.fndo` 兼容性和 Linux musl 已移到独立的手动维护 workflow，且在 `main` 合入后均已手动通过。`dev` 合入 CI、`main` 晋升 PR CI 和 `main` 合入后的 CI 均已完成远端复验并全绿。
 
 ## 已有证据
 
@@ -87,6 +87,14 @@ Rust 单测和差分 oracle 已集中到 `differential-heavy`，`.fndo` 兼容�
 
 ## 当前判定
 
-**Stage 4c 评估中，退役未获准。**
+**Stage 4c 已完成，Rust 宿主已从常规发行验收路径退役。**
 
-已满足原生发行、clean-room、native 负向和 native-only fixed point 基础条件。当前工作区已把 CI/Release seed 更新到 `v0.3.0-beta`，移除 PR 发行包的 `--host` 构建路径，并让默认固定点走 `--native-only --negative`。六平台 native CI 已远端全绿，standalone distribution、Rust differential maintenance 和 `.fndo` 兼容维护也已通过复验。六平台平台作业已关闭 Rust host 构建，macOS compiler builtins 改为从匹配的 native seed 复制，Linux musl 和 `.fndo` 已移到手动维护 workflow。剩余阻塞项是正式发布分支仍需一次完整复验，以及在 `main` 完成合入后的复验。Stage 4c 仍未关闭。
+最终证据如下。
+
+- `dev` 合入提交 `1cd9e42f` 的 CI run [51793807005](https://github.com/frond-lang/Frond/actions/runs/51793807005) 为 8/8 全绿。
+- `dev` 到 `main` 的 PR #11 [51797929450](https://github.com/frond-lang/Frond/actions/runs/51797929450) 为 8/8 全绿，并已合入 `main`，合并提交为 `d9056c06`。
+- `main` 合入后的 CI run [51801846134](https://github.com/frond-lang/Frond/actions/runs/51801846134) 为 8/8 全绿。
+- `main` 上手动 `.fndo` 维护 run [51801969627](https://github.com/frond-lang/Frond/actions/runs/51801969627) 通过。
+- `main` 上手动 Linux musl 维护 run [51802018689](https://github.com/frond-lang/Frond/actions/runs/51802018689) 通过。
+
+CI/Release seed 已更新到 `v0.3.0-beta`，PR 发行包已移除 `--host` 构建路径，默认固定点走 `--native-only --negative`。六平台平台作业已关闭 Rust host 构建，macOS compiler builtins 改为从匹配的 native seed 复制。`.fndo` 兼容窗口在 `v0.3.0-beta` 发布时结束，当前 schema/ABI 维护仍保留为手动作业。Stage 4c 的常规验收路径已完成退役，Rust 单测、差分 oracle、`.fndo` 和 musl 维护仍作为明确的维护能力保留。
