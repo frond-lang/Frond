@@ -425,18 +425,3 @@ jobs:
             "${{ steps.native-seed.outputs.compiler }}" \
             --std "${{ steps.native-seed.outputs.std }}" \
             --host-frond "${{ steps.setup.outputs.frond-bin }}"
-
-  fndo-compatibility:
-    name: .fndo compatibility maintenance
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          path: Frond
-
-      - id: setup
-        uses: ./Frond/.github/actions/setup-frond
-
-      - name: Check current and rejected .fndo artifacts
-        run: python tests/scripts/fndo_compatibility.py "${{ steps.setup.outputs.frond-bin }}"

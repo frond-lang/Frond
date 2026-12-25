@@ -4,7 +4,7 @@
 
 Stage 4c 已进入评估阶段，当前不能标记为完成。`v0.3.0-beta` 已发布，六个平台的原生发行包、常规功能回归、原生后端回归和 clean-room 冒烟均已通过。发布工作流也已经完全使用上一版原生 `fronc`，没有安装或调用 Rust。
 
-Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 parity、差分 oracle、自举算术对照和 `.fndo` 兼容性。Linux musl 已移到独立的手动维护 workflow。Stage 4c 仍有默认 `.fndo` 门禁、macOS 工具链资产回退和远端六平台复验待处理，因此尚不满足最终退役条件。
+Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 parity、差分 oracle 和自举算术对照。`.fndo` 兼容性和 Linux musl 已移到独立的手动维护 workflow。六平台 native CI 已完成远端复验并全绿。Stage 4c 仍受 macOS 工具链资产回退和正式发布分支复验约束，因此尚不满足最终退役条件。
 
 ## 已有证据
 
@@ -28,7 +28,7 @@ Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 par
 | Rust 编译器单元测试 | `cargo test --release` | 保留为宿主维护测试 | 已从六平台默认验收矩阵拆到 `differential-heavy` 维护作业 |
 | 负向测试 | `tests/negative/run.sh` | native 为默认验收，Rust 保留 parity | native runner 在发行包和六平台固定点中执行，Rust runner 仅在维护作业对照 |
 | 词法、语法、模块加载、类型和语义差分 | `diff_lex.sh`、`diff_ast.sh`、`diff_load.sh`、`diff_tyops.sh`、`diff_sema.sh` | 保留为差分 oracle | 已集中到 `differential-heavy` 维护作业，结果不能替代 native 功能验收 |
-| `.fndo` 兼容性 | `fndo_compatibility.py` | 保留为迁移维护作业 | 继续验证当前 artifact 和旧 schema/ABI 拒绝，维护窗口结束后改为手动或定期运行 |
+| `.fndo` 兼容性 | `maintenance-fndo.yml` / `fndo_compatibility.py` | 保留为手动维护作业 | 继续验证当前 artifact 和旧 schema/ABI 拒绝，已从默认 CI 移出 |
 | 自举算术和 `Throw` 对照 | `native_selfhost.py --native-only`、`native_arithmetic.py` | 已拆分 | 默认固定点、负向和源码自检走 native-only，Rust 对照已移动到维护作业 |
 | macOS LLVM 工具链缺失的 compiler builtins | `setup-frond` 的 Rust 目标库回退 | 仅提供资产 | macOS 平台不构建 Frond Rust 宿主，但当 LLVM 资产不含此归档时仍安装 Rust 工具链；后续应把归档纳入 LLVM 发行资产 |
 | Linux musl 功能和负向测试 | `.github/workflows/maintenance-musl.yml` 手动 workflow | 已从默认 CI 移出 | 保留 Rust 宿主覆盖，native musl 发行包发布后再迁回默认 native 验收 |
@@ -42,7 +42,7 @@ Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 par
 - 当前 schema 8、ABI v1、357 项 compute function table 的 fixture 继续保留，作为迁移维护门禁。
 - Rust 宿主继续接受与当前 schema 和 ABI 完全匹配的 `.fndo`，旧 schema、旧 ABI 和没有迁移链的文件继续拒绝。
 - `.fndo` 不进入原生发行包，也不作为发布格式。源码重建仍是唯一受支持的迁移方式。
-- 兼容门禁在 Stage 4c 完成前保留在 CI。完成后移到手动或定期的 Rust 维护作业，除非发现回归需要临时恢复默认门禁。
+- 兼容门禁已移到手动 Rust 维护 workflow。发现回归时可以临时恢复默认门禁，但这不重新打开跨版本兼容承诺。
 
 ## 退出准入标准
 
@@ -72,7 +72,7 @@ Stage 4c 只有在以下条件全部满足后才能标记完成。
 
 ### 4c-3 收缩 Rust 默认矩阵
 
-Rust 单测和差分 oracle 已集中到 `differential-heavy`，默认平台矩阵只保留 native compiler 验收。下一步把 `.fndo` 兼容作业也从默认门禁改成手动或定期维护入口，同时保留一个手动入口，便于宿主变更时重新生成 `.fndo` 并运行完整对照。
+Rust 单测和差分 oracle 已集中到 `differential-heavy`，`.fndo` 兼容性已移到 `maintenance-fndo.yml`，默认平台矩阵只保留 native compiler 验收。保留手动入口，便于宿主变更时重新生成 `.fndo` 并运行完整对照。
 
 ### 4c-4 复验并关闭阶段
 
@@ -89,4 +89,4 @@ Rust 单测和差分 oracle 已集中到 `differential-heavy`，默认平台矩�
 
 **Stage 4c 评估中，退役未获准。**
 
-已满足原生发行、clean-room、native 负向和 native-only fixed point 基础条件。当前工作区已把 CI/Release seed 更新到 `v0.3.0-beta`，移除 PR 发行包的 `--host` 构建路径，并让默认固定点走 `--native-only --negative`。六平台平台作业已关闭 Rust host 构建，Rust 单测、差分、负向 parity 和 arithmetic parity 已集中到 `differential-heavy`。native 负向阻塞验收仍放在当前提交重建的 `native-distribution` job，避免旧 seed 与新语义不匹配。Linux musl 已移到手动维护 workflow。剩余阻塞项是六平台 CI 尚未完成远端复验、`.fndo` 兼容作业尚未降为手动或定期维护，以及 macOS 工具链资产缺失时仍需安装 Rust 以提取 `libcompiler_builtins.a`。Stage 4c 仍未关闭。
+已满足原生发行、clean-room、native 负向和 native-only fixed point 基础条件。当前工作区已把 CI/Release seed 更新到 `v0.3.0-beta`，移除 PR 发行包的 `--host` 构建路径，并让默认固定点走 `--native-only --negative`。六平台 native CI 已远端全绿，standalone distribution、Rust differential maintenance 和 `.fndo` 兼容维护也已通过复验。六平台平台作业已关闭 Rust host 构建，Linux musl 和 `.fndo` 已移到手动维护 workflow。剩余阻塞项是正式发布分支仍需一次完整复验，以及 macOS 工具链资产缺失时仍需安装 Rust 以提取 `libcompiler_builtins.a`。Stage 4c 仍未关闭。
