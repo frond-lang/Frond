@@ -29,22 +29,18 @@
 窗口结束后，Rust 宿主仍接受与当前 schema 和 ABI 完全匹配的 `.fndo`，并由手动
 维护 workflow 覆盖。该延续只表示当前格式的维护能力，不构成跨版本兼容承诺。
 
-## 退出条件
+## 退役验收记录
 
-`v0.3.0-beta` 发布前这一原定节点已经过去。Stage 4c 的当前评估结论和退役准入
-标准见 [`STAGE4C_RETIREMENT_ASSESSMENT.md`](STAGE4C_RETIREMENT_ASSESSMENT.md)。
-最终退役前需要同时满足：
+Stage 4c 已于 2026-12-25 完成。六个平台的常规功能回归、原生后端回归、发行包
+clean-room 冒烟、native 负向测试和 native-only fixed point 均已通过。Rust 宿主
+已从常规发布与功能验收路径移出，保留单测和差分 oracle。当前 schema/ABI fixture
+和旧格式拒绝门禁由手动维护 workflow 检查。干净目录解包后的原生编译、链接和运行
+也已在 CI 验证。
 
-- 六个平台的常规功能回归、原生后端回归和发行包 clean-room 冒烟都从原生
-  `fronc` 启动。
-- Rust 宿主只剩 `.fndo` 兼容作业和差分 oracle，不再是常规发布或功能回归的
-  编译器。
-- 有一份保留的 `.fndo` 兼容 fixture 和 CI 门禁，能证明当前 schema/ABI 的拒绝
-  诊断稳定。
-- 从干净目录解包发行物后，不安装 Rust、不设置 `FRONDC_*` 变量，也能完成
-  编译、链接和运行。
+分支与 workflow 的完整验收结果见
+[`STAGE4C_RETIREMENT_ASSESSMENT.md`](STAGE4C_RETIREMENT_ASSESSMENT.md)。
 
-新的发布和开发文档不再推荐 `.fndo`。Stage 4c 退役评估期间，`.fndo` 兼容门禁已从
+新的发布和开发文档不再推荐 `.fndo`。Stage 4c 退役验收期间，`.fndo` 兼容门禁已从
 默认 CI 移到 [`maintenance-fndo.yml`](../.github/workflows/maintenance-fndo.yml)。
 兼容代码的删除与否由单独的迁移计划决定。
 

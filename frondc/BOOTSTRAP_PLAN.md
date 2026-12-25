@@ -1,14 +1,14 @@
 # 自举计划(BOOTSTRAP_PLAN)
 
-> 2026-12-23 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
+> 2026-12-25 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
 
-## 当前状态（2026-12-23）
+## 当前状态（2026-12-25）
 
 Windows x86_64 从 Rust 宿主生成的 O2 `.fndo` 种子完成三代自编。第二、三代 `Main.o` 逐字节一致，各代的 SHA-256 由 `native_selfhost.py` 输出。第三代自检完整编译器源码，报告零错误。Rust 宿主源码、字节码与原生程序通过 O0 和 O2 算术边界及 `Throw` 传播对照。第三代还通过了 4 个 O0 进程、网络和四倍精度回归项目，以及全部 106 个 O2 原生功能项目，零跳过。
 
 Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与 O2 三代自举。两种优化级别下，第二、三代的 `Main` 和 `Main.o` 均逐字节一致。进程路径、网络、TLS 握手和四倍精度测试也在两个优化级别下运行通过。
 
-[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。2026-12-23 的 [dev CI](https://github.com/frond-lang/Frond/actions/runs/51237431800) 九项全部通过。[同提交的 main CI](https://github.com/frond-lang/Frond/actions/runs/51237433573) 有八项通过，macOS ARM64 因 GitHub runner 容量无法分配而取消；前一提交的 [main CI](https://github.com/frond-lang/Frond/actions/runs/51125100031) 九项全部通过。GitHub 默认分支是 `main`，日常开发和 CI 入口是 `dev`，旧的 `bootstrap` 分支已退役。Stage 4b 已完成，Stage 4c 正在评估，当前 Rust 宿主仍保留在维护和差分路径中。详细准入标准见 [`STAGE4C_RETIREMENT_ASSESSMENT.md`](STAGE4C_RETIREMENT_ASSESSMENT.md)。
+[跨平台 CI](https://github.com/frond-lang/Frond/actions/workflows/ci.yml) 在 Windows、Linux 和 macOS 的 x86_64、ARM64 上分别运行原生回归和三代自举。固定点比较第二、三代目标文件，功能套件另行检查第三代生成的程序。Windows 作业还逐代校验 PE 和 COFF 的机器类型，防止 ARM64 上的 x64 模拟执行掩盖目标选择错误。独立发行工作流会把第三代原生编译器、`std/` 和对应 LLVM/lld 链接视图打包，发行物运行时不包含 Rust 宿主。Stage 4b 与 Stage 4c 均已完成；[main 合入 CI](https://github.com/frond-lang/Frond/actions/runs/51819001795) 和 [dev 合入 CI](https://github.com/frond-lang/Frond/actions/runs/51793807005) 均为 8/8 全绿。完整验收见 [Stage 4c 退役记录](STAGE4C_RETIREMENT_ASSESSMENT.md)。GitHub 默认分支是 `main`，日常开发和 CI 入口是 `dev`，旧的 `bootstrap` 分支已退役。Rust 宿主仍用于单测、差分、当前 schema `.fndo` 和 Linux musl 维护。
 
 用 Frond 写的 Frond 编译器(frndc),最终自己编译自己,原生产出。
 2026-08-27 立项,2026-08-28 计划文档化。本文是自举主线的唯一计划源;
@@ -20,7 +20,7 @@ Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与
 让它编译 `frondc` 自身,经 LLVM 产出原生 `fronc.exe`;此后原生 fronc
 接管编译,Rust 引擎降级为 bootstrap 工具与开发期运行器(可退役)。
 
-**明确不移植的**(自举路径不需要):
+**明确不移植的**（自举路径不需要）:
 - `ir/`(15k):IR 生成器/Compute/Optimizer/Verifier——解释器路径专属;
 - `engine/`(6k):帧执行机——同上;
 - `pass/Analyzer`(4.7k):post-sema 咨询件(死代码/记忆化),非正确性必需;
@@ -38,7 +38,7 @@ Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与
 | **Stage 2** | 后端使用 LLVM C API 生成目标文件，调用工具链中的 lld 链接 | `native` 已支持 Windows、Linux 和 macOS 的 x86_64 与 ARM64，工具链布局见第四节 |
 | **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 六个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
 | **Stage 4a** | 原生 `fronc` 发行物包含自托管编译器、标准库和 LLVM/lld 资产，运行时不依赖 Rust | **完成**：release workflow 已发布六个平台的 `fronc-<target>`、SHA-256 清单和许可证。`v0.3.0-beta` 发布任务全部通过，发行包由上一版原生编译器构建，并通过固定点和解包冒烟验证 |
-| **Stage 4b** | 开发与 CI 切换到原生编译器，Rust 暂留 `.fndo` 兼容和差分验证 | **完成，进入维护期**：六个平台的常规功能、原生后端回归和 clean-room 冒烟使用匹配目标的原生发行包；`v0.3.0-beta` 已发布，发布工作流不安装或调用 Rust。Rust 仍用于单测和差分 oracle；`.fndo` 兼容、native negative parity 和 Linux musl 保留在手动维护入口 |
+| **Stage 4b** | 开发与 CI 切换到原生编译器，Rust 暂留 `.fndo` 兼容和差分验证 | **完成，进入维护期**：六个平台的常规功能、原生后端回归和 clean-room 冒烟使用匹配目标的原生发行包；`v0.3.0-beta` 已发布，发布工作流不安装或调用 Rust。Rust 仍用于单测和差分 oracle；`.fndo` 兼容与 Linux musl 保留在手动维护入口，native 负向测试默认由原生编译器验收，Rust parity 留在 Linux 维护 job |
 | **Stage 4c** | Rust 引擎从默认编译与发布路径退役，`fronc` 成为唯一常规编译器 | **完成（2026-12-25）**：六平台 native CI、standalone distribution、clean-room、native negative、native-only fixed point 和 Rust maintenance 均已复验。`dev`、`main` 合入 CI 全绿，`.fndo` 与 Linux musl 手动维护 workflow 通过。Rust 单测、差分 oracle、`.fndo` 和 musl 保留为维护入口。完整验收证据见 [`Stage 4c 退役评估`](STAGE4C_RETIREMENT_ASSESSMENT.md)；`.fndo` 兼容状态见 [兼容政策](FNDO_COMPATIBILITY.md) |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
