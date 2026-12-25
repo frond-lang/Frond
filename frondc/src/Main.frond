@@ -238,6 +238,8 @@ fun run_sema_core(loader: Loader, imports: List<str>, entry_module: ModuleAst,
     }
     all_modules.push(entry_module)
     val tables = ftabs_new()
+    val populate_err_base = s.errors.len()
+    val populate_warn_base = s.warnings.len()
     i = 0
     while i < all_modules.len() {
         val m = all_modules.get(i) ?? entry_module
@@ -245,6 +247,7 @@ fun run_sema_core(loader: Loader, imports: List<str>, entry_module: ModuleAst,
         populate_module(a, s, m, all_modules)
         i = i + 1
     }
+    print_diag_segment(s, populate_err_base, populate_warn_base, entry_filename, true)
     i = 0
     while i < std_paths.len() {
         match loader_module(loader, std_paths[i]) {

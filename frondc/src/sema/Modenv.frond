@@ -401,8 +401,19 @@ pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, 
                                         redefine(s.env, env, local, sym_ty)
                                     }
                                     val owner = Semares.str_join(module_path, "/") + ".frond"
-                                    s.import_alias_targets.set(m.name + "\u{0}" + local,
-                                        Semares.func_sig_binding_key(s, owner, item.name))
+                                    val alias_key = m.name + "\u{0}" + local
+                                    val target = Semares.func_sig_binding_key(s, owner, item.name)
+                                    match s.import_alias_targets.get(alias_key) {
+                                        null => { s.import_alias_targets.set(alias_key, target) }
+                                        previous => {
+                                            if (previous ?? "") != target {
+                                                val sp = m.decls[di].span
+                                                Semares.add_error(s, new_err(
+                                                    "import alias '{local}' is already bound",
+                                                    sp.line, sp.column))
+                                            }
+                                        },
+                                    }
                                 },
                             }
                             ki = ki + 1

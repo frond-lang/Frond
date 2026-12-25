@@ -1,7 +1,7 @@
 # Check out Frond before invoking this local action. The test scripts expect
 # Frond, tests and apps to be sibling directories under the workspace root.
 name: 'Setup Frond engine'
-description: 'Check out test data, set up the platform compiler, build Frond, and optionally fetch LLVM assets'
+description: 'Check out test data, optionally build the Rust host, and fetch LLVM assets'
 
 inputs:
   rust-target:
@@ -13,6 +13,9 @@ inputs:
   prefetch-triple:
     description: 'LLVM release triple to fetch. Leave empty for host-only jobs.'
     default: ''
+  build-rust-host:
+    description: 'Build the Rust host used by differential and maintenance jobs.'
+    default: 'true'
 
 outputs:
   frond-bin:
@@ -46,16 +49,18 @@ runs:
         echo "$(brew --prefix)/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
 
     - uses: dtolnay/rust-toolchain@stable
+      if: inputs.build-rust-host == 'true'
       with:
         targets: ${{ inputs.rust-target }}
 
     - uses: Swatinem/rust-cache@v2
+      if: inputs.build-rust-host == 'true'
       with:
         workspaces: Frond/core
 
     # Git Bash puts the coreutils link.exe ahead of the MSVC linker on PATH.
     - name: Build engine (Windows)
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && inputs.build-rust-host == 'true'
       shell: pwsh
       working-directory: Frond/core
       env:
@@ -64,7 +69,7 @@ runs:
         if ($env:TARGET) { cargo build --release "--target=$env:TARGET" }
         else { cargo build --release }
     - name: Build engine (unix)
-      if: runner.os != 'Windows'
+      if: runner.os != 'Windows' && inputs.build-rust-host == 'true'
       shell: bash
       working-directory: Frond/core
       env:
@@ -73,6 +78,7 @@ runs:
 
     - id: bin
       name: Resolve binary path
+      if: inputs.build-rust-host == 'true'
       shell: bash
       env:
         TARGET: ${{ inputs.rust-target }}
@@ -144,15 +150,6 @@ runs:
           # Releases preceding the bundled libSystem.tbd use the runner's SDK.
           if [ ! -f "$dest/linkview/libSystem.tbd" ]; then
             echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-          fi
-          # lld needs the target's quad-precision helpers for LLVM fp128.
-          # Use the static archive already installed with the Rust host.
-          if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
-            libdir="$(rustc --print target-libdir --target "$TRIPLE")"
-            builtins=("$libdir"/libcompiler_builtins-*.rlib)
-            test "${#builtins[@]}" -eq 1
-            test -s "${builtins[0]}"
-            cp "${builtins[0]}" "$dest/linkview/libcompiler_builtins.a"
           fi
         fi
         cp "$root/VERSION" "$dest/"

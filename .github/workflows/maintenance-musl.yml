@@ -1,0 +1,62 @@
+name: Linux musl maintenance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-musl:
+    name: Linux x64 musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: clang
+      CXX: clang++
+      FROND_SKIP: ffi_lib crypto_primitives llvm_bind llvm_probe
+      FROND: ${{ github.workspace }}/Frond/core/target/x86_64-unknown-linux-musl/release/frond
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/tests
+          path: tests
+
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/apps
+          path: apps
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Set up Python for the TLS test server
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Frond/core
+
+      - name: Build engine
+        working-directory: Frond/core
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Functional tests
+        run: bash tests/scripts/run_functional.sh
+
+      - name: Negative tests
+        run: bash tests/negative/run.sh

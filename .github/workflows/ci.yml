@@ -18,7 +18,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Every platform runs the Rust host checks and validates native frondc from a matching release seed.
+  # Every platform validates native frondc from a matching release seed. Rust
+  # host and differential checks run in the dedicated maintenance job below.
   platform:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -87,6 +88,7 @@ jobs:
         with:
           msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
           prefetch-triple: ${{ matrix.llvm }}
+          build-rust-host: 'false'
 
       - name: Set up Python for the TLS test server and native checks
         uses: actions/setup-python@v6
@@ -98,7 +100,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          SEED_TAG: v0.2.0-beta
+          SEED_TAG: v0.3.0-beta
           NATIVE_TARGET: ${{ matrix.native-target }}
           NATIVE_ARCHIVE: ${{ matrix.native-archive }}
         run: |
@@ -148,6 +150,26 @@ jobs:
           echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
           echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
           echo "std=$std" >> "$GITHUB_OUTPUT"
+          echo "archive=$seed_root/archive/$package" >> "$GITHUB_OUTPUT"
+
+      - name: Use macOS runtime builtins from the native seed
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          SEED_ARCHIVE: ${{ steps.native-seed.outputs.archive }}
+        run: |
+          set -euo pipefail
+          source_root="$RUNNER_TEMP/frond-native-seed-builtins"
+          mkdir -p "$source_root"
+          tar -xzf "$SEED_ARCHIVE" -C "$source_root" \
+            ./assets/toolchain/linkview/libcompiler_builtins.a \
+            ./assets/toolchain/linkview/COMPILER-BUILTINS-LICENSE.txt
+          destination=tests/functional/llvm_probe/assets/toolchain/linkview
+          mkdir -p "$destination"
+          cp "$source_root/assets/toolchain/linkview/libcompiler_builtins.a" "$destination/"
+          cp "$source_root/assets/toolchain/linkview/COMPILER-BUILTINS-LICENSE.txt" "$destination/"
+          test -s "$destination/libcompiler_builtins.a"
+          test -s "$destination/COMPILER-BUILTINS-LICENSE.txt"
 
       - name: Clean-room native compiler smoke
         shell: bash
@@ -171,34 +193,10 @@ jobs:
             if [ -f Main ]; then ./Main; else ./Main.exe; fi
           )
 
-      - name: Rust tests
-        working-directory: Frond/core
-        run: cargo test --release
-
       - name: Native functional tests
         env:
           FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
         run: python tests/scripts/native_functional.py "${{ steps.native-seed.outputs.compiler }}" --std "${{ steps.native-seed.outputs.std }}"
-
-      - name: Negative tests
-        env:
-          FROND: ${{ steps.setup.outputs.frond-bin }}
-        run: bash tests/negative/run.sh
-
-      - name: Lexer differential
-        env:
-          FROND: ${{ steps.setup.outputs.frond-bin }}
-        run: bash tests/scripts/diff_lex.sh
-
-      - name: Parser differential
-        env:
-          FROND: ${{ steps.setup.outputs.frond-bin }}
-        run: bash tests/scripts/diff_ast.sh
-
-      - name: Module loader differential
-        env:
-          FROND: ${{ steps.setup.outputs.frond-bin }}
-        run: bash tests/scripts/diff_load.sh
 
       - name: Native backend regression suite
         env:
@@ -217,13 +215,12 @@ jobs:
         env:
           FRONC: ${{ steps.native-seed.outputs.compiler }}
           FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
-          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: |
           set -euo pipefail
-          # The native seed builds generation 1. The host checks source and .fndo arithmetic parity.
+          # The native seed builds generation 1, then native generations check the fixed point.
           python tests/scripts/native_selfhost.py "$FRONC" \
             --std "${{ steps.native-seed.outputs.std }}" \
-            --host-frond "$FROND" --functional
+            --native-only --negative --functional
 
   # Exercise the archive layout before a tag is created. The release builder
   # checks three native compiler generations, then this job extracts the
@@ -235,11 +232,15 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
     steps:
       - uses: actions/checkout@v5
         with:
           path: Frond
+
+      - uses: actions/checkout@v5
+        with:
+          repository: frond-lang/tests
+          path: tests
 
       - uses: actions/checkout@v5
         with:
@@ -250,11 +251,47 @@ jobs:
             llvm/LICENSE.TXT
           sparse-checkout-cone-mode: false
 
-      - id: setup
-        uses: ./Frond/.github/actions/setup-frond
-        with:
-          rust-target: x86_64-unknown-linux-gnu
-          prefetch-triple: x86_64-unknown-linux-gnu
+      - name: Download native bootstrap package
+        id: native-seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_TAG: v0.3.0-beta
+        run: |
+          set -euo pipefail
+          archive="fronc-x86_64-unknown-linux-gnu.tar.gz"
+          seed_root="$RUNNER_TEMP/frond-native-distribution-seed"
+          mkdir -p "$seed_root/archive" "$seed_root/tree"
+          gh release download "$SEED_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" \
+            --pattern "$archive.sha256" \
+            --dir "$seed_root/archive"
+          (
+            cd "$seed_root/archive"
+            sha256sum --check "$archive.sha256"
+          )
+          python - "$seed_root/archive/$archive" "$seed_root/tree" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2])
+          with tarfile.open(archive) as package:
+              package.extractall(destination, filter='data')
+          PY
+          (
+            cd "$seed_root/tree"
+            sha256sum --check MANIFEST.sha256
+          )
+          compiler="$seed_root/tree/bin/fronc"
+          toolchain="$seed_root/tree/assets/toolchain"
+          test -s "$compiler"
+          test -s "$toolchain/VERSION"
+          grep -Fx 'target: x86_64-unknown-linux-gnu' "$seed_root/tree/VERSION"
+          echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -266,8 +303,8 @@ jobs:
         run: |
           set -euxo pipefail
           python Frond/.github/scripts/build-native-release.py \
-            --host "${{ steps.setup.outputs.frond-bin }}" \
-            --toolchain "$FRONDC_TOOLCHAIN" \
+            --seed-fronc "${{ steps.native-seed.outputs.compiler }}" \
+            --toolchain "${{ steps.native-seed.outputs.toolchain }}" \
             --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
             --target x86_64-unknown-linux-gnu \
             --source-root "$GITHUB_WORKSPACE/Frond" \
@@ -300,10 +337,16 @@ jobs:
           test -x "$work/Main"
           env -i PATH="$PATH" HOME="$HOME" TMPDIR=/tmp "$work/Main"
 
+      - name: Native negative tests from current package
+        run: |
+          python Frond/.github/scripts/native-negative.py \
+            "$GITHUB_WORKSPACE/dist/fronc-x86_64-unknown-linux-gnu/bin/fronc" \
+            --std "$GITHUB_WORKSPACE/dist/fronc-x86_64-unknown-linux-gnu/std"
+
   differential-heavy:
-    name: Differential checks (Linux x64)
+    name: Rust host and differential maintenance (Linux x64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     env:
       CC: clang
       CXX: clang++
@@ -314,6 +357,70 @@ jobs:
 
       - id: setup
         uses: ./Frond/.github/actions/setup-frond
+
+      - name: Download native parity seed
+        id: native-seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_TAG: v0.3.0-beta
+        run: |
+          set -euo pipefail
+          archive="fronc-x86_64-unknown-linux-gnu.tar.gz"
+          seed_root="$RUNNER_TEMP/frond-native-parity-seed"
+          mkdir -p "$seed_root/archive" "$seed_root/tree"
+          gh release download "$SEED_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" \
+            --pattern "$archive.sha256" \
+            --dir "$seed_root/archive"
+          (
+            cd "$seed_root/archive"
+            sha256sum --check "$archive.sha256"
+          )
+          python - "$seed_root/archive/$archive" "$seed_root/tree" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2])
+          with tarfile.open(archive) as package:
+              package.extractall(destination, filter='data')
+          PY
+          (
+            cd "$seed_root/tree"
+            sha256sum --check MANIFEST.sha256
+          )
+          compiler="$seed_root/tree/bin/fronc"
+          toolchain="$seed_root/tree/assets/toolchain"
+          std="$seed_root/tree/std"
+          test -s "$compiler"
+          test -s "$toolchain/VERSION"
+          test -d "$std"
+          grep -Fx 'target: x86_64-unknown-linux-gnu' "$seed_root/tree/VERSION"
+          echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "std=$std" >> "$GITHUB_OUTPUT"
+
+      - name: Rust tests
+        working-directory: Frond/core
+        run: cargo test --release
+
+      - name: Lexer differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_lex.sh
+
+      - name: Parser differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_ast.sh
+
+      - name: Module loader differential
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/scripts/diff_load.sh
 
       - name: Type operation differential
         env:
@@ -325,68 +432,16 @@ jobs:
           FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/scripts/diff_sema.sh
 
-  fndo-compatibility:
-    name: .fndo compatibility window
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          path: Frond
-
-      - id: setup
-        uses: ./Frond/.github/actions/setup-frond
-
-      - name: Check current and rejected .fndo artifacts
-        run: python tests/scripts/fndo_compatibility.py "${{ steps.setup.outputs.frond-bin }}"
-
-  linux-musl:
-    name: Linux x64 musl
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CC: clang
-      CXX: clang++
-      FROND_SKIP: ffi_lib crypto_primitives llvm_bind llvm_probe
-      FROND: ${{ github.workspace }}/Frond/core/target/x86_64-unknown-linux-musl/release/frond
-
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          path: Frond
-
-      - uses: actions/checkout@v5
-        with:
-          repository: frond-lang/tests
-          path: tests
-
-      - uses: actions/checkout@v5
-        with:
-          repository: frond-lang/apps
-          path: apps
-
-      - name: Install musl toolchain
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - name: Set up Python for the TLS test server
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: Frond/core
-
-      - name: Build engine
-        working-directory: Frond/core
-        run: cargo build --release --target x86_64-unknown-linux-musl
-
-      - name: Functional tests
-        run: bash tests/scripts/run_functional.sh
-
-      - name: Negative tests
+      - name: Rust host negative parity
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
         run: bash tests/negative/run.sh
+
+      - name: Rust host native and .fndo arithmetic parity
+        env:
+          FRONDC_TOOLCHAIN: ${{ steps.native-seed.outputs.toolchain }}
+        run: |
+          python tests/scripts/native_selfhost.py \
+            "${{ steps.native-seed.outputs.compiler }}" \
+            --std "${{ steps.native-seed.outputs.std }}" \
+            --host-frond "${{ steps.setup.outputs.frond-bin }}"
