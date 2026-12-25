@@ -38,8 +38,8 @@ Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与
 | **Stage 2** | 后端使用 LLVM C API 生成目标文件，调用工具链中的 lld 链接 | `native` 已支持 Windows、Linux 和 macOS 的 x86_64 与 ARM64，工具链布局见第四节 |
 | **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 六个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
 | **Stage 4a** | 原生 `fronc` 发行物包含自托管编译器、标准库和 LLVM/lld 资产，运行时不依赖 Rust | **完成**：release workflow 已发布六个平台的 `fronc-<target>`、SHA-256 清单和许可证。`v0.2.0-beta` 的发布任务全部通过，发行包来自原生编译器并通过固定点和解压冒烟验证 |
-| **Stage 4b** | 开发与 CI 切换到原生编译器，Rust 暂留 `.fndo` 兼容、功能回归和差分验证 | **进行中**：发布工作流已从上一版原生 `fronc` 起步，`main` 是默认和发布分支，`dev` 是开发分支。2026-12-23 的 `dev` CI 九项全部通过；同提交的 `main` 有八项通过，macOS ARM64 因 runner 容量未能启动。前一提交的 `main` 六平台 CI 全部通过。常规 CI 仍构建并测试 Rust 宿主，差分测试以它为 oracle，自举固定点步骤也从它构建的 O2 `.fndo` 启动；下一步是让常规自举和功能回归从匹配的原生发行包启动，再评估 `.fndo` 兼容期和 Rust 退役条件 |
-| **Stage 4c** | Rust 引擎退役，`fronc` 成为唯一编译器 | **未开始**：Rust 宿主仍负责旧 `.fndo`、差分 oracle 和部分 CI 准备工作。需先定义 `.fndo` 兼容期，并证明干净环境下的编译、回归和发行流程均不再需要 Rust |
+| **Stage 4b** | 开发与 CI 切换到原生编译器，Rust 暂留 `.fndo` 兼容、功能回归和差分验证 | **进行中**：发布工作流已从上一版原生 `fronc` 起步，`main` 是默认和发布分支，`dev` 是开发分支。平台 CI 已下载匹配目标的原生发行包，并将常规功能、原生后端回归和 clean-room 冒烟切换到该发行包；Rust 仍保留单测、差分 oracle、负向兼容和 `.fndo` 验证。`.fndo` 兼容窗口与退出条件见 [`FNDO_COMPATIBILITY.md`](FNDO_COMPATIBILITY.md) |
+| **Stage 4c** | Rust 引擎退役，`fronc` 成为唯一编译器 | **未开始**：目标是在 `v0.3.0-beta` 前满足兼容政策的退出条件，确认干净环境下的编译、回归和发行流程不再需要 Rust，再从默认 CI 矩阵移除 Rust 宿主 |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
 (经 std.llvm),不用先写 Rust 后端再移植(双写税 ×2);std.llvm 已趟平

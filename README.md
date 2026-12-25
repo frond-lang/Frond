@@ -4,7 +4,7 @@
 
 # Frond
 
-Frond is a statically typed programming language. The self-hosted [native compiler](frondc/README.md) emits an object file and an executable from a `.frond` entry point. The Rust host builds and runs `.fndo` artifacts and remains in CI for host functional tests, differential checks, and the current `.fndo` self-hosting seed. Native releases bootstrap from the previous native release.
+Frond is a statically typed programming language. The self-hosted [native compiler](frondc/README.md) emits an object file and an executable from a `.frond` entry point. The Rust host builds and runs `.fndo` artifacts and remains in CI for unit tests, differential checks, compatibility validation and the current `.fndo` self-hosting seed. Native functional and release checks run from the matching native compiler package. Native releases bootstrap from the previous native release.
 
 ## Native compiler
 
