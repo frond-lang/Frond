@@ -30,7 +30,7 @@ Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 par
 | 词法、语法、模块加载、类型和语义差分 | `diff_lex.sh`、`diff_ast.sh`、`diff_load.sh`、`diff_tyops.sh`、`diff_sema.sh` | 保留为差分 oracle | 已集中到 `differential-heavy` 维护作业，结果不能替代 native 功能验收 |
 | `.fndo` 兼容性 | `maintenance-fndo.yml` / `fndo_compatibility.py` | 保留为手动维护作业 | 继续验证当前 artifact 和旧 schema/ABI 拒绝，已从默认 CI 移出 |
 | 自举算术和 `Throw` 对照 | `native_selfhost.py --native-only`、`native_arithmetic.py` | 已拆分 | 默认固定点、负向和源码自检走 native-only，Rust 对照已移动到维护作业 |
-| macOS LLVM 工具链缺失的 compiler builtins | `setup-frond` 的 Rust 目标库回退 | 仅提供资产 | macOS 平台不构建 Frond Rust 宿主，但当 LLVM 资产不含此归档时仍安装 Rust 工具链；后续应把归档纳入 LLVM 发行资产 |
+| macOS LLVM 工具链缺失的 compiler builtins | 匹配 `v0.3.0-beta` native seed 中的 `libcompiler_builtins.a` | 已迁移到原生资产 | 发行包包含静态库和许可证，六平台 CI 从已校验的 seed 复制资产，不再安装 Rust |
 | Linux musl 功能和负向测试 | `.github/workflows/maintenance-musl.yml` 手动 workflow | 已从默认 CI 移出 | 保留 Rust 宿主覆盖，native musl 发行包发布后再迁回默认 native 验收 |
 | PR 发行包构建检查 | `native-distribution` job 的 `build-native-release.py --seed-fronc` | 已迁移到 native seed | PR 发行包验收不再构建或调用 Rust 宿主 |
 
@@ -89,4 +89,4 @@ Rust 单测和差分 oracle 已集中到 `differential-heavy`，`.fndo` 兼容�
 
 **Stage 4c 评估中，退役未获准。**
 
-已满足原生发行、clean-room、native 负向和 native-only fixed point 基础条件。当前工作区已把 CI/Release seed 更新到 `v0.3.0-beta`，移除 PR 发行包的 `--host` 构建路径，并让默认固定点走 `--native-only --negative`。六平台 native CI 已远端全绿，standalone distribution、Rust differential maintenance 和 `.fndo` 兼容维护也已通过复验。六平台平台作业已关闭 Rust host 构建，Linux musl 和 `.fndo` 已移到手动维护 workflow。剩余阻塞项是正式发布分支仍需一次完整复验，以及 macOS 工具链资产缺失时仍需安装 Rust 以提取 `libcompiler_builtins.a`。Stage 4c 仍未关闭。
+已满足原生发行、clean-room、native 负向和 native-only fixed point 基础条件。当前工作区已把 CI/Release seed 更新到 `v0.3.0-beta`，移除 PR 发行包的 `--host` 构建路径，并让默认固定点走 `--native-only --negative`。六平台 native CI 已远端全绿，standalone distribution、Rust differential maintenance 和 `.fndo` 兼容维护也已通过复验。六平台平台作业已关闭 Rust host 构建，macOS compiler builtins 改为从匹配的 native seed 复制，Linux musl 和 `.fndo` 已移到手动维护 workflow。剩余阻塞项是正式发布分支仍需一次完整复验，以及在 `main` 完成合入后的复验。Stage 4c 仍未关闭。

@@ -49,9 +49,7 @@ runs:
         echo "$(brew --prefix)/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
 
     - uses: dtolnay/rust-toolchain@stable
-      # macOS link views may need rustc's target builtins archive when the LLVM
-      # release does not include it. This does not build the Frond Rust host.
-      if: inputs.build-rust-host == 'true' || runner.os == 'macOS'
+      if: inputs.build-rust-host == 'true'
       with:
         targets: ${{ inputs.rust-target }}
 
@@ -152,15 +150,6 @@ runs:
           # Releases preceding the bundled libSystem.tbd use the runner's SDK.
           if [ ! -f "$dest/linkview/libSystem.tbd" ]; then
             echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-          fi
-          # lld needs the target's quad-precision helpers for LLVM fp128.
-          # Use the static archive already installed with the Rust host.
-          if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
-            libdir="$(rustc --print target-libdir --target "$TRIPLE")"
-            builtins=("$libdir"/libcompiler_builtins-*.rlib)
-            test "${#builtins[@]}" -eq 1
-            test -s "${builtins[0]}"
-            cp "${builtins[0]}" "$dest/linkview/libcompiler_builtins.a"
           fi
         fi
         cp "$root/VERSION" "$dest/"

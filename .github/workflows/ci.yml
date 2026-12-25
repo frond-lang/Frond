@@ -150,6 +150,26 @@ jobs:
           echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
           echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
           echo "std=$std" >> "$GITHUB_OUTPUT"
+          echo "archive=$seed_root/archive/$package" >> "$GITHUB_OUTPUT"
+
+      - name: Use macOS runtime builtins from the native seed
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          SEED_ARCHIVE: ${{ steps.native-seed.outputs.archive }}
+        run: |
+          set -euo pipefail
+          source_root="$RUNNER_TEMP/frond-native-seed-builtins"
+          mkdir -p "$source_root"
+          tar -xzf "$SEED_ARCHIVE" -C "$source_root" \
+            ./assets/toolchain/linkview/libcompiler_builtins.a \
+            ./assets/toolchain/linkview/COMPILER-BUILTINS-LICENSE.txt
+          destination=tests/functional/llvm_probe/assets/toolchain/linkview
+          mkdir -p "$destination"
+          cp "$source_root/assets/toolchain/linkview/libcompiler_builtins.a" "$destination/"
+          cp "$source_root/assets/toolchain/linkview/COMPILER-BUILTINS-LICENSE.txt" "$destination/"
+          test -s "$destination/libcompiler_builtins.a"
+          test -s "$destination/COMPILER-BUILTINS-LICENSE.txt"
 
       - name: Clean-room native compiler smoke
         shell: bash
