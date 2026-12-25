@@ -11,7 +11,7 @@ on:
       seed_tag:
         description: 'Existing native release used to bootstrap this release'
         required: false
-        default: 'v0.2.0-beta'
+        default: 'v0.3.0-beta'
 
 permissions:
   contents: write
@@ -72,7 +72,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          SEED_TAG: ${{ inputs.seed_tag || 'v0.2.0-beta' }}
+          SEED_TAG: ${{ inputs.seed_tag || 'v0.3.0-beta' }}
         run: |
           set -euxo pipefail
           archive="fronc-${{ matrix.target }}.${{ matrix.archive }}"

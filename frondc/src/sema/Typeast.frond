@@ -8,7 +8,7 @@ import types.Arena.{make, make_adt, make_fixed_array, make_fn, make_generic, mak
 import types.Ty
 
 import sema.Data
-import sema.Semares.{get_type_def, is_trait_annotation, list_has_str, list_remove_str, resolve_trait_key, resolve_type_key}
+import sema.Semares.{find_last_sub, get_type_def, is_trait_annotation, list_has_str, list_remove_str, resolve_module_qualifier, resolve_trait_key, resolve_type_key}
 import sema.Ictx.{current_this_type, is_builtin_generic_type, lookup_type_binding, make_builtin_generic}
 import sema.Populate.{expand_type_alias, from_type_name_full}
 
@@ -92,6 +92,25 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
     val st = ast.ty(type_ref)
     match st.node {
         TNamed(name) => {
+            val canonical = resolve_type_key(s, name)
+            if get_type_def(s, canonical) == null {
+                val dot = find_last_sub(name, ".")
+                if dot >= 0 {
+                    val qualifier = Str.substring(name, 0, dot as usize)
+                    match resolve_module_qualifier(s, s.current_module_name, qualifier) {
+                        null => {
+                            Semares.add_error(s, new_err(
+                                "unknown type '{name}': no module of that name is imported or loaded",
+                                st.span.line, st.span.column))
+                        },
+                        _ => {
+                            Semares.add_error(s, new_err(
+                                "unknown type '{name}'", st.span.line, st.span.column))
+                        },
+                    }
+                    return make(a, TUnknown)
+                }
+            }
             val visiting = List.empty<str>()
             resolve_name_to_type(ctx, a, s, name, param_map, visiting)
         },
