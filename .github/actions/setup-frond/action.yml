@@ -13,6 +13,9 @@ inputs:
   prefetch-triple:
     description: 'LLVM release triple to fetch. Leave empty for host-only jobs.'
     default: ''
+  tests-ref:
+    description: 'Optional matching frond-lang/tests branch for coordinated migrations.'
+    default: main
   build-rust-host:
     description: 'Build the Rust host used by differential and maintenance jobs.'
     default: 'true'
@@ -29,6 +32,7 @@ runs:
       with:
         repository: frond-lang/tests
         path: tests
+        ref: ${{ inputs.tests-ref }}
     - uses: actions/checkout@v5
       with:
         repository: frond-lang/apps

@@ -99,6 +99,7 @@ jobs:
         with:
           msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
           prefetch-triple: ${{ matrix.llvm }}
+          tests-ref: ${{ github.event_name == 'pull_request' && github.head_ref || 'main' }}
           build-rust-host: 'true'
 
       - name: Set up Python for the TLS test server and native checks
