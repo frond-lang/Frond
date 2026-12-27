@@ -91,7 +91,10 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
     version = (package / "VERSION").read_text(encoding="utf8").splitlines()
     if f"target: {target}" not in version:
         raise SystemExit(f"package VERSION does not identify target {target}")
-    for relative in ("LICENSE", "README.md", "bin", "std", "assets/toolchain/VERSION"):
+    for relative in (
+        "LICENSE", "README.md", "licenses/LLVM-PROJECT-LICENSE.TXT", "bin", "std",
+        "assets/toolchain/VERSION",
+    ):
         if not (package / relative).exists():
             raise SystemExit(f"native compiler package is missing {relative}")
     if (package / "std/builtin").exists():
@@ -101,6 +104,12 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
         asset = view / name
         if not asset.is_file() or asset.stat().st_size == 0:
             raise SystemExit(f"package link view is missing {asset.relative_to(package)}")
+    if target.endswith("-apple-darwin") and not (package / "licenses/ZIG-MIT-LICENSE.txt").is_file():
+        raise SystemExit("macOS link-interface package is missing the Zig MIT license")
+    if (view / "libcompiler_builtins.a").is_file() and not (
+        package / "licenses/RUST-COMPILER-BUILTINS-LICENSE.txt"
+    ).is_file():
+        raise SystemExit("package builtins archive is missing the Rust compiler-builtins license")
 
     compiler = package / "bin" / ("fronc.exe" if os.name == "nt" else "fronc")
     source_root.mkdir(parents=True)
@@ -111,7 +120,7 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
         encoding="utf8",
     )
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith("FRONDC_")}
+           if not key.startswith("FRONDC_") and key != "SDKROOT"}
     subprocess.run([compiler, "native", source], cwd=source_root, env=env, check=True,
                    capture_output=True, timeout=300)
     output = source_root / ("Main.exe" if os.name == "nt" else "Main")

@@ -7,7 +7,7 @@ by default. The limits below apply to the published native compiler package.
 | Operating system | Architectures and target triples | Minimum system | Link/runtime requirements |
 | --- | --- | --- | --- |
 | Linux, glibc | x86_64 `x86_64-unknown-linux-gnu`; aarch64 `aarch64-unknown-linux-gnu` | glibc 2.28 | System C++ runtime must provide `GLIBCXX_3.4.22`. |
-| macOS | x86_64 `x86_64-apple-darwin`; arm64 `aarch64-apple-darwin` | macOS 11.0 | Uses system `libSystem`; release links target macOS 11.0 and includes the matching LLVM dylib. |
+| macOS | x86_64 `x86_64-apple-darwin`; arm64 `aarch64-apple-darwin` | macOS 11.0 | Package includes a checksummed `libSystem.tbd` linker interface and matching LLVM dylib. Programs use the host system runtime. |
 | Windows | x86_64 `x86_64-w64-windows-gnu`; arm64 `aarch64-w64-windows-gnu` | Windows 10 22H2 or later | GNU ABI package includes the native lld link view and required startup/runtime archives. |
 
 Linux musl is not a native release target. Its Rust-host test remains a manual

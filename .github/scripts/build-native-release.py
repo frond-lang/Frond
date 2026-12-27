@@ -125,6 +125,21 @@ def stage_llvm_licenses(source: Path, destination: Path) -> None:
     shutil.copy2(license_source, license_dir / "LLVM-PROJECT-LICENSE.TXT")
 
 
+def stage_link_view_licenses(toolchain: Path, destination: Path) -> None:
+    """Publish licenses for separately sourced target link-view assets."""
+    license_dir = destination / "licenses"
+    license_dir.mkdir(parents=True, exist_ok=True)
+    for filename, published_name in (
+        ("ZIG-MIT-LICENSE.txt", "ZIG-MIT-LICENSE.txt"),
+        ("COMPILER-BUILTINS-LICENSE.txt", "RUST-COMPILER-BUILTINS-LICENSE.txt"),
+    ):
+        license_source = toolchain / "linkview" / filename
+        if license_source.is_file():
+            if license_source.stat().st_size == 0:
+                raise SystemExit(f"empty link-view license: {license_source}")
+            shutil.copy2(license_source, license_dir / published_name)
+
+
 def write_manifest(output: Path) -> None:
     rows: list[str] = []
     for path in sorted(output.rglob("*")):
@@ -172,6 +187,7 @@ def smoke_test(package: Path, *, target: str, env: dict[str, str]) -> None:
     # path.  In particular, do not let a CI checkout or FRONDC_* variable hide
     # a broken standalone layout.
     isolated_env = without_frond_overrides(env)
+    isolated_env.pop("SDKROOT", None)
     with tempfile.TemporaryDirectory(prefix="frond-native-release-smoke-") as raw:
         work = Path(raw)
         source = work / "Main.frond"
@@ -208,6 +224,7 @@ def verify_self_hosting(package: Path, *, target: str, source_root: Path, env: d
     # variables. Later generations keep their name Main, so provide the same
     # packaged paths explicitly to those generated executables.
     first_env = without_frond_overrides(env)
+    first_env.pop("SDKROOT", None)
     next_env = dict(first_env)
     next_env["FRONDC_TOOLCHAIN"] = str(toolchain)
     next_env["FRONDC_STD_ROOT"] = str(std)
@@ -336,6 +353,7 @@ def main() -> None:
     shutil.rmtree(output / "std" / "builtin", ignore_errors=True)
     stage_runtime_toolchain(toolchain, output / "assets" / "toolchain")
     stage_llvm_licenses(llvm_source, output)
+    stage_link_view_licenses(toolchain, output)
     frond_license = source_root / "LICENSE"
     if not frond_license.is_file() or frond_license.stat().st_size == 0:
         raise SystemExit(f"missing Frond source license: {frond_license}")
@@ -353,8 +371,8 @@ def main() -> None:
         "2.28 or newer and a system C++ runtime providing GLIBCXX_3.4.22. "
         "macOS uses the system libSystem. Windows packages include native "
         "link-view files. Frond and its standard library are licensed under MIT "
-        "in `LICENSE`. The LLVM project license covering LLVM and lld is in "
-        "`licenses/`. Hashes for all other package files are in "
+        "in `LICENSE`. Third-party licenses for LLVM/lld and any separately "
+        "sourced link-view assets are in `licenses/`. Hashes for all other package files are in "
         "`MANIFEST.sha256`.\n\n"
         "Add `bin` to PATH and run `fronc native path/to/Main.frond`. The "
         "compiler finds `std/` and `assets/toolchain/` beside its executable. "

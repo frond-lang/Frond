@@ -16,6 +16,9 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
   memory/LXR, fixed-point, and distribution gates on the current self-hosted
   compiler. A temporary Rust-host artifact supplies the first compiler during
   the runtime ABI transition because the published seed predates that change.
+- Include the pinned macOS system-library linker interface in native packages,
+  verify its SHA-256, and ship the matching upstream license with link-view
+  asset licenses.
 - Move Rust unit, negative, differential-oracle and current `.fndo` format
   maintenance out of the native release gates. Cross-version `.fndo`
   compatibility ended with `v0.3.0-beta` on 2026-12-25.

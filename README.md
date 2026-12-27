@@ -30,8 +30,9 @@ native compiler and does not need Rust at runtime. Add `bin` to `PATH` and
 invoke it from any directory.
 
 Linux needs glibc 2.28 or newer and a system C++ runtime providing
-`GLIBCXX_3.4.22`. macOS uses the system `libSystem`. Windows archives include
-the native link-view files used by lld.
+`GLIBCXX_3.4.22`. macOS archives include a checksummed `libSystem` link
+interface for lld and use the system runtime. Windows archives include the
+native link-view files used by lld.
 
 ```bash
 fronc native path/to/Main.frond

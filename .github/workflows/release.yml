@@ -138,13 +138,26 @@ jobs:
           echo "fronc=$seed_root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
           echo "toolchain=$seed_root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"
 
-      - name: Select macOS SDK for native linking
+      - name: Ensure bundled macOS system link interface
         if: runner.os == 'macOS' && inputs.transition_host != true
         shell: bash
         run: |
-          if [ ! -f "${{ steps.seed.outputs.toolchain }}/linkview/libSystem.tbd" ]; then
-            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          view="${{ steps.seed.outputs.toolchain }}/linkview"
+          if [ ! -s "$view/libSystem.tbd" ]; then
+            curl -fsSL --retry 3 \
+              https://raw.githubusercontent.com/ziglang/zig/0.14.1/lib/libc/darwin/libSystem.tbd \
+              -o "$view/libSystem.tbd"
+            echo "cdb2217019505764ef1c0ede11f4702e5cbc8900aae7759bd08aed08ba5e6b33  $view/libSystem.tbd" \
+              | shasum -a 256 --check -
           fi
+          if [ ! -s "$view/ZIG-MIT-LICENSE.txt" ]; then
+            curl -fsSL --retry 3 \
+              https://raw.githubusercontent.com/ziglang/zig/0.14.1/LICENSE \
+              -o "$view/ZIG-MIT-LICENSE.txt"
+          fi
+          test -s "$view/ZIG-MIT-LICENSE.txt"
+          echo "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177  $view/ZIG-MIT-LICENSE.txt" \
+            | shasum -a 256 --check -
 
       - name: Build standalone native compiler from native seed
         if: inputs.transition_host != true

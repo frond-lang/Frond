@@ -152,10 +152,24 @@ runs:
           cp "$gcc_runtime" "$dest/linkview/libgcc.a"
         fi
         if [ "$RUNNER_OS" = macOS ]; then
-          # Releases preceding the bundled libSystem.tbd use the runner's SDK.
-          if [ ! -f "$dest/linkview/libSystem.tbd" ]; then
-            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          # Older LLVM assets predate the pinned libSystem stub. Bundle the
+          # same checked link interface used by the LLVM asset builder so the
+          # Frond release can link without an installed SDK.
+          if [ ! -s "$dest/linkview/libSystem.tbd" ]; then
+            curl -fsSL --retry 3 \
+              https://raw.githubusercontent.com/ziglang/zig/0.14.1/lib/libc/darwin/libSystem.tbd \
+              -o "$dest/linkview/libSystem.tbd"
+            echo "cdb2217019505764ef1c0ede11f4702e5cbc8900aae7759bd08aed08ba5e6b33  $dest/linkview/libSystem.tbd" \
+              | shasum -a 256 --check -
           fi
+          if [ ! -s "$dest/linkview/ZIG-MIT-LICENSE.txt" ]; then
+            curl -fsSL --retry 3 \
+              https://raw.githubusercontent.com/ziglang/zig/0.14.1/LICENSE \
+              -o "$dest/linkview/ZIG-MIT-LICENSE.txt"
+          fi
+          test -s "$dest/linkview/ZIG-MIT-LICENSE.txt"
+          echo "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177  $dest/linkview/ZIG-MIT-LICENSE.txt" \
+            | shasum -a 256 --check -
           # During the ABI transition, build the target helper archive from
           # the runner's Rust toolchain when the LLVM asset omits it.
           if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
