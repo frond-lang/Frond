@@ -13,6 +13,8 @@ Cargo.lock
 .DS_Store
 
 # Build artifacts
+__pycache__/
+*.pyc
 /frondc/out/
 *.o
 *.so

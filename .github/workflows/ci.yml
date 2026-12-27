@@ -78,6 +78,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
+      SEED_NAME: ${{ startsWith(matrix.name, 'windows-') && 'fronc-seed.exe' || 'fronc-seed' }}
       FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
 
     steps:
@@ -116,7 +117,7 @@ jobs:
           set -euo pipefail
           "$FROND" build -O 2 -o "$RUNNER_TEMP/frondc.fndo"
 
-      - name: Self-hosting fixed point
+      - name: Self-hosting, negative, startup, backend, memory/LXR and functional tests
         shell: bash
         env:
           FROND: ${{ steps.setup.outputs.frond-bin }}
@@ -125,7 +126,7 @@ jobs:
           python tests/scripts/native_selfhost.py "$RUNNER_TEMP/frondc.fndo" \
             --host-frond "$FROND" \
             --std "$GITHUB_WORKSPACE/Frond/std" \
-            --native-seed-output "$RUNNER_TEMP/fronc-seed" \
+            --native-seed-output "$RUNNER_TEMP/$SEED_NAME" \
             --full
 
       - name: Build standalone native distribution
@@ -135,7 +136,7 @@ jobs:
         run: |
           set -euxo pipefail
           python Frond/.github/scripts/build-native-release.py \
-            --seed-fronc "$RUNNER_TEMP/fronc-seed" \
+            --seed-fronc "$RUNNER_TEMP/$SEED_NAME" \
             --toolchain "$FRONDC_TOOLCHAIN" \
             --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
             --target "$TARGET" \
