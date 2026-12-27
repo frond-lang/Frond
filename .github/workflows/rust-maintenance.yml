@@ -31,6 +31,9 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Check generated standard-library paths
+        run: python tests/scripts/gen_std_paths.py --check
+
       - name: Rust host unit and documentation tests
         working-directory: Frond/core
         run: cargo test --release

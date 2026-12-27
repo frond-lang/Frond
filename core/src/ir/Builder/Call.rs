@@ -907,7 +907,17 @@ impl<'a> IrBuilder<'a> {
                 .as_ref()
                 .is_some_and(|target| target.ends_with("$async"));
             let mode_suffix = if paired_async { "$async" } else { "" };
-            let mangled = inst_id.map(|id| format!("{}{}#{}", name, mode_suffix, id));
+            let target_name = self
+                .sema
+                .get_import_alias(self.current_module().name, name)
+                .and_then(|target| match target {
+                    crate::sema::Sema::AliasTarget::Symbol(mangled) => {
+                        mangled.rsplit_once('.').map(|(_, name)| name.to_string())
+                    }
+                    crate::sema::Sema::AliasTarget::Module(_) => None,
+                })
+                .unwrap_or_else(|| name.to_string());
+            let mangled = inst_id.map(|id| format!("{}{}#{}", target_name, mode_suffix, id));
             // S2c: sema's selective-import ruling is AUTHORITATIVE for bare
             // calls — bind by the full mangled key (monomorph instance
             // preferred), bypassing the string-key families entirely: the
@@ -923,13 +933,13 @@ impl<'a> IrBuilder<'a> {
                             return Some((mp.to_string(), m.to_string(), sg));
                         }
                     }
-                    let full = format!("{}.{}", mp, name);
+                    let full = format!("{}.{}", mp, target_name);
                     self.func_subgraphs
                         .get(full.as_str())
                         .map(|&sg| (mp.to_string(), full, sg))
                 });
-            if bare_sema_target.is_some() && self.internal_access_blocked(name) {
-                self.errors.push(self.internal_access_diag(name));
+            if bare_sema_target.is_some() && self.internal_access_blocked(&target_name) {
+                self.errors.push(self.internal_access_diag(&target_name));
             }
             let resolved: Option<Result<SubGraphId, String>> = if let Some(target) = paired_target {
                 let target_key = mangled.as_deref().unwrap_or(target.as_ref());

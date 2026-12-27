@@ -2402,7 +2402,7 @@ fun infer_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAren
                     val ctors = if lookup(s.env, env, name) == null ||
                         Semares.module_alias_path(s, ctx.current_module_name, name) != null {
                         List.empty<Ctor>()
-                    } else { ctor_defs_of(s, name) }
+                    } else { Semares.visible_value_constructors(s, name) }
                     if ctors.len() == 1 {
                         val c = ctors.get(0) ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")
                         if args.len() > c.field_type_reprs.len() {

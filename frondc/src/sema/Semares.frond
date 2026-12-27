@@ -1400,6 +1400,24 @@ pub fun ctor_defs_of(s: SemaRes, name: str): List<Ctor> {
     out
 }
 
+// Bare value lookup can see same-module and prelude constructors. A selective
+// import supplies its own module boundary. Pattern lookup remains separate.
+pub fun visible_value_constructors(s: SemaRes, name: str): List<Ctor> {
+    val candidates = ctor_defs_of(s, name)
+    val caller = s.current_module_name
+    if Str.starts_with(caller, "std/") || Str.starts_with(caller, "builtin/") ||
+        Str.starts_with(caller, "runtime/abi/") ||
+        s.member_aliases.has(caller + "\u{0}" + name) { return candidates }
+    val visible = List.empty<Ctor>()
+    var i: usize = 0
+    while i < candidates.len() {
+        val ctor = candidates.get(i)!
+        if ctor.def_module == caller || is_prelude_module(ctor.def_module) { visible.push(ctor) }
+        i = i + 1
+    }
+    visible
+}
+
 // A resolved module receiver already carries its full path. Never re-apply
 // the caller's own aliases to a member selected on that receiver.
 pub fun module_ctor_defs(s: SemaRes, owner: str, name: str): List<Ctor> {

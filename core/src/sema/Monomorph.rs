@@ -287,6 +287,22 @@ impl<'a> FuncTables<'a> {
         }
     }
 
+    fn resolve_call<'b>(
+        &self,
+        from: &str,
+        name: &'b str,
+        alias: Option<&'b AliasTarget>,
+    ) -> Option<(&'a str, &'b str)> {
+        if let Some(AliasTarget::Symbol(target)) = alias {
+            let (module, original) = target.rsplit_once('.')?;
+            let owner = self.modules.iter().copied().find(|candidate| {
+                module_logical_path(candidate).as_deref() == Some(module)
+            })?;
+            return Some((owner, original));
+        }
+        self.resolve_owner(name, from).map(|owner| (owner, name))
+    }
+
     /// Match qualifier path segments (dotted receiver path) against module
     /// names (slash-separated, trailing ".frond" stripped) by suffix; a
     /// unique match wins. `all_modules` may list a module more than once
@@ -808,11 +824,11 @@ fn process_call<'a>(
         Expr::Ident(name) => *name,
         _ => return,
     };
-    // Resolve the callee's owning module: the calling module's own
-    // definition first, then the unique defining module, else last
-    // registered (legacy behavior for ambiguous cross-module names).
-    let owner = match tables.resolve_owner(func_name, module_name) {
-        Some(m) => m,
+    // Keep the selective-import binding used by inference when same-named
+    // functions are present in several modules.
+    let imported = sema_result.get_import_alias(module_name, func_name).cloned();
+    let (owner, func_name) = match tables.resolve_call(module_name, func_name, imported.as_ref()) {
+        Some(target) => target,
         None => return,
     };
     let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
