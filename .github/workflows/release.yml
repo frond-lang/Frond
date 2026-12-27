@@ -14,7 +14,7 @@ on:
         required: false
         default: false
       seed_tag:
-        description: 'Compatible native release used to bootstrap this release; ignored in transition mode'
+        description: 'Compatible native seed tag. v0.3.0-beta predates this ABI. For the first transition release, set transition_host=true.'
         required: false
         default: 'v0.3.0-beta'
 
@@ -32,22 +32,28 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            llvm: x86_64-unknown-linux-gnu
             archive: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            llvm: aarch64-unknown-linux-gnu
             archive: tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
+            llvm: aarch64-apple-darwin
             archive: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            llvm: x86_64-apple-darwin
             archive: tar.gz
           - os: windows-2025
             target: x86_64-w64-windows-gnu
+            llvm: x86_64-pc-windows-msvc
             archive: zip
           - os: windows-11-vs2026-arm
             msvc-arch: amd64_arm64
             target: aarch64-w64-windows-gnu
+            llvm: aarch64-w64-windows-gnu
             archive: zip
 
     runs-on: ${{ matrix.os }}
@@ -85,7 +91,7 @@ jobs:
         uses: ./Frond/.github/actions/setup-frond
         with:
           msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
-          prefetch-triple: ${{ matrix.target }}
+          prefetch-triple: ${{ matrix.llvm }}
           build-rust-host: 'true'
 
       - name: Download native bootstrap package
@@ -199,14 +205,24 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path "dist/fronc-${{ matrix.target }}/*" -DestinationPath "fronc-${{ matrix.target }}.zip"
 
+      - name: Extract, verify and smoke the native release archive
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python Frond/.github/scripts/verify-native-archive.py \
+            "fronc-${{ matrix.target }}.${{ matrix.archive }}" \
+            --target "${{ matrix.target }}"
+
       - name: Generate native checksum
         shell: bash
         run: |
           set -euxo pipefail
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then
             shasum -a 256 "fronc-${{ matrix.target }}.tar.gz" > "fronc-${{ matrix.target }}.tar.gz.sha256"
+            shasum -a 256 --check "fronc-${{ matrix.target }}.tar.gz.sha256"
           else
             sha256sum "fronc-${{ matrix.target }}.zip" > "fronc-${{ matrix.target }}.zip.sha256"
+            sha256sum --check "fronc-${{ matrix.target }}.zip.sha256"
           fi
 
       - name: Upload native compiler artifact
@@ -227,6 +243,15 @@ jobs:
           pattern: '*-release'
           path: release-assets
           merge-multiple: true
+
+      - name: Verify all release archive checksums
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd release-assets
+          for sidecar in *.sha256; do
+            sha256sum --check "$sidecar"
+          done
 
       - name: Publish one GitHub Release
         uses: softprops/action-gh-release@v2

@@ -28,11 +28,26 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: tests-ref
+      name: Resolve companion tests branch
+      shell: bash
+      env:
+        REQUESTED_REF: ${{ inputs.tests-ref }}
+      run: |
+        requested="${REQUESTED_REF:-main}"
+        if [[ "$requested" == "main" ]]; then
+          echo "ref=main" >> "$GITHUB_OUTPUT"
+        elif refs="$(git ls-remote --exit-code --heads https://github.com/frond-lang/tests.git "refs/heads/$requested")" && [[ -n "$refs" ]]; then
+          echo "ref=$requested" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::frond-lang/tests has no branch '$requested'; using main"
+          echo "ref=main" >> "$GITHUB_OUTPUT"
+        fi
     - uses: actions/checkout@v5
       with:
         repository: frond-lang/tests
         path: tests
-        ref: ${{ inputs.tests-ref }}
+        ref: ${{ steps.tests-ref.outputs.ref }}
     - uses: actions/checkout@v5
       with:
         repository: frond-lang/apps

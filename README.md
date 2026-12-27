@@ -55,7 +55,11 @@ cargo build --release --manifest-path core/Cargo.toml
 # Binary: core/target/release/frond
 ```
 
-Rebuild older `.fndo` artifacts with this host. Thread support increased the compute function table from 352 to 357 entries.
+The Rust host remains available for interpreter-compatible development and
+current-format `.fndo` maintenance. Cross-release `.fndo` compatibility is not
+guaranteed. Rebuild artifacts from source when a format or runtime ABI change
+requires it. Thread support increased the compute function table from 352 to
+357 entries.
 
 ## Quick Start
 
