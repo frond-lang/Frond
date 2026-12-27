@@ -1,0 +1,46 @@
+name: Download verified native seed
+description: Fetch a compatible Frond package and check it before bootstrapping.
+inputs:
+  tag:
+    description: Compatible published native seed tag
+    required: true
+  target:
+    description: Native target triple
+    required: true
+  archive:
+    description: Archive extension, tar.gz or zip
+    required: true
+outputs:
+  fronc:
+    description: Native compiler executable
+    value: ${{ steps.seed.outputs.fronc }}
+  toolchain:
+    description: Matched package toolchain
+    value: ${{ steps.seed.outputs.toolchain }}
+
+runs:
+  using: composite
+  steps:
+    - id: seed
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SEED_TAG: ${{ inputs.tag }}
+        TARGET: ${{ inputs.target }}
+        ARCHIVE: fronc-${{ inputs.target }}.${{ inputs.archive }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$SEED_TAG" || "$SEED_TAG" == v0.3.0-beta ]]; then
+          echo "::error::Select a compatible native seed tag or use transition_host for the first ABI release."
+          exit 1
+        fi
+        root="$RUNNER_TEMP/frond-native-seed"
+        mkdir -p "$root/archive"
+        gh release download "$SEED_TAG" --repo "$GITHUB_REPOSITORY" \
+          --pattern "$ARCHIVE" --pattern "$ARCHIVE.sha256" --dir "$root/archive"
+        python Frond/.github/scripts/verify-native-archive.py "$root/archive/$ARCHIVE" \
+          --target "$TARGET" --checksum "$root/archive/$ARCHIVE.sha256" --extract-to "$root/tree"
+        suffix=''
+        if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
+        echo "fronc=$root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
+        echo "toolchain=$root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"

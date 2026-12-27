@@ -6,20 +6,20 @@ Stage 4c remains open for this runtime ABI migration. The published `v0.3.0-beta
 
 The migration CI has an explicit transition bootstrap. The Rust host creates a temporary current-format `.fndo` artifact, then `native_selfhost.py` uses it to produce the first native compiler. The fixed-point, self-check, startup, negative, backend, memory/LXR and functional gates run on native compiler generations. Each platform job exports its final native compiler as a seed, calls `build-native-release.py --seed-fronc`, and extracts, verifies and clean-room tests that platform's archive. Rust differential-oracle and current-format `.fndo` maintenance remain separate from those native gates.
 
-The temporary host bootstrap is a migration exception. After a compatible native transition release is published, default CI and release workflows should use that native release as their seed and disable host transition mode.
+For the first compatible release, manually dispatch Release with `transition_host=true` at the reviewed commit. Once published, set `FROND_NATIVE_SEED_TAG` to that release tag. CI then skips the Rust bootstrap and uses the verified package to start generation one. Ordinary releases use the same setting or a manually selected `seed_tag`.
 
 ## Evidence for this source change
 
 | Check | Status | Scope |
 | --- | --- | --- |
 | Rust host release tests | Passed locally, 56/56; two documentation tests ignored | `cargo test --release` after syncing the current `dev` base |
-| Native three-generation self-host gate | Running locally | Windows x64, current Rust-built bootstrap artifact, current source and test scripts |
-| Native release-functional, negative, backend and memory/LXR gates | Pending the current local self-host run | Windows x64 |
-| Six-platform CI for this source revision | Pending | Linux x64/arm64, macOS x64/arm64, Windows x64/arm64 |
-| Six-platform package extraction, clean-room and link-view checks | Pending | Must be run for this source revision |
+| Native three-generation self-host gate | Passed locally | Windows x64, matching generation 2 and 3 object files, zero self-check errors, Unicode startup arguments at O0 and O2 |
+| Native functional, negative, backend and memory/LXR gates | Passed locally | Windows x64, 107 projects, 87 negative cases, 8 backend suites, 8 LXR configurations, worker and fallback contracts, multiheap checks |
+| Native package extraction and link view | Passed locally | Windows x64, archive and per-file SHA-256, isolated compile, link and execution |
+| Six-platform CI and archive checks | See [the current PR checks](https://github.com/frond-lang/Frond/pull/15/checks) | Linux, macOS and Windows, x64 and arm64 |
 | Minimum-version OS verification | Not run | Hosted runners do not exercise every declared minimum OS |
 
-Earlier local native logs from before the latest upstream merge are not treated as evidence for the current tree. They are superseded by the run above.
+The Windows checks use the compiler sources at `c90006b` and the [companion test changes](https://github.com/frond-lang/tests/pull/2). The map stress gate keeps all 20,000 insert/get/remove cycles. Only this fixture's stress execution gets a longer time limit on Windows and macOS.
 
 ## CI responsibilities
 
@@ -51,7 +51,7 @@ The cross-release compatibility window ended with publication of `v0.3.0-beta` o
 2. Extract each target archive, verify its checksum and `MANIFEST.sha256`, and compile, link and run a clean-room program with `FRONDC_*` lookup variables unset.
 3. Verify target-specific link-view assets, including Windows ARM64 startup/runtime archives and macOS compiler builtins.
 4. Record current commit IDs and results here. Earlier green runs do not satisfy this criterion.
-5. After the first compatible native transition release exists, set the release seed default to that release and turn off host-transition mode for ordinary releases.
+5. After publishing the first compatible native transition release, set `FROND_NATIVE_SEED_TAG` and recheck all six platforms with the native-only bootstrap.
 6. Keep the Rust oracle and `.fndo` maintenance jobs available without making them substitutes for native release checks.
 
 Do not declare Stage 4c complete or a stable release ready until the six-platform checks pass for this source revision and the minimum-system support statement has a reviewed validation basis.

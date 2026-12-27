@@ -19,6 +19,12 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
 - Include the pinned macOS system-library linker interface in native packages,
   verify its SHA-256, and ship the matching upstream license with link-view
   asset licenses.
+- Reuse stable LXR block lookups while scanning repeated references, and include
+  runtime, relocation, memory-stress and multiheap contracts in the full native
+  gate.
+- Verify native release archives and their external SHA-256 sidecars before
+  upload or bootstrap. After the ABI transition release, ordinary CI and
+  releases can consume an explicitly selected compatible native seed.
 - Move Rust unit, negative, differential-oracle and current `.fndo` format
   maintenance out of the native release gates. Cross-version `.fndo`
   compatibility ended with `v0.3.0-beta` on 2026-12-25.

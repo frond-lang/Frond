@@ -18,7 +18,7 @@
 
 Windows 上的 Rust 宿主使用 MSVC。原生后端默认选择 `x86_64-w64-windows-gnu` 或 `aarch64-w64-windows-gnu`，两个架构的网络程序都需要 `libws2_32.a`。从 [LLVM 21.1.8 发行版](https://github.com/frond-lang/llvm/releases/tag/llvm-static-21.1.8) 获取工具链时，x86_64 使用 `llvm-static-x86_64-pc-windows-msvc.tar.gz`，ARM64 使用 `llvm-static-aarch64-w64-windows-gnu.tar.gz`。将 `FRONDC_TOOLCHAIN` 指向解包后包含 `bin`、`lib` 和 `linkview` 的目录。
 
-macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。原生发行包包含该静态库和许可证。CI 从已经校验的匹配原生 seed 复制这份资产，平台验收不需要安装 Rust。旧版 LLVM 工具链缺少该文件时，可用以下命令补齐。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
+macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。原生发行包包含该静态库和许可证。ABI 过渡期间，CI 从目标架构的 Rust 工具链补齐旧版 LLVM 资产中缺失的静态库，并从 `rust-src` 复制许可证。配置兼容的原生 seed 后，CI 使用已校验的随包工具链。使用旧版 LLVM 工具链开发时，可用以下命令补齐静态库。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
 
 ```bash
 target="$(rustc -vV | sed -n 's/^host: //p')"

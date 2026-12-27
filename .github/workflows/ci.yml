@@ -19,7 +19,7 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
-  # During the ABI migration, build a current native compiler on each runner.
+  # Until a compatible release is configured, bootstrap generation 1 on each runner.
   # All compiler gates run against that native compiler. Rust oracle and .fndo
   # maintenance are isolated in separate workflows.
   platform:
@@ -78,6 +78,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
+      NATIVE_SEED_TAG: ${{ vars.FROND_NATIVE_SEED_TAG }}
       SEED_NAME: ${{ startsWith(matrix.name, 'windows-') && 'fronc-seed.exe' || 'fronc-seed' }}
       FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
 
@@ -101,14 +102,23 @@ jobs:
           msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
           prefetch-triple: ${{ matrix.llvm }}
           tests-ref: ${{ github.event_name == 'pull_request' && github.head_ref || 'main' }}
-          build-rust-host: 'true'
+          build-rust-host: ${{ env.NATIVE_SEED_TAG == '' && 'true' || 'false' }}
 
       - name: Set up Python for the TLS test server and native checks
         uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
+      - id: seed
+        if: env.NATIVE_SEED_TAG != ''
+        uses: ./Frond/.github/actions/native-seed
+        with:
+          tag: ${{ env.NATIVE_SEED_TAG }}
+          target: ${{ matrix.native-target }}
+          archive: ${{ matrix.native-archive }}
+
       - name: Build the transitional compiler artifact
+        if: env.NATIVE_SEED_TAG == ''
         shell: bash
         working-directory: Frond/frondc
         env:
@@ -121,10 +131,16 @@ jobs:
         shell: bash
         env:
           FROND: ${{ steps.setup.outputs.frond-bin }}
+          NATIVE_SEED: ${{ steps.seed.outputs.fronc }}
+          FRONDC_TOOLCHAIN: ${{ steps.seed.outputs.toolchain || env.FRONDC_TOOLCHAIN }}
         run: |
           set -euo pipefail
-          python tests/scripts/native_selfhost.py "$RUNNER_TEMP/frondc.fndo" \
-            --host-frond "$FROND" \
+          if [[ -n "$NATIVE_SEED_TAG" ]]; then
+            bootstrap=("$NATIVE_SEED" --native-only)
+          else
+            bootstrap=("$RUNNER_TEMP/frondc.fndo" --host-frond "$FROND")
+          fi
+          python tests/scripts/native_selfhost.py "${bootstrap[@]}" \
             --std "$GITHUB_WORKSPACE/Frond/std" \
             --native-seed-output "$RUNNER_TEMP/$SEED_NAME" \
             --full
@@ -133,6 +149,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.native-target }}
+          FRONDC_TOOLCHAIN: ${{ steps.seed.outputs.toolchain || env.FRONDC_TOOLCHAIN }}
         run: |
           set -euxo pipefail
           python Frond/.github/scripts/build-native-release.py \
@@ -144,33 +161,8 @@ jobs:
             --output "$GITHUB_WORKSPACE/dist/fronc-$TARGET" \
             --version "ci-${GITHUB_SHA::12}"
 
-      - name: Archive standalone native distribution
-        if: matrix.native-archive == 'tar.gz'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.native-target }}
-        run: |
-          set -euo pipefail
-          tar czf "$RUNNER_TEMP/fronc-$TARGET.tar.gz" -C "$GITHUB_WORKSPACE/dist/fronc-$TARGET" .
-
-      - name: Archive standalone native distribution
-        if: matrix.native-archive == 'zip'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.native-target }}
-        run: |
-          Compress-Archive `
-            -Path "dist/fronc-$env:TARGET/*" `
-            -DestinationPath "$env:RUNNER_TEMP/fronc-$env:TARGET.zip" `
-            -CompressionLevel Optimal
-
-      - name: Extract, verify and smoke the release archive
-        shell: bash
-        env:
-          TARGET: ${{ matrix.native-target }}
-          ARCHIVE: ${{ matrix.native-archive }}
-        run: |
-          set -euxo pipefail
-          python Frond/.github/scripts/verify-native-archive.py \
-            "$RUNNER_TEMP/fronc-$TARGET.$ARCHIVE" \
-            --target "$TARGET"
+      - name: Archive, verify and smoke the native distribution
+        uses: ./Frond/.github/actions/archive-native
+        with:
+          target: ${{ matrix.native-target }}
+          archive: ${{ matrix.native-archive }}

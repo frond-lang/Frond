@@ -353,9 +353,7 @@ def main() -> None:
     shutil.rmtree(output / "std" / "builtin", ignore_errors=True)
     stage_runtime_toolchain(toolchain, output / "assets" / "toolchain")
     stage_llvm_licenses(llvm_source, output)
-    # stage_runtime_toolchain may have supplied the compiler-builtins archive
-    # and its rust-src license when the source link view omitted them. Publish
-    # licenses from the staged package view so every shipped archive is covered.
+    # The staged view includes any compiler-builtins license supplied by rust-src.
     stage_link_view_licenses(output / "assets" / "toolchain", output)
     frond_license = source_root / "LICENSE"
     if not frond_license.is_file() or frond_license.stat().st_size == 0:
@@ -372,8 +370,9 @@ def main() -> None:
         "and runtime ABI declarations embedded in the binary, the Frond standard library, and the LLVM/lld link view it needs for native "
         "programs. It does not require Rust at runtime. Linux requires glibc "
         "2.28 or newer and a system C++ runtime providing GLIBCXX_3.4.22. "
-        "macOS 11 or newer uses the system libSystem. Windows 10 22H2 or newer "
-        "is required. Windows packages include native link-view files. Frond and its standard library are licensed under MIT "
+        "The macOS package targets macOS 11 or newer and uses the system libSystem. "
+        "The Windows package targets Windows 10 22H2 or newer and includes native "
+        "link-view files. Frond and its standard library are licensed under MIT "
         "in `LICENSE`. Third-party licenses for LLVM/lld and any separately "
         "sourced link-view assets are in `licenses/`. Hashes for all other package files are in "
         "`MANIFEST.sha256`.\n\n"

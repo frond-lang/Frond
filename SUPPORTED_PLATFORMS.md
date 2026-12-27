@@ -23,3 +23,13 @@ from an earlier commit does not establish support for a later source revision.
 The current ABI-migration source has not yet completed that six-platform remote
 matrix. Hosted runners also do not test every declared minimum OS version, so
 minimum-version support remains a release qualification item.
+
+## Native seed for releases
+
+The first release after this ABI transition must use the release workflow's
+`transition_host` option because the published `v0.3.0-beta` seed predates the
+current ABI. After publishing that compatible native release, set the
+repository Actions variable `FROND_NATIVE_SEED_TAG` to its tag. Ordinary CI
+and release jobs verify that seed's archive checksum, package manifest,
+link-view and standalone compiler before using it. An explicitly supplied
+compatible `seed_tag` on a manually dispatched release takes precedence.

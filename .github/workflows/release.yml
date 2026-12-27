@@ -16,10 +16,10 @@ on:
       seed_tag:
         description: 'Compatible native seed tag. v0.3.0-beta predates this ABI. For the first transition release, set transition_host=true.'
         required: false
-        default: 'v0.3.0-beta'
+        default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Use a native release seed by default. The explicit host transition is only
@@ -79,13 +79,6 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install GNU coreutils for native seed verification
-        if: runner.os == 'macOS' && inputs.transition_host != true
-        shell: bash
-        run: |
-          brew install coreutils
-          echo "$(brew --prefix)/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
-
       - id: transition
         if: inputs.transition_host == true
         uses: ./Frond/.github/actions/setup-frond
@@ -94,136 +87,42 @@ jobs:
           prefetch-triple: ${{ matrix.llvm }}
           build-rust-host: 'true'
 
-      - name: Download native bootstrap package
+      - id: seed
         if: inputs.transition_host != true
-        id: seed
+        uses: ./Frond/.github/actions/native-seed
+        with:
+          tag: ${{ inputs.seed_tag || vars.FROND_NATIVE_SEED_TAG }}
+          target: ${{ matrix.target }}
+          archive: ${{ matrix.archive }}
+
+      - name: Build and self-host the standalone native compiler
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          SEED_TAG: ${{ inputs.seed_tag || 'v0.3.0-beta' }}
+          RELEASE_VERSION: ${{ inputs.tag || github.ref_name }}
+          TRANSITION_HOST: ${{ steps.transition.outputs.frond-bin }}
+          SEED: ${{ steps.seed.outputs.fronc }}
+          TOOLCHAIN: ${{ steps.seed.outputs.toolchain }}
         run: |
-          set -euxo pipefail
-          archive="fronc-${{ matrix.target }}.${{ matrix.archive }}"
-          seed_root="$RUNNER_TEMP/frond-native-seed"
-          mkdir -p "$seed_root/archive" "$seed_root/tree"
-          gh release download "$SEED_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "$archive" \
-            --pattern "$archive.sha256" \
-            --dir "$seed_root/archive"
-          (
-            cd "$seed_root/archive"
-            sha256sum --check "$archive.sha256"
-          )
-          python - "$seed_root/archive/$archive" "$seed_root/tree" <<'PY'
-          import pathlib
-          import sys
-          import tarfile
-          import zipfile
-
-          archive = pathlib.Path(sys.argv[1])
-          destination = pathlib.Path(sys.argv[2])
-          if archive.name.endswith('.tar.gz'):
-              with tarfile.open(archive) as package:
-                  package.extractall(destination, filter='data')
-          elif archive.name.endswith('.zip'):
-              with zipfile.ZipFile(archive) as package:
-                  package.extractall(destination)
-          else:
-              raise SystemExit(f'unsupported native seed archive: {archive}')
-          PY
-          (
-            cd "$seed_root/tree"
-            sha256sum --check MANIFEST.sha256
-          )
-          suffix=''
-          if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
-          test -s "$seed_root/tree/bin/fronc$suffix"
-          test -s "$seed_root/tree/assets/toolchain/VERSION"
-          grep -Fx "target: ${{ matrix.target }}" "$seed_root/tree/VERSION"
-          echo "fronc=$seed_root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
-          echo "toolchain=$seed_root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"
-
-      - name: Ensure bundled macOS system link interface
-        if: runner.os == 'macOS' && inputs.transition_host != true
-        shell: bash
-        run: |
-          view="${{ steps.seed.outputs.toolchain }}/linkview"
-          if [ ! -s "$view/libSystem.tbd" ]; then
-            curl -fsSL --retry 3 \
-              https://raw.githubusercontent.com/ziglang/zig/0.14.1/lib/libc/darwin/libSystem.tbd \
-              -o "$view/libSystem.tbd"
-            echo "cdb2217019505764ef1c0ede11f4702e5cbc8900aae7759bd08aed08ba5e6b33  $view/libSystem.tbd" \
-              | shasum -a 256 --check -
-          fi
-          if [ ! -s "$view/ZIG-MIT-LICENSE.txt" ]; then
-            curl -fsSL --retry 3 \
-              https://raw.githubusercontent.com/ziglang/zig/0.14.1/LICENSE \
-              -o "$view/ZIG-MIT-LICENSE.txt"
-          fi
-          test -s "$view/ZIG-MIT-LICENSE.txt"
-          echo "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177  $view/ZIG-MIT-LICENSE.txt" \
-            | shasum -a 256 --check -
-
-      - name: Build standalone native compiler from native seed
-        if: inputs.transition_host != true
-        shell: bash
-        run: |
-          set -euxo pipefail
-          python Frond/.github/scripts/build-native-release.py \
-            --seed-fronc "${{ steps.seed.outputs.fronc }}" \
-            --toolchain "${{ steps.seed.outputs.toolchain }}" \
-            --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
-            --target "${{ matrix.target }}" \
-            --source-root "$GITHUB_WORKSPACE/Frond" \
-            --output "$GITHUB_WORKSPACE/dist/fronc-${{ matrix.target }}" \
-            --version "${{ inputs.tag || github.ref_name }}"
-
-      - name: Build transition release and produce a compatible native seed
-        if: inputs.transition_host == true
-        shell: bash
-        env:
-          FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
-        run: |
-          set -euxo pipefail
-          python Frond/.github/scripts/build-native-release.py \
-            --host "${{ steps.transition.outputs.frond-bin }}" \
-            --toolchain "$FRONDC_TOOLCHAIN" \
-            --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
-            --target "${{ matrix.target }}" \
-            --source-root "$GITHUB_WORKSPACE/Frond" \
-            --output "$GITHUB_WORKSPACE/dist/fronc-${{ matrix.target }}" \
-            --version "${{ inputs.tag || github.ref_name }}"
-
-      - name: Package native compiler (unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: tar czf "fronc-${{ matrix.target }}.tar.gz" -C "dist/fronc-${{ matrix.target }}" .
-
-      - name: Package native compiler (windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: Compress-Archive -Path "dist/fronc-${{ matrix.target }}/*" -DestinationPath "fronc-${{ matrix.target }}.zip"
-
-      - name: Extract, verify and smoke the native release archive
-        shell: bash
-        run: |
-          set -euxo pipefail
-          python Frond/.github/scripts/verify-native-archive.py \
-            "fronc-${{ matrix.target }}.${{ matrix.archive }}" \
-            --target "${{ matrix.target }}"
-
-      - name: Generate native checksum
-        shell: bash
-        run: |
-          set -euxo pipefail
-          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            shasum -a 256 "fronc-${{ matrix.target }}.tar.gz" > "fronc-${{ matrix.target }}.tar.gz.sha256"
-            shasum -a 256 --check "fronc-${{ matrix.target }}.tar.gz.sha256"
+          set -euo pipefail
+          if [[ -n "$TRANSITION_HOST" ]]; then
+            bootstrap=(--host "$TRANSITION_HOST")
+            TOOLCHAIN="$GITHUB_WORKSPACE/tests/functional/llvm_probe/assets/toolchain"
           else
-            sha256sum "fronc-${{ matrix.target }}.zip" > "fronc-${{ matrix.target }}.zip.sha256"
-            sha256sum --check "fronc-${{ matrix.target }}.zip.sha256"
+            bootstrap=(--seed-fronc "$SEED")
           fi
+          python Frond/.github/scripts/build-native-release.py \
+            "${bootstrap[@]}" --toolchain "$TOOLCHAIN" \
+            --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
+            --target "${{ matrix.target }}" \
+            --source-root "$GITHUB_WORKSPACE/Frond" \
+            --output "$GITHUB_WORKSPACE/dist/fronc-${{ matrix.target }}" \
+            --version "$RELEASE_VERSION"
+
+      - name: Archive, verify and smoke the native distribution
+        uses: ./Frond/.github/actions/archive-native
+        with:
+          target: ${{ matrix.target }}
+          archive: ${{ matrix.archive }}
 
       - name: Upload native compiler artifact
         uses: actions/upload-artifact@v4
@@ -235,6 +134,8 @@ jobs:
   publish:
     name: Publish release assets
     needs: [native]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - name: Download all release assets
@@ -249,7 +150,9 @@ jobs:
         run: |
           set -euxo pipefail
           cd release-assets
-          for sidecar in *.sha256; do
+          sidecars=(*.sha256)
+          test "${#sidecars[@]}" -eq 6
+          for sidecar in "${sidecars[@]}"; do
             sha256sum --check "$sidecar"
           done
 
@@ -257,6 +160,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           files: release-assets/*

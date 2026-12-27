@@ -12,6 +12,17 @@ import tempfile
 import zipfile
 
 
+def verify_checksum(archive: Path, checksum: Path) -> None:
+    parts = checksum.read_text(encoding="ascii").strip().split(maxsplit=1)
+    if len(parts) != 2 or parts[1].removeprefix("*") != archive.name:
+        raise SystemExit(f"checksum does not name {archive.name}")
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != parts[0].lower():
+        raise SystemExit(f"archive checksum mismatch: {archive.name}")
+    print(f"{archive.name} SHA-256 {digest}", flush=True)
+
+
 def relative_member(name: str) -> Path:
     normalized = name.replace("\\", "/").rstrip("/")
     if normalized in {"", "."}:
@@ -57,7 +68,7 @@ def verify_manifest(package: Path) -> None:
     actual = {
         path.relative_to(package).as_posix()
         for path in package.rglob("*")
-        if path.is_file() and path.name != "MANIFEST.sha256"
+        if path.is_file() and path != manifest
     }
     if actual != expected.keys():
         raise SystemExit(
@@ -77,7 +88,7 @@ def required_link_view(target: str) -> tuple[str, ...]:
             "libc_nonshared.a", "libgcc.a", "libdl.so.2",
         )
     if target.endswith("-apple-darwin"):
-        return ("libSystem.tbd",)
+        return ("libSystem.tbd", "libcompiler_builtins.a")
     if target.endswith("-w64-windows-gnu"):
         files = (
             "crt2.o", "libmingw32.a", "libmingwex.a", "libgcc.a",
@@ -92,24 +103,35 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
     if f"target: {target}" not in version:
         raise SystemExit(f"package VERSION does not identify target {target}")
     for relative in (
-        "LICENSE", "README.md", "licenses/LLVM-PROJECT-LICENSE.TXT", "bin", "std",
+        "LICENSE", "README.md", "licenses/LLVM-PROJECT-LICENSE.TXT",
         "assets/toolchain/VERSION",
     ):
-        if not (package / relative).exists():
+        path = package / relative
+        if not path.is_file() or path.stat().st_size == 0:
             raise SystemExit(f"native compiler package is missing {relative}")
-    if (package / "std/builtin").exists():
-        raise SystemExit("native compiler package still contains std/builtin")
+    for relative in ("bin", "std", "assets/toolchain/linkview"):
+        if not (package / relative).is_dir():
+            raise SystemExit(f"native compiler package is missing directory {relative}")
+    for relative in ("std/builtin", "std/runtime", "frondc/src/runtime/abi"):
+        if (package / relative).exists():
+            raise SystemExit(f"native compiler package still contains {relative}")
+    if any(package.rglob("*.fndo")):
+        raise SystemExit("native compiler package contains a bootstrap artifact")
     view = package / "assets/toolchain/linkview"
     for name in required_link_view(target):
         asset = view / name
         if not asset.is_file() or asset.stat().st_size == 0:
             raise SystemExit(f"package link view is missing {asset.relative_to(package)}")
-    if target.endswith("-apple-darwin") and not (package / "licenses/ZIG-MIT-LICENSE.txt").is_file():
-        raise SystemExit("macOS link-interface package is missing the Zig MIT license")
-    if (view / "libcompiler_builtins.a").is_file() and not (
-        package / "licenses/RUST-COMPILER-BUILTINS-LICENSE.txt"
-    ).is_file():
-        raise SystemExit("package builtins archive is missing the Rust compiler-builtins license")
+    for asset, original, published in (
+        ("libSystem.tbd", "ZIG-MIT-LICENSE.txt", "ZIG-MIT-LICENSE.txt"),
+        ("libcompiler_builtins.a", "COMPILER-BUILTINS-LICENSE.txt", "RUST-COMPILER-BUILTINS-LICENSE.txt"),
+    ):
+        if (view / asset).is_file():
+            license_file = package / "licenses" / published
+            if not (view / original).is_file() or not license_file.is_file() or (
+                not license_file.stat().st_size or license_file.read_bytes() != (view / original).read_bytes()
+            ):
+                raise SystemExit(f"{asset} is missing its matching {published}")
 
     compiler = package / "bin" / ("fronc.exe" if os.name == "nt" else "fronc")
     source_root.mkdir(parents=True)
@@ -121,8 +143,7 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
     )
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("FRONDC_") and key != "SDKROOT"}
-    subprocess.run([compiler, "native", source], cwd=source_root, env=env, check=True,
-                   capture_output=True, timeout=300)
+    subprocess.run([compiler, "native", source], cwd=source_root, env=env, check=True, timeout=300)
     output = source_root / ("Main.exe" if os.name == "nt" else "Main")
     if not output.is_file() or output.stat().st_size == 0:
         raise SystemExit("clean-room archive smoke did not produce the program")
@@ -136,12 +157,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--checksum", type=Path, help="verify the archive SHA-256 sidecar before extraction")
+    parser.add_argument("--extract-to", type=Path, help="keep a verified native seed in a new directory")
     args = parser.parse_args()
     archive = args.archive.resolve(strict=True)
+    if args.checksum is not None:
+        verify_checksum(archive, args.checksum)
+    elif args.extract_to is not None:
+        parser.error("--extract-to requires --checksum")
     with tempfile.TemporaryDirectory(prefix="frond-native-archive-") as raw:
         temporary = Path(raw)
-        package = temporary / "package"
-        package.mkdir()
+        if args.extract_to:
+            try:
+                args.extract_to.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                raise SystemExit(f"refusing to extract over existing seed directory: {args.extract_to}")
+            package = args.extract_to.resolve(strict=True)
+        else:
+            package = temporary / "package"
+            package.mkdir()
         extract_archive(archive, package)
         verify_manifest(package)
         verify_package(package, args.target, source_root=temporary / "work")
