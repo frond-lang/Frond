@@ -1,5 +1,10 @@
 import syntax.Ast
+import syntax.Ast.{BOp}
 import syntax.Lex
+import syntax.Lex.{
+    TokKind, Plus, Minus, Star, Slash, Percent, EqEq, BangEq, AmpAmp, PipePipe, Ampersand, Caret,
+    QuestionQuestion, DotDot, DotDotEq, PlusPlus, LtLt, GtGt, Pipe
+}
 
 // ── Operator precedence ──
 
@@ -33,12 +38,12 @@ pub fun lookup_binary_op(k: TokKind): OpMap? {
         GtGt => OpMap(Ast.Shr, SHIFT_PREC, false, false)
         EqEq => OpMap(Ast.Eq, EQUALITY_PREC, false, false)
         BangEq => OpMap(Ast.Neq, EQUALITY_PREC, false, false)
-        RefEq() => OpMap(Ast.RefEq, EQUALITY_PREC, false, false)
-        RefNeq() => OpMap(Ast.RefNeq, EQUALITY_PREC, false, false)
-        Lt() => OpMap(Ast.Lt, COMPARISON_PREC, false, false)
-        Gt() => OpMap(Ast.Gt, COMPARISON_PREC, false, false)
-        LtEq() => OpMap(Ast.LtEq, COMPARISON_PREC, false, false)
-        GtEq() => OpMap(Ast.GtEq, COMPARISON_PREC, false, false)
+        Lex.RefEq() => OpMap(Ast.RefEq, EQUALITY_PREC, false, false)
+        Lex.RefNeq() => OpMap(Ast.RefNeq, EQUALITY_PREC, false, false)
+        Lex.Lt() => OpMap(Ast.Lt, COMPARISON_PREC, false, false)
+        Lex.Gt() => OpMap(Ast.Gt, COMPARISON_PREC, false, false)
+        Lex.LtEq() => OpMap(Ast.LtEq, COMPARISON_PREC, false, false)
+        Lex.GtEq() => OpMap(Ast.GtEq, COMPARISON_PREC, false, false)
         DotDot => OpMap(Ast.Range, RANGE_PREC, false, false)
         DotDotEq => OpMap(Ast.RangeIncl, RANGE_PREC, false, false)
         Plus => OpMap(Ast.Add, ADDITION_PREC, false, false)

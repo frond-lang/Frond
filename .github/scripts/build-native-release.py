@@ -32,6 +32,28 @@ def copy_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, dirs_exist_ok=True)
 
 
+def stage_bootstrap_sources(source_root: Path, destination: Path) -> Path:
+    """Stage the standard library and compiler-owned sources for bootstrapping.
+
+    The runtime ABI keeps its compiler-relative path in this temporary tree.
+    It is embedded in the generated compiler and stays outside the published
+    standard library.
+    """
+    std = destination / "std"
+    compiler_sources = destination / "frondc" / "src"
+    compiler_sources.mkdir(parents=True, exist_ok=True)
+    (compiler_sources / "runtime").mkdir(parents=True, exist_ok=True)
+    copy_tree(source_root / "std", std)
+    copy_tree(source_root / "frondc" / "src" / "builtin", compiler_sources / "builtin")
+    runtime_abi = source_root / "frondc" / "src" / "runtime" / "abi"
+    copy_tree(runtime_abi, compiler_sources / "runtime" / "abi")
+    # Older seed loaders still resolve the former builtin namespace below
+    # --std. Keep this temporary compatibility view for bootstrap generations.
+    # It is never copied into the published package.
+    copy_tree(runtime_abi, std / "builtin")
+    return std
+
+
 def without_frond_overrides(env: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in env.items() if not key.startswith("FRONDC_")}
 
@@ -139,6 +161,12 @@ def smoke_test(package: Path, *, target: str, env: dict[str, str]) -> None:
     compiler = package / "bin" / executable_name
     if not compiler.is_file() or compiler.stat().st_size == 0:
         raise SystemExit(f"native compiler was not produced: {compiler}")
+    if not (package / "LICENSE").is_file() or (package / "LICENSE").stat().st_size == 0:
+        raise SystemExit("the native package is missing the Frond MIT license")
+    if (package / "std" / "builtin").exists():
+        raise SystemExit("release package still contains std/builtin")
+    if (package / "std" / "runtime").exists() or (package / "frondc" / "src" / "runtime" / "abi").exists():
+        raise SystemExit("release package still contains runtime ABI source directories")
 
     # This process must discover std/ and assets/toolchain/ from the compiler
     # path.  In particular, do not let a CI checkout or FRONDC_* variable hide
@@ -147,12 +175,21 @@ def smoke_test(package: Path, *, target: str, env: dict[str, str]) -> None:
     with tempfile.TemporaryDirectory(prefix="frond-native-release-smoke-") as raw:
         work = Path(raw)
         source = work / "Main.frond"
-        source.write_text("fun main(): void { }\n", encoding="utf-8")
+        source.write_text(
+            'import std.io.Console.{println}\n'
+            'fun main(): void { println("embedded runtime ABI smoke") }\n',
+            encoding="utf-8",
+        )
         run([compiler, "native", "--target", target, source], cwd=work, env=isolated_env)
         output = work / ("Main.exe" if os.name == "nt" else "Main")
         if not output.is_file() or output.stat().st_size == 0:
             raise SystemExit(f"standalone compiler did not link {output}")
-        subprocess.run([output], cwd=work, env=isolated_env, check=True)
+        result = subprocess.run([output], cwd=work, env=isolated_env,
+                                capture_output=True, check=True)
+        if result.stdout != b"embedded runtime ABI smoke\n" or result.stderr:
+            raise SystemExit(
+                f"standalone runtime ABI smoke output mismatch: {result.stdout!r} {result.stderr!r}"
+            )
         print(f"standalone smoke test passed for {target}", flush=True)
 
 
@@ -253,9 +290,11 @@ def main() -> None:
     toolchain = args.toolchain.resolve(strict=True)
     llvm_source = args.llvm_source_root.resolve(strict=True)
     std = source_root / "std"
+    builtin = source_root / "frondc" / "src" / "builtin"
+    runtime_abi = source_root / "frondc" / "src" / "runtime" / "abi"
     entry = source_root / "frondc" / "src" / "Main.frond"
     frondc = source_root / "frondc"
-    for path in (std, entry):
+    for path in (std, builtin, runtime_abi, entry):
         if not path.exists():
             raise SystemExit(f"missing Frond source input: {path}")
 
@@ -267,20 +306,22 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="frond-native-release-bootstrap-") as raw:
         work = Path(raw)
+        bootstrap_std = stage_bootstrap_sources(source_root, work / "bootstrap")
         native_work = work / "native"
         native_work.mkdir()
         if host is not None:
             seed = work / "frondc.fndo"
             run([host, "build", "-O", "2", "-o", seed], cwd=frondc, env=build_env)
             run(
-                [host, "run", seed, "--", "native", "--target", args.target, "--std", std, entry],
+                [host, "run", seed, "--", "native", "--target", args.target,
+                 "--std", bootstrap_std, entry],
                 cwd=native_work,
                 env=build_env,
             )
         else:
             assert seed_fronc is not None
             run(
-                [seed_fronc, "native", "--target", args.target, "--std", std, entry],
+                [seed_fronc, "native", "--target", args.target, "--std", bootstrap_std, entry],
                 cwd=native_work,
                 env=build_env,
             )
@@ -290,8 +331,15 @@ def main() -> None:
         shutil.copy2(generated, output / "bin" / generated.name.replace("Main", "fronc", 1))
 
     copy_tree(std, output / "std")
+    # Source checkouts can retain an empty directory after moving the tracked
+    # files. Enforce the package layout even when copytree preserves it.
+    shutil.rmtree(output / "std" / "builtin", ignore_errors=True)
     stage_runtime_toolchain(toolchain, output / "assets" / "toolchain")
     stage_llvm_licenses(llvm_source, output)
+    frond_license = source_root / "LICENSE"
+    if not frond_license.is_file() or frond_license.stat().st_size == 0:
+        raise SystemExit(f"missing Frond source license: {frond_license}")
+    shutil.copy2(frond_license, output / "LICENSE")
     (output / "VERSION").write_text(
         f"frond native compiler {args.version}\ntarget: {args.target}\n"
         "bootstrap host: excluded from this distribution\n",
@@ -299,13 +347,14 @@ def main() -> None:
     )
     (output / "README.md").write_text(
         "# Frond native compiler\n\n"
-        "This package contains the self-hosted `fronc` compiler, the Frond "
-        "standard library, and the LLVM/lld link view it needs for native "
+        "This package contains the self-hosted `fronc` compiler with language builtin "
+        "and runtime ABI declarations embedded in the binary, the Frond standard library, and the LLVM/lld link view it needs for native "
         "programs. It does not require Rust at runtime. Linux requires glibc "
         "2.28 or newer and a system C++ runtime providing GLIBCXX_3.4.22. "
         "macOS uses the system libSystem. Windows packages include native "
-        "link-view files. The LLVM project license covering LLVM and lld "
-        "is in `licenses/`. Hashes for all other package files are in "
+        "link-view files. Frond and its standard library are licensed under MIT "
+        "in `LICENSE`. The LLVM project license covering LLVM and lld is in "
+        "`licenses/`. Hashes for all other package files are in "
         "`MANIFEST.sha256`.\n\n"
         "Add `bin` to PATH and run `fronc native path/to/Main.frond`. The "
         "compiler finds `std/` and `assets/toolchain/` beside its executable. "

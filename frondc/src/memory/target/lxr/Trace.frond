@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_copy, raw_fill, raw_load, raw_store}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_fill, raw_load, raw_store}
 import memory.target.heap.Immix.{account, allocators, blocks, bump, cancel_evacuation, copied_mature, copied_young, copy_limit, data_of, extent, generation, large, mature, owner, previous_roots, remove_runs, touch}
 import memory.target.lxr.Lxr.{drain_decrements, drain_decrements_step}
 import std.core.atomics.internal.Word.{load_acquire}

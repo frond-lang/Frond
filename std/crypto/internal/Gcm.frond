@@ -1,6 +1,6 @@
 // AES-128/256 in counter mode with GHASH over the AAD and ciphertext.
 // Decryption authenticates the entire record before writing any plaintext.
-import builtin.address.Raw.{raw_copy, raw_fill, raw_load8, raw_os_free, raw_store8}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_fill, raw_load8, raw_os_free, raw_store8}
 import std.core.mem.internal.Storage.{zeroed}
 
 fun twice(x: u8): u8 { (x << 1) ^ ((0u8 - (x >> 7)) & 27u8) }

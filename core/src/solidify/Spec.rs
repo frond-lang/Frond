@@ -70,12 +70,12 @@ pub struct SolidifyHeader {
     pub magic: [u8; 4],
     pub schema_version: u16,
     pub flags: u16,
-    pub endianness: u8,       // 1 = LE
-    pub pointer_width: u8,    // 8 = 64-bit
+    pub endianness: u8,    // 1 = LE
+    pub pointer_width: u8, // 8 = 64-bit
     pub abi_version: u16,
     pub node_count: u32,
     pub subgraph_count: u32,
-    pub entry_subgraph: u32,  // u32::MAX = None
+    pub entry_subgraph: u32, // u32::MAX = None
     pub input_count: u32,
     pub string_pool_len: u32,
     pub global_var_count: u32,
@@ -84,7 +84,7 @@ pub struct SolidifyHeader {
     pub crc32: u32,
     pub section_count: u16,
     pub _reserved: [u8; 2],
-    pub _padding: [u8; 12],   // Padded to 64B (fields total 52B + 12B padding = 64B)
+    pub _padding: [u8; 12], // Padded to 64B (fields total 52B + 12B padding = 64B)
 }
 
 impl SolidifyHeader {
@@ -158,9 +158,23 @@ impl SolidifyHeader {
         r.read_exact(&mut _padding)?;
 
         Ok(Self {
-            magic, schema_version, flags, endianness, pointer_width, abi_version,
-            node_count, subgraph_count, entry_subgraph, input_count, string_pool_len,
-            global_var_count, memo_table_count, compute_fn_count, crc32, section_count, _reserved,
+            magic,
+            schema_version,
+            flags,
+            endianness,
+            pointer_width,
+            abi_version,
+            node_count,
+            subgraph_count,
+            entry_subgraph,
+            input_count,
+            string_pool_len,
+            global_var_count,
+            memo_table_count,
+            compute_fn_count,
+            crc32,
+            section_count,
+            _reserved,
             _padding,
         })
     }
@@ -170,7 +184,9 @@ impl SolidifyHeader {
 
 /// Section kind enum.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, num_enum::TryFromPrimitive)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, num_enum::TryFromPrimitive,
+)]
 pub enum SectionKind {
     Nodes = 0,
     Inputs = 1,
@@ -270,26 +286,46 @@ impl SectionEntry {
 
 // ==================== LE read/write helpers ====================
 
-pub fn write_u8(w: &mut Vec<u8>, v: u8) { w.push(v); }
-pub fn write_u16(w: &mut Vec<u8>, v: u16) { w.extend_from_slice(&v.to_le_bytes()); }
-pub fn write_u32(w: &mut Vec<u8>, v: u32) { w.extend_from_slice(&v.to_le_bytes()); }
-pub fn write_i32(w: &mut Vec<u8>, v: i32) { w.extend_from_slice(&v.to_le_bytes()); }
-pub fn write_bytes(w: &mut Vec<u8>, v: &[u8]) { w.extend_from_slice(v); }
+pub fn write_u8(w: &mut Vec<u8>, v: u8) {
+    w.push(v);
+}
+pub fn write_u16(w: &mut Vec<u8>, v: u16) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+pub fn write_u32(w: &mut Vec<u8>, v: u32) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+pub fn write_i32(w: &mut Vec<u8>, v: i32) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+pub fn write_bytes(w: &mut Vec<u8>, v: &[u8]) {
+    w.extend_from_slice(v);
+}
 
 pub fn read_u8(r: &mut &[u8]) -> u8 {
-    let v = r[0]; *r = &r[1..]; v
+    let v = r[0];
+    *r = &r[1..];
+    v
 }
 pub fn read_u16(r: &mut &[u8]) -> u16 {
-    let v = u16::from_le_bytes([r[0], r[1]]); *r = &r[2..]; v
+    let v = u16::from_le_bytes([r[0], r[1]]);
+    *r = &r[2..];
+    v
 }
 pub fn read_u32(r: &mut &[u8]) -> u32 {
-    let v = u32::from_le_bytes([r[0], r[1], r[2], r[3]]); *r = &r[4..]; v
+    let v = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+    *r = &r[4..];
+    v
 }
 pub fn read_i32(r: &mut &[u8]) -> i32 {
-    let v = i32::from_le_bytes([r[0], r[1], r[2], r[3]]); *r = &r[4..]; v
+    let v = i32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+    *r = &r[4..];
+    v
 }
 pub fn read_bytes<'a>(r: &mut &'a [u8], n: usize) -> &'a [u8] {
-    let v = &r[..n]; *r = &r[n..]; v
+    let v = &r[..n];
+    *r = &r[n..];
+    v
 }
 
 // ==================== GraphMemory ====================
@@ -378,11 +414,18 @@ impl GraphMemory {
             SectionKind::SliceInclusive,
         ]
         .map(|kind| sections.get(&(kind as u8)).copied());
-        Ok(Self { backing, header, sections, hot_sections })
+        Ok(Self {
+            backing,
+            header,
+            sections,
+            hot_sections,
+        })
     }
 
     /// Returns the header.
-    pub fn header(&self) -> &SolidifyHeader { &self.header }
+    pub fn header(&self) -> &SolidifyHeader {
+        &self.header
+    }
 
     /// Whether a section of this kind is present.
     pub fn has_section(&self, kind: SectionKind) -> bool {
@@ -427,16 +470,31 @@ impl SolidifyHeader {
         }
         let header = Self::read_from(&mut &data[..])?;
         if header.schema_version != SOLIDIFY_SCHEMA_VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("schema version mismatch: file={}, expected={}", header.schema_version, SOLIDIFY_SCHEMA_VERSION)));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "schema version mismatch: file={}, expected={}",
+                    header.schema_version, SOLIDIFY_SCHEMA_VERSION
+                ),
+            ));
         }
         if header.abi_version != SOLIDIFY_ABI_VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("ABI version mismatch: file={}, expected={}", header.abi_version, SOLIDIFY_ABI_VERSION)));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ABI version mismatch: file={}, expected={}",
+                    header.abi_version, SOLIDIFY_ABI_VERSION
+                ),
+            ));
         }
         if header.compute_fn_count != COMPUTE_FN_COUNT {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("compute_fn count mismatch: file={}, expected={}", header.compute_fn_count, COMPUTE_FN_COUNT)));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "compute_fn count mismatch: file={}, expected={}",
+                    header.compute_fn_count, COMPUTE_FN_COUNT
+                ),
+            ));
         }
 
         Ok(header)
@@ -444,8 +502,13 @@ impl SolidifyHeader {
 
     pub(super) fn check_crc(&self, computed_crc: u32) -> io::Result<()> {
         if computed_crc != self.crc32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("CRC mismatch: file=0x{:08X}, computed=0x{:08X}", self.crc32, computed_crc)));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CRC mismatch: file=0x{:08X}, computed=0x{:08X}",
+                    self.crc32, computed_crc
+                ),
+            ));
         }
 
         Ok(())
@@ -465,7 +528,10 @@ pub(super) fn parse_section_index(mut sec_r: &[u8], count: u16) -> HashMap<u8, (
 }
 
 pub(super) fn sorted_section_details(sections: &HashMap<u8, (u32, u32)>) -> Vec<(u8, u32, u32)> {
-    let mut details: Vec<_> = sections.iter().map(|(&kind, &(off, len))| (kind, off, len)).collect();
+    let mut details: Vec<_> = sections
+        .iter()
+        .map(|(&kind, &(off, len))| (kind, off, len))
+        .collect();
     details.sort_unstable_by_key(|entry| entry.0);
     details
 }
@@ -481,7 +547,10 @@ pub struct StringPool {
 
 impl StringPool {
     pub fn new() -> Self {
-        Self { data: Vec::new(), map: std::collections::HashMap::new() }
+        Self {
+            data: Vec::new(),
+            map: std::collections::HashMap::new(),
+        }
     }
 
     /// Adds a string and returns `(offset, len)`.
@@ -521,7 +590,9 @@ pub fn read_str(pool: &[u8], offset: u32, len: u32) -> String {
 // ==================== Enum serialization helpers (num_enum-driven, no hand-written match) ====================
 
 /// `NodeKind` -> u8 (via `#[repr(u8)]`, directly `as u8`).
-pub fn node_kind_to_u8(k: NodeKind) -> u8 { k as u8 }
+pub fn node_kind_to_u8(k: NodeKind) -> u8 {
+    k as u8
+}
 #[inline]
 pub fn u8_to_node_kind(v: u8) -> NodeKind {
     <NodeKind as num_enum::TryFromPrimitive>::try_from_primitive(v)
@@ -529,21 +600,27 @@ pub fn u8_to_node_kind(v: u8) -> NodeKind {
 }
 
 /// `LoopKind` -> u8.
-pub fn loop_kind_to_u8(k: LoopKind) -> u8 { k as u8 }
+pub fn loop_kind_to_u8(k: LoopKind) -> u8 {
+    k as u8
+}
 pub fn u8_to_loop_kind(v: u8) -> LoopKind {
     <LoopKind as num_enum::TryFromPrimitive>::try_from_primitive(v)
         .unwrap_or_else(|_| panic!("invalid LoopKind: {}", v))
 }
 
 /// `EventSourceKind` -> u8.
-pub fn event_kind_to_u8(k: EventSourceKind) -> u8 { k as u8 }
+pub fn event_kind_to_u8(k: EventSourceKind) -> u8 {
+    k as u8
+}
 pub fn u8_to_event_kind(v: u8) -> EventSourceKind {
     <EventSourceKind as num_enum::TryFromPrimitive>::try_from_primitive(v)
         .unwrap_or_else(|_| panic!("invalid EventSourceKind: {}", v))
 }
 
 /// `RecordLitKind` -> u8.
-pub fn record_lit_kind_to_u8(k: RecordLitKind) -> u8 { k as u8 }
+pub fn record_lit_kind_to_u8(k: RecordLitKind) -> u8 {
+    k as u8
+}
 pub fn u8_to_record_lit_kind(v: u8) -> RecordLitKind {
     <RecordLitKind as num_enum::TryFromPrimitive>::try_from_primitive(v)
         .unwrap_or_else(|_| panic!("invalid RecordLitKind: {}", v))
@@ -600,17 +677,23 @@ pub fn bytes_to_batch_info(buf: &[u8; 4]) -> BatchInfo {
     BatchInfo { tag, op }
 }
 
-pub fn bin_op_to_u8(op: &crate::value::BinOp) -> u8 { *op as u8 }
+pub fn bin_op_to_u8(op: &crate::value::BinOp) -> u8 {
+    *op as u8
+}
 pub fn u8_to_bin_op(v: u8) -> crate::value::BinOp {
     <crate::value::BinOp as num_enum::TryFromPrimitive>::try_from_primitive(v)
         .unwrap_or_else(|_| panic!("invalid BinOp: {}", v))
 }
-pub fn cmp_op_to_u8(op: &crate::value::CmpOp) -> u8 { *op as u8 }
+pub fn cmp_op_to_u8(op: &crate::value::CmpOp) -> u8 {
+    *op as u8
+}
 pub fn u8_to_cmp_op(v: u8) -> crate::value::CmpOp {
     <crate::value::CmpOp as num_enum::TryFromPrimitive>::try_from_primitive(v)
         .unwrap_or_else(|_| panic!("invalid CmpOp: {}", v))
 }
-pub fn unary_op_to_u8(op: &crate::value::UnaryOp) -> u8 { *op as u8 }
+pub fn unary_op_to_u8(op: &crate::value::UnaryOp) -> u8 {
+    *op as u8
+}
 pub fn u8_to_unary_op(v: u8) -> crate::value::UnaryOp {
     <crate::value::UnaryOp as num_enum::TryFromPrimitive>::try_from_primitive(v)
         .unwrap_or_else(|_| panic!("invalid UnaryOp: {}", v))
@@ -634,7 +717,11 @@ pub fn bytes_to_trait_method_entry(buf: &[u8; 8]) -> TraitMethodEntry {
     let subgraph_id = SubGraphId(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
     let arity = buf[4];
     let upvalue_count = buf[5];
-    TraitMethodEntry { subgraph_id, arity, upvalue_count }
+    TraitMethodEntry {
+        subgraph_id,
+        arity,
+        upvalue_count,
+    }
 }
 
 // ==================== ConstValue payload width (v3) ====================
@@ -644,12 +731,12 @@ pub fn bytes_to_trait_method_entry(buf: &[u8; 8]) -> TraitMethodEntry {
 /// is irrelevant, so shrinking payloads is free.
 pub fn const_payload_len(tag: u8) -> usize {
     match tag {
-        20 | 21 => 0,                                  // Null / Void
-        1 | 6 | 17 => 1,                               // I8 / U8 / Bool
-        2 | 7 | 15 => 2,                               // I16 / U16 / F16
-        3 | 8 | 13 | 18 => 4,                          // I32 / U32 / F32 / Char
-        4 | 9 | 11 | 12 | 14 | 19 => 8,                // I64 / U64 / Isize / Usize / F64 / Str
-        5 | 10 | 16 => 16,                             // I128 / U128 / F128
+        20 | 21 => 0,                   // Null / Void
+        1 | 6 | 17 => 1,                // I8 / U8 / Bool
+        2 | 7 | 15 => 2,                // I16 / U16 / F16
+        3 | 8 | 13 | 18 => 4,           // I32 / U32 / F32 / Char
+        4 | 9 | 11 | 12 | 14 | 19 => 8, // I64 / U64 / Isize / Usize / F64 / Str
+        5 | 10 | 16 => 16,              // I128 / U128 / F128
         other => panic!("invalid ConstTag: {}", other),
     }
 }
@@ -676,7 +763,10 @@ pub fn read_abi_type(r: &mut &[u8]) -> crate::ffi::Abi::AbiType {
     use crate::ffi::Abi::AbiType::*;
     match read_u8(r) {
         0 => Void,
-        1 => Int { bits: read_u8(r), signed: read_u8(r) != 0 },
+        1 => Int {
+            bits: read_u8(r),
+            signed: read_u8(r) != 0,
+        },
         2 => Float32,
         3 => Float64,
         4 => Ptr,
@@ -698,7 +788,11 @@ mod tests {
         for &byte in data {
             crc ^= byte as u32;
             for _ in 0..8 {
-                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB88320 } else { crc >> 1 };
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB88320
+                } else {
+                    crc >> 1
+                };
             }
         }
         !crc
@@ -720,7 +814,11 @@ mod tests {
         for offset in 0..16 {
             for len in (0..=257).chain([511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 8192]) {
                 let bytes = &data[offset..offset + len];
-                assert_eq!(crc32(bytes), crc32_bitwise(bytes), "offset={offset}, len={len}");
+                assert_eq!(
+                    crc32(bytes),
+                    crc32_bitwise(bytes),
+                    "offset={offset}, len={len}"
+                );
             }
         }
     }

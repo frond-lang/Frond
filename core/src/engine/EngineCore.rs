@@ -11,11 +11,10 @@
 use super::*;
 use crate::ir::Ir::*;
 use crate::value::{Value, ValueArena};
-use std::cell::RefCell;
-use parking_lot::Mutex as ParkingMutex;
 use hashbrown::{HashMap, HashSet};
+use parking_lot::Mutex as ParkingMutex;
+use std::cell::RefCell;
 use std::sync::Arc;
-
 
 // =========================================================================
 
@@ -51,9 +50,11 @@ pub struct Engine<S: LockStrategy> {
     /// release — O(waiters) each, quadratic on deep async recursion chains
     /// (n suspended frames → n linear sweeps during unwind). Keyed buckets
     /// make arrival O(this event's waiters) and recursion linear.
-    pub event_waiters: S::Mutex<std::collections::HashMap<crate::ir::Ir::RuntimeEvent, Vec<FrameId>>>,
-    pub pending_completions:
-        S::Mutex<HashMap<FrameId, Vec<(crate::ir::Ir::NodeId, Value, crate::ir::Ir::ControlSignal)>>>,
+    pub event_waiters:
+        S::Mutex<std::collections::HashMap<crate::ir::Ir::RuntimeEvent, Vec<FrameId>>>,
+    pub pending_completions: S::Mutex<
+        HashMap<FrameId, Vec<(crate::ir::Ir::NodeId, Value, crate::ir::Ir::ControlSignal)>>,
+    >,
     /// Fallback for event-delivery races: when an event arrives while a frame is being processed by
     /// process_frame (and is therefore absent from the HashMap), the event is stashed here and
     /// consumed once process_frame inserts the frame (symmetric to pending_completions).
@@ -61,8 +62,7 @@ pub struct Engine<S: LockStrategy> {
     /// the map (being processed) — a single-slot map silently OVERWROTE the
     /// earlier event, and when the survivor was stale the frame's real wait was
     /// lost forever (the fourth await-loop hang root).
-    pub pending_events:
-        S::Mutex<HashMap<FrameId, Vec<(crate::ir::Ir::RuntimeEvent, Value)>>>,
+    pub pending_events: S::Mutex<HashMap<FrameId, Vec<(crate::ir::Ir::RuntimeEvent, Value)>>>,
     /// The entry result stays rooted while remaining tasks run their defers.
     /// An error means cancellation reached the thread entry point.
     pub result: S::Mutex<Option<Result<Value, ()>>>,
@@ -102,7 +102,13 @@ fn classify_same_frame_callees(graph: &mut DataFlowGraph) {
     // Direct-children index tree via the same sort+stack nesting walk as
     // compute_nested_ranges (which stores ranges only, without indices).
     let mut order: Vec<(u32, u32, usize)> = (0..sg_count)
-        .map(|i| (graph.subgraphs[i].node_range.0 .0, graph.subgraphs[i].node_range.1 .0, i))
+        .map(|i| {
+            (
+                graph.subgraphs[i].node_range.0 .0,
+                graph.subgraphs[i].node_range.1 .0,
+                i,
+            )
+        })
         .filter(|&(s, e, _)| s < e)
         .collect();
     order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
@@ -243,7 +249,11 @@ fn materialize_record_shapes(graph: &mut DataFlowGraph) {
     if !graph.record_shapes.is_empty() {
         return;
     }
-    let n = if graph.mem.is_some() { graph.record_lit_info_offsets.len() } else { graph.record_lit_infos.len() };
+    let n = if graph.mem.is_some() {
+        graph.record_lit_info_offsets.len()
+    } else {
+        graph.record_lit_infos.len()
+    };
     let mut shapes: Vec<Option<std::sync::Arc<crate::value::RecordShape>>> = Vec::with_capacity(n);
     for idx in 0..n {
         // .fndo-loaded graphs keep opt-metadata in packed mmap sections: the
@@ -251,44 +261,44 @@ fn materialize_record_shapes(graph: &mut DataFlowGraph) {
         // it. Reading the raw Vec silently produced blank shapes (constructor
         // names lost → match dispatch found no arm).
         let shape = graph.record_lit_info_at(idx).map(|info| {
-                // Packing guard: tags must be arity-exact; any mismatch
-                // (literal-path sites without sema reprs, partial data)
-                // degrades the WHOLE shape to generic Value slots — packed
-                // storage with a short pack table would silently drop
-                // fields.
-                // Constructors consume one input per stored field. Names can
-                // be absent (positional fields) or describe the declared type
-                // at a zero-input construction site.
-                let arity = graph.node(idx).input_count as usize;
-                let generic: Vec<u8>;
-                let tags: &[u8] = if info.field_tags.len() == arity {
-                    &info.field_tags
-                } else {
-                    generic = vec![0xFF; arity];
-                    &generic
-                };
-                let (field_packs, pack_offsets, value_region_bytes) =
-                    crate::value::RecordShape::compute_layout(tags);
-                let disc = crate::value::ctor_disc(&info.type_name, &info.constructor);
-                std::sync::Arc::new(crate::value::RecordShape {
-                    type_name: info.type_name.as_str().into(),
-                    constructor: info.constructor.as_str().into(),
-                    field_names: info
-                        .field_names
-                        .iter()
-                        .take(arity)
-                        .map(|n| n.as_ref().map(|s| s.as_str().into()))
-                        .collect(),
-                    kind: match info.kind {
-                        crate::ir::Ir::RecordLitKind::Record => crate::value::ShapeKind::Record,
-                        crate::ir::Ir::RecordLitKind::Adt => crate::value::ShapeKind::Adt,
-                        crate::ir::Ir::RecordLitKind::Newtype => crate::value::ShapeKind::Newtype,
-                    },
-                    field_packs,
-                    pack_offsets,
-                    value_region_bytes,
-                    disc,
-                })
+            // Packing guard: tags must be arity-exact; any mismatch
+            // (literal-path sites without sema reprs, partial data)
+            // degrades the WHOLE shape to generic Value slots — packed
+            // storage with a short pack table would silently drop
+            // fields.
+            // Constructors consume one input per stored field. Names can
+            // be absent (positional fields) or describe the declared type
+            // at a zero-input construction site.
+            let arity = graph.node(idx).input_count as usize;
+            let generic: Vec<u8>;
+            let tags: &[u8] = if info.field_tags.len() == arity {
+                &info.field_tags
+            } else {
+                generic = vec![0xFF; arity];
+                &generic
+            };
+            let (field_packs, pack_offsets, value_region_bytes) =
+                crate::value::RecordShape::compute_layout(tags);
+            let disc = crate::value::ctor_disc(&info.type_name, &info.constructor);
+            std::sync::Arc::new(crate::value::RecordShape {
+                type_name: info.type_name.as_str().into(),
+                constructor: info.constructor.as_str().into(),
+                field_names: info
+                    .field_names
+                    .iter()
+                    .take(arity)
+                    .map(|n| n.as_ref().map(|s| s.as_str().into()))
+                    .collect(),
+                kind: match info.kind {
+                    crate::ir::Ir::RecordLitKind::Record => crate::value::ShapeKind::Record,
+                    crate::ir::Ir::RecordLitKind::Adt => crate::value::ShapeKind::Adt,
+                    crate::ir::Ir::RecordLitKind::Newtype => crate::value::ShapeKind::Newtype,
+                },
+                field_packs,
+                pack_offsets,
+                value_region_bytes,
+                disc,
+            })
         });
         shapes.push(shape);
     }
@@ -304,7 +314,10 @@ fn materialize_pattern_discs(graph: &mut DataFlowGraph) {
     if !graph.pattern_disc_sets.is_empty() {
         return;
     }
-    let n = graph.pattern_type_names.len().min(graph.pattern_ctor_names.len());
+    let n = graph
+        .pattern_type_names
+        .len()
+        .min(graph.pattern_ctor_names.len());
     if n == 0 {
         return;
     }
@@ -312,16 +325,22 @@ fn materialize_pattern_discs(graph: &mut DataFlowGraph) {
     // Index reverse inheritance once so each closure only visits reachable
     // types and edges. Borrow names from the graph instead of cloning Strings
     // for every pattern node.
-    let mut children: rustc_hash::FxHashMap<&str, Vec<&str>> =
-        rustc_hash::FxHashMap::default();
+    let mut children: rustc_hash::FxHashMap<&str, Vec<&str>> = rustc_hash::FxHashMap::default();
     for (child, base) in &graph.inheritance_links {
-        children.entry(base.as_ref()).or_default().push(child.as_ref());
+        children
+            .entry(base.as_ref())
+            .or_default()
+            .push(child.as_ref());
     }
     let mut first_pattern: rustc_hash::FxHashMap<(&str, &str), usize> =
         rustc_hash::FxHashMap::default();
     for idx in 0..n {
-        let Some(ctor) = graph.pattern_ctor_name(idx) else { continue };
-        let Some(tn) = graph.pattern_type_name(idx) else { continue };
+        let Some(ctor) = graph.pattern_ctor_name(idx) else {
+            continue;
+        };
+        let Some(tn) = graph.pattern_type_name(idx) else {
+            continue;
+        };
         if let Some(&previous) = first_pattern.get(&(tn, ctor)) {
             sets[idx] = sets[previous].clone();
             continue;
@@ -362,9 +381,13 @@ fn materialize_const_cache(graph: &mut DataFlowGraph) {
         if idx >= n || cache_indices[idx] != u32::MAX {
             return;
         }
-        let cache_idx = u32::try_from(cache.len())
-            .expect("constant cache contains more than u32::MAX entries");
-        assert_ne!(cache_idx, u32::MAX, "constant cache index collides with sentinel");
+        let cache_idx =
+            u32::try_from(cache.len()).expect("constant cache contains more than u32::MAX entries");
+        assert_ne!(
+            cache_idx,
+            u32::MAX,
+            "constant cache index collides with sentinel"
+        );
         cache_indices[idx] = cache_idx;
         cache.push(alloc_const_value(cv, pool));
     });
@@ -574,33 +597,49 @@ impl EngineRef {
         materialize_pattern_discs(&mut graph);
         materialize_const_cache(&mut graph);
         precompute_sg_templates(&mut graph);
-        graph.branch_control_free = graph.subgraphs.iter().map(|sg| {
-            let (start, end) = sg.node_range;
-            let mut next = start.0;
-            // Nested ranges are sorted direct children. Their nodes execute
-            // under the child's own eligibility check.
-            for &(child_start, child_end) in &sg.nested_ranges {
-                if (next..child_start).any(|i| is_control_flow_compute_fn(graph.node(i as usize).compute_fn)) {
-                    return false;
+        graph.branch_control_free = graph
+            .subgraphs
+            .iter()
+            .map(|sg| {
+                let (start, end) = sg.node_range;
+                let mut next = start.0;
+                // Nested ranges are sorted direct children. Their nodes execute
+                // under the child's own eligibility check.
+                for &(child_start, child_end) in &sg.nested_ranges {
+                    if (next..child_start)
+                        .any(|i| is_control_flow_compute_fn(graph.node(i as usize).compute_fn))
+                    {
+                        return false;
+                    }
+                    next = child_end;
                 }
-                next = child_end;
-            }
-            !(next..end.0).any(|i| is_control_flow_compute_fn(graph.node(i as usize).compute_fn))
-        }).collect();
+                !(next..end.0)
+                    .any(|i| is_control_flow_compute_fn(graph.node(i as usize).compute_fn))
+            })
+            .collect();
         materialize_linear_plans(&mut graph);
         classify_same_frame_callees(&mut graph);
         // Scalar-chain programs for every subgraph (shared by the engine's
         // synchronous fast path).
         let select_index = std::cell::OnceCell::new();
         graph.scalar_progs = (0..graph.subgraphs.len())
-            .map(|i| crate::pass::Scalarizer::build_scalar_prog(&graph, SubGraphId(i as u32), &select_index))
+            .map(|i| {
+                crate::pass::Scalarizer::build_scalar_prog(
+                    &graph,
+                    SubGraphId(i as u32),
+                    &select_index,
+                )
+            })
             .collect();
         let mut cond_progs = vec![None; graph.subgraphs.len()];
         let mut simd_maps = vec![None; graph.subgraphs.len()];
         for (parent, body_id) in graph.loop_bodies().into_iter().enumerate() {
             let Some(body_id) = body_id else { continue };
             if let Some((cond, body)) = crate::pass::Scalarizer::build_cond_with_body(
-                &graph, SubGraphId(parent as u32), body_id, &select_index,
+                &graph,
+                SubGraphId(parent as u32),
+                body_id,
+                &select_index,
             ) {
                 simd_maps[parent] = crate::pass::Scalarizer::analyze_simd_map(&body, &cond);
                 graph.scalar_progs[body_id.0 as usize] = Some(body);

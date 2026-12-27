@@ -1,7 +1,8 @@
 import backend.Llvm
-import sema.Semares
+import sema.Semares.{SemaRes}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TI32, TI8}
 import std.collections.Map
 import backend.Target.{target_data}
 import backend.layout.Aggregate.{nullable_layout}

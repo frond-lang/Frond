@@ -1,4 +1,4 @@
-import types.Arena
+import types.Arena.{TypeArena}
 import std.collections.Map
 import std.core.types.Str
 import backend.Target.{target_windows}

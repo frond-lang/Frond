@@ -1,6 +1,6 @@
-import builtin.address.Raw.{raw_trap}
-import builtin.handles.Raw.{raw_os_WaitForSingleObject}
-import builtin.thread.Raw.{raw_os_ConvertFiberToThread, raw_os_ConvertThreadToFiber, raw_os_CreateFiberEx, raw_os_DeleteFiber, raw_os_GetCurrentThreadId, raw_os_Sleep, raw_os_SwitchToFiber, raw_os_SwitchToThread, raw_os_CreateEventW, raw_os_CreateThread, raw_os_SetEvent}
+import runtime.abi.target.Core.Raw.{raw_trap}
+import runtime.abi.target.Platform.Raw.{raw_os_WaitForSingleObject}
+import runtime.abi.target.Platform.Raw.{raw_os_ConvertFiberToThread, raw_os_ConvertThreadToFiber, raw_os_CreateFiberEx, raw_os_DeleteFiber, raw_os_GetCurrentThreadId, raw_os_Sleep, raw_os_SwitchToFiber, raw_os_SwitchToThread, raw_os_CreateEventW, raw_os_CreateThread, raw_os_SetEvent}
 import std.os.internal.handles.Windows.{close_handle, wait_handle}
 
 fun signal_new(): u64 { raw_os_CreateEventW(0, 0, 0, 0) }

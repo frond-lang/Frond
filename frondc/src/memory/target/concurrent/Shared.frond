@@ -1,8 +1,8 @@
 // Channels and atomics start with local, rooted values. The first transfer
 // promotes every reachable cell as one transaction. Shared entries own
 // independent snapshots and no longer refer to the original heap.
-import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
-import builtin.atomics.Raw.{raw_fetch_add}
+import runtime.abi.target.Core.Raw.{raw_load, raw_os_free, raw_store}
+import runtime.abi.target.Core.Raw.{raw_fetch_add}
 import memory.target.concurrent.Events.{generation, lock_graph, notify_channels, unlock_graph}
 import memory.target.concurrent.Tasks.{dispatch, idle, rt_frond_task_expired, rt_frond_task_cancelled, suspend_task, tls_active}
 import memory.target.concurrent.Transfer.{copy_graph, free_packet, thaw, transfer_kind}

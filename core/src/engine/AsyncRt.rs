@@ -2,8 +2,8 @@
 //! checks.
 
 use super::*;
-use crate::ir::Ir::*;
 use crate::ir::Ir::Frame;
+use crate::ir::Ir::*;
 use crate::value::{AsyncStatus, ChannelValue, HeapObj, Value};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
@@ -86,7 +86,8 @@ impl TimerRuntime {
         if timers.is_empty() {
             return;
         }
-        self.heap.retain(|Reverse(entry)| !timers.iter().any(|&(_, id)| id == entry.id));
+        self.heap
+            .retain(|Reverse(entry)| !timers.iter().any(|&(_, id)| id == entry.id));
         for (_, id) in timers.drain(..) {
             self.select_ids.remove(&id);
             self.fired_set.remove(&id);
@@ -188,7 +189,10 @@ impl AsyncJoinRuntime {
             return false;
         };
         match task.status() {
-            AsyncStatus::Cancelling | AsyncStatus::Completed | AsyncStatus::Cancelled | AsyncStatus::Failed => {
+            AsyncStatus::Cancelling
+            | AsyncStatus::Completed
+            | AsyncStatus::Cancelled
+            | AsyncStatus::Failed => {
                 return false;
             }
             AsyncStatus::Pending | AsyncStatus::Running => {}
@@ -211,7 +215,10 @@ impl AsyncJoinRuntime {
     }
 
     pub fn debug_dump(&self) -> Vec<String> {
-        self.active.keys().map(|id| format!("task {id:?}")).collect()
+        self.active
+            .keys()
+            .map(|id| format!("task {id:?}"))
+            .collect()
     }
 }
 
@@ -225,8 +232,10 @@ impl<S: LockStrategy> Engine<S> {
     fn poll_channel(&self, channel: &Arc<ChannelValue>) -> Option<Value> {
         let result = channel.poll(&self.channel_inbox);
         if result.is_none() {
-            self.channel_watches.borrow_mut()
-                .entry(ChannelId(channel.id())).or_insert_with(|| channel.clone());
+            self.channel_watches
+                .borrow_mut()
+                .entry(ChannelId(channel.id()))
+                .or_insert_with(|| channel.clone());
         }
         result
     }
@@ -243,7 +252,9 @@ impl<S: LockStrategy> Engine<S> {
         let waiters = self.event_waiters.lock();
         let mut watches = self.channel_watches.borrow_mut();
         watches.retain(|id, channel| {
-            let active = waiters.get(&RuntimeEvent::ChannelReady(*id)).is_some_and(|w| !w.is_empty());
+            let active = waiters
+                .get(&RuntimeEvent::ChannelReady(*id))
+                .is_some_and(|w| !w.is_empty());
             if !active {
                 channel.unsubscribe(&self.channel_inbox);
             }
@@ -254,14 +265,21 @@ impl<S: LockStrategy> Engine<S> {
 
     // Poll arms in source order. A channel read and the check for EOF
     // are one operation. If another receiver won, subscribe again.
-    pub(super) fn poll_select(&self, frame: &mut Frame, info: &SelectInfo) -> Option<(SubGraphId, Option<Value>)> {
+    pub(super) fn poll_select(
+        &self,
+        frame: &mut Frame,
+        info: &SelectInfo,
+    ) -> Option<(SubGraphId, Option<Value>)> {
         let mut pending = Vec::new();
         let mut selected = None;
         for (index, branch) in info.branches.iter().enumerate() {
             let source = frame.get_value_by_global_ref(branch.event_source_node);
             let event = match branch.event_kind {
                 EventSourceKind::Channel => {
-                    let ch = source.heap_obj().and_then(|h| h.channel()).expect("select on non-channel");
+                    let ch = source
+                        .heap_obj()
+                        .and_then(|h| h.channel())
+                        .expect("select on non-channel");
                     if let Some(message) = self.poll_channel(ch) {
                         selected = Some((branch.subgraph_id, Some(message)));
                         break;
@@ -292,7 +310,9 @@ impl<S: LockStrategy> Engine<S> {
 
         if selected.is_some() {
             if !frame.select_timers.is_empty() {
-                self.timer_runtime.lock().finish_select(&mut frame.select_timers);
+                self.timer_runtime
+                    .lock()
+                    .finish_select(&mut frame.select_timers);
             }
             if !pending.is_empty() {
                 self.unregister_events(frame.id, pending);
@@ -312,21 +332,36 @@ impl<S: LockStrategy> Engine<S> {
     // Remove the losing registrations before re-running a select. Otherwise
     // messages and timeouts from a previous select can wake a later one.
     fn unregister_select(&self, frame: &Frame, gate: NodeId) {
-        let Some(info) = self.graph.select_info_at(gate.0 as usize) else { return };
-        let events = info.branches.iter().filter_map(|branch| {
-            if branch.event_kind != EventSourceKind::Channel {
-                return None;
-            }
-            let source = frame.get_value_by_global_ref(branch.event_source_node);
-            let ch = source.heap_obj()?.channel()?;
-            Some(RuntimeEvent::ChannelReady(ChannelId(ch.id())))
-        }).chain(frame.select_timers.iter().map(|&(_, id)| RuntimeEvent::TimerFired(id)));
+        let Some(info) = self.graph.select_info_at(gate.0 as usize) else {
+            return;
+        };
+        let events = info
+            .branches
+            .iter()
+            .filter_map(|branch| {
+                if branch.event_kind != EventSourceKind::Channel {
+                    return None;
+                }
+                let source = frame.get_value_by_global_ref(branch.event_source_node);
+                let ch = source.heap_obj()?.channel()?;
+                Some(RuntimeEvent::ChannelReady(ChannelId(ch.id())))
+            })
+            .chain(
+                frame
+                    .select_timers
+                    .iter()
+                    .map(|&(_, id)| RuntimeEvent::TimerFired(id)),
+            );
         self.unregister_events(frame.id, events);
     }
 
     // A single engine subscribes once per channel. Remove the subscription
     // only after the last frame has left its waiter bucket.
-    fn unregister_events(&self, fid: FrameId, events: impl IntoIterator<Item = RuntimeEvent>) -> Vec<FrameId> {
+    fn unregister_events(
+        &self,
+        fid: FrameId,
+        events: impl IntoIterator<Item = RuntimeEvent>,
+    ) -> Vec<FrameId> {
         let mut waiters = self.event_waiters.lock();
         let mut watches = self.channel_watches.borrow_mut();
         let mut cancel_tasks = Vec::new();
@@ -339,8 +374,12 @@ impl<S: LockStrategy> Engine<S> {
                 if !bucket.is_empty() {
                     if removed {
                         if let RuntimeEvent::AsyncJoin(task_id) = event {
-                            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
-                                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+                            if let Some(HeapObj::AsyncVal(task)) = self
+                                .async_join_runtime
+                                .lock()
+                                .active_handle(FrameId(task_id.0))
+                                .as_ref()
+                                .and_then(Value::heap_obj)
                             {
                                 if task.remove_waiter() {
                                     cancel_tasks.push(FrameId(task_id.0));
@@ -354,8 +393,12 @@ impl<S: LockStrategy> Engine<S> {
             }
             if removed {
                 if let RuntimeEvent::AsyncJoin(task_id) = event {
-                    if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
-                        .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+                    if let Some(HeapObj::AsyncVal(task)) = self
+                        .async_join_runtime
+                        .lock()
+                        .active_handle(FrameId(task_id.0))
+                        .as_ref()
+                        .and_then(Value::heap_obj)
                     {
                         if task.remove_waiter() {
                             cancel_tasks.push(FrameId(task_id.0));
@@ -390,7 +433,9 @@ impl<S: LockStrategy> Engine<S> {
                 };
                 match task.status() {
                     AsyncStatus::Completed => {
-                        return AwaitOutcome::Ready(task.value().expect("missing task result").clone());
+                        return AwaitOutcome::Ready(
+                            task.value().expect("missing task result").clone(),
+                        );
                     }
                     AsyncStatus::Cancelled | AsyncStatus::Failed => return AwaitOutcome::Cancelled,
                     AsyncStatus::Pending if task.task_id().is_none() => {
@@ -402,7 +447,9 @@ impl<S: LockStrategy> Engine<S> {
                         let root = self.init_entry_frame(SubGraphId(subgraph), Some(args));
                         task.set_task_id(root.0);
                         task.set_status(AsyncStatus::Running);
-                        self.async_join_runtime.lock().register(root, pending.event_obj.clone());
+                        self.async_join_runtime
+                            .lock()
+                            .register(root, pending.event_obj.clone());
                         queue.push(root);
                     }
                     AsyncStatus::Pending | AsyncStatus::Running | AsyncStatus::Cancelling => {}
@@ -413,7 +460,10 @@ impl<S: LockStrategy> Engine<S> {
                 RuntimeEvent::AsyncJoin(AsyncHandleId(id))
             }
             EventSourceKind::Channel => {
-                let ch = pending.event_obj.heap_obj().and_then(|h| h.channel())
+                let ch = pending
+                    .event_obj
+                    .heap_obj()
+                    .and_then(|h| h.channel())
                     .expect("await on non-channel value");
                 if let Some(value) = self.poll_channel(ch) {
                     return AwaitOutcome::Ready(value);
@@ -423,7 +473,10 @@ impl<S: LockStrategy> Engine<S> {
             EventSourceKind::Timer => {
                 let duration_ns = match pending.event_obj.as_record() {
                     Some(r) => {
-                        let i = r.shape().field_names.position(TIMER_DURATION_NS_FIELD)
+                        let i = r
+                            .shape()
+                            .field_names
+                            .position(TIMER_DURATION_NS_FIELD)
                             .expect("timer event record missing duration_ns field");
                         r.field(i).as_i64()
                     }
@@ -435,13 +488,21 @@ impl<S: LockStrategy> Engine<S> {
             EventSourceKind::SubgraphComplete => unreachable!("subgraph completion in await"),
         };
         if let RuntimeEvent::AsyncJoin(task_id) = event {
-            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
-                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+            if let Some(HeapObj::AsyncVal(task)) = self
+                .async_join_runtime
+                .lock()
+                .active_handle(FrameId(task_id.0))
+                .as_ref()
+                .and_then(Value::heap_obj)
             {
                 task.add_waiter();
             }
         }
-        self.event_waiters.lock().entry(event).or_default().push(fid);
+        self.event_waiters
+            .lock()
+            .entry(event)
+            .or_default()
+            .push(fid);
         AwaitOutcome::Waiting(event)
     }
 
@@ -467,10 +528,7 @@ impl<S: LockStrategy> Engine<S> {
         // Re-push the await node so compute_await polls the channel again,
         // obtaining the actual value. If the channel is empty
         // (data consumed by another waiter), the frame re-suspends and re-registers.
-        let is_channel_await = matches!(
-            frame.suspend_event,
-            Some(RuntimeEvent::ChannelReady(_))
-        );
+        let is_channel_await = matches!(frame.suspend_event, Some(RuntimeEvent::ChannelReady(_)));
         if is_select {
             self.unregister_select(frame, await_graph_id);
         }
@@ -481,8 +539,7 @@ impl<S: LockStrategy> Engine<S> {
             frame.push_ready(await_node);
         } else {
             // Ordinary await frame: inject the event value into the await node.
-            let consumer_count =
-                self.graph.downstream_count(await_graph_id.0 as usize);
+            let consumer_count = self.graph.downstream_count(await_graph_id.0 as usize);
             frame.set_value(await_node, value, consumer_count);
             frame.state = FrameState::Ready;
             frame.suspend_state = SuspendState::NotSuspended;
@@ -500,7 +557,12 @@ impl<S: LockStrategy> Engine<S> {
 
     /// Event arrival: injects the value into the waiting frame and wakes it. Returns the number of
     /// woken waiters.
-    pub(super) fn on_event_arrived(&self, event: RuntimeEvent, value: Value, queue: &QueueHandle<'_>) -> usize {
+    pub(super) fn on_event_arrived(
+        &self,
+        event: RuntimeEvent,
+        value: Value,
+        queue: &QueueHandle<'_>,
+    ) -> usize {
         // Find the frames waiting on this event (short critical section).
         let waiters: Vec<FrameId> = {
             let mut event_waiters = self.event_waiters.lock();
@@ -509,8 +571,12 @@ impl<S: LockStrategy> Engine<S> {
             event_waiters.remove(&event).unwrap_or_default()
         };
         if let RuntimeEvent::AsyncJoin(task_id) = event {
-            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
-                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+            if let Some(HeapObj::AsyncVal(task)) = self
+                .async_join_runtime
+                .lock()
+                .active_handle(FrameId(task_id.0))
+                .as_ref()
+                .and_then(Value::heap_obj)
             {
                 for _ in 0..waiters.len() {
                     task.remove_waiter();
@@ -586,8 +652,12 @@ impl<S: LockStrategy> Engine<S> {
     pub(super) fn cancel_event_waiters(&self, event: RuntimeEvent, queue: &QueueHandle<'_>) {
         let waiters = self.event_waiters.lock().remove(&event).unwrap_or_default();
         if let RuntimeEvent::AsyncJoin(task_id) = event {
-            if let Some(HeapObj::AsyncVal(task)) = self.async_join_runtime.lock()
-                .active_handle(FrameId(task_id.0)).as_ref().and_then(Value::heap_obj)
+            if let Some(HeapObj::AsyncVal(task)) = self
+                .async_join_runtime
+                .lock()
+                .active_handle(FrameId(task_id.0))
+                .as_ref()
+                .and_then(Value::heap_obj)
             {
                 for _ in 0..waiters.len() {
                     task.remove_waiter();
@@ -635,7 +705,9 @@ impl<S: LockStrategy> Engine<S> {
             } else if let SuspendState::WaitingEvent(node) = frame.suspend_state {
                 self.unregister_select(frame, NodeId(node.0 + frame.node_offset));
             }
-            self.timer_runtime.lock().finish_select(&mut frame.select_timers);
+            self.timer_runtime
+                .lock()
+                .finish_select(&mut frame.select_timers);
             self.pending_events.lock().remove(&id);
             self.pending_completions.lock().remove(&id);
             // Ready frames already have a queue slot, including newly spawned tasks.

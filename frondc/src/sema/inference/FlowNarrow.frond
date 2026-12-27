@@ -2,8 +2,12 @@ import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import syntax.Ast
+import syntax.Ast.{And, Neq, Or, AstArena}
+import types.Ty as Module
+import types.Arena
 import types.Arena.{TypeArena, nullable_inner, record_fields, ref_parts, resolve}
 import sema.Data
+import sema.Data.{FFact, FlowScope, NKNonNull}
 import sema.Envs.{lookup}
 import sema.Semares.{SemaRes, get_type_def, lookup_field_id}
 import sema.Ictx.{ICtx}
@@ -133,7 +137,7 @@ fun resolve_field_path(ctx: ICtx, a: TypeArena, s: SemaRes, env: u32, path: str)
 fun try_field_type_quiet(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, field: str): u32? {
     val resolved = resolve(a, recv_ty)
     match Arena.get(a, resolved) {
-        TRef(_) => {
+        Module.TRef(_) => {
             return try_field_type_quiet(ctx, a, s, ref_parts(a, resolved).a, field)
         },
         _ => {},
@@ -185,7 +189,7 @@ fun try_field_type_quiet(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fiel
     }
     val r2 = resolve(a, recv_ty)
     match Arena.get(a, r2) {
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fs = record_fields(a, r2)
             var i: usize = 0
             while i < fs.len() {
@@ -228,7 +232,7 @@ fun nonnull_fact(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstArena, env: u32,
     }
     val resolved = resolve(a, ty ?? 0)
     match Arena.get(a, resolved) {
-        TNullable(_) => {
+        Module.TNullable(_) => {
             FFact(path ?? "", nullable_inner(a, resolved), NKNonNull)
         },
         _ => { null },

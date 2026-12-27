@@ -1,17 +1,19 @@
 import backend.Llvm
-import syntax.Ast
 import sema.Semares
+import sema.Semares.{SemaRes}
 import sema.Data
+import sema.Data.{TDef, Ctor}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TVoid, TI32, TI64, TI8, TU8}
+import types.Ty as SemTy
 import std.collections.Map
 import backend.Target.{current_function, current_module}
 import backend.runtime.Externals.{external_fn}
-import backend.instance.Generics.{subst_ty}
 import backend.instance.Dispatch.{record_address}
 import backend.layout.Aggregate.{adt_ctor_layout, ctor_fields, load_at, record_layout_h, record_fields_h}
 import backend.layout.Scalar.{indirect_quad, is_agg_kind, llty_for, opaque_ptr, scalar_float_bits, tmp, to_quad, ty_bits, ty_signed, void_ir_value}
-import backend.layout.Types.{agg_kind, arr_elem_of, deep_resolve, has_open_elem, is_open_var, llty_for_h, record_name_of, sanitize_arg, ty_key, ty_same}
+import backend.layout.Types.{trait_name, agg_kind, arr_elem_of, deep_resolve, has_open_elem, is_open_var, llty_for_h, record_name_of, sanitize_arg, ty_key, ty_same}
 import backend.lower.Strings.{copy_byte_payload, str_concat, str_lit_global}
 import backend.lower.Variants.{adt_positional_fields, adt_tag_index, nullable_box_val, nullable_tag, nullable_unbox_val, throw_box_val, throw_unbox_val}
 import backend.runtime.Alloc.{agg_size, alloc_array, call_alloc_dyn, check_count}
@@ -22,6 +24,7 @@ import backend.lower.Concurrent.{closure_entry, managed_pack}
 import backend.instance.Registry.{record_upcast, mark_reachable, receiver_method_row_mode, row_params, row_result, row_async}
 import backend.runtime.Tracing.{begin_roots, emit_write, finish_roots, root_stack_object, root_value}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Input and output elements can have different representations, for example when concatenating str[] into str?[].
 pub fun copy_elements(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>, fref: u64,
@@ -177,7 +180,7 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     val fk = agg_kind(a, s, from_h2)
     val tk = agg_kind(a, s, to_h2)
     if (fk == 7 || fk == 8) && tk == 16 {
-        val trait_id = Types.trait_name(a, to_h2)
+        val trait_id = trait_name(a, to_h2)
         val order = Semares.trait_effective_methods(s, trait_id)
         val p = opaque_ptr(lib, ctx, cache)?
         root_value(lib, v)?
@@ -285,9 +288,9 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         }
         if fk == 7 && tk == 7 {
             match from {
-                TAdt(_) => {
+                SemTy.TAdt(_) => {
                     match to {
-                        TAdt(_) => {
+                        SemTy.TAdt(_) => {
                             // Nominal identity uses the type name because inference allocates a new detail ID each time;
                             // for non-generic types, equal names denote the same type.
                             val fname = record_name_of(a, from_h2) ?? ""
@@ -299,9 +302,9 @@ pub fun conv_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
                         _ => {}
                     }
                 },
-                TRecord(fid) => {
+                SemTy.TRecord(fid) => {
                     match to {
-                        TRecord(tid) => {
+                        SemTy.TRecord(tid) => {
                             if fid == tid || ty_same(a, s, from_h2, to_h2) {
                                 return Ok(v)
                             }

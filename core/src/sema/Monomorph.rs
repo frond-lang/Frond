@@ -1,9 +1,8 @@
-use crate::sema::Sema::*;
 use crate::ast::Ast::{
-    AstArena, Decl, Expr, ExprId, InterpolationPart, LambdaBody, Module,
-    Param, SelectArm, Spanned, Stmt, StmtId,
-    TypeNode, TypeParam, TypeRef as AstTypeRef,
+    AstArena, Decl, Expr, ExprId, InterpolationPart, LambdaBody, Module, Param, SelectArm, Spanned,
+    Stmt, StmtId, TypeNode, TypeParam, TypeRef as AstTypeRef,
 };
+use crate::sema::Sema::*;
 use rustc_hash::FxHashMap;
 
 /// Maximum recursion depth for monomorphization: prevents stack overflow from
@@ -263,7 +262,8 @@ impl<'a> FuncTables<'a> {
         for decl in &m.declarations {
             if let Decl::FunDecl { name, is_async, .. } = &decl.node {
                 self.decls.insert(Self::key(m.name, name, *is_async), decl);
-                self.arenas.insert(Self::key(m.name, name, *is_async), &m.arena);
+                self.arenas
+                    .insert(Self::key(m.name, name, *is_async), &m.arena);
                 let owners = self.owners.entry(*name).or_default();
                 if !owners.contains(&m.name) {
                     owners.push(m.name);
@@ -309,11 +309,13 @@ impl<'a> FuncTables<'a> {
     }
 
     fn decl(&self, module: &str, name: &str) -> Option<&'a Spanned<Decl<'a>>> {
-        self.decl_mode(module, name, false).or_else(|| self.decl_mode(module, name, true))
+        self.decl_mode(module, name, false)
+            .or_else(|| self.decl_mode(module, name, true))
     }
 
     fn arena(&self, module: &str, name: &str) -> Option<&'a AstArena<'a>> {
-        self.arena_mode(module, name, false).or_else(|| self.arena_mode(module, name, true))
+        self.arena_mode(module, name, false)
+            .or_else(|| self.arena_mode(module, name, true))
     }
 
     fn decl_mode(&self, module: &str, name: &str, is_async: bool) -> Option<&'a Spanned<Decl<'a>>> {
@@ -415,7 +417,8 @@ fn infer_type_args<'a>(
                     .unwrap_or_else(|| {
                         sema_result.add_error(SemaError::new(
                             &format!("failed to resolve type argument in {}", func_name),
-                            0, 0,
+                            0,
+                            0,
                         ));
                         arena.make(crate::types::Type::Unknown)
                     });
@@ -550,8 +553,7 @@ fn infer_type_args<'a>(
                 continue;
             }
             if let Some(lt) = lambda_params[j].type_annotation {
-                if let Some(h) =
-                    resolve_type_node_resolved(arena, Some(lt), &[], ast, sema_result)
+                if let Some(h) = resolve_type_node_resolved(arena, Some(lt), &[], ast, sema_result)
                 {
                     name_to_handle.insert(fp_name, h);
                 }
@@ -571,7 +573,9 @@ fn infer_type_args<'a>(
                     {
                         name_to_handle.insert(ret_name, h);
                     }
-                } else if let Some(h) = infer_lambda_return_type(lambda, ast, module_name, sema_result, arena) {
+                } else if let Some(h) =
+                    infer_lambda_return_type(lambda, ast, module_name, sema_result, arena)
+                {
                     name_to_handle.insert(ret_name, h);
                 }
             }
@@ -617,7 +621,11 @@ fn infer_lambda_return_type<'a>(
             sema_result.get_expr(key).map(|info| info.ty)
         }
         LambdaBody::Block(block_expr) => {
-            if let Expr::Block { trailing: Some(trailing), .. } = &ast.expr(*block_expr).node {
+            if let Expr::Block {
+                trailing: Some(trailing),
+                ..
+            } = &ast.expr(*block_expr).node
+            {
                 let key = module_expr_key(module_name, trailing.0 as u64);
                 return sema_result.get_expr(key).map(|info| info.ty);
             }
@@ -646,10 +654,7 @@ fn get_or_create_instance<'a>(
     module_name: &'a str,
     arena: &mut TypeArena,
 ) -> u32 {
-    let selected_async = matches!(
-        &fd_decl.node,
-        Decl::FunDecl { is_async: true, .. }
-    );
+    let selected_async = matches!(&fd_decl.node, Decl::FunDecl { is_async: true, .. });
     // The cache key includes the callee's module: same-named generics in
     // different modules are distinct instances.
     let cache_key = build_cache_key_mode(module_name, func_name, arena, type_args, selected_async);
@@ -666,7 +671,10 @@ fn get_or_create_instance<'a>(
     // Recursion-depth limit: `in_progress.len()` is the current depth; stop
     // recursing past the limit to prevent stack overflow.
     if in_progress.len() >= MAX_MONOMORPH_DEPTH {
-        panic!("monomorph recursion depth exceeded {} for function {}", MAX_MONOMORPH_DEPTH, func_name);
+        panic!(
+            "monomorph recursion depth exceeded {} for function {}",
+            MAX_MONOMORPH_DEPTH, func_name
+        );
     }
 
     // 3. Create a stack-local instance.
@@ -694,7 +702,8 @@ fn get_or_create_instance<'a>(
             .unwrap_or_else(|| {
                 sema_result.add_error(SemaError::new(
                     &format!("failed to resolve return type of {}", func_name),
-                    0, 0,
+                    0,
+                    0,
                 ));
                 arena.make(crate::types::Type::Unknown)
             });
@@ -757,7 +766,9 @@ fn get_or_create_instance<'a>(
     sema_result.monomorph_instances[instance_id as usize] = instance;
     sema_result.monomorph_index.insert(cache_key, instance_id);
     // Record module ownership for incremental purge (monomorph index).
-    sema_result.module_ownership.monomorph_indices
+    sema_result
+        .module_ownership
+        .monomorph_indices
         .entry(module_name.to_string())
         .or_default()
         .insert(instance_id);
@@ -805,7 +816,9 @@ fn process_call<'a>(
         None => return,
     };
     let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
-    let selected_mode = sema_result.paired_call_targets.get(&call_key)
+    let selected_mode = sema_result
+        .paired_call_targets
+        .get(&call_key)
         .map(|target| target.ends_with("$async"));
     // Look up the function AST (for parameter type annotations and return type).
     let fd_decl = match selected_mode
@@ -910,7 +923,9 @@ fn process_method_call<'a>(
     };
 
     let call_key = crate::sema::Sema::module_expr_key(module_name, call_expr.0 as u64);
-    let selected_mode = sema_result.paired_call_targets.get(&call_key)
+    let selected_mode = sema_result
+        .paired_call_targets
+        .get(&call_key)
         .map(|target| target.ends_with("$async"));
     let fd_decl = match selected_mode
         .and_then(|mode| tables.decl_mode(owner, method, mode))
@@ -942,9 +957,13 @@ fn process_method_call<'a>(
     // (`arr.sort()`), and partial binds (`lower_bound`'s `v: T`) produce a
     // wrong instance whose body compares soft-typed values — correct for i32
     // by accident, silently wrong for f64/str.
-    let recv_is_namespace = sema_result
-        .module_func_recv_exprs
-        .contains(&crate::sema::Sema::module_expr_key(module_name, recv.0 as u64));
+    let recv_is_namespace =
+        sema_result
+            .module_func_recv_exprs
+            .contains(&crate::sema::Sema::module_expr_key(
+                module_name,
+                recv.0 as u64,
+            ));
     let sugar_args: Vec<ExprId> = if recv_is_namespace {
         arguments.to_vec()
     } else {
@@ -1028,7 +1047,9 @@ fn walk_stmt<'a>(
         }
         Stmt::Expression { expr } => walk_expr(*expr, ctx, sema_result, arena),
         Stmt::Return { value } => {
-            if let Some(v) = value { walk_expr(*v, ctx, sema_result, arena); }
+            if let Some(v) = value {
+                walk_expr(*v, ctx, sema_result, arena);
+            }
         }
         Stmt::Defer { expr } => walk_expr(*expr, ctx, sema_result, arena),
         Stmt::Throw { expr } => walk_expr(*expr, ctx, sema_result, arena),
@@ -1043,11 +1064,15 @@ fn walk_stmt<'a>(
         }
         Stmt::Loop { body } => walk_expr(*body, ctx, sema_result, arena),
         Stmt::LocalDecl { decl } => match decl.as_ref() {
-            crate::ast::Ast::Decl::FunDecl { body, .. } => walk_expr(*body, ctx, sema_result, arena),
+            crate::ast::Ast::Decl::FunDecl { body, .. } => {
+                walk_expr(*body, ctx, sema_result, arena)
+            }
             crate::ast::Ast::Decl::TypeDecl { methods, .. }
             | crate::ast::Ast::Decl::TraitDecl { methods, .. } => {
                 for m in methods.iter() {
-                    if let Some(body) = m.body { walk_expr(body, ctx, sema_result, arena); }
+                    if let Some(body) = m.body {
+                        walk_expr(body, ctx, sema_result, arena);
+                    }
                 }
             }
             _ => {}
@@ -1166,7 +1191,9 @@ fn walk_expr<'a>(
             walk_expr(*recv, ctx, sema_result, arena);
             walk_expr(*index, ctx, sema_result, arena);
         }
-        Expr::Slice { recv, start, end, .. } => {
+        Expr::Slice {
+            recv, start, end, ..
+        } => {
             walk_expr(*recv, ctx, sema_result, arena);
             walk_expr(*start, ctx, sema_result, arena);
             walk_expr(*end, ctx, sema_result, arena);
@@ -1359,7 +1386,8 @@ pub fn collect_monomorph_instances<'a>(
                     .unwrap_or_else(|| {
                         sema_result.add_error(SemaError::new(
                             &format!("failed to resolve return type of {}", name),
-                            0, 0,
+                            0,
+                            0,
                         ));
                         arena.make(crate::types::Type::Unknown)
                     });
@@ -1379,7 +1407,9 @@ pub fn collect_monomorph_instances<'a>(
                     let mono_idx = instance.instance_id;
                     sema_result.monomorph_instances.push(instance);
                     // Record module ownership for incremental purge (monomorph index).
-                    sema_result.module_ownership.monomorph_indices
+                    sema_result
+                        .module_ownership
+                        .monomorph_indices
                         .entry(module.name.to_string())
                         .or_default()
                         .insert(mono_idx);
@@ -1465,7 +1495,10 @@ fn resolve_instance_body_types<'a>(
         // will replace them with the concrete type_args).
         let type_param_names: Vec<&str> = fd.type_params.iter().map(|tp| tp.name).collect();
         infer_ctx.push_type_bindings(
-            &type_param_names.iter().map(|&name| (name, None)).collect::<Vec<_>>(),
+            &type_param_names
+                .iter()
+                .map(|&name| (name, None))
+                .collect::<Vec<_>>(),
         );
 
         // Enter instantiation mode: rigid var → concrete type_args.
@@ -1569,7 +1602,14 @@ fn resolve_instance_body_types<'a>(
 fn is_reflect_method_name(name: &str) -> bool {
     matches!(
         name,
-        "repr" | "type_name" | "kind" | "constructor" | "size" | "alignment" | "field_count" | "field_name"
+        "repr"
+            | "type_name"
+            | "kind"
+            | "constructor"
+            | "size"
+            | "alignment"
+            | "field_count"
+            | "field_name"
     )
 }
 
@@ -1591,15 +1631,17 @@ fn is_reflect_method_name(name: &str) -> bool {
 /// Runs after all declarations of the module are checked (trait definitions are
 /// registered regardless of declaration order), before
 /// `collect_trait_default_instances`.
-pub fn validate_trait_method_bindings<'a>(
-    module: &'a Module<'a>,
-    sema_result: &mut SemaResult,
-) {
+pub fn validate_trait_method_bindings<'a>(module: &'a Module<'a>, sema_result: &mut SemaResult) {
     struct Finding(Box<str>, u32, u32);
     let mut findings: Vec<Finding> = Vec::new();
 
     for decl in &module.declarations {
-        let crate::ast::Ast::Decl::TypeDecl { name, implemented_traits, methods, .. } = &decl.node
+        let crate::ast::Ast::Decl::TypeDecl {
+            name,
+            implemented_traits,
+            methods,
+            ..
+        } = &decl.node
         else {
             continue;
         };
@@ -1625,7 +1667,10 @@ pub fn validate_trait_method_bindings<'a>(
             for t in &traits {
                 if let Some(td) = sema_result.get_trait_def(t) {
                     for m in td.methods.iter() {
-                        if !ns.iter().any(|(n, mode)| n == m.name.as_ref() && *mode == m.is_async) {
+                        if !ns
+                            .iter()
+                            .any(|(n, mode)| n == m.name.as_ref() && *mode == m.is_async)
+                        {
                             ns.push((m.name.to_string(), m.is_async));
                         }
                     }
@@ -1635,8 +1680,14 @@ pub fn validate_trait_method_bindings<'a>(
         };
 
         for (m_name, is_async) in &method_names {
-            let shown_name = if *is_async { format!("async {m_name}") } else { m_name.clone() };
-            let declared = methods.iter().find(|m| m.name == m_name.as_str() && m.is_async == *is_async);
+            let shown_name = if *is_async {
+                format!("async {m_name}")
+            } else {
+                m_name.clone()
+            };
+            let declared = methods
+                .iter()
+                .find(|m| m.name == m_name.as_str() && m.is_async == *is_async);
             // Implemented traits providing a default (bodied) method of this name.
             let providers: Vec<String> = traits
                 .iter()
@@ -1644,9 +1695,11 @@ pub fn validate_trait_method_bindings<'a>(
                     sema_result
                         .get_trait_def(t)
                         .map(|td| {
-                            td.methods
-                                .iter()
-                                .any(|m| m.name.as_ref() == m_name.as_str() && m.is_async == *is_async && m.has_body)
+                            td.methods.iter().any(|m| {
+                                m.name.as_ref() == m_name.as_str()
+                                    && m.is_async == *is_async
+                                    && m.has_body
+                            })
                         })
                         .unwrap_or(false)
                 })
@@ -1683,9 +1736,11 @@ pub fn validate_trait_method_bindings<'a>(
                         let has_default = sema_result
                             .get_trait_def(d.trait_name)
                             .map(|td| {
-                                td.methods
-                                    .iter()
-                                    .any(|m| m.name.as_ref() == m_name.as_str() && m.is_async == *is_async && m.has_body)
+                                td.methods.iter().any(|m| {
+                                    m.name.as_ref() == m_name.as_str()
+                                        && m.is_async == *is_async
+                                        && m.has_body
+                                })
                             })
                             .unwrap_or(false);
                         if !has_default {
@@ -1805,14 +1860,10 @@ pub fn validate_trait_method_bindings<'a>(
 /// 2. Abstract requirements: every type implementing a trait (directly or
 ///    through a child) must implement its abstract methods or inherit a
 ///    default for them from somewhere in the closure.
-pub fn validate_trait_inheritance<'a>(
-    module: &'a Module<'a>,
-    sema_result: &mut SemaResult,
-) {
+pub fn validate_trait_inheritance<'a>(module: &'a Module<'a>, sema_result: &mut SemaResult) {
     // ── 1. Declaration-site parent-default conflicts ──
     for decl in &module.declarations {
-        let crate::ast::Ast::Decl::TraitDecl { name, parents, .. } = &decl.node
-        else {
+        let crate::ast::Ast::Decl::TraitDecl { name, parents, .. } = &decl.node else {
             continue;
         };
         if parents.is_empty() {
@@ -1824,16 +1875,28 @@ pub fn validate_trait_inheritance<'a>(
         for p in parents {
             for (_origin, m) in sema_result.trait_effective_methods(p.trait_name) {
                 if m.has_body {
-                    defaults.entry((m.name.to_string(), m.is_async)).or_default().push(p.trait_name.to_string());
+                    defaults
+                        .entry((m.name.to_string(), m.is_async))
+                        .or_default()
+                        .push(p.trait_name.to_string());
                 }
             }
         }
         let own_methods: Vec<(String, bool)> = sema_result
             .get_trait_def(name)
-            .map(|td| td.methods.iter().map(|m| (m.name.to_string(), m.is_async)).collect())
+            .map(|td| {
+                td.methods
+                    .iter()
+                    .map(|m| (m.name.to_string(), m.is_async))
+                    .collect()
+            })
             .unwrap_or_default();
         for ((m_name, is_async), providers) in defaults {
-            let shown_name = if is_async { format!("async {m_name}") } else { m_name.clone() };
+            let shown_name = if is_async {
+                format!("async {m_name}")
+            } else {
+                m_name.clone()
+            };
             if providers.len() <= 1 {
                 continue;
             }
@@ -1846,10 +1909,17 @@ pub fn validate_trait_inheritance<'a>(
             if providers_dedup.len() <= 1 {
                 continue;
             }
-            if own_methods.iter().any(|(n, mode)| n == &m_name && *mode == is_async) {
+            if own_methods
+                .iter()
+                .any(|(n, mode)| n == &m_name && *mode == is_async)
+            {
                 let has_body = sema_result
                     .get_trait_def(name)
-                    .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == m_name && m.is_async == is_async))
+                    .and_then(|td| {
+                        td.methods
+                            .iter()
+                            .find(|m| m.name.as_ref() == m_name && m.is_async == is_async)
+                    })
                     .map(|m| m.has_body)
                     .unwrap_or(false);
                 if !has_body {
@@ -1871,7 +1941,12 @@ pub fn validate_trait_inheritance<'a>(
 
     // ── 2. Abstract-requirement enforcement for implementing types ──
     for decl in &module.declarations {
-        let crate::ast::Ast::Decl::TypeDecl { name, implemented_traits, methods, .. } = &decl.node
+        let crate::ast::Ast::Decl::TypeDecl {
+            name,
+            implemented_traits,
+            methods,
+            ..
+        } = &decl.node
         else {
             continue;
         };
@@ -1890,11 +1965,14 @@ pub fn validate_trait_inheritance<'a>(
                 }
             }
         }
-        let own: Vec<(String, bool)> = methods.iter().map(|m| (m.name.to_string(), m.is_async)).collect();
+        let own: Vec<(String, bool)> = methods
+            .iter()
+            .map(|m| (m.name.to_string(), m.is_async))
+            .collect();
         for t in &closure {
             // Owned snapshot of this trait's abstract method names (borrow
             // hygiene: the default-scan below re-borrows sema_result).
-        let abstracts: Vec<(String, bool)> = sema_result
+            let abstracts: Vec<(String, bool)> = sema_result
                 .get_trait_def(t)
                 .map(|td| {
                     td.methods
@@ -1905,7 +1983,10 @@ pub fn validate_trait_inheritance<'a>(
                 })
                 .unwrap_or_default();
             for (m_name, is_async) in abstracts {
-                if own.iter().any(|(n, mode)| n == &m_name && *mode == is_async) {
+                if own
+                    .iter()
+                    .any(|(n, mode)| n == &m_name && *mode == is_async)
+                {
                     continue;
                 }
                 // A default elsewhere in the closure satisfies the requirement.
@@ -1913,9 +1994,9 @@ pub fn validate_trait_inheritance<'a>(
                     sema_result
                         .get_trait_def(ct)
                         .map(|ctd| {
-                            ctd.methods
-                                .iter()
-                                .any(|cm| cm.name.as_ref() == m_name && cm.is_async == is_async && cm.has_body)
+                            ctd.methods.iter().any(|cm| {
+                                cm.name.as_ref() == m_name && cm.is_async == is_async && cm.has_body
+                            })
                         })
                         .unwrap_or(false)
                 });
@@ -1931,10 +2012,7 @@ pub fn validate_trait_inheritance<'a>(
     }
 }
 
-pub fn collect_trait_default_instances<'a>(
-    module: &'a Module<'a>,
-    sema_result: &mut SemaResult,
-) {
+pub fn collect_trait_default_instances<'a>(module: &'a Module<'a>, sema_result: &mut SemaResult) {
     for decl in &module.declarations {
         if let crate::ast::Ast::Decl::TraitDecl { name, methods, .. } = &decl.node {
             // Module-scoped canonical key — matches registration and the
@@ -1954,7 +2032,9 @@ pub fn collect_trait_default_instances<'a>(
                     // type_id → type_name (O(1) reverse-lookup via
                     // type_id_to_name index, replacing the former O(n) linear
                     // scan over type_defs).
-                    sema_result.type_id_to_name.get(&e.type_id)
+                    sema_result
+                        .type_id_to_name
+                        .get(&e.type_id)
                         .map(|name| (e.type_id, name.to_string()))
                 })
                 .collect();
@@ -1985,13 +2065,17 @@ pub fn collect_trait_default_instances<'a>(
                         continue;
                     }
                     let pm_name: &str = pm_name_owned.as_str();
-                    let child_overrides = methods
-                        .iter()
-                        .any(|m| &*m.name == pm_name && m.is_async == pm_is_async && m.body.is_some());
+                    let child_overrides = methods.iter().any(|m| {
+                        &*m.name == pm_name && m.is_async == pm_is_async && m.body.is_some()
+                    });
                     for (type_id, type_name) in &impl_entries {
                         let type_overrides = sema_result
                             .get_type_def(type_name.as_str())
-                            .map(|td| td.methods.iter().any(|m| &*m.name == pm_name && m.is_async == pm_is_async))
+                            .map(|td| {
+                                td.methods
+                                    .iter()
+                                    .any(|m| &*m.name == pm_name && m.is_async == pm_is_async)
+                            })
                             .unwrap_or(false);
                         if !child_overrides && !type_overrides {
                             continue; // parent default dispatches directly; normal collection covers it
@@ -2004,13 +2088,15 @@ pub fn collect_trait_default_instances<'a>(
                         if already {
                             continue;
                         }
-                        sema_result.trait_default_instances.push(TraitDefaultInstance {
-                            type_id: *type_id,
-                            type_name: type_name.as_str().into(),
-                            trait_idx: parent_idx,
-                            trait_name: pt.clone(),
-                            method_idx: pm_idx as u16,
-                        });
+                        sema_result
+                            .trait_default_instances
+                            .push(TraitDefaultInstance {
+                                type_id: *type_id,
+                                type_name: type_name.as_str().into(),
+                                trait_idx: parent_idx,
+                                trait_name: pt.clone(),
+                                method_idx: pm_idx as u16,
+                            });
                     }
                 }
             }
@@ -2028,10 +2114,16 @@ pub fn collect_trait_default_instances<'a>(
                         .filter(|e| e.type_id == *type_id)
                         .map(|e| e.trait_name.clone())
                         .collect();
-                    match sema_result.resolve_method_binding(&traits, type_name, method_name, method.is_async) {
-                        crate::sema::Sema::MethodBinding::Bound { trait_name, overridden }
-                            if trait_name.as_ref() == canonical.as_ref() =>
-                        {
+                    match sema_result.resolve_method_binding(
+                        &traits,
+                        type_name,
+                        method_name,
+                        method.is_async,
+                    ) {
+                        crate::sema::Sema::MethodBinding::Bound {
+                            trait_name,
+                            overridden,
+                        } if trait_name.as_ref() == canonical.as_ref() => {
                             if overridden
                                 && !sema_result.super_targets.contains(&(
                                     type_name.as_str().into(),
@@ -2044,13 +2136,15 @@ pub fn collect_trait_default_instances<'a>(
                                 // super into it — no specialized default needed.
                                 continue;
                             }
-                            sema_result.trait_default_instances.push(TraitDefaultInstance {
-                                type_id: *type_id,
-                                type_name: type_name.as_str().into(),
-                                trait_idx,
-                                trait_name: canonical.clone().into(),
-                                method_idx: method_idx as u16,
-                            });
+                            sema_result
+                                .trait_default_instances
+                                .push(TraitDefaultInstance {
+                                    type_id: *type_id,
+                                    type_name: type_name.as_str().into(),
+                                    trait_idx,
+                                    trait_name: canonical.clone().into(),
+                                    method_idx: method_idx as u16,
+                                });
                         }
                         _ => continue,
                     }

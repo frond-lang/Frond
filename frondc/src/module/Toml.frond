@@ -117,16 +117,14 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
     }
 
     fun run(): Throw<List<TKv>, TomlErr> {
-        while true {
-            skip_gap()
-            if eof() {
-                return Ok(kvs)
-            }
+        skip_gap()
+        while !eof() {
             if cur() == LBR {
                 table_header()?
             } else {
                 kv_line()?
             }
+            skip_gap()
         }
         Ok(kvs)
     }
@@ -218,10 +216,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
     fun parse_string(): Throw<Tv, TomlErr> {
         advance()
         var out: u8[] = []
-        while true {
-            if eof() {
-                return fail("unterminated string")
-            }
+        while !eof() {
             val c = cur()
             if c == DQUOTE {
                 advance()
@@ -255,7 +250,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
                 advance()
             }
         }
-        fail("unreachable")
+        fail("unterminated string")
     }
 
     fun parse_int(): Throw<Tv, TomlErr> {
@@ -288,11 +283,8 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
     fun parse_array(): Throw<Tv, TomlErr> {
         advance()
         var items: Tv[] = []
-        while true {
-            skip_gap()
-            if eof() {
-                return fail("unterminated array")
-            }
+        skip_gap()
+        while !eof() {
             if cur() == RBR {
                 advance()
                 return Ok(TArr(items))
@@ -305,6 +297,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
             }
             if cur() == COMMA {
                 advance()
+                skip_gap()
             } else if cur() == RBR {
                 advance()
                 return Ok(TArr(items))
@@ -312,7 +305,7 @@ type Tc = Tc(data: u8[], pos: i64, table: str, kvs: List<TKv>, tables: List<str>
                 return fail("expected ',' or ']' in array")
             }
         }
-        fail("unreachable")
+        fail("unterminated array")
     }
 }
 

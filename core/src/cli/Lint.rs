@@ -4,8 +4,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::process;
 
-use crate::tooling::Lint::{lint_file, lint_source, LintConfig};
 use crate::tooling::Lint::Report;
+use crate::tooling::Lint::{lint_file, lint_source, LintConfig};
 
 use super::Manifest::find_project_root;
 

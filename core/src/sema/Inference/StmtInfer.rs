@@ -38,22 +38,22 @@ impl<'a> InferContext<'a> {
                         || &**name == "null"
                         || self.sema_result.get_trait_def(&**name).is_some();
                     if !builtin_like {
-                    let canonical = self.sema_result.resolve_type_key(&**name);
-                    let registered =
-                        self.sema_result.get_type_def(canonical.as_str()).is_some();
-                    let pending_own = self
-                        .sema_result
-                        .pending_own_types
-                        .iter()
-                        .any(|t| t == &**name);
-                    if !registered && !pending_own {
-                        let span = ast.ty(ta).span;
-                        self.add_error_at(
-                            &format!("unknown type '{}'", &**name),
-                            span.line,
-                            span.column,
-                        );
-                    }
+                        let canonical = self.sema_result.resolve_type_key(&**name);
+                        let registered =
+                            self.sema_result.get_type_def(canonical.as_str()).is_some();
+                        let pending_own = self
+                            .sema_result
+                            .pending_own_types
+                            .iter()
+                            .any(|t| t == &**name);
+                        if !registered && !pending_own {
+                            let span = ast.ty(ta).span;
+                            self.add_error_at(
+                                &format!("unknown type '{}'", &**name),
+                                span.line,
+                                span.column,
+                            );
+                        }
                     }
                 }
             }
@@ -166,8 +166,14 @@ impl<'a> InferContext<'a> {
     ) -> Option<TypeHandle> {
         let node = &ast.stmt(stmt).node;
         match node {
-            Stmt::ValDecl { name, type_annotation, value, .. } => {
-                let val_ty = self.check_local_decl(name, *type_annotation, *value, false, ast, env, stmt);
+            Stmt::ValDecl {
+                name,
+                type_annotation,
+                value,
+                ..
+            } => {
+                let val_ty =
+                    self.check_local_decl(name, *type_annotation, *value, false, ast, env, stmt);
                 // Propagate Never so Block-level divergence analysis detects
                 // `val x = <never>` (e.g. a val bound to an if/match/block that
                 // always diverges) as a diverging statement. Bug #84 generality.
@@ -177,8 +183,14 @@ impl<'a> InferContext<'a> {
                     None
                 }
             }
-            Stmt::VarDecl { name, type_annotation, value, .. } => {
-                let val_ty = self.check_local_decl(name, *type_annotation, *value, true, ast, env, stmt);
+            Stmt::VarDecl {
+                name,
+                type_annotation,
+                value,
+                ..
+            } => {
+                let val_ty =
+                    self.check_local_decl(name, *type_annotation, *value, true, ast, env, stmt);
                 if matches!(self.arena.get(self.arena.resolve(val_ty)), Type::Never) {
                     Some(val_ty)
                 } else {
@@ -274,7 +286,15 @@ impl<'a> InferContext<'a> {
                     let val_ty = self.infer_expr(*v, ast, env, expected);
                     if let Some(fn_ret) = self.expected_return {
                         let ret_span = ast.stmt(stmt).span;
-                        self.check_missing_return_value("return", fn_ret, *v, val_ty, ast, ret_span.line, ret_span.column);
+                        self.check_missing_return_value(
+                            "return",
+                            fn_ret,
+                            *v,
+                            val_ty,
+                            ast,
+                            ret_span.line,
+                            ret_span.column,
+                        );
                         if self
                             .unify_body_return_type(fn_ret, val_ty, ret_span.line, ret_span.column)
                             .is_err()
@@ -300,10 +320,8 @@ impl<'a> InferContext<'a> {
                         // may still solve to Throw via the fixpoint — skip them.
                         if matches!(self.arena.get(self.arena.resolve(fn_ret)), Type::Throw(_)) {
                             match self.arena.get(self.arena.resolve(val_ty)) {
-                                Type::Throw(_)
-                                | Type::TypeVar(_)
-                                | Type::Unknown
-                                | Type::Never => {}
+                                Type::Throw(_) | Type::TypeVar(_) | Type::Unknown | Type::Never => {
+                                }
                                 _ => {
                                     let ret_str = format!("{}", self.arena.display(fn_ret));
                                     let val_str = format!("{}", self.arena.display(val_ty));
@@ -330,9 +348,16 @@ impl<'a> InferContext<'a> {
                         if matches!(self.arena.get(self.arena.resolve(ret)), Type::Throw(_)) {
                             ret = self.arena.throw_parts(self.arena.resolve(ret)).0;
                         }
-                        if !matches!(self.arena.get(self.arena.resolve(ret)), Type::Void | Type::TypeVar(_) | Type::Unknown) {
+                        if !matches!(
+                            self.arena.get(self.arena.resolve(ret)),
+                            Type::Void | Type::TypeVar(_) | Type::Unknown
+                        ) {
                             let span = ast.stmt(stmt).span;
-                            self.add_error_at("missing return value: bare return in a non-void function", span.line, span.column);
+                            self.add_error_at(
+                                "missing return value: bare return in a non-void function",
+                                span.line,
+                                span.column,
+                            );
                         }
                     }
                     Some(self.make_builtin(Type::Void))
@@ -351,7 +376,8 @@ impl<'a> InferContext<'a> {
                 if self.instantiation_ctx.is_none() {
                     let captures = self.compute_captures(ast, *expr, &[], true);
                     let key = module_expr_key(&self.current_module_name, expr.0 as u64);
-                    self.sema_result.put_captures(key, &self.current_module_name, captures);
+                    self.sema_result
+                        .put_captures(key, &self.current_module_name, captures);
                 }
                 None
             }
@@ -362,7 +388,11 @@ impl<'a> InferContext<'a> {
                 None
             }
             Stmt::Break | Stmt::Continue => None,
-            Stmt::For { name, iterable, body } => {
+            Stmt::For {
+                name,
+                iterable,
+                body,
+            } => {
                 let span = ast.stmt(stmt).span;
                 let iterable_ty = self.infer_expr(*iterable, ast, env, None);
                 let child_env = self.sema_result.env.child(env);
@@ -424,10 +454,9 @@ impl<'a> InferContext<'a> {
                         let fv = self.arena.fresh_type_var();
                         // Build ArrayIter<fv> as the expected iterator type and unify/constrain
                         // it with the actual iterable_ty.
-                        let expected_iter = self.arena.make_generic(
-                            "ArrayIter".into(),
-                            vec![fv].into_boxed_slice(),
-                        );
+                        let expected_iter = self
+                            .arena
+                            .make_generic("ArrayIter".into(), vec![fv].into_boxed_slice());
                         self.unify_or_constrain(iterable_ty, expected_iter);
                         fv
                     })
@@ -443,17 +472,15 @@ impl<'a> InferContext<'a> {
                     let cond_str = format!("{}", self.arena.display(cond_ty));
                     let span = ast.stmt(stmt).span;
                     self.add_error_at(
-                        &format!(
-                            "while condition must be bool, found '{}'",
-                            cond_str
-                        ),
+                        &format!("while condition must be bool, found '{}'", cond_str),
                         span.line,
                         span.column,
                     );
                 }
                 let _ = self.infer_expr(*body, ast, env, None);
-                (matches!(ast.expr(*condition).node, Expr::BoolLit(true)) && !loop_can_break(ast, *body))
-                    .then(|| self.make_builtin(Type::Never))
+                (matches!(ast.expr(*condition).node, Expr::BoolLit(true))
+                    && !loop_can_break(ast, *body))
+                .then(|| self.make_builtin(Type::Never))
             }
             Stmt::Loop { body } => {
                 let _ = self.infer_expr(*body, ast, env, None);
@@ -466,13 +493,17 @@ impl<'a> InferContext<'a> {
                 // For nested function declarations, record the capture list (the
                 // nested function captures outer-scope variables; self-reference
                 // to its own name is excluded).
-                if let crate::ast::Ast::Decl::FunDecl { name, params, body, .. } = decl.as_ref() {
+                if let crate::ast::Ast::Decl::FunDecl {
+                    name, params, body, ..
+                } = decl.as_ref()
+                {
                     if self.instantiation_ctx.is_none() {
                         let mut param_names: Vec<&str> = params.iter().map(|p| p.name).collect();
                         param_names.push(name); // self-reference is not a capture
                         let captures = self.compute_captures(ast, *body, &param_names, false);
                         let key = module_expr_key(&self.current_module_name, body.0 as u64);
-                        self.sema_result.put_captures(key, &self.current_module_name, captures);
+                        self.sema_result
+                            .put_captures(key, &self.current_module_name, captures);
                     }
                 }
                 let prev_in_defer = self.in_defer;
@@ -481,10 +512,8 @@ impl<'a> InferContext<'a> {
                 self.in_defer = prev_in_defer;
                 None
             }
-
         }
     }
 
     // ── infer_pattern ──
-
 }

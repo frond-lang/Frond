@@ -1,0 +1,32 @@
+# Changelog
+
+Notable changes are listed here. Release artifacts and their checksums are
+published on the [GitHub releases page](https://github.com/frond-lang/Frond/releases).
+
+## Unreleased
+
+- Consolidate compiler-owned target primitives under the versioned `runtime/abi`
+  source manifest and keep the ABI facade outside the public standard library.
+- Fix native method lowering for explicit `this.field` access, signed integer
+  literal range checks, nullable generic iterator elements, namespace-method
+  arity diagnostics, and qualified type-name method-call diagnostics.
+- Align native negative diagnostics for conflicting imports, ABI-only
+  declarations, private standard-library members and unknown qualified types.
+- Make the six-platform default CI run native functional, negative, backend,
+  memory/LXR, fixed-point, and distribution gates on the current self-hosted
+  compiler. A temporary Rust-host artifact supplies the first compiler during
+  the runtime ABI transition because the published seed predates that change.
+- Move Rust unit, negative, differential-oracle and current `.fndo` format
+  maintenance out of the native release gates. Cross-version `.fndo`
+  compatibility ended with `v0.3.0-beta` on 2026-12-25.
+- Declare the Frond source repository under the MIT License. LLVM/lld and any
+  separately packaged runtime components retain their own third-party licenses.
+
+## v0.3.0-beta — 2026-12-25
+
+- Published native compiler archives for Linux x86_64 and aarch64, macOS x86_64
+  and arm64, and Windows x86_64 and arm64.
+- Added bundled LLVM/lld assets, per-file `MANIFEST.sha256` checks, and archive
+  SHA-256 sidecars.
+- Closed the planned `.fndo` compatibility window. Current-schema artifacts
+  remain covered by the Rust maintenance tests, with no cross-release promise.

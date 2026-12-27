@@ -3,17 +3,18 @@ import backend.runtime.Tracing.{begin_roots, emit_poll, finish_roots}
 import backend.runtime.Regions.{emit_region_hook, uses_regions}
 import backend.runtime.Bundle.{emit_bundle}
 import backend.runtime.Primitives.{bind_exports, emit_primitive}
-import syntax.Ast
+import syntax.Ast.{AstArena, ModuleAst}
 import sema.Semares
-import sema.Data
+import sema.Semares.{SemaRes}
 import sema.Mono
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TF32, TF64, TI64, TU8, TUsize}
 import std.collections.List
 import std.collections.Map
 import backend.instance.Dispatch.{emit_dispatch, reset_dispatch, resolve_dispatch}
 import backend.instance.Derive.{replay_row}
-import backend.instance.Registry.{reachable_count, reachable_row, registered_count, row_args, row_ast, row_body, row_handle, row_instance, row_module, row_name, row_params, row_receiver, row_result, row_type, start_reachable}
+import backend.instance.Registry.{register_pending_instances, reachable_count, reachable_row, registered_count, row_args, row_ast, row_body, row_handle, row_instance, row_module, row_name, row_params, row_receiver, row_result, row_type, start_reachable}
 import backend.layout.Types.{agg_kind, arr_elem_of, llty_for_h}
 import backend.lower.Closures.{begin_closure_row, bind_captures, bind_value, replay_closure, reset_closures}
 import backend.lower.ExprTypes.{next_overlay_epoch, set_inference_tables}
@@ -118,7 +119,7 @@ fun emit_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: M
     replay_row(lib, ctx, module, a, s, cache, ftab, entry, dep_mods, mono_inprog, owner)
     if replay_closure(a, s, r, ftab, mono_inprog) {
         next_overlay_epoch()
-        Registry.register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)?
+        register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)?
     }
     emit_body(lib, ctx, builder, fref, a, s, slots, tyslots, cache, r, entry, fmod, fmast)?
     finish_roots(lib, ctx, builder, fref, r == 0)?

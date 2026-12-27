@@ -21,12 +21,16 @@ pub(super) fn detect_float_suffix(s: &str) -> (&str, Option<&str>) {
 pub(super) fn parse_int_to_i128(raw: &str, span: crate::ast::Ast::Span) -> Result<i128, String> {
     let cleaned: String = raw.chars().filter(|c| *c != '_').collect();
     let (digits, radix) = cleaned
-        .strip_prefix("0x").map(|s| (s, 16u32))
+        .strip_prefix("0x")
+        .map(|s| (s, 16u32))
         .or_else(|| cleaned.strip_prefix("0o").map(|s| (s, 8)))
         .or_else(|| cleaned.strip_prefix("0b").map(|s| (s, 2)))
         .unwrap_or((cleaned.as_str(), 10));
     i128::from_str_radix(digits, radix).map_err(|_| {
-        format!("invalid integer literal '{}' at line {}:{}", raw, span.line, span.column)
+        format!(
+            "invalid integer literal '{}' at line {}:{}",
+            raw, span.line, span.column
+        )
     })
 }
 
@@ -36,18 +40,27 @@ pub(super) fn parse_int_to_i128(raw: &str, span: crate::ast::Ast::Span) -> Resul
 pub(super) fn parse_int_to_u128(raw: &str, span: crate::ast::Ast::Span) -> Result<u128, String> {
     let cleaned: String = raw.chars().filter(|c| *c != '_').collect();
     let (digits, radix) = cleaned
-        .strip_prefix("0x").map(|s| (s, 16u32))
+        .strip_prefix("0x")
+        .map(|s| (s, 16u32))
         .or_else(|| cleaned.strip_prefix("0o").map(|s| (s, 8)))
         .or_else(|| cleaned.strip_prefix("0b").map(|s| (s, 2)))
         .unwrap_or((cleaned.as_str(), 10));
     u128::from_str_radix(digits, radix).map_err(|_| {
-        format!("invalid integer literal '{}' at line {}:{}", raw, span.line, span.column)
+        format!(
+            "invalid integer literal '{}' at line {}:{}",
+            raw, span.line, span.column
+        )
     })
 }
 
 /// Range-check an i128 value against the target type and convert it to a ConstValue.
 /// Returns an error with the type name, valid range, and span info when out of range.
-pub(super) fn check_int_range(v: i128, ty_name: &str, raw: &str, span: crate::ast::Ast::Span) -> Result<ConstValue, String> {
+pub(super) fn check_int_range(
+    v: i128,
+    ty_name: &str,
+    raw: &str,
+    span: crate::ast::Ast::Span,
+) -> Result<ConstValue, String> {
     macro_rules! try_int {
         ($ty:ty, $variant:ident) => {
             match <$ty>::try_from(v) {
@@ -112,7 +125,12 @@ pub(super) fn parse_hex_float_f128(s: &str) -> Option<[u8; 16]> {
 /// Generic hexadecimal float parser.
 /// Params: (literal, exponent bit width, mantissa bit width, exponent bias)
 /// Returns: a u128 bit pattern (the caller truncates to the target width)
-pub(super) fn parse_hex_float_to_u128(s: &str, exp_bits: u32, mant_bits: u32, exp_bias: i64) -> Option<u128> {
+pub(super) fn parse_hex_float_to_u128(
+    s: &str,
+    exp_bits: u32,
+    mant_bits: u32,
+    exp_bias: i64,
+) -> Option<u128> {
     // Strip the 0x/0X prefix
     let body = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
 
@@ -382,7 +400,11 @@ pub(crate) fn parse_decimal_f128(s: &str) -> Option<[u8; 16]> {
         Some(pos) => (&body[..pos], &body[pos + 1..]),
         None => (body, ""),
     };
-    let exp10: i32 = if exp_str.is_empty() { 0 } else { exp_str.parse().ok()? };
+    let exp10: i32 = if exp_str.is_empty() {
+        0
+    } else {
+        exp_str.parse().ok()?
+    };
 
     // Split the decimal point
     let (int_part, frac_part) = match mantissa_str.find('.') {
@@ -450,48 +472,47 @@ pub(crate) fn parse_decimal_f128(s: &str) -> Option<[u8; 16]> {
     }
     let unbiased_exp = e2 + msb;
 
-    let (bits113, guard, sticky, final_exp): (u128, bool, bool, i64) =
-        if unbiased_exp >= -16382 {
-            // Normal number: mantissa is 113 bits (the msb is the implicit 1)
-            let shift = msb - 112;
-            if shift >= 0 {
-                let s = shift as u32;
-                let mant = bigint_extract_bits(&m_big, s, 113);
-                let g = bigint_bit(&m_big, (shift - 1) as i64);
-                let stk = if s >= 2 {
-                    bigint_low_nonzero(&m_big, s - 1)
-                } else {
-                    false
-                };
-                (mant, g, stk || div_sticky, unbiased_exp)
+    let (bits113, guard, sticky, final_exp): (u128, bool, bool, i64) = if unbiased_exp >= -16382 {
+        // Normal number: mantissa is 113 bits (the msb is the implicit 1)
+        let shift = msb - 112;
+        if shift >= 0 {
+            let s = shift as u32;
+            let mant = bigint_extract_bits(&m_big, s, 113);
+            let g = bigint_bit(&m_big, (shift - 1) as i64);
+            let stk = if s >= 2 {
+                bigint_low_nonzero(&m_big, s - 1)
             } else {
-                // Left-shift to fill; M is represented exactly (no guard)
-                let mut m = m_big.clone();
-                bigint_shl(&mut m, (-shift) as u32);
-                let mant = bigint_to_u128(&m) & ((1u128 << 113) - 1);
-                (mant, false, div_sticky, unbiased_exp)
-            }
+                false
+            };
+            (mant, g, stk || div_sticky, unbiased_exp)
         } else {
-            // Subnormal number: fraction is 112 bits, exp is fixed at -16382
-            // fraction = M * 2^(e2 + 16494)
-            let p = e2 + 16494;
-            if p >= 0 {
-                let mut m = m_big.clone();
-                bigint_shl(&mut m, p as u32);
-                let frac = bigint_to_u128(&m) & ((1u128 << 112) - 1);
-                (frac, false, div_sticky, -16382)
+            // Left-shift to fill; M is represented exactly (no guard)
+            let mut m = m_big.clone();
+            bigint_shl(&mut m, (-shift) as u32);
+            let mant = bigint_to_u128(&m) & ((1u128 << 113) - 1);
+            (mant, false, div_sticky, unbiased_exp)
+        }
+    } else {
+        // Subnormal number: fraction is 112 bits, exp is fixed at -16382
+        // fraction = M * 2^(e2 + 16494)
+        let p = e2 + 16494;
+        if p >= 0 {
+            let mut m = m_big.clone();
+            bigint_shl(&mut m, p as u32);
+            let frac = bigint_to_u128(&m) & ((1u128 << 112) - 1);
+            (frac, false, div_sticky, -16382)
+        } else {
+            let s = (-p) as u32;
+            let frac = bigint_extract_bits(&m_big, s, 112);
+            let g = bigint_bit(&m_big, (-p - 1) as i64);
+            let stk = if s >= 2 {
+                bigint_low_nonzero(&m_big, s - 1)
             } else {
-                let s = (-p) as u32;
-                let frac = bigint_extract_bits(&m_big, s, 112);
-                let g = bigint_bit(&m_big, (-p - 1) as i64);
-                let stk = if s >= 2 {
-                    bigint_low_nonzero(&m_big, s - 1)
-                } else {
-                    false
-                };
-                (frac, g, stk || div_sticky, -16382)
-            }
-        };
+                false
+            };
+            (frac, g, stk || div_sticky, -16382)
+        }
+    };
 
     // 6. Round to nearest even
     let mut mant = bits113;

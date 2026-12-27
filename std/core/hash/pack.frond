@@ -1,7 +1,6 @@
 // std/core/hash package declaration
 //
-// Hash algorithm collection (one pack per algorithm, the codec Hex/Base64
-// pattern). All deterministic, portable pure Frond, none cryptographic:
+// Public hash and checksum modules.
 //
 //   Hash    — FNV-1a 64 primitives + the collections generic-key scheme
 //             and the fmix64 integer mixer
@@ -9,9 +8,10 @@
 //   Adler32 — zlib's Adler-32
 //   Xxh64   — xxHash64, the fast non-crypto digest
 //
-// One import (`import std.core.hash`) exposes every algorithm pack and
-// every entry (Crc32.crc32, Xxh64.xxh64, ...).
+// Import std.core.hash to use hash.Crc32, hash.Sha256 and the other modules.
 pub pack Hash
 pub pack Crc32
 pub pack Adler32
 pub pack Xxh64
+pub pack Sha256
+pub pack Sha512

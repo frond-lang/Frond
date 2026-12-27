@@ -8,7 +8,7 @@
 //!
 //! Binary artifact serialization is handled by the top-level [`crate::solidify`] module.
 
-pub mod Ir;
 pub mod Builder;
 pub mod Compute;
+pub mod Ir;
 pub mod Region;

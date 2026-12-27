@@ -8,6 +8,6 @@
 //! - [`Idioms`]: idiom rules (prefer val, string interpolation)
 
 pub mod Correctness;
-pub mod Style;
-pub mod Perf;
 pub mod Idioms;
+pub mod Perf;
+pub mod Style;

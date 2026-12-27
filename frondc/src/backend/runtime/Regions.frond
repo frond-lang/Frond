@@ -4,7 +4,8 @@ import backend.instance.Registry.{function_row, row_module, row_name, row_params
 import backend.Symbols.{fn_key}
 import backend.lower.Globals.{save_compiler_globals}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TVoid}
 import std.ffi.FfiError
 
 var regions_enabled: bool = false

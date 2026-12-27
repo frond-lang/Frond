@@ -178,7 +178,10 @@ fn extract_extern_c_funcs<'a>(module: &Module<'a>) -> Result<Vec<ExternCFunc>, S
             for param in params.iter() {
                 let param_ty_name = extract_type_name(param.type_annotation, arena);
                 let type_name = param_ty_name.as_deref().unwrap_or("<unknown>").to_string();
-                match param_ty_name.as_deref().and_then(|n| type_to_c_params(n, param.name)) {
+                match param_ty_name
+                    .as_deref()
+                    .and_then(|n| type_to_c_params(n, param.name))
+                {
                     Some(ps) => c_params.extend(ps),
                     None => {
                         let ty_str = param_ty_name.as_deref().unwrap_or("<unknown>");

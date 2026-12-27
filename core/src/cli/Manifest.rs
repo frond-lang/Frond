@@ -44,9 +44,15 @@ pub struct Build {
     pub opt_level: u8,
 }
 
-fn default_entry() -> String { DEFAULT_ENTRY.to_string() }
-fn default_output_dir() -> String { DEFAULT_OUTPUT_DIR.to_string() }
-fn default_opt_level() -> u8 { 2 }
+fn default_entry() -> String {
+    DEFAULT_ENTRY.to_string()
+}
+fn default_output_dir() -> String {
+    DEFAULT_OUTPUT_DIR.to_string()
+}
+fn default_opt_level() -> u8 {
+    2
+}
 
 /// Constructs an `OptLevel` from a CLI `u8` argument; out-of-range values are clamped to the valid range.
 pub fn opt_level_from(v: Option<u8>) -> crate::pass::Optimizer::OptLevel {
@@ -101,7 +107,10 @@ pub fn find_project_root() -> Option<String> {
 /// Exits with an error if no manifest is found (project-based).
 pub fn load_manifest() -> (String, Manifest) {
     let root = find_project_root().unwrap_or_else(|| {
-        eprintln!("error: not a Frond project (no {} found in current or parent directories)", MANIFEST_NAME);
+        eprintln!(
+            "error: not a Frond project (no {} found in current or parent directories)",
+            MANIFEST_NAME
+        );
         eprintln!("  hint: run `frond init` to scaffold a new project");
         process::exit(1);
     });

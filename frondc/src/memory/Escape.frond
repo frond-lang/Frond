@@ -1,13 +1,15 @@
 // Only the outer wrapper is borrowed. Payloads retain their normal lifetime.
-import syntax.Ast
+import syntax.Ast.{AstArena, Marm, PatN, Plit, Spn, PWild, PLit, PCtor, POr, PGuard, PLNull}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TThrow}
+import types.Ty as Module
 
 // The same decision is used for declarations, call sites and function bodies.
 // The hidden pointer is optional. Null requests an independently owned result.
 pub fun has_result_slot(a: TypeArena, h: u32): bool {
     match Arena.get(a, Arena.resolve(a, h)) {
-        TNullable(_) | TThrow(_) => true,
+        Module.TNullable(_) | TThrow(_) => true,
         _ => false,
     }
 }

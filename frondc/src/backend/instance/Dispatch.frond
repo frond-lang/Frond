@@ -9,10 +9,13 @@ import backend.layout.Scalar.{ty_kind}
 import memory.Escape.{has_result_slot}
 import sema.Relate.{types_equal}
 import sema.Semares
+import sema.Semares.{SemaRes}
 import types.Arena
+import types.Arena.{TypeArena}
 import std.collections.List
 import std.collections.Map
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 type Dispatch = Dispatch(row: usize, method: str, entry: u64, targets: List<usize>)
 var calls: List<Dispatch> = List.empty<Dispatch>()

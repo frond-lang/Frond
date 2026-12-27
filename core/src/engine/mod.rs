@@ -24,20 +24,20 @@
 //! - Unified sync/async: subgraphs may or may not contain suspension points
 //! - Frame-level reclamation + slot-level RC
 
-pub mod EngineCore;
 pub mod AsyncRt;
-pub mod Schedule;
+pub mod EngineCore;
 pub mod Frame;
-pub mod Subgraph;
+pub mod Schedule;
 pub mod Strategy;
+pub mod Subgraph;
 pub mod Thread;
 
+pub use AsyncRt::{AsyncJoinRuntime, TimerRuntime};
 pub use EngineCore::{Engine, EngineRef};
-pub use Schedule::{prepare_frame_nodes, notify_downstream, alloc_const_value};
-pub use Subgraph::switch_subgraph;
-pub use Strategy::{LockStrategy, Lockable, Single, Multi, QueueHandle};
-pub use AsyncRt::{TimerRuntime, AsyncJoinRuntime};
 pub use Frame::{prepare_defer_frame_sync, prepare_same_function_frame_sync};
+pub use Schedule::{alloc_const_value, notify_downstream, prepare_frame_nodes};
+pub use Strategy::{LockStrategy, Lockable, Multi, QueueHandle, Single};
+pub use Subgraph::switch_subgraph;
 
 // Scheduler constants/helpers originate from EngineCore.rs; they are re-imported here into the
 // engine namespace so that submodules can use them by bare name after `use super::*`
@@ -58,8 +58,8 @@ use EngineCore::PENDING_EXTERNAL;
 // args() returns only what was set by the cli (nothing embeds the host argv:
 // a compiled .fndo run without `--` sees no arguments).
 mod ProgramArgs {
-    use std::sync::OnceLock;
     use parking_lot::Mutex;
+    use std::sync::OnceLock;
 
     // Leaked boxed slices: the C accessors hand raw (ptr, len) pairs into the
     // linked frond_extern objects, so the backing bytes must live for the

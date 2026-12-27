@@ -1,4 +1,7 @@
-import syntax.Ast
+import syntax.Ast.{AstArena}
+import types.Ty as Module
+import types.Ty.{TChar, TI64}
+import types.Arena
 import types.Arena.{TypeArena, array_parts, display, generic_parts, make, make_generic, nullable_inner, ref_parts, resolve, thr_parts}
 import sema.Semares.{SemaRes, get_type_def}
 import sema.Ictx.{ICtx, numeric_builtin_names}
@@ -6,6 +9,8 @@ import sema.Populate.{from_type_name_full}
 import sema.Relate.{ty_is_float, ty_is_int, types_equal}
 import sema.inference.Diagnostics.{add_error_at}
 import sema.inference.FlowNarrow.{arr_has_str}
+import sema.Data.{TAlias}
+import std.core.types.Str
 
 // Literal ranges, numeric operations, and iterator element types.
 pub fun expr_is_literal(ast: AstArena, expr: i64): bool {
@@ -34,8 +39,8 @@ fun expr_is_explicitly_typed_numeric(ast: AstArena, expr: i64): bool {
 pub fun unwrap_ref(a: TypeArena, ty: u32): u32 {
     val resolved = resolve(a, ty)
     match Arena.get(a, resolved) {
-        TRef(_) => { ref_parts(a, resolved).a }
-        TNullable(_) => { nullable_inner(a, resolved) }
+        Module.TRef(_) => { ref_parts(a, resolved).a }
+        Module.TNullable(_) => { nullable_inner(a, resolved) }
         _ => { resolved }
     }
 }
@@ -68,21 +73,24 @@ pub fun check_numeric_binop_compat(ctx: ICtx, a: TypeArena, s: SemaRes, ast: Ast
 // Extract an iterator’s element type from its structure.
 pub fun extract_iterator_element(a: TypeArena, ty: u32): u32? {
     match Arena.get(a, ty) {
-        TArray(_) => {
+        Module.TArray(_) => {
             array_parts(a, ty).a
         },
         TStr => {
             make(a, TChar)
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             val p = generic_parts(a, ty)
-            if (p.a == "ArrayIter" || p.a == "Iter") && p.b.len() == 1 {
+            if (p.a == "ArrayIter" || Str.ends_with(p.a, ".ArrayIter") ||
+                p.a == "Iter" || Str.ends_with(p.a, ".Iter")) && p.b.len() == 1 {
                 p.b[0]
             } else {
-                if p.a == "RangeIterator" {
+                if p.a == "RangeIterator" || Str.ends_with(p.a, ".RangeIterator") {
                     make(a, TI64)
                 } else {
-                    if (p.a == "MapIter" || p.a == "MapKeys" || p.a == "MapValues") && p.b.len() == 1 {
+                    if (p.a == "MapIter" || Str.ends_with(p.a, ".MapIter") ||
+                        p.a == "MapKeys" || Str.ends_with(p.a, ".MapKeys") ||
+                        p.a == "MapValues" || Str.ends_with(p.a, ".MapValues")) && p.b.len() == 1 {
                         p.b[0]
                     } else {
                         if p.a == "Map" && p.b.len() == 2 {

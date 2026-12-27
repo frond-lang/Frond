@@ -1,13 +1,13 @@
-import builtin.address.Raw.{raw_copy, raw_load32, raw_os_free, raw_store32, raw_store8}
-import builtin.filesystem.Raw.{raw_os_SetCurrentDirectoryW, raw_os_CopyFileW, raw_os__wchmod, raw_os_GetFinalPathNameByHandleW, raw_os_FindFirstFileW, raw_os_FindNextFileW, raw_os_FindClose, raw_os_GetLastError}
-import builtin.process.Raw.{raw_os_wcslen, raw_os_memchr}
-import builtin.filesystem.Raw.{raw_os_GetDiskFreeSpaceExW}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_load32, raw_os_free, raw_store32, raw_store8}
+import runtime.abi.target.Platform.Raw.{raw_os_SetCurrentDirectoryW, raw_os_CopyFileW, raw_os__wchmod, raw_os_GetFinalPathNameByHandleW, raw_os_FindFirstFileW, raw_os_FindNextFileW, raw_os_FindClose, raw_os_GetLastError}
+import runtime.abi.target.Platform.Raw.{raw_os_wcslen, raw_os_memchr}
+import runtime.abi.target.Platform.Raw.{raw_os_GetDiskFreeSpaceExW}
 import std.core.mem.internal.Storage.{zeroed}
 import std.os.internal.process.Platform.{utf16, copy_wide}
-import builtin.address.Raw.{raw_load, raw_store}
-import builtin.filesystem.Raw.{raw_os_WriteFile, raw_os_DeleteFileW, raw_os_LoadLibraryExW, raw_os_FreeLibrary, raw_os_QueryPerformanceCounter}
-import builtin.process.Raw.{raw_os_GetTempPathW, raw_os_CreateFileW}
-import builtin.handles.Raw.{raw_os_CloseHandle}
+import runtime.abi.target.Core.Raw.{raw_load, raw_store}
+import runtime.abi.target.Platform.Raw.{raw_os_WriteFile, raw_os_DeleteFileW, raw_os_LoadLibraryExW, raw_os_FreeLibrary, raw_os_QueryPerformanceCounter}
+import runtime.abi.target.Platform.Raw.{raw_os_GetTempPathW, raw_os_CreateFileW}
+import runtime.abi.target.Platform.Raw.{raw_os_CloseHandle}
 
 // A loaded image cannot be unlinked on Windows. Keep the exact file name
 // next to the handle until the last owner releases the library.

@@ -74,7 +74,10 @@ impl<'a> IrBuilder<'a> {
     ///   into a constant.
     /// - `Err(msg)`: constant-literal parsing failed (syntax error or value out of target-type
     ///   range).
-    pub(super) fn parse_const_value(&mut self, expr_id: crate::ast::Ast::ExprId) -> Result<Option<ConstValue>, String> {
+    pub(super) fn parse_const_value(
+        &mut self,
+        expr_id: crate::ast::Ast::ExprId,
+    ) -> Result<Option<ConstValue>, String> {
         let spanned = self.current_module().arena.expr(expr_id);
         let span = spanned.span;
         match &spanned.node {
@@ -87,8 +90,12 @@ impl<'a> IrBuilder<'a> {
                     .or_else(|| self.expr_type_name(expr_id).map(|s| s.to_string()));
                 let ty_name = match ty.as_deref() {
                     Some(t) => t,
-                    None => return Err(format!(
-                        "internal: missing ExprInfo for int literal expr {:?}", expr_id)),
+                    None => {
+                        return Err(format!(
+                            "internal: missing ExprInfo for int literal expr {:?}",
+                            expr_id
+                        ))
+                    }
                 };
 
                 // The u128 range (0..=2^128-1) exceeds i128, so parse directly with
@@ -96,7 +103,8 @@ impl<'a> IrBuilder<'a> {
                 // As with float-suffix dispatch, u128 is the only integer type whose range
                 // exceeds i128; the dedicated parse path is mathematically necessary, not a
                 // special-case judgement.
-                if crate::value::ValueTag::from_name(ty_name) == Some(crate::value::ValueTag::U128) {
+                if crate::value::ValueTag::from_name(ty_name) == Some(crate::value::ValueTag::U128)
+                {
                     let v = parse_int_to_u128(raw, span)?;
                     return Ok(Some(ConstValue::U128(v)));
                 }
@@ -114,28 +122,42 @@ impl<'a> IrBuilder<'a> {
                 let is_hex = cleaned.starts_with("0x") || cleaned.starts_with("0X");
                 let cv = match suffix {
                     None | Some("f64") => {
-                        if is_hex { parse_hex_float_f64(&cleaned).map(ConstValue::F64) }
-                        else { cleaned.parse::<f64>().ok().map(ConstValue::F64) }
+                        if is_hex {
+                            parse_hex_float_f64(&cleaned).map(ConstValue::F64)
+                        } else {
+                            cleaned.parse::<f64>().ok().map(ConstValue::F64)
+                        }
                     }
                     Some("f32") => {
-                        if is_hex { parse_hex_float_f32(&cleaned).map(ConstValue::F32) }
-                        else { cleaned.parse::<f32>().ok().map(ConstValue::F32) }
+                        if is_hex {
+                            parse_hex_float_f32(&cleaned).map(ConstValue::F32)
+                        } else {
+                            cleaned.parse::<f32>().ok().map(ConstValue::F32)
+                        }
                     }
                     Some("f16") => {
-                        if is_hex { parse_hex_float_f16(&cleaned).map(ConstValue::F16) }
-                        else {
-                            cleaned.parse::<f64>()
+                        if is_hex {
+                            parse_hex_float_f16(&cleaned).map(ConstValue::F16)
+                        } else {
+                            cleaned
+                                .parse::<f64>()
                                 .ok()
                                 .map(|f| ConstValue::F16(crate::value::F16::from_f64(f).to_bits()))
                         }
                     }
                     Some("f128") => {
-                        if is_hex { parse_hex_float_f128(&cleaned).map(ConstValue::F128) }
-                        else { parse_decimal_f128(&cleaned).map(ConstValue::F128) }
+                        if is_hex {
+                            parse_hex_float_f128(&cleaned).map(ConstValue::F128)
+                        } else {
+                            parse_decimal_f128(&cleaned).map(ConstValue::F128)
+                        }
                     }
                     _ => {
-                        if is_hex { parse_hex_float_f64(&cleaned).map(ConstValue::F64) }
-                        else { cleaned.parse::<f64>().ok().map(ConstValue::F64) }
+                        if is_hex {
+                            parse_hex_float_f64(&cleaned).map(ConstValue::F64)
+                        } else {
+                            cleaned.parse::<f64>().ok().map(ConstValue::F64)
+                        }
                     }
                 };
                 Ok(cv)
@@ -254,5 +276,4 @@ impl<'a> IrBuilder<'a> {
             compute_fn: CF_REFLECT_FORMAT,
         })
     }
-
 }

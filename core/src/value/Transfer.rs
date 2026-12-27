@@ -167,12 +167,8 @@ impl Encoder<'_> {
                                 }
                                 Builder::Array(a.scalar_soa.clone(), a.fixed_size, a.elem_is_ref)
                             }
-                            HeapObj::AtomicVal(a) => {
-                                Builder::Atomic(a.share(r, self.changes)?)
-                            }
-                            HeapObj::ChannelVal(c) => {
-                                Builder::Channel(c.share(self.changes)?)
-                            }
+                            HeapObj::AtomicVal(a) => Builder::Atomic(a.share(r, self.changes)?),
+                            HeapObj::ChannelVal(c) => Builder::Channel(c.share(self.changes)?),
                             HeapObj::SenderVal(s) => {
                                 Builder::Sender(s.channel.share(self.changes)?)
                             }
@@ -325,19 +321,13 @@ impl Snapshot {
 
     // Nested local channels and atomics use their own object table. Their
     // pending promotions are drained by the shared work queue.
-    pub(super) fn payload(
-        value: &Value,
-        changes: &mut Promotions,
-    ) -> Result<Self, String> {
+    pub(super) fn payload(value: &Value, changes: &mut Promotions) -> Result<Self, String> {
         let snapshot = Self::payload_raw(value, changes)?;
         changes.finish()?;
         Ok(snapshot)
     }
 
-    pub(super) fn payload_raw(
-        value: &Value,
-        changes: &mut Promotions,
-    ) -> Result<Self, String> {
+    pub(super) fn payload_raw(value: &Value, changes: &mut Promotions) -> Result<Self, String> {
         Self::encode(value, None, changes)
     }
 

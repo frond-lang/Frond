@@ -52,7 +52,7 @@ function_decl   = { attribute } [ "pub" ] [ "async" ] "fun" identifier
 
 public_global   = "pub" ( val_decl | var_decl ) ;
 import_decl     = [ "pub" ] "import" module_path
-                  [ "." "{" [ import_items ] "}" ] ;
+                  [ "as" identifier | "." "{" [ import_items ] "}" ] ;
 import_items    = import_item { "," import_item } [ "," ] ;
 import_item     = identifier [ "as" identifier ] ;
 pack_decl       = [ "pub" ] "pack" identifier ;
@@ -65,15 +65,38 @@ attribute_arg   = string | identifier ;
 raw_c_block     = "#{" { character } "}#" ;
 ```
 
-Imports use dotted paths. Selective imports use `.{...}`, with optional member aliases. The parser does not have a whole-module `import A as B` form. `pack.frond` files declare directory submodules with `pub pack Name`.
+### Imports and visibility
+
+A module import binds one namespace in the importing file. The default name is the final path segment. For example, `import std.io` binds `io`, so its public children are available as `io.Fs` and `io.Path`. To call `println` directly, select it with `import std.io.Console.{println}`. The same rules apply to project modules.
+
+```frond
+import std.io as files
+import std.io.Console.{println as say}
+
+fun main(): void {
+    val path: files.Path = files.Path.from("notes.txt")
+    match files.Fs.exists(path).await() {
+        Ok(found) => say("{found}")
+        Error(e) => say(e.message)
+    }
+}
+```
+
+The annotation `files.Path` selects the public type. In `files.Path.from`, the same path names the module containing `from`. The compiler uses the type, value or module context to resolve a name. Use a more specific path or an alias when a reference remains ambiguous.
+
+- `as` replaces the local name of a module or a selected member. A selective import binds only the listed names. To bind the namespace as well, use a separate import.
+- A conflicting binding or repeated member binding is an error. Importing the same module twice under the same local name keeps the original binding and emits a warning. This includes selecting that child module from its parent.
+- In a directory module, `pack.frond` exports each public child with `pub pack Name`. Every step along an exported path must be public, including the target declaration. A private parent hides its children even if a child is public. Deep paths, aliases and selective imports all obey this rule.
+- Constructors, functions and global variables share the value namespace. A function or global cannot reuse a constructor name in its own module. A top-level sync/async function pair shares one import binding and must have matching visibility.
+
+### Functions
 
 Attributes are parsed on function declarations. `@extern`, `@c_include`, `@internal`, and raw C bodies have additional builtin-module restrictions enforced by semantic analysis.
 
 Top-level functions must declare a return type. An `async fun` must declare its result as `Async<T>`, and an ordinary `fun` cannot return `Async<T>`. Calling an async function evaluates its arguments and creates a cold task. Its body starts on the first `.await()`.
 
 ```frond
-import std.time
-import std.io.File.{read_file as read}
+import std.time.Timer.{Timer}
 
 pub async fun fetch(): Async<i32> {
     Timer(1_000_000).await()

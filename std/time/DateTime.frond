@@ -1,4 +1,7 @@
 import std.core.types.Str
+import std.time.Calendar
+import std.time.Duration
+import std.time.SystemTime.{TimeComponents}
 import std.time.TimeError
 
 // DateTime.frond — calendar representation + formatting (pure Frond)

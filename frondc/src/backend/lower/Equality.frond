@@ -1,7 +1,10 @@
 import backend.Llvm
+import sema.Data.{TDef, Ctor}
 import sema.Semares
+import sema.Semares.{SemaRes}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TBool, TI64}
 import std.collections.Map
 import backend.instance.Dispatch.{record_address}
 import backend.layout.Aggregate.{adt_ctor_layout, ctor_fields, error_field, load_at, record_layout_h, record_fields_h, field_index}
@@ -13,6 +16,7 @@ import backend.lower.Convert.{conv_value}
 import backend.lower.Strings.{str_eq}
 import backend.lower.Variants.{adt_tag_index, nullable_tag, nullable_unbox_val, throw_unbox_val}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Deep equality compares strings byte by byte and recursively compares array elements and record fields.
 // Convert array elements to a common type and compare scalars using the left operand type. Other aggregate types return an error.

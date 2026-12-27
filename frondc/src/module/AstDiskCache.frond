@@ -18,12 +18,13 @@ import std.core.types.Str
 import std.collections.List
 import std.collections.Map
 import syntax.Ast
+import syntax.Ast.{ModuleAst}
 import syntax.AstCodec.{decode_module, encode_module}
-import module.StdPaths.{default_paths, std_paths}
+import module.StdPaths.{compiler_paths, std_paths}
 
 fun snap_magic(): i64 { 5904678413261701 }
 
-fun snap_version(): i64 { 2 }
+fun snap_version(): i64 { 3 }
 
 // Include parser source metadata in the cache fingerprint.
 fun mix(h: i64, v: i64): i64 {
@@ -37,8 +38,8 @@ pub type Warmed = Warmed(pub cache: Map<str, ModuleAst>, pub from_disk: Map<str,
 
 // Resolve a standard-library key to its source-file path.
 fun disk_path(std_root: str, key: str): str {
-    if Str.starts_with(key, "builtin/") {
-        std_root + "/" + key
+    if Str.starts_with(key, "runtime/abi/") {
+        std_root + "/../frondc/src/" + key
     } else {
         std_root + "/" + Str.substring(key, 4 as usize, key.len())
     }
@@ -169,7 +170,7 @@ pub async fun warm(c: DCache?, std_root: str): Async<Warmed> {
     match c {
         null => { Warmed(cache, fd) }
         cc => {
-            val keys = default_paths() ++ std_paths()
+            val keys = compiler_paths() ++ std_paths()
             var i: usize = 0
             while i < keys.len() {
                 val bytes = read_snapshot(cc, std_root, keys[i]).await()

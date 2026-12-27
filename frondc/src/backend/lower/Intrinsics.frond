@@ -1,7 +1,7 @@
 import backend.Llvm
-import sema.Semares
-import types.Arena
-import types.Ty
+import sema.Semares.{SemaRes}
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TF32, TF64, TI64, TI8}
 import std.collections.Map
 import backend.Target.{array_length, current_module}
 import backend.layout.Scalar.{llty_for, void_ir_value}

@@ -2,13 +2,14 @@
 // Declaration checking handles module-shape compatibility; expression inference applies numeric promotion rules.
 
 import std.collections.List
-import std.core.types.Str
-import syntax.Ast
+import syntax.Ast.{AstArena}
 import types.Arena
-import types.Ty.{ty_source_name}
-
-import sema.Data
+import types.Arena.{TypeArena}
+import types.Ty.{ty_source_name, Ty, TF16, TI8, TNull, FT, SU, TVoid, TNever, TUnknown}
+import types.Ty as Module
+import sema.Data.{new_err, SErr}
 import sema.Semares
+import sema.Semares.{SemaRes}
 
 // ── Type predicates for integers, floats, and numeric types ─────────────────
 
@@ -100,7 +101,7 @@ pub fun children(a: TypeArena, h: u32): u32[] {
             out = out ++ [f.ret]
             out
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fs = Arena.record_fields(a, h)
             var out: u32[] = []
             var i: usize = 0
@@ -110,15 +111,15 @@ pub fun children(a: TypeArena, h: u32): u32[] {
             }
             out
         },
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val p = Arena.adt_parts(a, h)
             p.b
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             val p = Arena.generic_parts(a, h)
             p.b
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             val p = Arena.array_parts(a, h)
             [p.a]
         },
@@ -126,10 +127,10 @@ pub fun children(a: TypeArena, h: u32): u32[] {
             val p = Arena.thr_parts(a, h)
             [p.a, p.b]
         },
-        TNullable(_) => {
+        Module.TNullable(_) => {
             [Arena.nullable_inner(a, h)]
         },
-        TRef(_) => {
+        Module.TRef(_) => {
             [Arena.ref_parts(a, h).a]
         },
         TChannel(_) => {
@@ -169,19 +170,19 @@ pub fun match_type_param(a: TypeArena, name: str, pattern: u32, actual: u32): u3
     val left = Arena.get(a, p)
     val right = Arena.get(a, h)
     match left {
-        TAdt(_) | TGeneric(_) => {
+        Module.TAdt(_) | Module.TGeneric(_) => {
             val key = type_name(a, p) ?? ""
             if key == name && children(a, p).len() == 0 { return h }
             match right {
-                TAdt(_) | TGeneric(_) => {
+                Module.TAdt(_) | Module.TGeneric(_) => {
                     if key != (type_name(a, h) ?? "") { return null }
                 }
                 _ => { return null }
             }
         }
-        TNullable(_) => {
+        Module.TNullable(_) => {
             // Non-null arguments are implicitly lifted to nullable fields.
-            val inner = match right { TNullable(_) => Arena.nullable_inner(a, h), _ => h }
+            val inner = match right { Module.TNullable(_) => Arena.nullable_inner(a, h), _ => h }
             return match_type_param(a, name, Arena.nullable_inner(a, p), inner)
         }
         _ => { if !same_family(left, right) { return null } }
@@ -275,12 +276,12 @@ pub fun type_name(a: TypeArena, h: u32): str? {
         TAtomic(_) => { "Atomic" }
         TSender(_) => { "Sender" }
         TReceiver(_) => { "Receiver" }
-        TAdt(_) => { Arena.adt_parts(a, h).a }
-        TGeneric(_) => { Arena.generic_parts(a, h).a }
+        Module.TAdt(_) => { Arena.adt_parts(a, h).a }
+        Module.TGeneric(_) => { Arena.generic_parts(a, h).a }
         TTrait(_) => { Arena.trait_parts(a, h).a }
         TTraitObject(_) => { Arena.trait_object_parts(a, h).a }
-        TRef(_) => { type_name(a, Arena.ref_parts(a, h).a) }
-        TNullable(_) => { type_name(a, Arena.nullable_inner(a, h)) }
+        Module.TRef(_) => { type_name(a, Arena.ref_parts(a, h).a) }
+        Module.TNullable(_) => { type_name(a, Arena.nullable_inner(a, h)) }
         _ => { null }
     }
 }
@@ -288,7 +289,7 @@ pub fun type_name(a: TypeArena, h: u32): str? {
 // For structural names, render arrays with their concrete element type, such as "u8[]". Delegate other types to type_name.
 pub fun type_name_concrete(a: TypeArena, h: u32): str? {
     match Arena.get(a, h) {
-        TArray(_) => {
+        Module.TArray(_) => {
             val p = Arena.array_parts(a, h)
             var elem_name = ty_source_name(Arena.get(a, p.a))
             match type_name_concrete(a, p.a) {
@@ -337,7 +338,7 @@ pub fun types_equal(a: TypeArena, x: u32, y: u32): bool {
             }
             types_equal(a, fa.ret, fb.ret)
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fa = Arena.record_fields(a, ra)
             val fb = Arena.record_fields(a, rb)
             if fa.len() != fb.len() {
@@ -367,13 +368,13 @@ pub fun types_equal(a: TypeArena, x: u32, y: u32): bool {
             }
             true
         },
-        TAdt(_) => {
+        Module.TAdt(_) => {
             named_args_equal(a, Arena.adt_parts(a, ra), Arena.adt_parts(a, rb))
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             named_args_equal(a, Arena.generic_parts(a, ra), Arena.generic_parts(a, rb))
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             val pa = Arena.array_parts(a, ra)
             val pb = Arena.array_parts(a, rb)
             pa.b == pb.b && types_equal(a, pa.a, pb.a)
@@ -422,10 +423,10 @@ pub fun types_equal(a: TypeArena, x: u32, y: u32): bool {
             }
             true
         },
-        TNullable(_) => {
+        Module.TNullable(_) => {
             types_equal(a, Arena.nullable_inner(a, ra), Arena.nullable_inner(a, rb))
         },
-        TRef(_) => {
+        Module.TRef(_) => {
             val pa = Arena.ref_parts(a, ra)
             val pb = Arena.ref_parts(a, rb)
             pa.b == pb.b && types_equal(a, pa.a, pb.a)
@@ -473,16 +474,16 @@ fun ty_family(t: Ty): i64 {
         TReceiver(_) => 29
         TForeignFn(_) => 30
         TTimer(_) => 31
-        TArray(_) => 32
-        TRef(_) => 33
+        Module.TArray(_) => 32
+        Module.TRef(_) => 33
         TFn(_) => 34
-        TNullable(_) => 35
-        TAdt(_) => 36
-        TRecord(_) => 37
+        Module.TNullable(_) => 35
+        Module.TAdt(_) => 36
+        Module.TRecord(_) => 37
         TTrait(_) => 38
         TTraitObject(_) => 39
         TModuleRef(_) => 40
-        TGeneric(_) => 41
+        Module.TGeneric(_) => 41
         TNever => 42
         TTypeVar(_) => 43
         TUnknown => 44
@@ -541,16 +542,16 @@ pub fun is_subtype(a: TypeArena, sub: u32, sup: u32): bool {
 
 fun is_nullable_ct(t: Ty): bool {
     match t {
-        TNullable(_) => true
+        Module.TNullable(_) => true
         _ => false
     }
 }
 
 fun is_record_pair(x: Ty, y: Ty): bool {
     match x {
-        TRecord(_) => {
+        Module.TRecord(_) => {
             match y {
-                TRecord(_) => true
+                Module.TRecord(_) => true
                 _ => false
             }
         },
@@ -560,9 +561,9 @@ fun is_record_pair(x: Ty, y: Ty): bool {
 
 fun is_adt_pair(x: Ty, y: Ty): bool {
     match x {
-        TAdt(_) => {
+        Module.TAdt(_) => {
             match y {
-                TAdt(_) => true
+                Module.TAdt(_) => true
                 _ => false
             }
         },
@@ -704,7 +705,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
         while i < non_trivial.len() {
             val r = Arena.resolve(a, non_trivial[i])
             match Arena.get(a, r) {
-                TNullable(_) => {
+                Module.TNullable(_) => {
                     val inner = Arena.nullable_inner(a, r)
                     match Arena.get(a, Arena.resolve(a, inner)) {
                         TTypeVar(idx) => {
@@ -759,7 +760,7 @@ pub fun peer_type(a: TypeArena, types: u32[]): u32 {
     i = 0
     while i < non_trivial.len() && all_array {
         match Arena.get(a, Arena.resolve(a, non_trivial[i])) {
-            TArray(_) => {}
+            Module.TArray(_) => {}
             _ => { all_array = false }
         }
         i = i + 1

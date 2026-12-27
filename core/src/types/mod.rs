@@ -31,7 +31,10 @@ pub use Kind::kind;
 // Re-export value::Tag contents (ValueTag, TypeFamily, BuiltinInfo, etc.) so that
 // `crate::types::ValueTag` etc. remain available. ValueTag lives in the value
 // module; types depends on value (unidirectional).
-pub use crate::value::{ValueTag, TypeFamily, BuiltinInfo, BUILTIN_TABLE, builtin_info_by_name, builtin_info_by_tag, builtin_info_by_type_id};
+pub use crate::value::{
+    builtin_info_by_name, builtin_info_by_tag, builtin_info_by_type_id, BuiltinInfo, TypeFamily,
+    ValueTag, BUILTIN_TABLE,
+};
 
 // The file `Ty.rs` defines the `Type` enum. The module name `Ty` (matching the file
 // name) does not collide with the `Type` enum, so `pub mod Ty;` works directly —
@@ -47,8 +50,8 @@ pub mod Arena;
 pub mod Display;
 pub mod Ops;
 
-pub use Tag::*;
-pub use Ty::*;
 pub use Arena::*;
 pub use Display::*;
 pub use Ops::*;
+pub use Tag::*;
+pub use Ty::*;

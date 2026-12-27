@@ -2,15 +2,17 @@
 // Repeated population is idempotent. Type inheritance merges fields and methods; alias and newtype expansion checks for cycles.
 
 import std.collections.List
-import std.collections.Map
 import std.core.types.Str
 import syntax.Ast
-import types.Arena.{adt_parts, array_is_fixed, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, generic_parts, lazy_value, make, make_adt, make_array, make_fixed_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_parts}
-import std.os.Proc
-import types.Ty.{ty_source_name}
-
-import sema.Data.{new_err, new_err_path}
-import sema.Semares.{cached_tail_seg, canonical_type_key, dynamic_type_id, get_trait_def, get_type_def, list_has_str, list_remove_str, put_func_sig, put_trait_def, put_type_def, record_module_import, resolve_trait_key, resolve_trait_key_in, resolve_type_key, resolve_type_key_in, set_pending_own_names, tail_seg, trait_parent_closure, type_def_has, type_def_idx}
+import syntax.Ast.{Span, Pub, AstArena, Cd, Decl, Md, ModuleAst, Prm, Rft, Tb, Tp, TypeD, TypeN}
+import types.Arena
+import types.Arena.{adt_parts, array_is_fixed, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, generic_parts, lazy_value, make, make_adt, make_array, make_fixed_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_parts, TypeArena}
+import types.Ty.{from_type_name, ty_source_name, FT, TMS, Ty, TAsync, TAtomic, TChannel, TForeignFn, TLazy, TReceiver, TSender, TThrow, TTimer, TUnknown, TVoid}
+import types.Ty as Module
+import sema.Data
+import sema.Data.{new_err, new_err_path, Ctor, FSig, InhI, MSig, TDK, TDef, TR, TTDef, TAlias, TRArray, TRFun, TRGeneric, TRNamed, TRNullable, TRRaw, TRRef, TRThis, TNewtype}
+import sema.Semares
+import sema.Semares.{cached_tail_seg, canonical_type_key, dynamic_type_id, get_trait_def, get_type_def, list_has_str, list_remove_str, put_func_sig, put_trait_def, put_type_def, resolve_trait_key, resolve_trait_key_in, resolve_type_key, resolve_type_key_in, set_pending_own_names, trait_parent_closure, type_def_has, type_def_idx, SemaRes}
 
 // ── Name utilities ──────────────────────────────────────────────────────────
 
@@ -53,8 +55,8 @@ fun first_seg_before_lt(s: str): str {
 pub fun type_handle_name_matches(a: TypeArena, h: u32, name: str): bool {
     val t = Arena.get(a, h)
     match t {
-        TAdt(id) => { (adt_parts(a, h)).a == name }
-        TGeneric(id) => { (generic_parts(a, h)).a == name }
+        Module.TAdt(id) => { (adt_parts(a, h)).a == name }
+        Module.TGeneric(id) => { (generic_parts(a, h)).a == name }
         TTrait(id) => { (trait_parts(a, h)).a == name }
         _ => { ty_source_name(t) == name }
     }
@@ -72,7 +74,7 @@ pub fun type_name_from_node(ast: AstArena, type_ref: i64?): str? {
             while go {
                 go = false
                 match ast.ty(cur).node {
-                    TRef(inner) => { cur = inner; go = true }
+                    Ast.TRef(inner) => { cur = inner; go = true }
                     TRawPtr(inner) => { cur = inner; go = true }
                     _ => { eff = (ast.ty(cur)).node }
                 }
@@ -89,7 +91,7 @@ pub fun type_name_from_node(ast: AstArena, type_ref: i64?): str? {
 // Check whether the type is Throw<T, E>, whose Generic name is "Throw".
 fun is_throw_type(tn: TypeN): bool {
     match tn {
-        TGeneric(name, _) => { name == "Throw" }
+        Ast.TGeneric(name, _) => { name == "Throw" }
         _ => { false }
     }
 }
@@ -97,35 +99,52 @@ fun is_throw_type(tn: TypeN): bool {
 // ─── TypeRepr ─────────────────────────────────────────────────────
 
 pub fun type_node_to_repr(ast: AstArena, tn: TypeN): TR {
+    type_repr_in(ast, tn, null, "", [])
+}
 
+// Field types are reconstructed in the caller's context. Bind their names in
+// the declaring module now, leaving type parameters for later substitution.
+fun field_type_name(s: SemaRes?, owner: str, params: str[], name: str): str {
+    if s == null { return name }
+    var i: usize = 0
+    while i < params.len() {
+        if params[i] == name { return name }
+        i = i + 1
+    }
+    if from_type_name_full(name) != null { return name }
+    val key = resolve_type_key_in(s!, owner, name)
+    if key != name || type_def_has(s!, key) { return key }
+    resolve_trait_key_in(s!, owner, name)
+}
 
+fun type_repr_in(ast: AstArena, tn: TypeN, s: SemaRes?, owner: str, tps: str[]): TR {
     match tn {
-        TNamed(name) => { TRNamed(name) }
+        TNamed(name) => { TRNamed(field_type_name(s, owner, tps, name)) }
         TThis => { TRThis }
-        TGeneric(name, args) => {
+        Ast.TGeneric(name, args) => {
             var out: TR[] = []
             var i: usize = 0
             while i < args.len() {
-                out = out ++ [type_node_to_repr(ast, (ast.ty(args[i])).node)]
+                out = out ++ [type_repr_in(ast, ast.ty(args[i]).node, s, owner, tps)]
                 i = i + 1
             }
-            TRGeneric(name, out)
+            TRGeneric(field_type_name(s, owner, tps, name), out)
         },
-        TNullable(inner) => { TRNullable(type_node_to_repr(ast, (ast.ty(inner)).node)) }
-        TRef(inner) => { TRRef(type_node_to_repr(ast, (ast.ty(inner)).node)) }
-        TRawPtr(inner) => { TRRaw(type_node_to_repr(ast, (ast.ty(inner)).node)) }
+        Ast.TNullable(inner) => { TRNullable(type_repr_in(ast, ast.ty(inner).node, s, owner, tps)) }
+        Ast.TRef(inner) => { TRRef(type_repr_in(ast, ast.ty(inner).node, s, owner, tps)) }
+        TRawPtr(inner) => { TRRaw(type_repr_in(ast, ast.ty(inner).node, s, owner, tps)) }
         TFunction(params, rt) => {
             var ps: TR[] = []
             var i: usize = 0
             while i < params.len() {
-            ps = ps ++ [type_node_to_repr(ast, (ast.ty(params[i])).node)]
+                ps = ps ++ [type_repr_in(ast, ast.ty(params[i]).node, s, owner, tps)]
                 i = i + 1
             }
-            TRFun(ps, type_node_to_repr(ast, (ast.ty(rt)).node))
+            TRFun(ps, type_repr_in(ast, ast.ty(rt).node, s, owner, tps))
         },
-        TRecord(_) => { TRNamed("record") }
-        TArray(elem, size) => { TRArray(type_node_to_repr(ast, (ast.ty(elem)).node), size) }
-        TKindAnn(inner, _) => { type_node_to_repr(ast, (ast.ty(inner)).node) }
+        Ast.TRecord(_) => { TRNamed("record") }
+        Ast.TArray(elem, size) => { TRArray(type_repr_in(ast, ast.ty(elem).node, s, owner, tps), size) }
+        TKindAnn(inner, _) => { type_repr_in(ast, ast.ty(inner).node, s, owner, tps) }
     }
 }
 
@@ -202,7 +221,7 @@ fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
     val resolved = resolve(a, ty)
     val t = Arena.get(a, resolved)
     match t {
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val parts = adt_parts(a, resolved)
             var i: usize = 0
             while i < pairs.len() {
@@ -230,7 +249,7 @@ fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
             }
             make_fn(a, ps, subst_inner(a, parts.ret, pairs))
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fields = record_fields(a, resolved)
             val name = record_name_of(a, resolved)
             var out: FT[] = []
@@ -242,10 +261,10 @@ fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
             }
             make_record(a, out, name)
         },
-        TNullable(_) => {
+        Module.TNullable(_) => {
             make_nullable(a, subst_inner(a, nullable_inner(a, resolved), pairs))
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             val parts = generic_parts(a, resolved)
             var new_args: u32[] = []
             var k: usize = 0
@@ -255,7 +274,7 @@ fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
             }
             make_generic(a, parts.a, new_args)
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             val parts = array_parts(a, resolved)
             if array_is_fixed(a, resolved) {
                 make_fixed_array(a, subst_inner(a, parts.a, pairs), parts.b)
@@ -277,7 +296,7 @@ fun subst_inner(a: TypeArena, ty: u32, pairs: List<PairStrH>): u32 {
             }
             make_trait(a, parts.a, new_args)
         },
-        TRef(_) => {
+        Module.TRef(_) => {
             val parts = ref_parts(a, resolved)
             make_ref(a, subst_inner(a, parts.a, pairs), parts.b)
         },
@@ -325,16 +344,16 @@ fun detail_id_of_ty(t: Ty): u32 {
         TReceiver(id) => { id }
         TForeignFn(id) => { id }
         TTimer(id) => { id }
-        TArray(id) => { id }
-        TRef(id) => { id }
+        Module.TArray(id) => { id }
+        Module.TRef(id) => { id }
         TFn(id) => { id }
-        TNullable(id) => { id }
-        TAdt(id) => { id }
-        TRecord(id) => { id }
+        Module.TNullable(id) => { id }
+        Module.TAdt(id) => { id }
+        Module.TRecord(id) => { id }
         TTrait(id) => { id }
         TTraitObject(id) => { id }
         TModuleRef(id) => { id }
-        TGeneric(id) => { id }
+        Module.TGeneric(id) => { id }
         _ => { 0 }
     }
 }
@@ -501,7 +520,7 @@ pub fun resolve_param_type(a: TypeArena, param: Prm, ast: AstArena, s: SemaRes):
             val node = (ast.ty(tr)).node
             var is_ref = false
             match node {
-                TRef(_) => { is_ref = true }
+                Ast.TRef(_) => { is_ref = true }
                 _ => {}
             }
             val ty = concretize_type(a, s, tr, [], ast)
@@ -541,7 +560,7 @@ pub fun ast_fun_decl_to_func_sig(a: TypeArena, s: SemaRes, name: str, tps: Tp[],
         null => {}
         rt => {
             match ast.ty(rt).node {
-                TRef(_) => { return_is_ref = true }
+                Ast.TRef(_) => { return_is_ref = true }
                 _ => {}
             }
         },
@@ -575,7 +594,7 @@ pub fun build_method_sig_info(a: TypeArena, s: SemaRes, m: Md, ast: AstArena): M
         null => {}
         rt => {
             match ast.ty(rt).node {
-                TRef(_) => { return_is_ref = true }
+                Ast.TRef(_) => { return_is_ref = true }
                 _ => {}
             }
         },
@@ -691,13 +710,13 @@ pub fun ast_trait_decl_to_trait_def(a: TypeArena, s: SemaRes, name: str, parents
         msigs = msigs ++ [TMS(m.name, m.params.len() as i64, rt, m.is_async, m.body != null)]
         i = i + 1
     }
-    put_trait_def(s, TTDef(canonical_name, parent_names, msigs))
+    put_trait_def(s, TTDef(canonical_name, parent_names, msigs), def_module)
 }
 
 // ── Convert constructors ────────────────────────────────────────────────────
 
 fun ctor_def_to_ctor_info(a: TypeArena, c: Cd, type_name: str, ast: AstArena,
-    s: SemaRes, def_span: Span, def_module: str): Ctor {
+    s: SemaRes, def_span: Span, def_module: str, tps: str[]): Ctor {
     var names: str?[] = []
     var types: u32[] = []
     var reprs: TR[] = []
@@ -707,7 +726,7 @@ fun ctor_def_to_ctor_info(a: TypeArena, c: Cd, type_name: str, ast: AstArena,
         val f = c.fields[i]
         names = names ++ [f.name]
         types = types ++ [concretize_type(a, s, f.ty, [], ast)]
-        reprs = reprs ++ [type_node_to_repr(ast, (ast.ty(f.ty)).node)]
+        reprs = reprs ++ [type_repr_in(ast, ast.ty(f.ty).node, s, def_module, tps)]
         pubs = pubs ++ [f.is_pub]
         i = i + 1
     }
@@ -715,7 +734,7 @@ fun ctor_def_to_ctor_info(a: TypeArena, c: Cd, type_name: str, ast: AstArena,
 }
 
 fun record_fields_to_ctor_info(a: TypeArena, fields: Rft[], type_name: str, ast: AstArena,
-    s: SemaRes, def_span: Span, def_module: str): Ctor {
+    s: SemaRes, def_span: Span, def_module: str, tps: str[]): Ctor {
     var names: str?[] = []
     var types: u32[] = []
     var reprs: TR[] = []
@@ -725,7 +744,7 @@ fun record_fields_to_ctor_info(a: TypeArena, fields: Rft[], type_name: str, ast:
         val f = fields[i]
         names = names ++ [f.name]
         types = types ++ [concretize_type(a, s, f.ty, [], ast)]
-        reprs = reprs ++ [type_node_to_repr(ast, (ast.ty(f.ty)).node)]
+        reprs = reprs ++ [type_repr_in(ast, ast.ty(f.ty).node, s, def_module, tps)]
         pubs = pubs ++ [f.is_pub]
         i = i + 1
     }
@@ -888,8 +907,8 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
         }
         var admissible = false
         match base_kind {
-            TRecord => { admissible = true }
-            TAdt => { admissible = true }
+            Data.TRecord => { admissible = true }
+            Data.TAdt => { admissible = true }
             _ => {}
         }
         if !admissible {
@@ -937,7 +956,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
             if k < arg_handles.len() {
                 pairs.push(PairStrH(base_params[k], arg_handles[k]))
                 if k < b.type_args.len() {
-                    repr_pairs.push(PairStrTR(base_params[k], type_node_to_repr(ast, (ast.ty(b.type_args[k])).node)))
+                    repr_pairs.push(PairStrTR(base_params[k], type_repr_in(ast, ast.ty(b.type_args[k]).node, s, def_module, tp_names)))
                 }
             }
             k = k + 1
@@ -995,7 +1014,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
             var ctors: Ctor[] = []
             var ci: usize = 0
             while ci < ctor_defs.len() {
-                ctors = ctors ++ [ctor_def_to_ctor_info(a, ctor_defs[ci], canonical_name, ast, s, def_span, def_module)]
+                ctors = ctors ++ [ctor_def_to_ctor_info(a, ctor_defs[ci], canonical_name, ast, s, def_span, def_module, tp_names)]
                 ci = ci + 1
             }
             var multi_ctor_base = false
@@ -1021,15 +1040,15 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
             } else if ctors.len() == 1 && base_fields.len() > 0 {
                 merge_base_fields_into_ctor(ctors[0], base_fields, s, def_span, def_module)
             }
-            put_type_def(s, TDef(canonical_name, TAdt, ctors, tp_names,
+            put_type_def(s, TDef(canonical_name, Data.TAdt, ctors, tp_names,
                 null, null, [], base_names), def_module)
         },
         RecordD(fields) => {
-            val ctor = record_fields_to_ctor_info(a, fields, canonical_name, ast, s, def_span, def_module)
+            val ctor = record_fields_to_ctor_info(a, fields, canonical_name, ast, s, def_span, def_module, tp_names)
             if base_fields.len() > 0 {
                 merge_base_fields_into_ctor(ctor, base_fields, s, def_span, def_module)
             }
-            put_type_def(s, TDef(canonical_name, TRecord, [ctor], tp_names,
+            put_type_def(s, TDef(canonical_name, Data.TRecord, [ctor], tp_names,
                 null, null, [], base_names), def_module)
         },
         AliasD(target) => {
@@ -1053,7 +1072,7 @@ pub fun ast_type_decl_to_type_def(a: TypeArena, s: SemaRes, name: str, tps: Tp[]
                 null => null
                 n0 => resolve_type_key_in(s, def_module, n0)
             }
-            val target_repr = type_node_to_repr(ast, (ast.ty(inner)).node)
+            val target_repr = type_repr_in(ast, ast.ty(inner).node, s, def_module, tp_names)
             val ctor = Ctor(nt_name, canonical_name, ["_0"], [target_ty], [true], true, null, null, [target_repr], def_span, def_module)
             put_type_def(s, TDef(canonical_name, TNewtype, [ctor], tp_names,
                 ttn_branch, target_ty, [], base_names), def_module)
@@ -1431,22 +1450,11 @@ pub fun expand_inherited_methods(m: ModuleAst, all_modules: List<ModuleAst>, a: 
 pub fun populate_module(a: TypeArena, s: SemaRes, m: ModuleAst, all_modules: List<ModuleAst>): bool {
     s.current_module_name = m.name
     set_pending_own_names(s, collect_module_type_names(m), collect_module_trait_names(m))
+    Semares.index_module_declarations(s, m)
     var i: usize = 0
-    while i < m.decls.len() {
-        match m.decls[i].decl {
-            ImportDeclD(path, _, _) => {
-                if path.len() > 0 {
-                    record_module_import(s, m.name, Semares.str_join(path, "."))
-                }
-            },
-            _ => {}
-        }
-        i = i + 1
-    }
     var ok = true
     val declared_traits = List.empty<str>()
     val declared_types = List.empty<str>()
-    i = 0
     while i < m.decls.len() {
         val sd = m.decls[i]
         match sd.decl {

@@ -27,6 +27,6 @@
 //! [`AnalysisReport`]: crate::pass::Analyzer::AnalysisReport
 //! [`DataFlowGraph`]: crate::ir::Ir::DataFlowGraph
 
-pub mod Scalarizer;
 pub mod Analyzer;
 pub mod Optimizer;
+pub mod Scalarizer;

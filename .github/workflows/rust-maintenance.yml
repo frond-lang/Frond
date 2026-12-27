@@ -1,0 +1,58 @@
+name: Rust host maintenance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 5 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CC: clang
+  CXX: clang++
+
+jobs:
+  rust-oracle:
+    name: Rust tests and differential oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: Frond
+
+      - id: setup
+        uses: ./Frond/.github/actions/setup-frond
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Rust host unit and documentation tests
+        working-directory: Frond/core
+        run: cargo test --release
+
+      - name: Rust negative tests
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: bash tests/negative/run.sh
+
+      - name: Lexer, parser and module loader oracle
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: |
+          set -euo pipefail
+          bash tests/scripts/diff_lex.sh
+          bash tests/scripts/diff_ast.sh
+          bash tests/scripts/diff_load.sh
+
+      - name: Type and semantic oracle
+        env:
+          FROND: ${{ steps.setup.outputs.frond-bin }}
+        run: |
+          set -euo pipefail
+          bash tests/scripts/diff_tyops.sh
+          bash tests/scripts/diff_sema.sh

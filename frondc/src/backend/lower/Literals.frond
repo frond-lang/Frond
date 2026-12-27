@@ -1,3 +1,4 @@
+import syntax.parser.Literal.{split_int_suffix, split_float_suffix}
 
 // Parse a decimal index. PRecord uses int_to_key for Prf.name.
 // Return null when the name contains any non-digit character.
@@ -24,8 +25,9 @@ pub fun parse_dec_idx(name: str): i64? {
 // Recognize integer prefixes: 0x or 0X for base 16, 0o or 0O for base 8, 0b or 0B for base 2, otherwise base 10.
 pub fun int_radix(text: str): u8 {
     val b = text.bytes()
-    if b.len() > 2 && b[0] == (48 as u8) {
-        val p = b[1]
+    val sign = if b.len() > 0 && (b[0] == 45u8 || b[0] == 43u8) { 1 as usize } else { 0 as usize }
+    if b.len() > sign + 2 && b[sign] == (48 as u8) {
+        val p = b[sign + 1]
         if p == (120 as u8) || p == (88 as u8) {
             return 16u8
         }
@@ -39,9 +41,12 @@ pub fun int_radix(text: str): u8 {
     10u8
 }
 
-// Remove the integer prefix and digit separators before passing normalized text to LLVM. Preserve the sign.
+// Remove suffixes, radix prefixes, and separators. LLVM accepts a leading sign.
 pub fun int_digits(text: str): str {
-    val b = text.bytes()
+    val raw = text.bytes()
+    val sign = if raw.len() > 0 && (raw[0] == 45u8 || raw[0] == 43u8) { 1 as usize } else { 0 as usize }
+    val number = split_int_suffix(raw[sign..raw.len()] as str).num
+    val b = number.bytes()
     var start: usize = 0
     if b.len() > 2 && b[0] == (48 as u8) {
         val p = b[1]
@@ -52,7 +57,9 @@ pub fun int_digits(text: str): str {
     }
     var i = start
     while i < b.len() && b[i] != (95 as u8) { i = i + 1 }
-    if start == 0 && i == b.len() { return text }
+    if start == 0 && i == b.len() {
+        return if sign != 0 && raw[0] == 45u8 { "-" + number } else { number }
+    }
     var w = 0 as usize
     i = start
     while i < b.len() {
@@ -62,7 +69,27 @@ pub fun int_digits(text: str): str {
         }
         i = i + 1
     }
-    b[0..w] as str
+    val digits = b[0..w] as str
+    if sign != 0 && raw[0] == 45u8 { "-" + digits } else { digits }
+}
+
+// Both expression and pattern literals can contain separators. Patterns also
+// retain their type suffix in the AST.
+pub fun float_digits(text: str): str {
+    val raw = text.bytes()
+    val sign = if raw.len() > 0 && (raw[0] == 45u8 || raw[0] == 43u8) { 1 as usize } else { 0 as usize }
+    val b = split_float_suffix(raw[sign..raw.len()] as str).num.bytes()
+    var w = 0 as usize
+    var i = 0 as usize
+    while i < b.len() {
+        if b[i] != 95u8 {
+            b[w] = b[i]
+            w = w + 1
+        }
+        i = i + 1
+    }
+    val digits = b[0..w] as str
+    if sign != 0 && raw[0] == 45u8 { "-" + digits } else { digits }
 }
 
 // ── Aggregate components ──────────────────────────────────

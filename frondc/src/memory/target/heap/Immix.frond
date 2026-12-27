@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_fill, raw_load, raw_load32, raw_load8, raw_os_free, raw_os_malloc, raw_store, raw_store32, raw_store8, raw_trap}
+import runtime.abi.target.Core.Raw.{raw_fill, raw_load, raw_load32, raw_load8, raw_os_free, raw_os_malloc, raw_store, raw_store32, raw_store8, raw_trap}
 import memory.target.lxr.Lxr.{initialize_heap}
 import std.core.atomics.internal.Word.{load_acquire, store_release}
 import std.core.mem.Layout.{aligned_size}

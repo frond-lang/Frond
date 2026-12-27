@@ -1,19 +1,21 @@
 // Build module scopes, register builtin names, resolve imports, and predeclare symbols.
 // Construct trait witnesses and async return types in this module as well.
 
-import module.StdPaths.{is_primitive_module, is_prelude_module}
+import module.StdPaths.{is_abi_module, is_prelude_module}
 import module.Strings.{sort_strings}
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
-import syntax.Ast
-import types.Arena.{fresh_rigid_var, fresh_type_var, get, make, make_adt, make_array, make_fixed_array, make_async, make_channel, make_fn, make_module_ref, make_nullable, make_ref, make_throw, resolve}
-import types.Ty
-
-import sema.Data.{new_err}
-import sema.Envs.{define, lookup, lookup_local, redefine, snapshot_names}
-import sema.Semares.{cached_tail_seg, dynamic_type_id, find_last_sub, get_trait_def, get_type_def, list_has_str, module_logical_path, record_module_import, resolve_trait_key, resolve_type_key, tail_seg, trait_parent_closure, type_def_idx, witness_register}
-import sema.Ictx.{is_builtin_generic_type, is_this_param, lookup_type_binding, make_builtin_generic, numeric_builtin_names, numeric_ty_of, pop_frame, push_type_bindings}
+import syntax.Ast.{Priv, Pub, AstArena, Kind, ModuleAst, Prm, Span, Tp}
+import types.Arena
+import types.Arena.{fresh_rigid_var, fresh_type_var, make, make_adt, make_fixed_array, make_async, make_channel, make_fn, make_module_ref, make_nullable, make_ref, make_throw, resolve, TypeArena}
+import types.Ty.{TUsize, TStr, TVoid}
+import sema.Data.{new_err, TR, TRNamed}
+import sema.Envs
+import sema.Envs.{define, lookup, lookup_local, redefine}
+import sema.Semares
+import sema.Semares.{canonical_import_path, dynamic_type_id, get_trait_def, get_type_def, list_has_str, module_logical_path, module_member_is_accessible, module_path_is_accessible, resolve_trait_key, resolve_type_key, trait_def_has, trait_parent_closure, type_def_has, type_def_idx, witness_register, SemaRes}
+import sema.Ictx.{is_builtin_generic_type, is_this_param, lookup_type_binding, make_builtin_generic, numeric_builtin_names, numeric_ty_of, pop_frame, push_type_bindings, ICtx}
 import sema.Populate.{collect_module_trait_names, collect_module_type_names, from_type_name_full, type_node_to_repr}
 import sema.Typeast.{type_from_ast}
 
@@ -112,8 +114,14 @@ pub fun register_builtins(ctx: ICtx, a: TypeArena, s: SemaRes, env: u32): void {
 
 // ── Module environment hierarchy ─────────────────────────────────────────────
 
-// Create one environment per path segment, for example std, std.io, and std.io.File. Register each child segment’s
-// short name as a ModuleRef in its parent without replacing existing bindings. This operation is idempotent.
+fun is_compiler_module(path: str): bool {
+    path == "std" || Str.starts_with(path, "std.") ||
+        path == "builtin" || Str.starts_with(path, "builtin.") ||
+        path == "runtime.abi" || Str.starts_with(path, "runtime.abi.")
+}
+
+// Keep the module tree for qualified lookup separate from lexical scope.
+// User modules see the root bindings and their own imports, never their siblings.
 pub fun ensure_module_env(ctx: ICtx, a: TypeArena, s: SemaRes, full_path: str, root_env: u32): u32 {
     match s.module_envs.get(full_path) {
         null => {}
@@ -121,7 +129,8 @@ pub fun ensure_module_env(ctx: ICtx, a: TypeArena, s: SemaRes, full_path: str, r
     }
     val segments = Str.split(full_path, ".")
     var current_path = ""
-    var parent_env = root_env
+    val compiler_module = is_compiler_module(full_path)
+    var parent_env = if compiler_module { root_env } else { s.module_envs.get("__user.layer") ?? root_env }
     var i: usize = 0
     while i < segments.len() {
         if i > 0 {
@@ -131,7 +140,8 @@ pub fun ensure_module_env(ctx: ICtx, a: TypeArena, s: SemaRes, full_path: str, r
         var env_id: u32 = 0
         match s.module_envs.get(current_path) {
             null => {
-                env_id = Envs.child(s.env, parent_env)
+                val lexical_parent = if compiler_module { parent_env } else { Envs.root(s.env) }
+                env_id = Envs.child(s.env, lexical_parent)
                 s.module_envs.set(current_path, env_id)
             },
             eid => { env_id = eid },
@@ -144,18 +154,27 @@ pub fun ensure_module_env(ctx: ICtx, a: TypeArena, s: SemaRes, full_path: str, r
     parent_env
 }
 
-// Register a ModuleRef under the final path component. Attach std to std_env and user modules to root_env; preserve existing bindings.
+// Register ModuleRefs under hidden layers. Standard modules attach to std_env,
+// while user modules are reachable only after an explicit import alias.
 pub fun register_module_aliases(ctx: ICtx, a: TypeArena, s: SemaRes,
     root_env: u32, std_env: u32, module_paths: List<str>): void {
+    val user_env = match s.module_envs.get("__user.layer") {
+        null => {
+            val eid = Envs.child(s.env, root_env)
+            s.module_envs.set("__user.layer", eid)
+            eid
+        }
+        eid => { eid ?? root_env }
+    }
     var i: usize = 0
     while i < module_paths.len() {
         val path = module_paths.get(i) ?? ""
         if path.len() > 0 {
-            val is_std = path == "std" || Str.starts_with(path, "std.") || Str.starts_with(path, "builtin.")
-            val anchor = if is_std { std_env } else { root_env }
+            val is_std = is_compiler_module(path)
+            val anchor = if is_std { std_env } else { user_env }
             val module_env = ensure_module_env(ctx, a, s, path, anchor)
             val last_seg = Semares.cached_tail_seg(s, path)
-            if last_seg.len() > 0 && Str.contains(path, ".") {
+            if is_std && last_seg.len() > 0 && Str.contains(path, ".") {
                 if lookup(s.env, anchor, last_seg) == null {
                     val mod_ref_ty = make_module_ref(a, path, module_env)
                     define(s.env, anchor, last_seg, mod_ref_ty)
@@ -165,266 +184,194 @@ pub fun register_module_aliases(ctx: ICtx, a: TypeArena, s: SemaRes,
         i = i + 1
     }
 }
-
-// ── Process import declarations and re-export the std layer ─────────────────
-
-
-fun last_dot_index(s: str): i64 {
-    find_last_sub(s, ".")
-}
-
-
-
-// Build the module tree and same-directory index for standard-library imports. Sort and deduplicate lookup results by name.
-
-fun origin_index_build(s: SemaRes): void {
-    val keys = s.std_binding_origins.keys()
-    var ki: usize = 0
-    while ki < keys.len() {
-        val binding = keys[ki]
-        match s.std_binding_origins.get(binding) {
-            null => {}
-            joined => {
-                val parts = Str.split(joined, ",")
-                var pi: usize = 0
-                while pi < parts.len() {
-                    val origin = parts[pi]
-                    var acc = ""
-                    val segs = Str.split(origin, ".")
-                    var si: usize = 0
-                    while si < segs.len() {
-                        if acc.len() == 0 {
-                            acc = segs[si]
-                        } else {
-                            acc = acc + "." + segs[si]
-                        }
-                        match s.origin_subtree.get(acc) {
-                            null => {
-                                val l = List.empty<str>()
-                                l.push(origin)
-                                s.origin_subtree.set(acc, l)
-                            },
-                            l => { l.push(origin) },
-                        }
-                        si = si + 1
-                    }
-                    val odot = last_dot_index(origin)
-                    if odot >= 0 {
-                        val parent = Str.substring(origin, 0, odot as usize)
-                        match s.origin_direct.get(parent) {
-                            null => {
-                                val l = List.empty<str>()
-                                l.push(origin)
-                                s.origin_direct.set(parent, l)
-                            },
-                            l => { l.push(origin) },
-                        }
-                    }
-                    pi = pi + 1
-                }
-            },
-        }
-        ki = ki + 1
+// Keep explicit imports separate from the type keys recorded during
+// population. Replaying a predeclaration must not count as a second import.
+fun accept_import(s: SemaRes, seen: Map<str, str>, declared: Map<str, bool>,
+    scope: u32, local: str, path: str, namespace: bool, application: bool, span: Span): bool {
+    val label = if namespace { "module alias" } else { "import alias" }
+    if declared.has(local) {
+        Semares.add_error(s, new_err(
+            "{label} '{local}' conflicts with a declaration in this module", span.line, span.column))
+        return false
     }
-    s.origin_index_built = true
-}
-
-fun origins_for_import(s: SemaRes, full_path: str, import_parent: str): List<str> {
-    if !s.origin_index_built {
-        origin_index_build(s)
-    }
-    val origins = List.empty<str>()
-    match s.origin_subtree.get(full_path) {
+    match seen.get(local) {
         null => {}
-        l => {
-            var i: usize = 0
-            while i < l.len() {
-                origins.push(l.get(i) ?? "")
-                i = i + 1
+        old => {
+            if old == path && namespace {
+                Semares.add_warning(s, new_err(
+                    "module '{path}' imported more than once as '{local}'", span.line, span.column))
+            } else if old == path {
+                Semares.add_error(s, new_err(
+                    "member '{path}' imported more than once as '{local}'", span.line, span.column))
+            } else {
+                Semares.add_error(s, new_err(
+                    "{label} '{local}' already refers to '{old}', cannot also refer to '{path}'",
+                    span.line, span.column))
             }
-        },
-    }
-    if import_parent.len() > 0 {
-        match s.origin_direct.get(import_parent) {
-            null => {}
-            l => {
-                var i: usize = 0
-                while i < l.len() {
-                    val o = l.get(i) ?? ""
-                    if !list_has_str(origins, o) {
-                        origins.push(o)
-                    }
-                    i = i + 1
-                }
-            },
+            return false
         }
     }
-    str_list_sort(origins)
-    origins
+    // A user import must not shadow a builtin or a prelude value such as Ok.
+    // Compiler modules have their own layer containing internal bindings.
+    val existing = if application { lookup(s.env, scope, local) } else { lookup_local(s.env, scope, local) }
+    if existing != null {
+        Semares.add_error(s, new_err(
+            "{label} '{local}' conflicts with an existing binding", span.line, span.column))
+        return false
+    }
+    seen.set(local, path)
+    true
 }
 
 pub fun process_import_decls(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, env: u32): void {
-    // The target pass has already bound exactly the requested local names.
     if s.restricted { return }
-    val application = !Str.starts_with(m.name, "std/") && !is_primitive_module(m.name)
-    // Prefix for the current module path, used to resolve references to the module itself.
-    match module_logical_path(m.name) {
-        null => {}
-        logical_path => {
-            ensure_module_env(ctx, a, s, logical_path, env)
-        },
+    val application = !Str.starts_with(m.name, "std/") && !is_abi_module(m.name)
+    val module_scope = match module_logical_path(m.name) {
+        null => env
+        logical => ensure_module_env(ctx, a, s, logical ?? "", env)
     }
+    val seen = Map.empty<str, str>()
+    val declared = module_declarations(s, m)
     var di: usize = 0
     while di < m.decls.len() {
-        match m.decls[di].decl {
-            ImportDeclD(module_path, items, _) => {
-                if module_path.len() == 0 {
-                    di = di + 1
+        val sd = m.decls[di]
+        di = di + 1
+        match sd.decl {
+            ImportDeclD(module_path, items, alias, _) => {
+                if module_path.len() == 0 { continue }
+                val full_path = Semares.str_join(module_path, ".")
+                val canonical_path = canonical_import_path(s, full_path)
+                if application && !module_path_is_accessible(s, canonical_path) {
+                    Semares.add_error(s, new_err(
+                        "module '{full_path}' is not publicly exported", sd.span.line, sd.span.column))
                     continue
                 }
-                val full_path = Semares.str_join(module_path, ".")
-                record_module_import(s, m.name, full_path)
-                val module_env = ensure_module_env(ctx, a, s, full_path, env)
-                // Register explicitly imported user-module members in the current module environment.
-                match s.module_envs.get(full_path) {
-                    null => {}
-                    target_env => {
-                        if (target_env ?? 0) != env {
-                            val source = Str.join(module_path, "/") + ".frond\u{0}"
-                            val names = Envs.snapshot_names(s.env, target_env ?? 0)
-                            var ni: usize = 0
-                            while ni < names.len() {
-                                val nm = names.get(ni) ?? ""
-                                match Envs.lookup_local(s.env, target_env ?? 0, nm) {
-                                    null => {}
-                                    sym_ty => {
-                                        if !application || !s.private_functions.has(source + nm) {
-                                            Envs.define(s.env, env, nm, sym_ty ?? 0)
-                                        }
-                                    }
-                                }
-                                ni = ni + 1
-                            }
-                        }
-                    },
+                val anchor = if is_compiler_module(canonical_path) {
+                    s.module_envs.get("std.layer") ?? env
+                } else {
+                    s.module_envs.get("__user.layer") ?? env
                 }
-                // ── Re-export the std layer. Importing it grants explicit visibility. ──
-                val dot = last_dot_index(full_path)
-                var import_parent = ""
-                if dot >= 0 {
-                    import_parent = Str.substring(full_path, 0, dot as usize)
-                }
-                // Collect sources from the imported module’s subtree and sibling modules in the same directory. A prebuilt index avoids
-                // rescanning every source path for each import; results are still sorted and deduplicated by name.
-                val origins = origins_for_import(s, full_path, import_parent)
-                // Sort and deduplicate lexically so imported members are processed in a stable order.
-                str_list_sort(origins)
-                // Register the first ModuleRef segment in a qualified std path in the importing environment.
-                val first = Str.split(full_path, ".")[0]
-                match s.module_envs.get(first) {
-                    null => {}
-                    first_env => {
-                        if lookup(s.env, env, first) == null {
-                            val mod_ref = make_module_ref(a, first, first_env)
-                            define(s.env, env, first, mod_ref)
-                        }
-                    },
-                }
-                var ii: usize = 0
-                while ii < origins.len() {
-                    val origin = origins.get(ii) ?? ""
-                    match s.module_envs.get(origin) {
-                        null => {}
-                        origin_env => {
-                            // Re-export every binding from the origin module environment, including functions and constructors.
-                            val source = Str.replace(origin, ".", "/") + ".frond\u{0}"
-                            val names = snapshot_names(s.env, origin_env)
-                            str_list_sort(names)
-                            var ni: usize = 0
-                            while ni < names.len() {
-                                val name = names.get(ni) ?? ""
-                                match lookup_local(s.env, origin_env, name) {
-                                    null => {}
-                                    sym_ty => {
-                                        if !application || !s.private_functions.has(source + name) {
-                                            // A directory-package short name may match an exported member. Preserve the member import as a callable binding.
-                                            if !define(s.env, env, name, sym_ty) {
-                                                match lookup_local(s.env, env, name) {
-                                                    null => {}
-                                                    old_ty => {
-                                                        match get(a, old_ty ?? 0) {
-                                                            TModuleRef(_) => { redefine(s.env, env, name, sym_ty) }
-                                                            _ => {}
-                                                        }
-                                                    },
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                ni = ni + 1
-                            }
-                            // Register a ModuleRef for the final path component used in short qualified paths.
-                            val short = Semares.cached_tail_seg(s, origin)
-                            if lookup(s.env, env, short) == null {
-                                val mod_ref_ty = make_module_ref(a, origin, origin_env)
-                                define(s.env, env, short, mod_ref_ty)
-                            }
-                        },
-                    }
-                    ii = ii + 1
-                }
-                // ── Selective import: copy a bare-name symbol from the target module environment under its local alias ──
+                val module_env = ensure_module_env(ctx, a, s, canonical_path, anchor)
                 match items {
-                    NoItems => {}
+                    NoItems => {
+                        val local = alias ?? module_path[module_path.len() - 1]
+                        if accept_import(s, seen, declared, module_scope, local, canonical_path, true, application, sd.span) {
+                            define(s.env, module_scope, local, make_module_ref(a, canonical_path, module_env))
+                        }
+                    }
                     Items(iis) => {
+                        val owner = Str.replace(canonical_path, ".", "/") + ".frond"
                         var ki: usize = 0
                         while ki < iis.len() {
                             val item = iis[ki]
-                            val declaration = Str.join(module_path, "/") + ".frond\u{0}" + item.name
-                            if application && s.private_functions.has(declaration) {
-                                val sp = m.decls[di].span
-                                Semares.add_error(s, new_err("'{item.name}' is @internal (a stdlib implementation primitive)", sp.line, sp.column))
-                                ki = ki + 1
+                            ki = ki + 1
+                            val local = item.alias ?? item.name
+                            val child_path = canonical_path + "." + item.name
+                            if application && !module_member_is_accessible(s, canonical_path, item.name) {
+                                Semares.add_error(s, new_err(
+                                    "'{child_path}' is private or not exported", sd.span.line, sd.span.column))
                                 continue
                             }
+                            if !accept_import(s, seen, declared, module_scope, local, child_path,
+                                s.module_envs.has(child_path), application, sd.span) { continue }
                             match lookup_local(s.env, module_env, item.name) {
-                                null => {}
+                                null => {
+                                    val key = if is_compiler_module(canonical_path) { item.name } else { child_path }
+                                    if !type_def_has(s, key) && !trait_def_has(s, key) {
+                                        Semares.add_error(s, new_err(
+                                            "module '{canonical_path}' has no member '{item.name}'",
+                                            sd.span.line, sd.span.column))
+                                    }
+                                }
                                 sym_ty => {
-                                    var local = item.name
-                                    match item.alias {
-                                        null => {}
-                                        al => { local = al }
+                                    if application && !Semares.module_value_is_accessible(s, canonical_path, item.name) {
+                                        continue
                                     }
-                                    // An explicit import takes precedence over an existing same-named binding in the module environment.
-                                    if !define(s.env, env, local, sym_ty) {
-                                        redefine(s.env, env, local, sym_ty)
-                                    }
-                                    val owner = Semares.str_join(module_path, "/") + ".frond"
+                                    define(s.env, module_scope, local, sym_ty ?? 0)
+                                    val target = if Semares.func_sig_idx_of(s, owner, item.name) != null {
+                                        Semares.func_sig_binding_key(s, owner, item.name)
+                                    } else { owner + "\u{0}" + item.name }
                                     val alias_key = m.name + "\u{0}" + local
-                                    val target = Semares.func_sig_binding_key(s, owner, item.name)
                                     match s.import_alias_targets.get(alias_key) {
                                         null => { s.import_alias_targets.set(alias_key, target) }
                                         previous => {
                                             if (previous ?? "") != target {
-                                                val sp = m.decls[di].span
                                                 Semares.add_error(s, new_err(
                                                     "import alias '{local}' is already bound",
-                                                    sp.line, sp.column))
+                                                    sd.span.line, sd.span.column))
                                             }
                                         },
                                     }
                                 },
                             }
-                            ki = ki + 1
                         }
-                    },
+                    }
                 }
-            },
+            }
             _ => {}
         }
-        di = di + 1
     }
+}
+
+// Reject collisions before the backend can dispatch a public constructor
+// to a private function or global. Constructor overloads and function pairs
+// have their own checks.
+fun declare_value(s: SemaRes, values: Map<str, str>, name: str, kind: str, span: Span): void {
+    val previous = values.get(name)
+    if previous != null && (previous != kind || kind == "global") {
+        Semares.add_error(s, new_err(
+            "{kind} '{name}' conflicts with a {previous!} in this module", span.line, span.column))
+    }
+    values.set(name, kind)
+}
+
+fun module_declarations(s: SemaRes, m: ModuleAst): Map<str, bool> {
+    val names = Map.empty<str, bool>()
+    val values = Map.empty<str, str>()
+    var i: usize = 0
+    while i < m.decls.len() {
+        val span = m.decls[i].span
+        match m.decls[i].decl {
+            FunDeclD(_, name, _, _, _, _, _, _, _, _) => {
+                declare_value(s, values, name, "function", span)
+                names.set(name, true)
+            }
+            TypeDeclD(_, name, _, _, _, def, _) => {
+                names.set(name, true)
+                match def {
+                    AdtD(ctors) => {
+                        var ci: usize = 0
+                        while ci < ctors.len() {
+                            declare_value(s, values, ctors[ci].name, "constructor", span)
+                            names.set(ctors[ci].name, true)
+                            ci = ci + 1
+                        }
+                    }
+                    NewtypeD(ctor_name, _) => {
+                        declare_value(s, values, ctor_name, "constructor", span)
+                        names.set(ctor_name, true)
+                    }
+                    RecordD(_) => { declare_value(s, values, name, "constructor", span) }
+                    _ => {}
+                }
+            }
+            TraitDeclD(_, name, _, _, _, _) => { names.set(name, true) }
+            ExprDeclD(_, stmt) => {
+                if stmt != null {
+                    match m.arena.stmt(stmt!).node {
+                        ValDeclS(name, _, _, _) | VarDeclS(name, _, _, _) => {
+                            declare_value(s, values, name, "global", span)
+                            names.set(name, true)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+    names
 }
 
 // Sort names by their UTF-8 byte order.
@@ -440,67 +387,17 @@ pub fun str_list_sort(items: List<str>): void {
 }
 
 pub fun str_bytes_lt(x: str, y: str): bool {
-    std.core.types.Str.bytes_cmp(x, y) < 0
+    Str.bytes_cmp(x, y) < 0
 }
 
 // ─── predeclare ───────────────────────────────────────────────────
-
-// Origin-aware form. After predeclaration, record newly defined names in std_binding_origins.
-pub fun predeclare_declarations_with_origin(ctx: ICtx, a: TypeArena, s: SemaRes,
-    m: ModuleAst, root_env: u32, origin_prefix: str?): void {
-    var module_env: u32 = root_env
-    var before = List.empty<str>()
-    var has_origin = false
-    match origin_prefix {
-        null => {}
-        lp => {
-            module_env = ensure_module_env(ctx, a, s, lp, root_env)
-            before = snapshot_names(s.env, module_env)
-            has_origin = true
-        },
-    }
-    predeclare_declarations(ctx, a, s, m, root_env)
-    if has_origin {
-        match origin_prefix {
-            null => {}
-            lp => {
-                val after = snapshot_names(s.env, module_env)
-                var i: usize = 0
-                while i < after.len() {
-                    val name = after.get(i) ?? ""
-                    if !list_has_str(before, name) {
-                        match s.std_binding_origins.get(name) {
-                            null => { s.std_binding_origins.set(name, lp) }
-                            prev => {
-                                if !Str.contains(prev, lp) {
-                                    s.std_binding_origins.set(name, prev + ",{lp}")
-                                }
-                            },
-                        }
-                    }
-                    i = i + 1
-                }
-            },
-        }
-    }
-}
 
 pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAst, root_env: u32): void {
     // Set the current module so type names resolve in its module scope.
     s.current_module_name = m.name
     Semares.set_pending_own_names(s, collect_module_type_names(m), collect_module_trait_names(m))
+    Semares.index_module_declarations(s, m)
     var di: usize = 0
-    while di < m.decls.len() {
-        match m.decls[di].decl {
-            ImportDeclD(path, _, _) => {
-                if path.len() > 0 {
-                    record_module_import(s, m.name, Semares.str_join(path, "."))
-                }
-            },
-            _ => {}
-        }
-        di = di + 1
-    }
     val module_path = module_logical_path(m.name)
     val module_env = match module_path {
         null => { root_env }
@@ -512,11 +409,10 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
     val seen_sync = Map.empty<str, i64>()
     val seen_async = Map.empty<str, i64>()
     val paired_names = List.empty<str>()
-    di = 0
     while di < m.decls.len() {
         val decl = m.decls[di]
         match decl.decl {
-            FunDeclD(_, name, tps, params, _, _, is_async, _, _, _) => {
+            FunDeclD(vis, name, tps, params, _, _, is_async, _, attrs, _) => {
                 val same = if is_async { seen_async.get(name) } else { seen_sync.get(name) }
                 if same != null {
                     Semares.add_error(s, new_err(
@@ -525,7 +421,12 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                     val other = if is_async { seen_sync.get(name) } else { seen_async.get(name) }
                     if other != null {
                         match m.decls[(other ?? 0) as usize].decl {
-                            FunDeclD(_, _, other_tps, other_params, _, _, _, _, _, _) => {
+                            FunDeclD(other_vis, _, other_tps, other_params, _, _, _, _, _, _) => {
+                                if vis != other_vis {
+                                    Semares.add_error(s, new_err(
+                                        "sync and async overloads of function '{name}' must have matching visibility",
+                                        decl.span.line, decl.span.column))
+                                }
                                 if !function_pair_signature_matches(tps, params, other_tps, other_params, m.arena) {
                                     Semares.add_error(s, new_err(
                                         "sync and async overloads of function '{name}' must have matching parameter and generic signatures",
@@ -562,6 +463,7 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
         pi = pi + 1
     }
     val paired_async_types = Map.empty<str, u32>()
+    val public_ctors = Map.empty<str, bool>()
     di = 0
     while di < m.decls.len() {
         val sd = m.decls[di]
@@ -609,17 +511,30 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                     }
                     xi = xi + 1
                 }
-                if exported && is_primitive_module(m.name) && !(is_pair && is_async) {
+                if exported && is_abi_module(m.name) && !(is_pair && is_async) {
                     define(s.env, s.module_envs.get("std.layer") ?? root_env, name, fn_ty)
                     s.raw_owners.set(name, m.name)
-                } else if exported && is_prelude_module(m.name) && !(is_pair && is_async) {
+                } else if exported && vis == Pub && is_prelude_module(m.name) && !(is_pair && is_async) {
                     define(s.env, root_env, name, fn_ty)
+                    s.prelude_owners.set(name, m.name)
                 }
                 if tps.len() > 0 {
                     pop_frame(ctx)
                 }
             },
-            TypeDeclD(_, name, tps, base_types, _, def, _) => {
+            ExprDeclD(_, stmt) => {
+                if !s.restricted && stmt != null {
+                    match m.arena.stmt(stmt!).node {
+                        ValDeclS(name, ta, _, Pub) | VarDeclS(name, ta, _, Pub) => {
+                            if ta != null && lookup_local(s.env, module_env, name) == null {
+                                define(s.env, module_env, name, type_from_ast(ctx, a, s, ta!, m.arena))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TypeDeclD(vis, name, tps, base_types, _, def, _) => {
                 // Prebind type constructors under canonical names with generic parameter bindings.
                 val canonical = resolve_type_key(s, name)
                 if tps.len() > 0 {
@@ -657,7 +572,8 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                         },
                     }
                 }
-                val is_stdlib_mod = Str.starts_with(m.name, "std/") || Str.starts_with(m.name, "builtin/")
+                val is_stdlib_mod = Str.starts_with(m.name, "std/") || Str.starts_with(m.name, "builtin/") ||
+                    Str.starts_with(m.name, "runtime/abi/")
                 match def {
                     AdtD(ctors) => {
                         var ci: usize = 0
@@ -691,12 +607,16 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                                     ctor_fn_ty = make_fn(a, param_types, self_ty)
                                 }
                             }
-                            if is_stdlib_mod {
+                            // A private variant declared earlier must not
+                            // supply the binding seen by external callers.
+                            if is_stdlib_mod || (vis == Pub && !public_ctors.has(ctor.name)) {
                                 redefine(s.env, module_env, ctor.name, ctor_fn_ty)
-                                redefine(s.env, root_env, ctor.name, ctor_fn_ty)
+                                public_ctors.set(ctor.name, true)
                             } else {
                                 define(s.env, module_env, ctor.name, ctor_fn_ty)
-                                define(s.env, root_env, ctor.name, ctor_fn_ty)
+                            }
+                            if vis == Pub && is_prelude_module(m.name) {
+                                define(s.env, Envs.root(s.env), ctor.name, ctor_fn_ty)
                             }
                             ctx.ctor_module_envs.set(ctor.name, module_env)
                             ci = ci + 1
@@ -705,12 +625,14 @@ pub fun predeclare_declarations(ctx: ICtx, a: TypeArena, s: SemaRes, m: ModuleAs
                     NewtypeD(ctor_name, inner) => {
                         val inner_ty = type_from_ast(ctx, a, s, inner, m.arena)
                         val ctor_fn_ty = make_fn(a, [inner_ty], self_ty)
-                        if is_stdlib_mod {
+                        if is_stdlib_mod || (vis == Pub && !public_ctors.has(ctor_name)) {
                             redefine(s.env, module_env, ctor_name, ctor_fn_ty)
-                            redefine(s.env, root_env, ctor_name, ctor_fn_ty)
+                            public_ctors.set(ctor_name, true)
                         } else {
                             define(s.env, module_env, ctor_name, ctor_fn_ty)
-                            define(s.env, root_env, ctor_name, ctor_fn_ty)
+                        }
+                        if vis == Pub && is_prelude_module(m.name) {
+                            define(s.env, Envs.root(s.env), ctor_name, ctor_fn_ty)
                         }
                         ctx.ctor_module_envs.set(ctor_name, module_env)
                     },

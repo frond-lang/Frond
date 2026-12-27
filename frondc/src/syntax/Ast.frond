@@ -146,7 +146,7 @@ pub type Decl =
     | FunDeclD(Vis, str, Tp[], Prm[], i64?, i64, bool, bool, Attr[], str?)
     | TypeDeclD(Vis, str, Tp[], Tb[], Tb[], TypeD, Md[])
     | TraitDeclD(Vis, str, Tp[], Tb[], Atd[], Md[])
-    | ImportDeclD(str[], ItemsK, Vis)
+    | ImportDeclD(str[], ItemsK, str?, Vis)
     | PackDeclD(Vis, str)
     | ExprDeclD(i64, i64?)
 

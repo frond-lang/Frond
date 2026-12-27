@@ -1,6 +1,6 @@
-import builtin.socket.Raw.{raw_os_WSAStartup, raw_os_WSAGetLastError, raw_os_WSACleanup, raw_os_closesocket, raw_os_setsockopt, raw_os_ioctlsocket}
-import builtin.socket.Raw.{raw_os_getsockopt, raw_os_WSAPoll}
-import builtin.address.Raw.{raw_load32, raw_os_free, raw_store, raw_store32}
+import runtime.abi.target.Platform.Raw.{raw_os_WSAStartup, raw_os_WSAGetLastError, raw_os_WSACleanup, raw_os_closesocket, raw_os_setsockopt, raw_os_ioctlsocket}
+import runtime.abi.target.Platform.Raw.{raw_os_getsockopt, raw_os_WSAPoll}
+import runtime.abi.target.Core.Raw.{raw_load32, raw_os_free, raw_store, raw_store32}
 import std.core.mem.internal.Storage.{reserve}
 
 // A successful socket or accept owns one Winsock reference until close.

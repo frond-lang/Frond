@@ -6,17 +6,23 @@ import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import syntax.Ast
-import types.Arena.{array_parts, display, fresh_type_var, make, make_adt, make_fn, make_generic, make_record, new_arena, resolve}
-import types.Ty
-
-import sema.Data.{new_err_path}
+import syntax.Ast.{Md, Sd, Span, Tp, FunDeclD, Priv, AstArena, LBody, ModuleAst, Prm}
+import types.Arena
+import types.Arena.{array_parts, display, fresh_type_var, make, make_adt, make_fn, make_generic, make_record, new_arena, resolve, TypeArena}
+import types.Ty.{TMS, TStr, TU8, TNever, TUnknown}
+import types.Ty as Module
+import sema.Data
+import sema.Data.{new_err, new_err_path, BodyTypes, InstCtx, TDefI, WEnt, Mono}
+import sema.Envs
 import sema.Envs.{define, root}
-import sema.Semares.{get_expr, get_trait_def, get_type_def, list_has_str, list_remove_str, module_expr_key, module_logical_path, put_dispatch, put_expr, resolve_method_binding, resolve_trait_key, resolve_type_key, trait_def_idx, trait_effective_methods, trait_parent_closure}
+import sema.Semares
+import sema.Semares.{get_expr, get_trait_def, get_type_def, list_has_str, list_remove_str, module_expr_key, module_logical_path, put_dispatch, put_expr, resolve_method_binding, resolve_trait_key, resolve_type_key, trait_def_idx, trait_effective_methods, trait_parent_closure, ET, SemaRes}
 import sema.Ictx.{insert_top, new_ictx, pop_this_type, push_this_type, push_type_bindings}
 import sema.Populate.{from_type_name_full, type_handle_name_matches, type_name_from_node}
 import sema.Typeast.{type_from_ast}
 import sema.Modenv.{str_list_sort}
 import sema.Infer.{infer_expr}
+import sema.Relate
 import sema.Relate.{children}
 import sema.inference.Unify.{return_body_type}
 
@@ -278,26 +284,36 @@ pub fun ftabs_module_by_path(t: FTabs, segs: str[]): str? {
     t.modules.get(row as usize)
 }
 
-// If two modules share a suffix, resolve the qualifier against the
-// caller's imports. The same decision is used at collection and emission.
+// Expand the caller's alias before resolving the receiver. A short alias
+// may itself be the filename of a different module.
 pub fun ftabs_qualified_module(t: FTabs, s: SemaRes, caller: str, segs: str[]): str? {
-    val unique = ftabs_module_by_path(t, segs)
-    if unique != null { return unique }
-    val path = Semares.str_join(segs, ".")
-    val anchor = Semares.resolve_module_qualifier(s, caller, path)
-    if anchor == null || anchor.is_std { return null }
-    val expected = anchor!.anchor + "._"
-    var i: usize = 0
-    var found: str? = null
+    if segs.len() == 0 { return null }
+    val base = Semares.module_alias_path(s, caller, segs[0])
+    if base == null {
+        if Str.starts_with(caller, "std/") || Str.starts_with(caller, "runtime/abi/") {
+            return ftabs_module_by_path(t, segs)
+        }
+        return null
+    }
+    var path = base ?? ""
+    var i: usize = 1
+    while i < segs.len() {
+        path = path + "." + segs[i]
+        i = i + 1
+    }
+    val expected = Str.replace(path, ".", "/") + ".frond"
+    val owner = ftabs_module_by_path(t, Str.split(path, "."))
+    if owner != null && owner == expected { return owner }
+    // An exact path remains unambiguous when another module shares its suffix.
+    i = 0
     while i < t.modules.len() {
-        val owner = t.modules.get(i)!
-        if Semares.canonical_type_key(owner, "_") == expected {
-            if found != null { return null }
-            found = t.modules.get(i)
+        val candidate = t.modules.get(i) ?? ""
+        if candidate == expected {
+            return candidate
         }
         i = i + 1
     }
-    found
+    null
 }
 
 fun ftabs_decl(t: FTabs, module: str, name: str): Sd? {
@@ -407,11 +423,11 @@ fun bind_type_arguments(a: TypeArena, s: SemaRes, owner: str, ast: AstArena, id:
             }
             var inner: u32[] = []
             match ty {
-                TAdt(_) => {
+                Module.TAdt(_) => {
                     val parts = Arena.adt_parts(a, h)
                     if Semares.tail_seg(parts.a) == Semares.tail_seg(name) { inner = parts.b }
                 }
-                TGeneric(_) => {
+                Module.TGeneric(_) => {
                     val parts = Arena.generic_parts(a, h)
                     if Semares.tail_seg(parts.a) == Semares.tail_seg(name) { inner = parts.b }
                 }
@@ -433,18 +449,18 @@ fun bind_type_arguments(a: TypeArena, s: SemaRes, owner: str, ast: AstArena, id:
         }
         TArray(element, _) => {
             match ty {
-                TArray(_) => { bind_type_arguments(a, s, owner, ast, element, array_parts(a, h).a, names, bindings) }
+                Module.TArray(_) => { bind_type_arguments(a, s, owner, ast, element, array_parts(a, h).a, names, bindings) }
                 _ => {}
             }
         }
         TRef(inner) | TRawPtr(inner) => {
             match ty {
-                TRef(_) => { bind_type_arguments(a, s, owner, ast, inner, Arena.ref_parts(a, h).a, names, bindings) }
+                Module.TRef(_) => { bind_type_arguments(a, s, owner, ast, inner, Arena.ref_parts(a, h).a, names, bindings) }
                 _ => {}
             }
         }
         TNullable(inner) => {
-            val value = match ty { TNullable(_) => Arena.nullable_inner(a, h), _ => h }
+            val value = match ty { Module.TNullable(_) => Arena.nullable_inner(a, h), _ => h }
             bind_type_arguments(a, s, owner, ast, inner, value, names, bindings)
         }
         TFunction(ps, ret) => {
@@ -538,7 +554,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
             null => {}
             pt => {
                 match fd_ast.ty(pt).node {
-                    TArray(elem, _) => {
+                    Ast.TArray(elem, _) => {
                         match fd_ast.ty(elem).node {
                             TNamed(pname) => {
                                 if tp_has(type_params, pname) && !name_to_handle.has(pname) {
@@ -547,7 +563,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
                                         info => {
                                             val r = resolve(a, info ?? 0)
                                             match Arena.get(a, r) {
-                                                TArray(_) => {
+                                                Module.TArray(_) => {
                                                     name_to_handle.set(pname, array_parts(a, r).a)
                                                 },
                                                 TStr => {
@@ -645,7 +661,7 @@ pub fun infer_type_args(a: TypeArena, s: SemaRes, func_name: str, arguments: i64
                 val ctor = Semares.get_ctor_def(s, ctor_name)
                 if ctor != null && ctor.field_types.len() == 0 && params[i].ta != null {
                     match fd_ast.ty(params[i].ta!).node {
-                        TGeneric(name, inner) => {
+                        Ast.TGeneric(name, inner) => {
                             if Semares.tail_seg(ctor.type_name) == Semares.tail_seg(name) {
                                 var j: usize = 0
                                 while j < inner.len() {
@@ -787,7 +803,7 @@ fun stable_type(a: TypeArena, h: u32): bool {
         TTypeVar(_) | TUnknown | TNever | TTraitObject(_) => { return false }
         _ => {}
     }
-    if Ty.is_atomic_unit(ty) { return true }
+    if Module.is_atomic_unit(ty) { return true }
     val parts = children(a, h)
     var i: usize = 0
     while i < parts.len() {
@@ -1070,8 +1086,14 @@ fun process_call(a: TypeArena, callee: i64, arguments: i64[], type_args_hint: i6
         Ident(name) => { func_name = name }
         _ => { return }
     }
-    // Resolve ownership to the caller’s module or a unique definition. Skip ambiguous names.
-    val own0 = ftabs_resolve_owner(tables, func_name, module_name)
+    // Selective imports preserve the original function name for instantiation.
+    val imported = Semares.imported_func_sig(s, module_name, func_name)
+    val own0 = if imported == null {
+        ftabs_resolve_owner(tables, func_name, module_name)
+    } else {
+        func_name = imported!.name
+        imported!.module_name
+    }
     if own0 == null {
         return
     }

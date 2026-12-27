@@ -7,6 +7,13 @@
 // approximate (sin(r)/r - 1)/z and (cos(r) - 1 + z/2)/z^2 for z = r^2.
 // Six Chebyshev coefficients each, grouped by even and odd powers of z.
 import std.core.reflect.Reflect
+import std.math.Round.{fmod_f16_impl, fmod_f128_impl}
+import std.math.Power.{
+    exp_f16_impl, exp_f32_impl, exp_f64_impl, exp_f128_impl,
+    log_f16_impl, log_f32_impl, log_f64_impl, log_f128_impl,
+    sqrt_f16_impl, sqrt_f32_impl, sqrt_f64_impl, sqrt_f128_impl
+}
+
 fun sin_small(r: f64, tail: f64): f64 {
     val z = r * r
     val w = z * z

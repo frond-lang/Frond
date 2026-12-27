@@ -13,10 +13,10 @@
 use super::*;
 use crate::ir::Ir::*;
 use crate::value::{Value, ValueArena};
+use hashbrown::{HashMap, HashSet};
+use parking_lot::Mutex as ParkingMutex;
 use std::cell::{RefCell, RefMut};
 use std::ops::DerefMut;
-use parking_lot::Mutex as ParkingMutex;
-use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
 // =========================================================================
@@ -123,7 +123,6 @@ impl Engine<Single> {
         let rq = self.ready_frames.as_ref().unwrap();
         rq.borrow_mut().push_back(fid);
 
-
         // Progress-based livelock watchdog: only iterations that find the queue empty
         // (park / yield / timer waits) count toward the guard — every processed frame
         // is real progress and resets it. Legitimately long computations (including
@@ -158,9 +157,7 @@ impl Engine<Single> {
                         let next_deadline = self.timer_runtime.lock().next_deadline();
                         let ew_empty = self.event_waiters.lock().is_empty();
                         if ew_empty && next_deadline.is_none() {
-                            panic!(
-                                "event loop exhausted: no ready frames and no pending events"
-                            );
+                            panic!("event loop exhausted: no ready frames and no pending events");
                         }
                         if next_deadline.is_some() || self.has_external_channel_wait() {
                             self.channel_inbox.wait(next_deadline);
@@ -362,7 +359,10 @@ impl Engine<Multi> {
         }
         let pc = self.pending_completions.lock();
         if !pc.is_empty() {
-            eprintln!("  pending_completions keys={:?}", pc.keys().collect::<Vec<_>>());
+            eprintln!(
+                "  pending_completions keys={:?}",
+                pc.keys().collect::<Vec<_>>()
+            );
         }
         for line in self.async_join_runtime.lock().debug_dump() {
             eprintln!("  join: {line}");

@@ -29,41 +29,41 @@
 /// `CParamKind`.
 pub const TO_C_TYPE: &[(&str, &str)] = &[
     // ── scalar integers ──
-    ("i8",    "int8_t"),
-    ("i16",   "int16_t"),
-    ("i32",   "int32_t"),
-    ("i64",   "int64_t"),
-    ("i128",  "__int128"),
-    ("u8",    "uint8_t"),
-    ("u16",   "uint16_t"),
-    ("u32",   "uint32_t"),
-    ("u64",   "uint64_t"),
-    ("u128",  "unsigned __int128"),
+    ("i8", "int8_t"),
+    ("i16", "int16_t"),
+    ("i32", "int32_t"),
+    ("i64", "int64_t"),
+    ("i128", "__int128"),
+    ("u8", "uint8_t"),
+    ("u16", "uint16_t"),
+    ("u32", "uint32_t"),
+    ("u64", "uint64_t"),
+    ("u128", "unsigned __int128"),
     // isize → int64_t (NOT ssize_t — MSVC has no ssize_t; same width/layout
     // on every LP64 POSIX target, and the Marshal slot is a plain 8-byte int).
     ("isize", "int64_t"),
     ("usize", "size_t"),
     // ── floating-point ──
-    ("f16",   "uint16_t"),    // IEEE 754 binary16 passed via uint16
-    ("f32",   "float"),
-    ("f64",   "double"),
-    ("f128",  "unsigned __int128"), // IEEE 754 binary128 bit pattern passed via __int128
+    ("f16", "uint16_t"), // IEEE 754 binary16 passed via uint16
+    ("f32", "float"),
+    ("f64", "double"),
+    ("f128", "unsigned __int128"), // IEEE 754 binary128 bit pattern passed via __int128
     // ── boolean/character/unit ──
-    ("bool",  "int"),
-    ("char",  "uint32_t"),
-    ("void",  "void"),
+    ("bool", "int"),
+    ("char", "uint32_t"),
+    ("void", "void"),
     // ── string/byte array (actually passed via a data/len two-argument pair; the element pointer type is given here) ──
-    ("str",   "const char*"),
-    ("u8[]",  "uint8_t*"),
+    ("str", "const char*"),
+    ("u8[]", "uint8_t*"),
     // ── raw pointers ──
-    ("*u8",   "uint8_t*"),
-    ("*i8",   "int8_t*"),
-    ("*u16",  "uint16_t*"),
-    ("*i16",  "int16_t*"),
-    ("*u32",  "uint32_t*"),
-    ("*i32",  "int32_t*"),
-    ("*u64",  "uint64_t*"),
-    ("*i64",  "int64_t*"),
+    ("*u8", "uint8_t*"),
+    ("*i8", "int8_t*"),
+    ("*u16", "uint16_t*"),
+    ("*i16", "int16_t*"),
+    ("*u32", "uint32_t*"),
+    ("*i32", "int32_t*"),
+    ("*u64", "uint64_t*"),
+    ("*i64", "int64_t*"),
     ("*void", "void*"),
 ];
 
@@ -73,8 +73,5 @@ pub const TO_C_TYPE: &[(&str, &str)] = &[
 /// user-defined type).
 #[inline]
 pub fn to_c_type(name: &str) -> Option<&'static str> {
-    TO_C_TYPE
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, c)| *c)
+    TO_C_TYPE.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
 }

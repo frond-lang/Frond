@@ -26,8 +26,9 @@
 执行 `.fndo`。修改 schema、ABI 或 compute function table 后，必须重新执行
 `frond build`。
 
-窗口结束后，Rust 宿主仍接受与当前 schema 和 ABI 完全匹配的 `.fndo`，并由手动
-维护 workflow 覆盖。该延续只表示当前格式的维护能力，不构成跨版本兼容承诺。
+窗口结束后，Rust 宿主仍接受与当前 schema 和 ABI 完全匹配的 `.fndo`，并由
+`.github/workflows/maintenance-fndo.yml` 手动维护。该延续只表示当前格式的维护能力，
+不构成跨版本兼容承诺。
 
 ## 退出条件
 

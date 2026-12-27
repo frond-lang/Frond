@@ -2,8 +2,8 @@
 // Arena — Bucket + ValueArena + ValueTrait + equality + deep clone
 // =========================================================================
 
-use std::cell::RefCell;
 use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -14,10 +14,10 @@ use wide::{i32x4, i64x4};
 pub use super::Tag::ValueTag;
 
 use super::value::*;
-use super::{AtomicValue, ChannelValue, ReceiverValue, SenderValue};
-use super::Ops::SIMD_LANES;
-use super::Ops::PARALLEL_THRESHOLD;
 use super::Ops::par_chunk_size;
+use super::Ops::PARALLEL_THRESHOLD;
+use super::Ops::SIMD_LANES;
+use super::{AtomicValue, ChannelValue, ReceiverValue, SenderValue};
 
 // =========================================================================
 // Part 3: Bucket<T> + ValueArena (fully bucketed SoA storage)
@@ -251,7 +251,10 @@ impl ValueArena {
 
     #[inline]
     pub fn alloc_i128(&mut self, v: i128) -> ValueHandle {
-        let idx = self.i128_bucket.alloc([(v as u128 & 0xFFFF_FFFF_FFFF_FFFF) as u64, ((v as u128) >> 64) as u64]);
+        let idx = self.i128_bucket.alloc([
+            (v as u128 & 0xFFFF_FFFF_FFFF_FFFF) as u64,
+            ((v as u128) >> 64) as u64,
+        ]);
         ValueHandle::new(ValueTag::I128, idx as usize)
     }
     #[inline]
@@ -262,7 +265,9 @@ impl ValueArena {
 
     #[inline]
     pub fn alloc_u128(&mut self, v: u128) -> ValueHandle {
-        let idx = self.u128_bucket.alloc([(v & 0xFFFF_FFFF_FFFF_FFFF) as u64, (v >> 64) as u64]);
+        let idx = self
+            .u128_bucket
+            .alloc([(v & 0xFFFF_FFFF_FFFF_FFFF) as u64, (v >> 64) as u64]);
         ValueHandle::new(ValueTag::U128, idx as usize)
     }
     #[inline]
@@ -274,7 +279,9 @@ impl ValueArena {
     #[inline]
     pub fn alloc_f128(&mut self, v: F128) -> ValueHandle {
         let bits = u128::from_le_bytes(v.0);
-        let idx = self.f128_bucket.alloc([(bits & 0xFFFF_FFFF_FFFF_FFFF) as u64, (bits >> 64) as u64]);
+        let idx = self
+            .f128_bucket
+            .alloc([(bits & 0xFFFF_FFFF_FFFF_FFFF) as u64, (bits >> 64) as u64]);
         ValueHandle::new(ValueTag::F128, idx as usize)
     }
     #[inline]
@@ -309,7 +316,11 @@ impl ValueArena {
     // ---- Bool singleton ----
     #[inline]
     pub fn bool_val(v: bool) -> ValueHandle {
-        if v { ValueHandle::TRUE } else { ValueHandle::FALSE }
+        if v {
+            ValueHandle::TRUE
+        } else {
+            ValueHandle::FALSE
+        }
     }
     #[inline]
     pub fn get_bool(&self, h: ValueHandle) -> bool {
@@ -339,7 +350,13 @@ impl ValueArena {
             Value::Void => ValueHandle::VOID,
             Value::Scalar(sv) => unsafe {
                 match sv.tag() {
-                    ValueTag::Bool => if v.as_bool() { ValueHandle::TRUE } else { ValueHandle::FALSE },
+                    ValueTag::Bool => {
+                        if v.as_bool() {
+                            ValueHandle::TRUE
+                        } else {
+                            ValueHandle::FALSE
+                        }
+                    }
                     ValueTag::Char => self.alloc_char(v.as_char() as u32),
                     ValueTag::I8 => self.alloc_i8(sv.i8_val),
                     ValueTag::I16 => self.alloc_i16(sv.i16_val),
@@ -351,8 +368,12 @@ impl ValueArena {
                     ValueTag::U64 => self.alloc_u64(sv.u64_val),
                     ValueTag::Isize => self.alloc_isize(sv.isize_val),
                     ValueTag::Usize => self.alloc_usize(sv.usize_val),
-                    ValueTag::I128 => self.alloc_i128(i128::from_ne_bytes(std::mem::transmute(sv.i128_val))),
-                    ValueTag::U128 => self.alloc_u128(u128::from_ne_bytes(std::mem::transmute(sv.u128_val))),
+                    ValueTag::I128 => {
+                        self.alloc_i128(i128::from_ne_bytes(std::mem::transmute(sv.i128_val)))
+                    }
+                    ValueTag::U128 => {
+                        self.alloc_u128(u128::from_ne_bytes(std::mem::transmute(sv.u128_val)))
+                    }
                     ValueTag::F16 => self.alloc_f16(sv.f16_val),
                     ValueTag::F32 => self.alloc_f32(sv.f32_val),
                     ValueTag::F64 => self.alloc_f64(sv.f64_val),
@@ -416,12 +437,14 @@ impl ValueArena {
         new_value: Value,
     ) {
         let slot = self.ref_bucket.get_mut(handle.index() as u32);
-        let r = match slot { Value::Record(r) => r, _ => return };
+        let r = match slot {
+            Value::Record(r) => r,
+            _ => return,
+        };
         let idx = r.shape().field_names.position(field_name);
         if let Some(i) = idx {
             if i < r.field_count() {
-                let mut fields: Vec<Value> =
-                    (0..r.field_count()).map(|i| r.field(i)).collect();
+                let mut fields: Vec<Value> = (0..r.field_count()).map(|i| r.field(i)).collect();
                 fields[i] = new_value;
                 *slot = Value::Record(crate::value::RecordRef::new(r.shape().clone(), fields));
             }
@@ -460,7 +483,10 @@ impl ValueArena {
         self.alloc_ref(HeapObj::Partial(p))
     }
     pub fn alloc_builtin(&mut self, fn_ptr: BuiltinFn, name: impl Into<String>) -> ValueHandle {
-        self.alloc_ref(HeapObj::Builtin(Builtin { fn_ptr, name: name.into() }))
+        self.alloc_ref(HeapObj::Builtin(Builtin {
+            fn_ptr,
+            name: name.into(),
+        }))
     }
     pub fn alloc_trait_val(&mut self, t: TraitValue) -> ValueHandle {
         self.alloc_ref(HeapObj::TraitVal(t))
@@ -468,7 +494,12 @@ impl ValueArena {
     pub fn alloc_lazy(&mut self, l: LazyValue) -> ValueHandle {
         self.alloc_ref(HeapObj::LazyVal(l))
     }
-    pub fn alloc_error_val(&mut self, type_name: impl Into<String>, message: impl Into<String>, is_error_subtype: bool) -> ValueHandle {
+    pub fn alloc_error_val(
+        &mut self,
+        type_name: impl Into<String>,
+        message: impl Into<String>,
+        is_error_subtype: bool,
+    ) -> ValueHandle {
         self.alloc_ref(HeapObj::ErrorVal(ErrorValue {
             type_name: type_name.into(),
             message: message.into(),
@@ -476,10 +507,14 @@ impl ValueArena {
         }))
     }
     pub fn alloc_throw_ok(&mut self, val: Value) -> ValueHandle {
-        self.alloc_ref(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Ok(val) }))
+        self.alloc_ref(HeapObj::ThrowVal(ThrowValue {
+            payload: ThrowPayload::Ok(val),
+        }))
     }
     pub fn alloc_throw_err(&mut self, err_val: Value) -> ValueHandle {
-        self.alloc_ref(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Err(err_val) }))
+        self.alloc_ref(HeapObj::ThrowVal(ThrowValue {
+            payload: ThrowPayload::Err(err_val),
+        }))
     }
     pub fn alloc_atomic(&mut self, val: Value) -> ValueHandle {
         self.alloc_ref(HeapObj::AtomicVal(AtomicValue::new(val)))
@@ -518,7 +553,7 @@ impl ValueArena {
 
     /// Fills the SoA fast path for an array (when elements are same-type scalars).
     /// Elements have been migrated to Value; the Value's built-in scalar accessors are used directly, without going through arena buckets.
-        /// Cycle-collector roots: every heap-object Arc held in an arena slot
+    /// Cycle-collector roots: every heap-object Arc held in an arena slot
     /// (arena handles are opaque to the collector's edge walk, so the
     /// arena itself conservatively keeps them alive).
     pub fn collect_ref_arcs(&self, out: &mut Vec<std::sync::Arc<HeapObj>>) {
@@ -529,8 +564,10 @@ impl ValueArena {
         }
     }
 
-pub fn optimize_array_soa(&mut self, arr: &mut ArrayValue) {
-        if arr.elements.is_empty() { return; }
+    pub fn optimize_array_soa(&mut self, arr: &mut ArrayValue) {
+        if arr.elements.is_empty() {
+            return;
+        }
         // Take the first element's scalar tag; all elements must have the same tag to enable SoA
         let tag = match arr.elements[0].scalar_tag() {
             Some(t) => t,
@@ -549,22 +586,42 @@ pub fn optimize_array_soa(&mut self, arr: &mut ArrayValue) {
             ValueTag::U32 => ScalarSoA::U32(arr.elements.iter().map(|h| h.as_u32()).collect()),
             ValueTag::U64 => ScalarSoA::U64(arr.elements.iter().map(|h| h.as_u64()).collect()),
             ValueTag::Bool => ScalarSoA::Bool(arr.elements.iter().map(|h| h.as_bool()).collect()),
-            ValueTag::Char => ScalarSoA::Char(arr.elements.iter().map(|h| h.as_char() as u32).collect()),
+            ValueTag::Char => {
+                ScalarSoA::Char(arr.elements.iter().map(|h| h.as_char() as u32).collect())
+            }
             ValueTag::F32 => ScalarSoA::F32(arr.elements.iter().map(|h| h.as_f32()).collect()),
             ValueTag::F64 => ScalarSoA::F64(arr.elements.iter().map(|h| h.as_f64()).collect()),
             ValueTag::I128 => ScalarSoA::I128(arr.elements.iter().map(|h| h.as_i128()).collect()),
             ValueTag::U128 => ScalarSoA::U128(arr.elements.iter().map(|h| h.as_u128()).collect()),
-            ValueTag::Isize => ScalarSoA::Isize(arr.elements.iter().map(|h| h.as_isize()).collect()),
-            ValueTag::Usize => ScalarSoA::Usize(arr.elements.iter().map(|h| h.as_usize()).collect()),
+            ValueTag::Isize => {
+                ScalarSoA::Isize(arr.elements.iter().map(|h| h.as_isize()).collect())
+            }
+            ValueTag::Usize => {
+                ScalarSoA::Usize(arr.elements.iter().map(|h| h.as_usize()).collect())
+            }
             // F16/F128: read the union bit pattern directly, without f64 intermediate (preserves NaN bit exactness)
-            ValueTag::F16 => ScalarSoA::F16(arr.elements.iter().map(|h| {
-                let Value::Scalar(sv) = h else { unreachable!("tag checked above") };
-                unsafe { sv.f16_val }
-            }).collect()),
-            ValueTag::F128 => ScalarSoA::F128(arr.elements.iter().map(|h| {
-                let Value::Scalar(sv) = h else { unreachable!("tag checked above") };
-                unsafe { F128(std::mem::transmute(sv.f128_val)) }
-            }).collect()),
+            ValueTag::F16 => ScalarSoA::F16(
+                arr.elements
+                    .iter()
+                    .map(|h| {
+                        let Value::Scalar(sv) = h else {
+                            unreachable!("tag checked above")
+                        };
+                        unsafe { sv.f16_val }
+                    })
+                    .collect(),
+            ),
+            ValueTag::F128 => ScalarSoA::F128(
+                arr.elements
+                    .iter()
+                    .map(|h| {
+                        let Value::Scalar(sv) = h else {
+                            unreachable!("tag checked above")
+                        };
+                        unsafe { F128(std::mem::transmute(sv.f128_val)) }
+                    })
+                    .collect(),
+            ),
             _ => return,
         });
     }
@@ -576,12 +633,18 @@ pub fn optimize_array_soa(&mut self, arr: &mut ArrayValue) {
 
     /// Returns a wrapper that implements Display
     pub fn display_value<'a>(&'a self, h: ValueHandle) -> ValueDisplay<'a> {
-        ValueDisplay { arena: self, handle: h }
+        ValueDisplay {
+            arena: self,
+            handle: h,
+        }
     }
 
     /// Returns a wrapper that implements Debug
     pub fn debug_value<'a>(&'a self, h: ValueHandle) -> ValueDebug<'a> {
-        ValueDebug { arena: self, handle: h }
+        ValueDebug {
+            arena: self,
+            handle: h,
+        }
     }
 }
 
@@ -1192,12 +1255,8 @@ impl ValueTrait for ValueHandle {
             ValueTag::Isize => arena.get_isize(*self) == arena.get_isize(*other),
             ValueTag::Usize => arena.get_usize(*self) == arena.get_usize(*other),
             ValueTag::F16 => arena.get_f16(*self) == arena.get_f16(*other),
-            ValueTag::F32 => {
-                arena.get_f32(*self).to_bits() == arena.get_f32(*other).to_bits()
-            }
-            ValueTag::F64 => {
-                arena.get_f64(*self).to_bits() == arena.get_f64(*other).to_bits()
-            }
+            ValueTag::F32 => arena.get_f32(*self).to_bits() == arena.get_f32(*other).to_bits(),
+            ValueTag::F64 => arena.get_f64(*self).to_bits() == arena.get_f64(*other).to_bits(),
             ValueTag::F128 => arena.get_f128(*self).ieee_eq(&arena.get_f128(*other)),
             ValueTag::Ref => {
                 let (a, b) = (arena.get_ref(*self), arena.get_ref(*other));
@@ -1211,7 +1270,10 @@ impl ValueTrait for ValueHandle {
     }
 
     fn deep_clone(&self, arena: &mut ValueArena) -> Self {
-        let mut cache = DeepCloneCache { handle: FxHashMap::default(), value: FxHashMap::default() };
+        let mut cache = DeepCloneCache {
+            handle: FxHashMap::default(),
+            value: FxHashMap::default(),
+        };
         deep_clone_handle(*self, arena, &mut cache)
     }
 }
@@ -1231,8 +1293,12 @@ fn try_simd_soa_equals(a: &ScalarSoA, b: &ScalarSoA) -> Option<bool> {
         (ScalarSoA::I64(va), ScalarSoA::I64(vb)) => Some(simd_eq_i64(va, vb)),
         // IEEE numeric semantics (matching value_equals): ±0.0 equal, NaN ≠ NaN.
         // The former bit-pattern SIMD paths disagreed with the element-wise path.
-        (ScalarSoA::F32(va), ScalarSoA::F32(vb)) => Some(va.iter().zip(vb.iter()).all(|(x, y)| x == y)),
-        (ScalarSoA::F64(va), ScalarSoA::F64(vb)) => Some(va.iter().zip(vb.iter()).all(|(x, y)| x == y)),
+        (ScalarSoA::F32(va), ScalarSoA::F32(vb)) => {
+            Some(va.iter().zip(vb.iter()).all(|(x, y)| x == y))
+        }
+        (ScalarSoA::F64(va), ScalarSoA::F64(vb)) => {
+            Some(va.iter().zip(vb.iter()).all(|(x, y)| x == y))
+        }
         // Remaining types use plain slice comparison (Rust slice PartialEq is already optimized)
         (ScalarSoA::I8(va), ScalarSoA::I8(vb)) => Some(va == vb),
         (ScalarSoA::I16(va), ScalarSoA::I16(vb)) => Some(va == vb),
@@ -1249,12 +1315,14 @@ fn try_simd_soa_equals(a: &ScalarSoA, b: &ScalarSoA) -> Option<bool> {
         // F16: numeric semantics via f32 (storage is raw u16 bits); F128:
         // numeric semantics via exact bit-decomposition ieee_eq (2026-08-18
         // ruling — all four float types now IEEE-numeric).
-        (ScalarSoA::F16(va), ScalarSoA::F16(vb)) => Some(va.iter().zip(vb.iter()).all(|(x, y)| {
-            crate::value::F16(*x).to_f32() == crate::value::F16(*y).to_f32()
-        })),
-        (ScalarSoA::F128(va), ScalarSoA::F128(vb)) => Some(
-            va.iter().zip(vb.iter()).all(|(x, y)| x.ieee_eq(y)),
+        (ScalarSoA::F16(va), ScalarSoA::F16(vb)) => Some(
+            va.iter()
+                .zip(vb.iter())
+                .all(|(x, y)| crate::value::F16(*x).to_f32() == crate::value::F16(*y).to_f32()),
         ),
+        (ScalarSoA::F128(va), ScalarSoA::F128(vb)) => {
+            Some(va.iter().zip(vb.iter()).all(|(x, y)| x.ieee_eq(y)))
+        }
         _ => None, // type mismatch, fall back
     }
 }
@@ -1270,7 +1338,8 @@ fn simd_eq_i32(a: &[i32], b: &[i32]) -> bool {
     }
     if n >= PARALLEL_THRESHOLD {
         let chunk = par_chunk_size(n);
-        return a.par_chunks(chunk)
+        return a
+            .par_chunks(chunk)
             .zip(b.par_chunks(chunk))
             .all(|(ca, cb)| simd_eq_i32_chunk(ca, cb));
     }
@@ -1310,7 +1379,8 @@ fn simd_eq_i64(a: &[i64], b: &[i64]) -> bool {
     }
     if n >= PARALLEL_THRESHOLD {
         let chunk = par_chunk_size(n);
-        return a.par_chunks(chunk)
+        return a
+            .par_chunks(chunk)
             .zip(b.par_chunks(chunk))
             .all(|(ca, cb)| simd_eq_i64_chunk(ca, cb));
     }
@@ -1456,7 +1526,10 @@ fn simd_soa_deep_clone(soa: &ScalarSoA) -> Vec<Value> {
         ScalarSoA::U32(v) => v.iter().map(|&x| Value::u32(x)).collect(),
         ScalarSoA::U64(v) => v.iter().map(|&x| Value::u64(x)).collect(),
         ScalarSoA::Bool(v) => v.iter().map(|&x| Value::bool_val(x)).collect(),
-        ScalarSoA::Char(v) => v.iter().map(|&x| Value::char_val(char::from_u32(x).unwrap_or('\0'))).collect(),
+        ScalarSoA::Char(v) => v
+            .iter()
+            .map(|&x| Value::char_val(char::from_u32(x).unwrap_or('\0')))
+            .collect(),
         ScalarSoA::I128(v) => v.iter().map(|&x| Value::i128(x)).collect(),
         ScalarSoA::U128(v) => v.iter().map(|&x| Value::u128(x)).collect(),
         ScalarSoA::Isize(v) => v.iter().map(|&x| Value::isize_val(x)).collect(),
@@ -1511,8 +1584,7 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
             x.func_id == y.func_id
                 && x.arity == y.arity
                 && x.upvalues.len() == y.upvalues.len()
-                && x
-                    .upvalues
+                && x.upvalues
                     .iter()
                     .zip(&y.upvalues)
                     .all(|(p, q)| value_equals_with_arena(p, q, arena))
@@ -1525,14 +1597,23 @@ pub fn heap_equals(a: &HeapObj, b: &HeapObj, arena: &ValueArena) -> bool {
                 && x.remaining_arity == y.remaining_arity
                 && x.upvalues.len() == y.upvalues.len()
                 && x.bound_args.len() == y.bound_args.len()
-                && x.upvalues.iter().zip(&y.upvalues).all(|(p, q)| value_equals_with_arena(p, q, arena))
-                && x.bound_args.iter().zip(&y.bound_args).all(|(p, q)| value_equals_with_arena(p, q, arena))
+                && x.upvalues
+                    .iter()
+                    .zip(&y.upvalues)
+                    .all(|(p, q)| value_equals_with_arena(p, q, arena))
+                && x.bound_args
+                    .iter()
+                    .zip(&y.bound_args)
+                    .all(|(p, q)| value_equals_with_arena(p, q, arena))
         }
         (HeapObj::TraitVal(x), HeapObj::TraitVal(y)) => {
             x.trait_name == y.trait_name
                 && x.method_names == y.method_names
                 && x.method_values.len() == y.method_values.len()
-                && x.method_values.iter().zip(&y.method_values).all(|(p, q)| value_equals_with_arena(p, q, arena))
+                && x.method_values
+                    .iter()
+                    .zip(&y.method_values)
+                    .all(|(p, q)| value_equals_with_arena(p, q, arena))
                 && match (&x.data, &y.data) {
                     (Some(a), Some(b)) => value_equals_with_arena(a, b, arena),
                     (None, None) => true,
@@ -1611,9 +1692,7 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
             // and treats it as the entire arm body; a subsequent `==` would be parsed as the next arm's
             // pattern. The comparison expression must be wrapped in parentheses.
             match at {
-                ValueTag::Bool => {
-                    (unsafe { av.u8_val != 0 } == unsafe { bv.u8_val != 0 })
-                }
+                ValueTag::Bool => (unsafe { av.u8_val != 0 } == unsafe { bv.u8_val != 0 }),
                 ValueTag::Char => (unsafe { av.char_val } == unsafe { bv.char_val }),
                 ValueTag::I8 => (unsafe { av.i8_val } == unsafe { bv.i8_val }),
                 ValueTag::I16 => (unsafe { av.i16_val } == unsafe { bv.i16_val }),
@@ -1650,8 +1729,12 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
                 // array `==` on the same data said not equal (one operator,
                 // two semantics depending on container).
                 ValueTag::F128 => {
-                    let fa = crate::value::F128(unsafe { std::mem::transmute::<_, [u8; 16]>(av.f128_val) });
-                    let fb = crate::value::F128(unsafe { std::mem::transmute::<_, [u8; 16]>(bv.f128_val) });
+                    let fa = crate::value::F128(unsafe {
+                        std::mem::transmute::<_, [u8; 16]>(av.f128_val)
+                    });
+                    let fb = crate::value::F128(unsafe {
+                        std::mem::transmute::<_, [u8; 16]>(bv.f128_val)
+                    });
                     if fa == fb {
                         !fa.is_nan()
                     } else {
@@ -1687,12 +1770,22 @@ pub fn value_equals_with_arena(a: &Value, b: &Value, arena: &ValueArena) -> bool
 /// the dedicated scalar comparison paths apply: integers compare exactly
 /// (signed/unsigned mixed by magnitude), floats compare by value (f128
 /// involved → compare as f128 to keep full precision).
-fn scalar_cross_tag_eq(av: &crate::value::Scalar, at: ValueTag, bv: &crate::value::Scalar, bt: ValueTag) -> bool {
+fn scalar_cross_tag_eq(
+    av: &crate::value::Scalar,
+    at: ValueTag,
+    bv: &crate::value::Scalar,
+    bt: ValueTag,
+) -> bool {
     use crate::value::ValueTag;
     let unsigned = |t: ValueTag| {
         matches!(
             t,
-            ValueTag::U8 | ValueTag::U16 | ValueTag::U32 | ValueTag::U64 | ValueTag::U128 | ValueTag::Usize
+            ValueTag::U8
+                | ValueTag::U16
+                | ValueTag::U32
+                | ValueTag::U64
+                | ValueTag::U128
+                | ValueTag::Usize
         )
     };
     let a = Value::Scalar(av.clone());
@@ -1797,11 +1890,7 @@ fn deep_clone_handle(
     }
 }
 
-fn deep_clone_heap(
-    obj: &HeapObj,
-    arena: &mut ValueArena,
-    cache: &mut DeepCloneCache,
-) -> HeapObj {
+fn deep_clone_heap(obj: &HeapObj, arena: &mut ValueArena, cache: &mut DeepCloneCache) -> HeapObj {
     match obj {
         HeapObj::Array(a) => {
             // SoA fast path: scalars are Copy; clone SoA directly and rebuild elements via Value
@@ -1838,21 +1927,16 @@ fn deep_clone_heap(
         // detached location. Live aliasing lives on the REF itself, not its
 
         // deep clone (mem.clone contract).
-
         HeapObj::ArrayElemRef { arr, idx } => HeapObj::ArrayElemRef {
-
             arr: deep_clone_value(arr, arena, cache),
 
             idx: idx.clone(),
-
         },
 
         HeapObj::RecordFieldRef { rec, field } => HeapObj::RecordFieldRef {
-
             rec: deep_clone_value(rec, arena, cache),
 
             field: field.clone(),
-
         },
 
         HeapObj::GlobalSlotRef { slot } => HeapObj::GlobalSlotRef { slot: *slot },
@@ -1914,7 +1998,9 @@ fn deep_clone_heap(
         HeapObj::LazyVal(l) => HeapObj::LazyVal(l.clone()),
         HeapObj::ErrorVal(e) => HeapObj::ErrorVal(e.clone()),
         // Explicit deep copies start with an independent atomic.
-        HeapObj::AtomicVal(a) => HeapObj::AtomicVal(AtomicValue::new(deep_clone_value(&a.load(), arena, cache))),
+        HeapObj::AtomicVal(a) => {
+            HeapObj::AtomicVal(AtomicValue::new(deep_clone_value(&a.load(), arena, cache)))
+        }
         HeapObj::AsyncVal(a) => HeapObj::AsyncVal(a.clone()),
         HeapObj::ChannelVal(c) => HeapObj::ChannelVal(c.clone()),
         HeapObj::SenderVal(s) => HeapObj::SenderVal(s.clone()),
@@ -2054,8 +2140,7 @@ impl ValueArena {
         self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
             {
                 let n = fields.len();
-                let (fp, po, vr) =
-                    crate::value::RecordShape::compute_layout(&vec![0xFF; n]);
+                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&vec![0xFF; n]);
                 let tn_owned: String = type_name.into();
                 let disc = crate::value::ctor_disc(&tn_owned, &tn_owned);
                 std::sync::Arc::new(crate::value::RecordShape {
@@ -2083,7 +2168,8 @@ impl ValueArena {
     ) -> ValueHandle {
         self.alloc_heap_value(Value::Record(crate::value::RecordRef::new(
             {
-                let (fp, po, vr) = crate::value::RecordShape::compute_layout(&vec![0xFF; fields.len()]);
+                let (fp, po, vr) =
+                    crate::value::RecordShape::compute_layout(&vec![0xFF; fields.len()]);
                 let tn_owned: String = type_name.into();
                 let ct_owned: String = constructor.into();
                 let disc = crate::value::ctor_disc(&tn_owned, &ct_owned);
@@ -2185,10 +2271,16 @@ impl ValueArena {
 
     // ---- Formatting wrappers ----
     pub fn display(&self, h: ValueHandle) -> ValueDisplay<'_> {
-        ValueDisplay { arena: self, handle: h }
+        ValueDisplay {
+            arena: self,
+            handle: h,
+        }
     }
     pub fn debug(&self, h: ValueHandle) -> ValueDebug<'_> {
-        ValueDebug { arena: self, handle: h }
+        ValueDebug {
+            arena: self,
+            handle: h,
+        }
     }
 
     // ---- Hash by value ----
@@ -2291,7 +2383,9 @@ pub fn deep_clone_data_value(v: &Value) -> Value {
         Value::Null | Value::Void | Value::Scalar(_) | Value::Str(_) => v.clone(),
         Value::Record(r) => Value::Record(crate::value::RecordRef::new(
             r.shape().clone(),
-            (0..r.field_count()).map(|i| deep_clone_data_value(&r.field(i))).collect(),
+            (0..r.field_count())
+                .map(|i| deep_clone_data_value(&r.field(i)))
+                .collect(),
         )),
         Value::Ref(rc) => match rc.as_ref() {
             HeapObj::Array(a) => {
@@ -2300,19 +2394,23 @@ pub fn deep_clone_data_value(v: &Value) -> Value {
                 // every value read are SoA-first, so the per-element boxed
                 // copy would be pure waste (1M u8 clone: ~5ms → ~0.3ms).
                 if let Some(soa) = &a.scalar_soa {
-                    Value::Ref(crate::value::Value::register_arc(std::sync::Arc::new(HeapObj::Array(ArrayValue {
-                        elements: Vec::new(),
-                        fixed_size: a.fixed_size,
-                        elem_is_ref: a.elem_is_ref,
-                        scalar_soa: Some(soa.clone()),
-                    }))))
+                    Value::Ref(crate::value::Value::register_arc(std::sync::Arc::new(
+                        HeapObj::Array(ArrayValue {
+                            elements: Vec::new(),
+                            fixed_size: a.fixed_size,
+                            elem_is_ref: a.elem_is_ref,
+                            scalar_soa: Some(soa.clone()),
+                        }),
+                    )))
                 } else {
-                    Value::Ref(crate::value::Value::register_arc(std::sync::Arc::new(HeapObj::Array(ArrayValue {
-                        elements: a.elements.iter().map(deep_clone_data_value).collect(),
-                        fixed_size: a.fixed_size,
-                        elem_is_ref: a.elem_is_ref,
-                        scalar_soa: None,
-                    }))))
+                    Value::Ref(crate::value::Value::register_arc(std::sync::Arc::new(
+                        HeapObj::Array(ArrayValue {
+                            elements: a.elements.iter().map(deep_clone_data_value).collect(),
+                            fixed_size: a.fixed_size,
+                            elem_is_ref: a.elem_is_ref,
+                            scalar_soa: None,
+                        }),
+                    )))
                 }
             }
             _ => v.clone(),

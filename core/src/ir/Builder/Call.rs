@@ -99,7 +99,12 @@ impl<'a> IrBuilder<'a> {
     /// Unlike `make_call_by_name`: the target subgraph id is looked up at runtime from the
     /// TraitVal's vtable rather than bound at compile time. Used when a For-loop iterable is a
     /// trait value (`Iterator<T>`).
-    pub(super) fn make_vtable_call(&mut self, recv_node: NodeId, trait_name: &str, method_name: &str) -> NodeId {
+    pub(super) fn make_vtable_call(
+        &mut self,
+        recv_node: NodeId,
+        trait_name: &str,
+        method_name: &str,
+    ) -> NodeId {
         let inputs_offset = self.graph.inputs_pool.push(&[recv_node]);
         let call_node = self.graph.add_node(Node {
             kind: NodeKind::Call,
@@ -107,14 +112,21 @@ impl<'a> IrBuilder<'a> {
             inputs_offset,
             compute_fn: CF_CALL_LAUNCH,
         });
-        let method_idx = self.sema.get_trait_def(trait_name)
-            .and_then(|td| td.methods.iter().position(|m| m.name.as_ref() == method_name))
+        let method_idx = self
+            .sema
+            .get_trait_def(trait_name)
+            .and_then(|td| {
+                td.methods
+                    .iter()
+                    .position(|m| m.name.as_ref() == method_name)
+            })
             .map(|i| i as u16);
         match method_idx {
             Some(idx) => self.graph.set_vtable_call(call_node, idx),
             None => self.errors.push(format!(
                 "internal: trait method '{}' not found in trait '{}' for vtable dispatch",
-                method_name, trait_name)),
+                method_name, trait_name
+            )),
         }
         call_node
     }
@@ -130,10 +142,8 @@ impl<'a> IrBuilder<'a> {
         ctor_name: &str,
         args_len: usize,
     ) -> Option<TypeFieldInfo> {
-        let ckey = crate::sema::Sema::module_expr_key(
-            self.expr_key_module(),
-            call_expr_id.0 as u64,
-        );
+        let ckey =
+            crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
         let &sym = self.sema.ctor_resolutions.get(&ckey)?;
         let canonical = self.sema.symbols.resolve(sym);
         let idx = self.sema.type_def_idx(canonical)?;
@@ -147,6 +157,15 @@ impl<'a> IrBuilder<'a> {
                     .iter()
                     .find(|cc| cc.field_type_reprs.len() == args_len)
             })?;
+        self.ctor_field_info(ctor)
+    }
+
+    pub(super) fn ctor_field_info(
+        &self,
+        ctor: &crate::sema::Sema::CtorDefInfo,
+    ) -> Option<TypeFieldInfo> {
+        let idx = self.sema.type_def_idx(&ctor.type_name)?;
+        let def = self.sema.type_defs.get(&idx)?;
         let kind = match def.kind {
             crate::sema::Sema::TypeDefKind::Adt => RecordLitKind::Adt,
             crate::sema::Sema::TypeDefKind::Record => RecordLitKind::Record,
@@ -175,6 +194,34 @@ impl<'a> IrBuilder<'a> {
         })
     }
 
+    // Both direct calls and constructor closures must use the same field
+    // order, runtime tag and scalar storage layout.
+    pub(super) fn emit_constructor(
+        &mut self,
+        info: TypeFieldInfo,
+        name: &str,
+        inputs: &[NodeId],
+    ) -> NodeId {
+        let inputs_offset = self.graph.inputs_pool.push(inputs);
+        let node = self.graph.add_node(Node {
+            kind: NodeKind::BinOp,
+            input_count: inputs.len() as u8,
+            inputs_offset,
+            compute_fn: CF_RECORD_CONSTRUCT,
+        });
+        self.graph.set_record_lit_info(
+            node,
+            RecordLitInfo {
+                type_name: info.type_name,
+                field_names: info.field_names.into_iter().map(Some).collect(),
+                constructor: name.to_string(),
+                kind: info.kind,
+                field_tags: info.field_tags,
+            },
+        );
+        node
+    }
+
     /// Compile a function call.
     ///
     /// If the callee is a known function name -> Call node + set_call_target.
@@ -188,26 +235,71 @@ impl<'a> IrBuilder<'a> {
         // Generic calls prefer the monomorphization-instance path: inline expansion does not handle
         // type-parameter substitution, so inlining a generic function would leave type parameter T
         // unresolved to a concrete type in the body.
-        let call_inst_key = crate::sema::Sema::module_expr_key(
-            self.expr_key_module(),
-            call_expr_id.0 as u64,
-        );
+        let call_inst_key =
+            crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
         let inst_id = self.call_instance(call_inst_key);
         let is_generic_call = inst_id.is_some();
         let paired_target = self.sema.paired_call_targets.get(&call_inst_key).cloned();
+
+        // A directly called module alias selects its original same-named
+        // function. Bind before any bare-name builtin, constructor or partial
+        // application lookup can mistake the alias for a different declaration.
+        let callee_key =
+            crate::sema::Sema::module_expr_key(self.expr_key_module(), callee.0 as u64);
+        if let Some(owner) = self.sema.module_func_call_targets.get(&callee_key) {
+            let member = owner.rsplit('.').next().unwrap_or(owner);
+            if self.internal_access_blocked(member) {
+                self.errors.push(self.internal_access_diag(member));
+                return self.compile_void_const();
+            }
+            let full = format!("{owner}.{member}");
+            let instance = inst_id.map(|id| format!("{member}#{id}"));
+            let target = instance
+                .as_deref()
+                .and_then(|mangled| self.func_subgraphs.get(mangled))
+                .or_else(|| self.func_subgraphs.get(&full))
+                .copied();
+            let Some(target) = target else {
+                self.errors.push(format!(
+                    "module function target '{full}' was not registered"
+                ));
+                return self.compile_void_const();
+            };
+            let mut inputs = Vec::with_capacity(args.len() + 1);
+            for &arg in args {
+                inputs.push(self.compile_subexpr(arg));
+            }
+            if let Some(eff) = self.current_effect {
+                inputs.push(eff);
+            }
+            let node = self.make_call(target, &inputs);
+            if self.in_tail_position && !self.graph.subgraphs[target.0 as usize].has_suspend {
+                self.graph.set_tail_call(node);
+            }
+            return node;
+        }
 
         // -- Inline expansion: call sites flagged by the analyzer compile the callee body directly instead of launching a subgraph --
         // pure function + small body + non-recursive -> bind actuals to formals, compile body, avoid call overhead
         // generic calls skip inlining (type parameters need replacement via the monomorph instance subgraph)
         if !is_generic_call && paired_target.is_none() {
             if let Some(callee_func) = self.inline_target(call_expr_id) {
-                if let crate::ast::Ast::Decl::FunDecl { params, body, name, return_type, .. } =
-                    &self.current_module().declarations[callee_func.0 as usize].node
+                if let crate::ast::Ast::Decl::FunDecl {
+                    params,
+                    body,
+                    name,
+                    return_type,
+                    ..
+                } = &self.current_module().declarations[callee_func.0 as usize].node
                 {
                     let module = self.current_module();
-                    let returns_throw = self.sema.get_func_sig_in(module.name, name)
+                    let returns_throw = self
+                        .sema
+                        .get_func_sig_in(module.name, name)
                         .map(|sig| self.handle_returns_throw(sig.return_type))
-                        .unwrap_or_else(|| Self::type_ref_returns_throw(&module.arena, *return_type));
+                        .unwrap_or_else(|| {
+                            Self::type_ref_returns_throw(&module.arena, *return_type)
+                        });
                     return self.compile_inline_expansion(*body, params, args, returns_throw);
                 }
             }
@@ -260,11 +352,13 @@ impl<'a> IrBuilder<'a> {
             if !self.func_subgraphs.contains_key(*name) {
                 // A user constructor resolved by sema takes precedence over
                 // a built-in with the same spelling, such as Err.
-                if let Some(lower) = BUILTIN_CTORS.iter()
+                if let Some(lower) = BUILTIN_CTORS
+                    .iter()
                     .find_map(|(n, l)| (*n == *name).then_some(l))
                     .filter(|_| {
                         let key = crate::sema::Sema::module_expr_key(
-                            self.expr_key_module(), call_expr_id.0 as u64,
+                            self.expr_key_module(),
+                            call_expr_id.0 as u64,
                         );
                         !self.sema.ctor_resolutions.contains_key(&key)
                     })
@@ -286,7 +380,8 @@ impl<'a> IrBuilder<'a> {
                         }
                         // Err(...) -> first record_construct, then wrap with throw_err (idx 45)
                         BuiltinCtorLower::Err => {
-                            let inner = self.compile_record_like(crate::ir::Compute::CTOR_ERR, args);
+                            let inner =
+                                self.compile_record_like(crate::ir::Compute::CTOR_ERR, args);
                             let inputs_offset = self.graph.inputs_pool.push(&[inner]);
                             self.graph.add_node(Node {
                                 kind: NodeKind::Call,
@@ -316,34 +411,37 @@ impl<'a> IrBuilder<'a> {
 
         // Type constructor / ADT / Newtype constructor detection: callee is an Ident and not a known function
         if let crate::ast::Ast::Expr::Ident(name) = &callee_expr.node {
-            if !self.func_subgraphs.contains_key(*name) {
-                // S2 (NAME_RESOLUTION_PLAN): sema already made the ONE resolution
-                // decision for this construct (recorded on the call expr as the
-                // constructed type's canonical Sym). Consume it first — the
-                // string-keyed scope lookups below (bare-name, first-wins,
-                // registration-order-sensitive) are a FALLBACK whose hits are
-                // measured via S2 tracing (2026-08 campaigns); the bug classes they caused
-                // (empty field tables from variant/type name collisions, std
-                // bare-name hijacks) are bypassed entirely on the ID path.
-                let tf_info: Option<TypeFieldInfo> =
-                    self.ctor_tf_info_from_resolution(call_expr_id, name, args.len());
-                let s2_hit = tf_info.is_some();
-                // String-path fallback (S1-era): bare-name scope layers, then the
-                // ctor table with arity correction。测量口径:仅当字符串路径
-                // 真正产出构造条目(而非普通函数调用落空)才计回退命中。
-                let mut tf_info = match tf_info {
-                    Some(info) => Some(info),
-                    None => self
-                        .lookup_type_field_names(name)
-                        .or_else(|| self.lookup_constructor_field_names(name)),
-                };
-                if !s2_hit && tf_info.is_some() {
-                }
-                if let Some(info) = tf_info.as_ref() {
-                    if info.field_names.len() != args.len() && !args.is_empty() {
-                        if let Some(exact) = self.lookup_ctor_info_by_arity(name, args.len()) {
-                            tf_info = Some(exact);
-                        }
+            let module = self.expr_key_module();
+            let selected = self.sema.selected_constructor(module, name);
+            let imported = self.sema.get_import_alias(module, name).is_some();
+            // A module alias used in call position can select the constructor
+            // named after the original module. The alias is never a runtime tag.
+            let namespace_ctor = self
+                .sema
+                .module_aliases
+                .get(module)
+                .and_then(|aliases| aliases.get(*name))
+                .filter(|_| self.sema.ctor_resolutions.contains_key(&call_inst_key))
+                .and_then(|path| path.rsplit('.').next());
+            if namespace_ctor.is_some()
+                || selected.is_some()
+                || (!imported && !self.func_subgraphs.contains_key(*name))
+            {
+                let name = namespace_ctor
+                    .unwrap_or_else(|| selected.map_or(*name, |ctor| ctor.name.as_ref()));
+                let mut tf_info = self
+                    .ctor_tf_info_from_resolution(call_expr_id, name, args.len())
+                    .or_else(|| selected.and_then(|ctor| self.ctor_field_info(ctor)))
+                    .or_else(|| self.lookup_type_field_names(name))
+                    .or_else(|| self.lookup_constructor_field_names(name));
+                if selected.is_none()
+                    && !args.is_empty()
+                    && tf_info
+                        .as_ref()
+                        .is_some_and(|info| info.field_names.len() != args.len())
+                {
+                    if let Some(exact) = self.lookup_ctor_info_by_arity(name, args.len()) {
+                        tf_info = Some(exact);
                     }
                 }
                 if let Some(info) = tf_info {
@@ -352,21 +450,7 @@ impl<'a> IrBuilder<'a> {
                     for &arg in args {
                         inputs.push(self.compile_subexpr(arg));
                     }
-                    let inputs_offset = self.graph.inputs_pool.push(&inputs);
-                    let node = self.graph.add_node(Node {
-                        kind: NodeKind::BinOp,
-                        input_count: inputs.len() as u8,
-                        inputs_offset,
-                        compute_fn: CF_RECORD_CONSTRUCT, // record_construct
-                    });
-                    self.graph.set_record_lit_info(node, RecordLitInfo {
-                        type_name: info.type_name.clone(),
-                        field_names: info.field_names.into_iter().map(Some).collect(),
-                        constructor: name.to_string(),
-                        kind: info.kind,
-                        field_tags: info.field_tags.clone(),
-                    });
-                    return node;
+                    return self.emit_constructor(info, name, &inputs);
                 }
             }
         }
@@ -414,7 +498,8 @@ impl<'a> IrBuilder<'a> {
                         inputs_offset,
                         compute_fn: CF_CLOSURE_CALL, // compute_closure_call
                     });
-                    self.graph.set_closure_call_arg_count(call_node, args.len() as u8);
+                    self.graph
+                        .set_closure_call_arg_count(call_node, args.len() as u8);
                     return call_node;
                 }
             }
@@ -481,10 +566,13 @@ impl<'a> IrBuilder<'a> {
                             inputs_offset,
                             compute_fn: CF_PARTIAL_CONSTRUCT, // compute_partial_construct
                         });
-                        self.graph.set_partial_info(partial_node, PartialInfo {
-                            subgraph_id: target_sg,
-                            bound_count: args.len() as u8,
-                        });
+                        self.graph.set_partial_info(
+                            partial_node,
+                            PartialInfo {
+                                subgraph_id: target_sg,
+                                bound_count: args.len() as u8,
+                            },
+                        );
                         return partial_node;
                     }
                 }
@@ -512,7 +600,8 @@ impl<'a> IrBuilder<'a> {
                 inputs_offset,
                 compute_fn: CF_CLOSURE_CALL, // compute_closure_call
             });
-            self.graph.set_closure_call_arg_count(call_node, args.len() as u8);
+            self.graph
+                .set_closure_call_arg_count(call_node, args.len() as u8);
             return call_node;
         }
 
@@ -527,74 +616,72 @@ impl<'a> IrBuilder<'a> {
             if let Some(ctx) = &self.tail_rec_ctx.clone() {
                 if let crate::ast::Ast::Expr::Ident(name) = &callee_expr.node {
                     if *name == ctx.self_name {
-                    // L3' slot transport: the rec args were hoisted into the
-                    // while frame at transform time and ride PARAM slots via
-                    // ResetPlan carries — lower the call itself to a bare
-                    // void node. No stores, no Continue barrier: the while
-                    // loop's normal body completion IS the continue signal.
-                    if !ctx.slot_params.is_empty() {
-                        return self.compile_void_const();
-                    }
-                    // Compile all actual-argument expressions (evaluate first, then store, to avoid races between parameters)
-                    let arg_nodes: Vec<NodeId> = args
-                        .iter()
-                        .map(|&a| self.compile_subexpr(a))
-                        .collect();
-                    // B2: store each actual through the parameter-register Cell
-                    // (CF_DEREF_WRITE). Barrier mechanism mirrors the old
-                    // WriteBack chain: the first store depends on all arg_nodes
-                    // (all actuals finish evaluating before any store executes —
-                    // `self(a, a+1)` must not read an already-updated cell);
-                    // subsequent stores chain-depend on the previous store.
-                    // Inputs past [cell, value] are ordering-only deps (the
-                    // compute fn reads inputs[0..2]) — same convention as the
-                    // assignment path's trailing effect input.
-                    let mut last_store: Option<NodeId> = None;
-                    for (i, &arg_node) in arg_nodes.iter().enumerate() {
-                        if i < ctx.param_cells.len() {
-                            let mut store_inputs = vec![ctx.param_cells[i], arg_node];
-                            if i == 0 {
-                                // First store: a barrier depending on all other arg_nodes
-                                for &other in &arg_nodes[1..] {
-                                    store_inputs.push(other);
-                                }
-                            } else if let Some(prev_store) = last_store {
-                                // Subsequent stores: depend on the previous store (chain ordering)
-                                store_inputs.push(prev_store);
-                            }
-                            let store_off = self.graph.inputs_pool.push(&store_inputs);
-                            let store_node = self.graph.add_node(Node {
-                                kind: NodeKind::BinOp,
-                                input_count: store_inputs.len() as u8,
-                                inputs_offset: store_off,
-                                compute_fn: CF_DEREF_WRITE,
-                            });
-                            self.track_cell_store(ctx.param_cells[i], arg_node);
-                            self.current_effect = Some(store_node);
-                            last_store = Some(store_node);
+                        // L3' slot transport: the rec args were hoisted into the
+                        // while frame at transform time and ride PARAM slots via
+                        // ResetPlan carries — lower the call itself to a bare
+                        // void node. No stores, no Continue barrier: the while
+                        // loop's normal body completion IS the continue signal.
+                        if !ctx.slot_params.is_empty() {
+                            return self.compile_void_const();
                         }
-                    }
-                    // Continue barrier (terminates the body-sg frame; the loop
-                    // re-evaluates the condition against the updated cells).
-                    let barrier_dep = match last_store {
-                        Some(s) => s,
-                        None => match self.current_effect {
-                            Some(eff) => eff,
-                            None => {
-                                let off = self.graph.inputs_pool.push(&[]);
-                                self.graph.add_node(Node {
-                                    kind: NodeKind::Const,
-                                    input_count: 0,
-                                    inputs_offset: off,
-                                    compute_fn: CF_NOOP,
-                                })
+                        // Compile all actual-argument expressions (evaluate first, then store, to avoid races between parameters)
+                        let arg_nodes: Vec<NodeId> =
+                            args.iter().map(|&a| self.compile_subexpr(a)).collect();
+                        // B2: store each actual through the parameter-register Cell
+                        // (CF_DEREF_WRITE). Barrier mechanism mirrors the old
+                        // WriteBack chain: the first store depends on all arg_nodes
+                        // (all actuals finish evaluating before any store executes —
+                        // `self(a, a+1)` must not read an already-updated cell);
+                        // subsequent stores chain-depend on the previous store.
+                        // Inputs past [cell, value] are ordering-only deps (the
+                        // compute fn reads inputs[0..2]) — same convention as the
+                        // assignment path's trailing effect input.
+                        let mut last_store: Option<NodeId> = None;
+                        for (i, &arg_node) in arg_nodes.iter().enumerate() {
+                            if i < ctx.param_cells.len() {
+                                let mut store_inputs = vec![ctx.param_cells[i], arg_node];
+                                if i == 0 {
+                                    // First store: a barrier depending on all other arg_nodes
+                                    for &other in &arg_nodes[1..] {
+                                        store_inputs.push(other);
+                                    }
+                                } else if let Some(prev_store) = last_store {
+                                    // Subsequent stores: depend on the previous store (chain ordering)
+                                    store_inputs.push(prev_store);
+                                }
+                                let store_off = self.graph.inputs_pool.push(&store_inputs);
+                                let store_node = self.graph.add_node(Node {
+                                    kind: NodeKind::BinOp,
+                                    input_count: store_inputs.len() as u8,
+                                    inputs_offset: store_off,
+                                    compute_fn: CF_DEREF_WRITE,
+                                });
+                                self.track_cell_store(ctx.param_cells[i], arg_node);
+                                self.current_effect = Some(store_node);
+                                last_store = Some(store_node);
                             }
-                        },
-                    };
-                    let barrier = self.make_continue_barrier(barrier_dep);
-                    self.current_effect = Some(barrier);
-                    // Return the barrier node (after body_sg completes, reset_loop_iteration automatically jumps back)
-                    return barrier;
+                        }
+                        // Continue barrier (terminates the body-sg frame; the loop
+                        // re-evaluates the condition against the updated cells).
+                        let barrier_dep = match last_store {
+                            Some(s) => s,
+                            None => match self.current_effect {
+                                Some(eff) => eff,
+                                None => {
+                                    let off = self.graph.inputs_pool.push(&[]);
+                                    self.graph.add_node(Node {
+                                        kind: NodeKind::Const,
+                                        input_count: 0,
+                                        inputs_offset: off,
+                                        compute_fn: CF_NOOP,
+                                    })
+                                }
+                            },
+                        };
+                        let barrier = self.make_continue_barrier(barrier_dep);
+                        self.current_effect = Some(barrier);
+                        // Return the barrier node (after body_sg completes, reset_loop_iteration automatically jumps back)
+                        return barrier;
                     }
                 }
             }
@@ -615,7 +702,9 @@ impl<'a> IrBuilder<'a> {
                         if let Some(&mapped) = ctx.call_result_map.get(&call_expr_id) {
                             if mapped == RESULT_CELL_MARKER {
                                 let (lc, lo) = match self.current_effect {
-                                    Some(eff) => (2, self.graph.inputs_pool.push(&[ctx.result_cell, eff])),
+                                    Some(eff) => {
+                                        (2, self.graph.inputs_pool.push(&[ctx.result_cell, eff]))
+                                    }
                                     None => (1, self.graph.inputs_pool.push(&[ctx.result_cell])),
                                 };
                                 let load = self.graph.add_node(Node {
@@ -637,10 +726,8 @@ impl<'a> IrBuilder<'a> {
                         // Save current_effect: compile_subexpr may modify it;
                         // restore after compiling the actuals to ensure the store chain starts from the correct effect.
                         let saved_effect = self.current_effect;
-                        let arg_nodes: Vec<NodeId> = args
-                            .iter()
-                            .map(|&a| self.compile_subexpr(a))
-                            .collect();
+                        let arg_nodes: Vec<NodeId> =
+                            args.iter().map(|&a| self.compile_subexpr(a)).collect();
                         self.current_effect = saved_effect;
 
                         let stride = ctx.stride;
@@ -681,15 +768,18 @@ impl<'a> IrBuilder<'a> {
                             let offset = self.make_i32_const(i as i32);
                             let idx = self.make_binop(base_cont, offset, CF_ADD_I32);
                             let store = self.make_array_store(stack_node, idx, ctx.param_nodes[i]);
-                            self.current_effect = Some(self.chain_effects(self.current_effect, store));
+                            self.current_effect =
+                                Some(self.chain_effects(self.current_effect, store));
                         }
                         // stack[base_cont + P] = state_after (current state + 1)
                         let state_after = self.make_i32_const((current_state + 1) as i32);
                         let state_offset_cont = self.make_i32_const(param_count as i32);
-                        let state_idx_cont = self.make_binop(base_cont, state_offset_cont, CF_ADD_I32);
+                        let state_idx_cont =
+                            self.make_binop(base_cont, state_offset_cont, CF_ADD_I32);
                         let state_store_cont =
                             self.make_array_store(stack_node, state_idx_cont, state_after);
-                        self.current_effect = Some(self.chain_effects(self.current_effect, state_store_cont));
+                        self.current_effect =
+                            Some(self.chain_effects(self.current_effect, state_store_cont));
                         // stack[base_cont + P + 1..P + 1 + num_saved] = saved values
                         // For state S: slot j = saved_nodes[j] (j < S-1), result-load (j == S-1), 0 (j >= S)
                         // The result-load reads the result Cell HERE (this state sg):
@@ -708,8 +798,16 @@ impl<'a> IrBuilder<'a> {
                                         Some(l) => l,
                                         None => {
                                             let (lc, lo) = match self.current_effect {
-                                                Some(eff) => (2, self.graph.inputs_pool.push(&[ctx.result_cell, eff])),
-                                                None => (1, self.graph.inputs_pool.push(&[ctx.result_cell])),
+                                                Some(eff) => (
+                                                    2,
+                                                    self.graph
+                                                        .inputs_pool
+                                                        .push(&[ctx.result_cell, eff]),
+                                                ),
+                                                None => (
+                                                    1,
+                                                    self.graph.inputs_pool.push(&[ctx.result_cell]),
+                                                ),
                                             };
                                             let l = self.graph.add_node(Node {
                                                 kind: NodeKind::UnOp,
@@ -727,7 +825,8 @@ impl<'a> IrBuilder<'a> {
                                 zero_saved
                             };
                             let store = self.make_array_store(stack_node, idx, val);
-                            self.current_effect = Some(self.chain_effects(self.current_effect, store));
+                            self.current_effect =
+                                Some(self.chain_effects(self.current_effect, store));
                         }
 
                         // Push sub-task frame (top of stack; read first on pop)
@@ -736,20 +835,24 @@ impl<'a> IrBuilder<'a> {
                             let offset = self.make_i32_const(i as i32);
                             let idx = self.make_binop(base_task, offset, CF_ADD_I32);
                             let store = self.make_array_store(stack_node, idx, arg_nodes[i]);
-                            self.current_effect = Some(self.chain_effects(self.current_effect, store));
+                            self.current_effect =
+                                Some(self.chain_effects(self.current_effect, store));
                         }
                         // stack[base_task + P] = 0 (INIT state)
                         let state_offset_task = self.make_i32_const(param_count as i32);
-                        let state_idx_task = self.make_binop(base_task, state_offset_task, CF_ADD_I32);
+                        let state_idx_task =
+                            self.make_binop(base_task, state_offset_task, CF_ADD_I32);
                         let state_store_task =
                             self.make_array_store(stack_node, state_idx_task, zero_saved);
-                        self.current_effect = Some(self.chain_effects(self.current_effect, state_store_task));
+                        self.current_effect =
+                            Some(self.chain_effects(self.current_effect, state_store_task));
                         // stack[base_task + P + 1..P + 1 + max_saved] = 0
                         for j in 0..max_saved {
                             let offset = self.make_i32_const((param_count + 1 + j) as i32);
                             let idx = self.make_binop(base_task, offset, CF_ADD_I32);
                             let store = self.make_array_store(stack_node, idx, zero_saved);
-                            self.current_effect = Some(self.chain_effects(self.current_effect, store));
+                            self.current_effect =
+                                Some(self.chain_effects(self.current_effect, store));
                         }
 
                         // sp = sp + 2 through the Cell (chained into effect to ensure it runs after all stores)
@@ -800,7 +903,9 @@ impl<'a> IrBuilder<'a> {
         // `resolve_func`): current-module mangled → generic instance →
         // package key → bare (builtin/user only, collision-checked).
         if let crate::ast::Ast::Expr::Ident(name) = &callee_expr.node {
-            let paired_async = paired_target.as_ref().is_some_and(|target| target.ends_with("$async"));
+            let paired_async = paired_target
+                .as_ref()
+                .is_some_and(|target| target.ends_with("$async"));
             let mode_suffix = if paired_async { "$async" } else { "" };
             let mangled = inst_id.map(|id| format!("{}{}#{}", name, mode_suffix, id));
             // S2c: sema's selective-import ruling is AUTHORITATIVE for bare
@@ -828,21 +933,31 @@ impl<'a> IrBuilder<'a> {
             }
             let resolved: Option<Result<SubGraphId, String>> = if let Some(target) = paired_target {
                 let target_key = mangled.as_deref().unwrap_or(target.as_ref());
-                self.func_subgraphs.get(target_key).copied().map(Ok).or_else(|| {
-                    Some(Err(format!("paired function target '{}' was not registered", target_key)))
-                })
-            } else { match bare_sema_target {
-                Some((_, _, sg)) => {
-                    Some(Ok(sg))
+                self.func_subgraphs
+                    .get(target_key)
+                    .copied()
+                    .map(Ok)
+                    .or_else(|| {
+                        Some(Err(format!(
+                            "paired function target '{}' was not registered",
+                            target_key
+                        )))
+                    })
+            } else {
+                match bare_sema_target {
+                    Some((_, _, sg)) => Some(Ok(sg)),
+                    None => self.resolve_func("compile_call", name, mangled.as_deref(), None),
                 }
-                None => self.resolve_func("compile_call", name, mangled.as_deref(), None),
-            }};
+            };
             match resolved {
                 Some(Ok(target_sg)) => {
                     self.graph.set_call_target(call_node, target_sg);
                     // is_async is derived at runtime by compute_call_launch from has_suspend;
                     // here we only check has_suspend to decide whether the call can be marked tail.
-                    let is_async = self.graph.subgraphs.get(target_sg.0 as usize)
+                    let is_async = self
+                        .graph
+                        .subgraphs
+                        .get(target_sg.0 as usize)
                         .is_some_and(|sg| sg.has_suspend);
                     // Tail-call marker: tail position + sync function + has call_target -> runtime switch_subgraph frame reuse
                     if self.in_tail_position && !is_async {
@@ -858,11 +973,10 @@ impl<'a> IrBuilder<'a> {
                 // with a qualified-name suggestion when one exists (std
                 // functions have no bare slot, so a bare std call lands here).
                 None => {
-                    let mut quals: Vec<&String> = self.func_subgraphs
+                    let mut quals: Vec<&String> = self
+                        .func_subgraphs
                         .keys()
-                        .filter(|k| {
-                            k.rsplit_once('.').map(|(_, f)| f == *name).unwrap_or(false)
-                        })
+                        .filter(|k| k.rsplit_once('.').map(|(_, f)| f == *name).unwrap_or(false))
                         .collect();
                     quals.sort();
                     let hint = if quals.is_empty() {
@@ -870,7 +984,11 @@ impl<'a> IrBuilder<'a> {
                     } else {
                         format!(
                             " (did you mean {}?)",
-                            quals.iter().map(|q| q.as_str()).collect::<Vec<_>>().join(" / ")
+                            quals
+                                .iter()
+                                .map(|q| q.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" / ")
                         )
                     };
                     self.errors.push(format!(
@@ -1013,10 +1131,7 @@ impl<'a> IrBuilder<'a> {
             gate_node,
             GateBranches {
                 condition_input: cond_node,
-                branches: vec![
-                    (true, body_sg, body_inputs),
-                    (false, void_sg, Vec::new()),
-                ],
+                branches: vec![(true, body_sg, body_inputs), (false, void_sg, Vec::new())],
                 capture: true,
             },
         );
@@ -1030,7 +1145,11 @@ impl<'a> IrBuilder<'a> {
     /// (`ctor_def_index`: bare ctor name → (type_idx << 16 | ctor_idx)).
     /// Returns the field list of the first constructor whose field count
     /// equals `arity`, keyed by canonical type name.
-    pub(super) fn lookup_ctor_info_by_arity(&self, name: &str, arity: usize) -> Option<TypeFieldInfo> {
+    pub(super) fn lookup_ctor_info_by_arity(
+        &self,
+        name: &str,
+        arity: usize,
+    ) -> Option<TypeFieldInfo> {
         let packed_list = self.sema.ctor_def_list(name)?;
         for &packed in packed_list.iter() {
             let type_idx = (packed >> 16) as u16;
@@ -1053,8 +1172,8 @@ impl<'a> IrBuilder<'a> {
                     field_names,
                     type_name: ctor.type_name.to_string(),
                     kind,
-                field_tags: Vec::new(),
-});
+                    field_tags: Vec::new(),
+                });
             }
         }
         None
@@ -1076,7 +1195,10 @@ impl<'a> IrBuilder<'a> {
     /// Look up the field info of a specified constructor in a multi-constructor ADT.
     ///
     /// Uniformly searches layer by layer through type_scope_stack (top-level + nested types share the same lookup path).
-    pub(super) fn lookup_constructor_field_names(&self, constructor_name: &str) -> Option<TypeFieldInfo> {
+    pub(super) fn lookup_constructor_field_names(
+        &self,
+        constructor_name: &str,
+    ) -> Option<TypeFieldInfo> {
         self.lookup_type_fields(constructor_name)
     }
 
@@ -1089,7 +1211,9 @@ impl<'a> IrBuilder<'a> {
         ctor_name: &str,
     ) -> Option<(String, String, Vec<Option<String>>, RecordLitKind, bool)> {
         // Module-scoped: the AST type segment resolves to its canonical key.
-        let canonical = self.sema.resolve_type_key_in(self.current_module().name, type_name);
+        let canonical = self
+            .sema
+            .resolve_type_key_in(self.current_module().name, type_name);
         let type_idx = self.sema.type_def_idx(&canonical)?;
         let type_def = &self.sema.type_defs[&type_idx];
         let ctor = type_def
@@ -1120,13 +1244,23 @@ impl<'a> IrBuilder<'a> {
     /// Check whether a function name is an @extern("C") function (has extern_c_body).
     pub(super) fn is_extern_c_func(&self, name: &str) -> bool {
         let caller = self.current_module();
-        if !caller.name.starts_with("std/") && !caller.name.starts_with("builtin/") {
+        if !caller.name.starts_with("std/")
+            && !caller.name.starts_with("builtin/")
+            && !caller.name.starts_with("runtime/abi/")
+        {
             return false;
         }
         self.builtin_modules.iter().any(|m| {
-            crate::module::StdlibEmbed::is_primitive(m.name) && m.find_function(name).is_some_and(|d| {
-                matches!(d.node, crate::ast::Ast::Decl::FunDecl { extern_c_body: Some(_), .. })
-            })
+            crate::module::StdlibEmbed::is_abi_module(m.name)
+                && m.find_function(name).is_some_and(|d| {
+                    matches!(
+                        d.node,
+                        crate::ast::Ast::Decl::FunDecl {
+                            extern_c_body: Some(_),
+                            ..
+                        }
+                    )
+                })
         })
     }
 
@@ -1148,9 +1282,18 @@ impl<'a> IrBuilder<'a> {
         use crate::ast::Ast::Decl;
         let mut params = Vec::new();
         let mut ret = crate::ffi::Abi::AbiType::Void;
-        for m in self.builtin_modules.iter().filter(|m| crate::module::StdlibEmbed::is_primitive(m.name)) {
+        for m in self
+            .builtin_modules
+            .iter()
+            .filter(|m| crate::module::StdlibEmbed::is_abi_module(m.name))
+        {
             if let Some(d) = m.find_function(name) {
-                if let Decl::FunDecl { params: decl_params, return_type, .. } = &d.node {
+                if let Decl::FunDecl {
+                    params: decl_params,
+                    return_type,
+                    ..
+                } = &d.node
+                {
                     // Use THIS module's arena (m.arena), not self.module.arena — stdlib functions
                     // have their TypeRefs in the builtin module's arena.
                     let arena = &m.arena;
@@ -1246,30 +1389,34 @@ impl<'a> IrBuilder<'a> {
     ///   MethodSigInfo.intrinsic and lowered directly to a compute_fn node
     /// - type/trait methods are compiled into Call nodes, looking up method_subgraphs via (type_id, method_idx)
     /// Whether walking `name`'s FIRST-base links (the layout-prefix chain)
-/// reaches `ancestor` (exclusive of `name` itself).
-fn first_base_chain_reaches(
-    sema: &crate::sema::Sema::SemaResult,
-    name: &str,
-    ancestor: &str,
-) -> bool {
-    let mut current: Option<Box<str>> = Some(name.into());
-    let mut hops = 0usize;
-    while let Some(cn) = current {
-        if hops > 64 {
-            return false;
+    /// reaches `ancestor` (exclusive of `name` itself).
+    fn first_base_chain_reaches(
+        sema: &crate::sema::Sema::SemaResult,
+        name: &str,
+        ancestor: &str,
+    ) -> bool {
+        let mut current: Option<Box<str>> = Some(name.into());
+        let mut hops = 0usize;
+        while let Some(cn) = current {
+            if hops > 64 {
+                return false;
+            }
+            let Some(def) = sema.get_type_def(cn.as_ref()) else {
+                return false;
+            };
+            let Some(first) = def.bases.first() else {
+                return false;
+            };
+            if first.as_ref() == ancestor {
+                return true;
+            }
+            current = Some(first.clone());
+            hops += 1;
         }
-        let Some(def) = sema.get_type_def(cn.as_ref()) else { return false };
-        let Some(first) = def.bases.first() else { return false };
-        if first.as_ref() == ancestor {
-            return true;
-        }
-        current = Some(first.clone());
-        hops += 1;
+        false
     }
-    false
-}
 
-pub(super) fn compile_method_call(
+    pub(super) fn compile_method_call(
         &mut self,
         call_expr_id: crate::ast::Ast::ExprId,
         recv: crate::ast::Ast::ExprId,
@@ -1282,10 +1429,8 @@ pub(super) fn compile_method_call(
         // never compiled as a value node. embed requires a string literal so
         // the file can be captured into the artifact's resources at build time.
         if let crate::ast::Ast::Expr::Ident("Lib") = &self.current_module().arena.expr(recv).node {
-            let recv_key = crate::sema::Sema::module_expr_key(
-                self.expr_key_module(),
-                recv.0 as u64,
-            );
+            let recv_key =
+                crate::sema::Sema::module_expr_key(self.expr_key_module(), recv.0 as u64);
             if self.sema.module_func_recv_exprs.contains(&recv_key)
                 && (method == "open" || method == "embed")
             {
@@ -1360,7 +1505,9 @@ pub(super) fn compile_method_call(
         }
 
         // Qualified-name constructor: Type.Ctor(args) (constructor with parameters)
-        if let crate::ast::Ast::Expr::Ident(type_name) = &self.current_module().arena.expr(recv).node {
+        if let crate::ast::Ast::Expr::Ident(type_name) =
+            &self.current_module().arena.expr(recv).node
+        {
             if let Some((ctor_type_name, ctor_name, field_names, kind, is_nullary)) =
                 self.check_qualified_ctor_ir(type_name, method)
             {
@@ -1376,21 +1523,24 @@ pub(super) fn compile_method_call(
                         inputs_offset,
                         compute_fn: CF_RECORD_CONSTRUCT,
                     });
-                    self.graph.set_record_lit_info(node, RecordLitInfo {
-                        type_name: ctor_type_name,
-                        field_names,
-                        constructor: ctor_name,
-                        kind,
-                        // 乙②: storage tags from static arg types.
-                        field_tags: args
-                            .iter()
-                            .map(|a| {
-                                self.expr_type_name(*a)
-                                    .and_then(crate::ir::Ir::scalar_type_name_to_tag)
-                                    .unwrap_or(0xFF)
-                            })
-                            .collect(),
-        });
+                    self.graph.set_record_lit_info(
+                        node,
+                        RecordLitInfo {
+                            type_name: ctor_type_name,
+                            field_names,
+                            constructor: ctor_name,
+                            kind,
+                            // 乙②: storage tags from static arg types.
+                            field_tags: args
+                                .iter()
+                                .map(|a| {
+                                    self.expr_type_name(*a)
+                                        .and_then(crate::ir::Ir::scalar_type_name_to_tag)
+                                        .unwrap_or(0xFF)
+                                })
+                                .collect(),
+                        },
+                    );
                     return node;
                 }
             }
@@ -1401,7 +1551,8 @@ pub(super) fn compile_method_call(
         // (Path 2) entirely — sema resolved the target at inference time
         // (super_dispatches) and the monomorph phase guarantees the default
         // subgraph exists (super_targets).
-        if let crate::ast::Ast::Expr::Ident("super") = &self.current_module().arena.expr(recv).node {
+        if let crate::ast::Ast::Expr::Ident("super") = &self.current_module().arena.expr(recv).node
+        {
             return self.compile_super_method_call(call_expr_id, method, args);
         }
 
@@ -1417,13 +1568,15 @@ pub(super) fn compile_method_call(
         // on miss, fall back to (type_id, method_idx) lookup of MethodSigInfo.intrinsic (send/close/len etc.).
         // When conditions are not met (e.g. argument count mismatch), fall through to the Call node path.
         let dispatch_intrinsic = {
-            let key = crate::sema::Sema::module_expr_key(
-                self.expr_key_module(),
-                call_expr_id.0 as u64,
-            );
-            self.sema.method_dispatches.get(&key).and_then(|d| d.intrinsic)
+            let key =
+                crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
+            self.sema
+                .method_dispatches
+                .get(&key)
+                .and_then(|d| d.intrinsic)
         };
-        let intrinsic = dispatch_intrinsic.or_else(|| self.lookup_intrinsic(recv, method, call_expr_id));
+        let intrinsic =
+            dispatch_intrinsic.or_else(|| self.lookup_intrinsic(recv, method, call_expr_id));
         if let Some(intrinsic) = intrinsic {
             if let Some(node) = self.try_lower_intrinsic(recv, recv_node, args, intrinsic) {
                 return node;
@@ -1521,7 +1674,8 @@ pub(super) fn compile_method_call(
                     inputs_offset,
                     compute_fn: CF_FFN_CALL,
                 });
-                self.graph.set_closure_call_arg_count(node, args.len() as u8);
+                self.graph
+                    .set_closure_call_arg_count(node, args.len() as u8);
                 return node;
             }
         }
@@ -1532,10 +1686,8 @@ pub(super) fn compile_method_call(
         // Generic calls prefer call_instantiations lookup to bind the specialized subgraph by mangled name;
         // non-generic calls fall back to the bare name (same mangled-lookup logic as compile_call)
         {
-            let recv_key = crate::sema::Sema::module_expr_key(
-                self.expr_key_module(),
-                recv.0 as u64,
-            );
+            let recv_key =
+                crate::sema::Sema::module_expr_key(self.expr_key_module(), recv.0 as u64);
             if self.sema.module_func_recv_exprs.contains(&recv_key) {
                 let call_inst_key = crate::sema::Sema::module_expr_key(
                     self.expr_key_module(),
@@ -1543,7 +1695,9 @@ pub(super) fn compile_method_call(
                 );
                 let inst_id = self.call_instance(call_inst_key);
                 let paired_target = self.sema.paired_call_targets.get(&call_inst_key).cloned();
-                let paired_async = paired_target.as_ref().is_some_and(|target| target.ends_with("$async"));
+                let paired_async = paired_target
+                    .as_ref()
+                    .is_some_and(|target| target.ends_with("$async"));
                 let mode_suffix = if paired_async { "$async" } else { "" };
                 let mangled = inst_id.map(|id| format!("{}{}#{}", method, mode_suffix, id));
                 // Qualified-first: Sema classified the receiver as a module
@@ -1563,34 +1717,51 @@ pub(super) fn compile_method_call(
                 // vs `std.json.Parse.parse`) and would veto the call as
                 // "ambiguous" even though sema already adjudicated the target
                 // through the import binding.
-                let sema_target = self
-                    .sema
-                    .module_func_call_targets
-                    .get(&recv_key)
-                    .cloned();
+                let sema_target = self.sema.module_func_call_targets.get(&recv_key).cloned();
+                let selected_ctor = sema_target.as_ref().and_then(|owner| {
+                    self.sema.get_ctor_defs(method).into_iter().find(|ctor| {
+                        crate::sema::Sema::module_logical_path(&ctor.def_module).as_deref()
+                            == Some(owner.as_ref())
+                            && self.sema.ctor_visible_from(self.expr_key_module(), ctor)
+                    })
+                });
                 let paired_authoritative = paired_target.as_ref().and_then(|target| {
                     let key = mangled.as_deref().unwrap_or(target.as_ref());
-                    let module = target.rsplit_once('.').map(|(module, _)| module.to_string()).unwrap_or_default();
-                    self.func_subgraphs.get(key).map(|&sg| (module, key.to_string(), sg))
-                });
-                let authoritative = paired_authoritative.or_else(|| sema_target.as_ref().and_then(|mp| {
-                    // Generic calls prefer the sema-chosen monomorphization.
-                    if let Some(m) = mangled.as_deref() {
-                        if let Some(&sg) = self.func_subgraphs.get(m) {
-                        return Some((mp.to_string(), m.to_string(), sg));
-                        }
-                    }
-                    let full = format!("{}.{}", mp, method);
+                    let module = target
+                        .rsplit_once('.')
+                        .map(|(module, _)| module.to_string())
+                        .unwrap_or_default();
                     self.func_subgraphs
-                        .get(full.as_str())
-                        .map(|&sg| (mp.to_string(), full, sg))
-                }));
+                        .get(key)
+                        .map(|&sg| (module, key.to_string(), sg))
+                });
+                let authoritative = paired_authoritative.or_else(|| {
+                    sema_target.as_ref().and_then(|mp| {
+                        // Generic calls prefer the sema-chosen monomorphization.
+                        if let Some(m) = mangled.as_deref() {
+                            if let Some(&sg) = self.func_subgraphs.get(m) {
+                                return Some((mp.to_string(), m.to_string(), sg));
+                            }
+                        }
+                        let full = format!("{}.{}", mp, method);
+                        self.func_subgraphs
+                            .get(full.as_str())
+                            .map(|&sg| (mp.to_string(), full, sg))
+                    })
+                });
                 let recv_qualifier = paired_target
                     .as_ref()
-                    .map(|target| target.rsplit_once('.').map(|(module, _)| module.to_string()).unwrap_or_default())
-                    .or_else(|| sema_target
-                    .map(|p| p.to_string())
-                    .or_else(|| self.dotted_qualifier_of(recv)));
+                    .map(|target| {
+                        target
+                            .rsplit_once('.')
+                            .map(|(module, _)| module.to_string())
+                            .unwrap_or_default()
+                    })
+                    .or_else(|| {
+                        sema_target
+                            .map(|p| p.to_string())
+                            .or_else(|| self.dotted_qualifier_of(recv))
+                    });
                 // @internal guard must cover the authoritative fast path too —
                 // resolve_func's entry check never runs when we bind directly,
                 // and the qualified form (Recv.__helper) must stay closed to
@@ -1599,12 +1770,14 @@ pub(super) fn compile_method_call(
                     self.errors.push(self.internal_access_diag(method));
                 }
                 let resolved: Option<Result<SubGraphId, String>> = match authoritative {
-                    Some((_, _, sg)) => {
-                        Some(Ok(sg))
-                    }
-                    None => {
-                        self.resolve_func("path0_module_recv", method, mangled.as_deref(), recv_qualifier.as_deref())
-                    }
+                    Some((_, _, sg)) => Some(Ok(sg)),
+                    None if selected_ctor.is_some() => None,
+                    None => self.resolve_func(
+                        "path0_module_recv",
+                        method,
+                        mangled.as_deref(),
+                        recv_qualifier.as_deref(),
+                    ),
                 };
                 match resolved {
                     Some(Ok(target_sg)) => {
@@ -1643,6 +1816,7 @@ pub(super) fn compile_method_call(
                         // cannot mis-pick under cross-module same-name types.
                         let tf_info = self
                             .ctor_tf_info_from_resolution(call_expr_id, method, args.len())
+                            .or_else(|| selected_ctor.and_then(|ctor| self.ctor_field_info(ctor)))
                             .or_else(|| self.lookup_type_field_names(method))
                             .or_else(|| self.lookup_constructor_field_names(method));
                         if let Some(info) = tf_info {
@@ -1657,18 +1831,22 @@ pub(super) fn compile_method_call(
                                 inputs_offset,
                                 compute_fn: CF_RECORD_CONSTRUCT,
                             });
-                            self.graph.set_record_lit_info(node, RecordLitInfo {
-                                type_name: info.type_name.clone(),
-                                field_names: info.field_names.into_iter().map(Some).collect(),
-                                constructor: method.to_string(),
-                                kind: info.kind,
-                                field_tags: info.field_tags.clone(),
-                            });
+                            self.graph.set_record_lit_info(
+                                node,
+                                RecordLitInfo {
+                                    type_name: info.type_name.clone(),
+                                    field_names: info.field_names.into_iter().map(Some).collect(),
+                                    constructor: method.to_string(),
+                                    kind: info.kind,
+                                    field_tags: info.field_tags.clone(),
+                                },
+                            );
                             return node;
                         }
                         self.errors.push(format!(
                             "module function call '{}.{}' did not resolve to any target subgraph",
-                            recv_qualifier.as_deref().unwrap_or("<?>"), method
+                            recv_qualifier.as_deref().unwrap_or("<?>"),
+                            method
                         ));
                     }
                 }
@@ -1703,14 +1881,31 @@ pub(super) fn compile_method_call(
             if self.is_trait_object_recv(recv) {
                 // Look up method_idx from trait_def.methods (consistent with TraitValue.method_values index)
                 let trait_name = self.expr_type_name(recv).unwrap_or("").to_string();
-                let target_key = crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
-                let method_idx = self.sema.trait_dispatch_targets.get(&target_key).map(|(_, i)| *i)
-                    .or_else(|| self.sema.get_trait_def(&trait_name)
-                        .and_then(|td| {
-                            let is_async = self.sema.method_async_calls.get(&target_key).copied().unwrap_or(false);
-                            td.methods.iter().position(|m| m.name.as_ref() == method && m.is_async == is_async)
-                        })
-                        .map(|i| i as u16));
+                let target_key = crate::sema::Sema::module_expr_key(
+                    self.expr_key_module(),
+                    call_expr_id.0 as u64,
+                );
+                let method_idx = self
+                    .sema
+                    .trait_dispatch_targets
+                    .get(&target_key)
+                    .map(|(_, i)| *i)
+                    .or_else(|| {
+                        self.sema
+                            .get_trait_def(&trait_name)
+                            .and_then(|td| {
+                                let is_async = self
+                                    .sema
+                                    .method_async_calls
+                                    .get(&target_key)
+                                    .copied()
+                                    .unwrap_or(false);
+                                td.methods.iter().position(|m| {
+                                    m.name.as_ref() == method && m.is_async == is_async
+                                })
+                            })
+                            .map(|i| i as u16)
+                    });
                 match method_idx {
                     Some(idx) => {
                         self.graph.set_vtable_call(call_node, idx);
@@ -1720,9 +1915,11 @@ pub(super) fn compile_method_call(
                         // Enumerate all types implementing this trait via the witness table.
                         self.populate_vtable_fallback(&trait_name, idx, method);
                     }
-                    None => self.errors.push(format!(
+                    None => {
+                        self.errors.push(format!(
                         "internal: trait method '{}' not found in trait '{}' for vtable dispatch",
-                        method, &trait_name)),
+                        method, &trait_name))
+                    }
                 }
                 return call_node;
             }
@@ -1731,10 +1928,8 @@ pub(super) fn compile_method_call(
             // S4: sema recorded the resolved (type_def_idx, method_idx) at
             // check time — consume it FIRST. The name/type-id lookups below
             // are the measured fallback (S2 tracing, 2026-08).
-            let dkey = crate::sema::Sema::module_expr_key(
-                self.expr_key_module(),
-                call_expr_id.0 as u64,
-            );
+            let dkey =
+                crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
             let s4_target = self.sema.dispatch_targets.get(&dkey).copied();
             let s4_tyname_tid = s4_target.and_then(|(tidx, _)| {
                 self.sema
@@ -1745,23 +1940,43 @@ pub(super) fn compile_method_call(
             let recv_type: Option<(String, u16)> = if let Some((tn, tid)) = s4_tyname_tid {
                 Some((tn, tid))
             } else if recv_node_override.is_some() {
-                self.current_method_type.as_ref().map(|(n, id)| (n.to_string(), *id))
+                self.current_method_type
+                    .as_ref()
+                    .map(|(n, id)| (n.to_string(), *id))
             } else {
-                self.expr_type_name(recv).map(|n| n.to_string()).zip(self.expr_type_id(recv))
+                self.expr_type_name(recv)
+                    .map(|n| n.to_string())
+                    .zip(self.expr_type_id(recv))
             };
             if let Some((type_name, type_id)) = recv_type {
-                let selected_mode = self.sema.method_async_calls.get(&dkey).copied().unwrap_or_else(|| {
-                    s4_target
-                        .and_then(|(tidx, midx)| self.sema.type_defs.get(&tidx).and_then(|d| d.methods.get(midx as usize)))
-                        .map(|m| m.is_async)
-                        .unwrap_or(false)
-                });
+                let selected_mode = self
+                    .sema
+                    .method_async_calls
+                    .get(&dkey)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        s4_target
+                            .and_then(|(tidx, midx)| {
+                                self.sema
+                                    .type_defs
+                                    .get(&tidx)
+                                    .and_then(|d| d.methods.get(midx as usize))
+                            })
+                            .map(|m| m.is_async)
+                            .unwrap_or(false)
+                    });
                 let method_idx = match s4_target.map(|(_, midx)| midx) {
                     Some(midx) => Some(midx),
                     None => self
                         .sema
                         .lookup_method_idx_by_type_id_mode(type_id, method, selected_mode)
-                        .or_else(|| self.sema.lookup_method_idx_mode(type_name.as_str(), method, selected_mode)),
+                        .or_else(|| {
+                            self.sema.lookup_method_idx_mode(
+                                type_name.as_str(),
+                                method,
+                                selected_mode,
+                            )
+                        }),
                 };
                 if let Some(method_idx) = method_idx {
                     if let Some(&target_sg) = self.method_subgraphs.get(&(type_id, method_idx)) {
@@ -1774,7 +1989,11 @@ pub(super) fn compile_method_call(
                         // covering the base and every chain descendant.
                         let has_descendants = self.sema.type_defs.values().any(|d| {
                             !d.bases.is_empty()
-                                && Self::first_base_chain_reaches(self.sema, d.name.as_ref(), type_name.as_str())
+                                && Self::first_base_chain_reaches(
+                                    self.sema,
+                                    d.name.as_ref(),
+                                    type_name.as_str(),
+                                )
                         });
                         if has_descendants {
                             let site_idx = self.alloc_base_dispatch_idx();
@@ -1788,12 +2007,20 @@ pub(super) fn compile_method_call(
                                 .iter()
                                 .filter(|(_, d)| {
                                     !d.bases.is_empty()
-                                        && Self::first_base_chain_reaches(self.sema, d.name.as_ref(), type_name.as_str())
+                                        && Self::first_base_chain_reaches(
+                                            self.sema,
+                                            d.name.as_ref(),
+                                            type_name.as_str(),
+                                        )
                                 })
                                 .filter_map(|(&idx, d)| {
                                     let did = crate::types::dynamic_type_id(idx);
                                     self.sema
-                                        .lookup_method_idx_mode(d.name.as_ref(), method, selected_mode)
+                                        .lookup_method_idx_mode(
+                                            d.name.as_ref(),
+                                            method,
+                                            selected_mode,
+                                        )
                                         .map(|mi| (d.name.clone(), did, mi))
                                 })
                                 .collect();
@@ -1819,9 +2046,15 @@ pub(super) fn compile_method_call(
                 self.expr_type_id(recv)
             };
             if let Some(type_id) = path3_type_id {
-                let selected_mode = self.sema.method_async_calls.get(&crate::sema::Sema::module_expr_key(
-                    self.expr_key_module(), call_expr_id.0 as u64,
-                )).copied().unwrap_or(false);
+                let selected_mode = self
+                    .sema
+                    .method_async_calls
+                    .get(&crate::sema::Sema::module_expr_key(
+                        self.expr_key_module(),
+                        call_expr_id.0 as u64,
+                    ))
+                    .copied()
+                    .unwrap_or(false);
                 // Collect every implementing trait that provides a specialized
                 // default for this method, then select deterministically: a
                 // trait that is a DESCENDANT of all other providers wins
@@ -1833,13 +2066,15 @@ pub(super) fn compile_method_call(
                     if !self.type_implements_trait(type_id, &trait_def.name) {
                         continue;
                     }
-                    if let Some(method_idx) = trait_def
-                        .methods
-                        .iter()
-                        .position(|m| m.name.as_ref() == method && m.is_async == selected_mode && m.has_body)
-                    {
+                    if let Some(method_idx) = trait_def.methods.iter().position(|m| {
+                        m.name.as_ref() == method && m.is_async == selected_mode && m.has_body
+                    }) {
                         if let Some(trait_idx) = self.sema.trait_def_idx(trait_def.name.as_ref()) {
-                            if let Some(&target_sg) = self.trait_default_subgraphs.get(&(type_id, trait_idx, method_idx as u16)) {
+                            if let Some(&target_sg) = self.trait_default_subgraphs.get(&(
+                                type_id,
+                                trait_idx,
+                                method_idx as u16,
+                            )) {
                                 candidates.push((trait_def.name.clone(), target_sg));
                             }
                         }
@@ -1878,19 +2113,23 @@ pub(super) fn compile_method_call(
             // call_instantiations (same lookup as Path 0): without it the call
             // lands on the UNSPECIALIZED body, whose soft-typed comparisons
             // work for i32 by accident and silently misorder f64/str elements.
-            let call_inst_key = crate::sema::Sema::module_expr_key(
-                self.expr_key_module(),
-                call_expr_id.0 as u64,
-            );
+            let call_inst_key =
+                crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
             let paired_target = self.sema.paired_call_targets.get(&call_inst_key);
             let paired_async = paired_target.is_some_and(|target| target.ends_with("$async"));
             let mode_suffix = if paired_async { "$async" } else { "" };
-            let inst_mangled = self.call_instance(call_inst_key)
+            let inst_mangled = self
+                .call_instance(call_inst_key)
                 .map(|id| format!("{}{}#{}", method, mode_suffix, id));
-            let target = paired_target.and_then(|target| {
-                let key = inst_mangled.as_deref().unwrap_or(target.as_ref());
-                self.func_subgraphs.get(key).copied()
-            }).or_else(|| self.resolve_func("path4_free_fn", method, inst_mangled.as_deref(), None).and_then(Result::ok));
+            let target = paired_target
+                .and_then(|target| {
+                    let key = inst_mangled.as_deref().unwrap_or(target.as_ref());
+                    self.func_subgraphs.get(key).copied()
+                })
+                .or_else(|| {
+                    self.resolve_func("path4_free_fn", method, inst_mangled.as_deref(), None)
+                        .and_then(Result::ok)
+                });
             if let Some(target_sg) = target {
                 self.graph.set_call_target(call_node, target_sg);
                 return call_node;
@@ -1933,16 +2172,16 @@ pub(super) fn compile_method_call(
         method: &str,
         args: &[crate::ast::Ast::ExprId],
     ) -> NodeId {
-        let key = crate::sema::Sema::module_expr_key(
-            self.expr_key_module(),
-            call_expr_id.0 as u64,
-        );
+        let key = crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
         // Base-type super (inheritance): a sema-recorded base dispatch wins
         // over the trait-default layer — target is the BASE's own method
         // subgraph, receiver is the enclosing `this` (child values are
         // layout-prefix compatible with the base's field ids).
-        if let Some((base_name, base_method, is_async)) = self.sema.super_base_dispatches.get(&key) {
-            let base_tid = self.sema.type_def_idx(base_name.as_ref())
+        if let Some((base_name, base_method, is_async)) = self.sema.super_base_dispatches.get(&key)
+        {
+            let base_tid = self
+                .sema
+                .type_def_idx(base_name.as_ref())
                 .map(|idx| crate::types::dynamic_type_id(idx));
             let base_mi = self.sema.lookup_method_idx_in_mode(
                 self.current_module().name,
@@ -2093,16 +2332,30 @@ pub(super) fn compile_method_call(
         method: &str,
         call_expr_id: crate::ast::Ast::ExprId,
     ) -> Option<crate::sema::Sema::IntrinsicKind> {
-        let call_key = crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
-        let is_async = self.sema.method_async_calls.get(&call_key).copied().unwrap_or(false);
+        let call_key =
+            crate::sema::Sema::module_expr_key(self.expr_key_module(), call_expr_id.0 as u64);
+        let is_async = self
+            .sema
+            .method_async_calls
+            .get(&call_key)
+            .copied()
+            .unwrap_or(false);
         // First: reflect trait methods (auto-impl). Recognized structurally by
         // method name, so every type — including builtins and generic type vars —
         // gets reflect methods without needing witness-table registration.
         if let Some((kind, _argc)) = reflect_method_intrinsic(method) {
             // Guard: only lower as reflect intrinsic if the receiver's type does
             // NOT already define a real method of the same name (user override wins).
-            let shadows = self.expr_type_name(recv)
-                .and_then(|tn| self.sema.lookup_method_idx_in_mode(self.current_module().name, tn, method, is_async))
+            let shadows = self
+                .expr_type_name(recv)
+                .and_then(|tn| {
+                    self.sema.lookup_method_idx_in_mode(
+                        self.current_module().name,
+                        tn,
+                        method,
+                        is_async,
+                    )
+                })
                 .is_some();
             if !shadows {
                 return Some(kind);
@@ -2123,7 +2376,12 @@ pub(super) fn compile_method_call(
         }
         let type_name = self.expr_type_name(recv)?;
         let type_id = self.expr_type_id(recv)?;
-        let method_idx = self.sema.lookup_method_idx_in_mode(self.current_module().name, type_name, method, is_async)?;
+        let method_idx = self.sema.lookup_method_idx_in_mode(
+            self.current_module().name,
+            type_name,
+            method,
+            is_async,
+        )?;
         let sig = self.sema.get_method_sig(type_id, method_idx)?;
         sig.intrinsic
     }
@@ -2142,9 +2400,7 @@ pub(super) fn compile_method_call(
         use crate::sema::Sema::IntrinsicKind;
         match kind {
             // await: unconditionally lower to Await (EventSource + Await dual node)
-            IntrinsicKind::Await if args.is_empty() => {
-                Some(self.build_await_node(recv, recv_node))
-            }
+            IntrinsicKind::Await if args.is_empty() => Some(self.build_await_node(recv, recv_node)),
             // recv: only lower to Await when recv's type is Channel/Receiver
             IntrinsicKind::ChannelAwait if args.is_empty() => {
                 if self.infer_event_source_kind(recv) == crate::ir::Ir::EventSourceKind::Channel {
@@ -2212,7 +2468,12 @@ pub(super) fn compile_method_call(
     /// `(vtable_method_idx, type_name)`. At runtime, when a vtable call receives a
     /// concrete record (not a TraitVal), `compute_call_launch` looks up the value's
     /// `type_name` here to statically dispatch.
-    pub(super) fn populate_vtable_fallback(&mut self, trait_name: &str, vtable_idx: u16, method_name: &str) {
+    pub(super) fn populate_vtable_fallback(
+        &mut self,
+        trait_name: &str,
+        vtable_idx: u16,
+        method_name: &str,
+    ) {
         // Approach: scan all TypeDecls in the user module (top-level + local) for types that
         // have a method matching `method_name`. For each, register the method subgraph keyed by
         // (vtable_idx, type_name). This handles both explicit trait declarations (`: Trait`) and
@@ -2223,10 +2484,12 @@ pub(super) fn compile_method_call(
         // slots only carry the type's own methods) resolves to the
         // specialized trait-default subgraph; the structural scan remains
         // the last resort for undeclared implementations.
-        let trait_idx_and_mpos: Option<(u16, u16, bool)> = self.sema
+        let trait_idx_and_mpos: Option<(u16, u16, bool)> = self
+            .sema
             .trait_def_idx(trait_name)
             .zip(self.sema.get_trait_def(trait_name).and_then(|td| {
-                td.methods.get(vtable_idx as usize)
+                td.methods
+                    .get(vtable_idx as usize)
                     .filter(|m| m.name.as_ref() == method_name)
                     .map(|m| (vtable_idx, m.is_async))
             }))
@@ -2238,15 +2501,20 @@ pub(super) fn compile_method_call(
             if entry.trait_name.as_ref() != trait_name {
                 continue;
             }
-            if let Some(type_method_idx) = self.sema.witness_table.resolve_method_mode(trait_name, entry.type_id, method_name, is_async) {
+            if let Some(type_method_idx) = self.sema.witness_table.resolve_method_mode(
+                trait_name,
+                entry.type_id,
+                method_name,
+                is_async,
+            ) {
                 entries.push((entry.type_id, type_method_idx));
                 resolved_any = true;
             } else if let Some((trait_idx, trait_mpos, _)) = trait_idx_and_mpos {
                 // Trait-default method: the specialized subgraph compiled for
                 // this (type, trait, method) triple.
-                if let Some(&sg) = self
-                    .trait_default_subgraphs
-                    .get(&(entry.type_id, trait_idx, trait_mpos))
+                if let Some(&sg) =
+                    self.trait_default_subgraphs
+                        .get(&(entry.type_id, trait_idx, trait_mpos))
                 {
                     if let Some(name) = self.type_name_from_id(entry.type_id) {
                         self.graph
@@ -2261,7 +2529,9 @@ pub(super) fn compile_method_call(
             for (type_id, type_method_idx) in entries {
                 if let Some(&sg) = self.method_subgraphs.get(&(type_id, type_method_idx)) {
                     if let Some(name) = self.type_name_from_id(type_id) {
-                        self.graph.vtable_fallback_dispatch.insert((vtable_idx, name.into_boxed_str()), sg);
+                        self.graph
+                            .vtable_fallback_dispatch
+                            .insert((vtable_idx, name.into_boxed_str()), sg);
                     }
                 }
             }
@@ -2276,7 +2546,9 @@ pub(super) fn compile_method_call(
                     let tid = crate::types::dynamic_type_id(type_idx);
                     if let Some(&sg) = self.method_subgraphs.get(&(tid, m_idx as u16)) {
                         if let Some(name) = self.type_name_from_id(tid) {
-                            self.graph.vtable_fallback_dispatch.insert((vtable_idx, name.into_boxed_str()), sg);
+                            self.graph
+                                .vtable_fallback_dispatch
+                                .insert((vtable_idx, name.into_boxed_str()), sg);
                         }
                     }
                     break;
@@ -2346,7 +2618,9 @@ pub(super) fn compile_method_call(
         let type_idx = match self.sema.type_def_idx(key) {
             Some(idx) => idx,
             None => {
-                let resolved = self.sema.resolve_type_key_in(self.current_module().name, key);
+                let resolved = self
+                    .sema
+                    .resolve_type_key_in(self.current_module().name, key);
                 if resolved == key {
                     return None;
                 }
@@ -2358,5 +2632,4 @@ pub(super) fn compile_method_call(
         };
         Some(crate::types::dynamic_type_id(type_idx))
     }
-
 }

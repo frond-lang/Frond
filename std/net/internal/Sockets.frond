@@ -1,6 +1,7 @@
-import builtin.address.Raw.{raw_copy, raw_load, raw_load8, raw_load32, raw_os_free, raw_os___instant_now_ns, raw_store8, raw_store32}
-import builtin.socket.Raw.{raw_os_socket, raw_os_connect, raw_os_bind, raw_os_listen, raw_os_accept, raw_os_getsockname, raw_os_recvfrom, raw_os_setsockopt, raw_os_send, raw_os_recv, raw_os_sendto, raw_os_getaddrinfo, raw_os_freeaddrinfo}
-import builtin.thread.Raw.{raw_darwin}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_load, raw_load8, raw_load32, raw_os_free, raw_store8, raw_store32}
+import runtime.abi.target.Platform.Raw.{raw_os___instant_now_ns}
+import runtime.abi.target.Platform.Raw.{raw_os_socket, raw_os_connect, raw_os_bind, raw_os_listen, raw_os_accept, raw_os_getsockname, raw_os_recvfrom, raw_os_setsockopt, raw_os_send, raw_os_recv, raw_os_sendto, raw_os_getaddrinfo, raw_os_freeaddrinfo}
+import runtime.abi.target.Platform.Raw.{raw_darwin}
 import std.core.mem.internal.Storage.{zeroed}
 import std.net.internal.Poll.{close_waiters, wait_fd}
 import std.net.internal.Platform.{net_error, would_block, interrupted, set_nonblocking, connected, timeout_ns}

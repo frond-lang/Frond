@@ -77,7 +77,9 @@ impl<'a> IrBuilder<'a> {
                     use crate::types::TypeFamily;
                     match ty.family() {
                         TypeFamily::Async => return EventSourceKind::AsyncJoin,
-                        TypeFamily::Channel | TypeFamily::Receiver => return EventSourceKind::Channel,
+                        TypeFamily::Channel | TypeFamily::Receiver => {
+                            return EventSourceKind::Channel
+                        }
                         TypeFamily::Timer => return EventSourceKind::Timer,
                         _ => {}
                     }
@@ -100,9 +102,15 @@ impl<'a> IrBuilder<'a> {
                     use crate::types::TypeFamily::*;
                     return matches!(
                         ty.family(),
-                        SignedInt32 | SignedInt64 | SignedInt128
-                            | UnsignedInt32 | UnsignedInt64 | UnsignedInt128
-                            | Float | Bool | Char
+                        SignedInt32
+                            | SignedInt64
+                            | SignedInt128
+                            | UnsignedInt32
+                            | UnsignedInt64
+                            | UnsignedInt128
+                            | Float
+                            | Bool
+                            | Char
                     );
                 }
             }
@@ -115,12 +123,17 @@ impl<'a> IrBuilder<'a> {
     /// Binds compute_record_field_get, storing only the field name as the runtime by-name lookup key.
     pub(super) fn compile_field_access(
         &mut self,
-        _expr_id: crate::ast::Ast::ExprId,
+        expr_id: crate::ast::Ast::ExprId,
         recv: crate::ast::Ast::ExprId,
         field: &str,
     ) -> NodeId {
+        if let Some(node) = self.compile_constructor_value(expr_id, field) {
+            return node;
+        }
         // Qualified-name constructor: Type.Ctor (zero-parameter constructor)
-        if let crate::ast::Ast::Expr::Ident(type_name) = &self.current_module().arena.expr(recv).node {
+        if let crate::ast::Ast::Expr::Ident(type_name) =
+            &self.current_module().arena.expr(recv).node
+        {
             if let Some((ctor_type_name, ctor_name, field_names, kind, is_nullary)) =
                 self.check_qualified_ctor_ir(type_name, field)
             {
@@ -132,90 +145,56 @@ impl<'a> IrBuilder<'a> {
                         inputs_offset,
                         compute_fn: CF_RECORD_CONSTRUCT,
                     });
-                    self.graph.set_record_lit_info(node, RecordLitInfo {
-                        type_name: ctor_type_name,
-                        field_names,
-                        constructor: ctor_name,
-                        kind,
-                        field_tags: Vec::new(),
-                    });
+                    self.graph.set_record_lit_info(
+                        node,
+                        RecordLitInfo {
+                            type_name: ctor_type_name,
+                            field_names,
+                            constructor: ctor_name,
+                            kind,
+                            field_tags: Vec::new(),
+                        },
+                    );
                     return node;
                 }
             }
         }
 
-        // Module-qualified nullary constructor VALUE: Module.Ctor (e.g. A.KOne).
-        // The recv Ident names a MODULE, not a type — the Type.Ctor probe above
-        // misses it and the access compiled as a plain field_get on the
-        // ModuleRef, producing a garbage value that later panicked
-        // non-exhaustive matches. Resolve through the ctor table by def_module.
-        if let crate::ast::Ast::Expr::Ident(seg) = &self.current_module().arena.expr(recv).node {
-            if let Some(packed_list) = self.sema.ctor_def_list(field) {
-                for &packed in packed_list.iter() {
-                    let type_idx = (packed >> 16) as u16;
-                    let ci = (packed & 0xffff) as usize;
-                    if let Some(def) = self.sema.type_defs.get(&type_idx) {
-                        let ctor = match def.constructors.get(ci) {
-                            Some(c) => c,
-                            None => continue,
-                        };
-                        // Match the recv's SHORT module name against the ctor's
-                        // declaring module. Qualified imports (`import sub.L`)
-                        // give the ctor a DEEP logical path ("sub.L") while the
-                        // call site still says `L` — a full-path-only match fell
-                        // through to a garbage field_get on the ModuleRef
-                        // (at_end-style variant comparisons then never matched).
-                        // Tail-segment match keeps short-name references
-                        // resolving under both import forms.
-                        let seg_str = seg.to_string();
-                        let same_module = crate::sema::Sema::module_logical_path(ctor.def_module.as_ref())
-                            .map(|mp| {
-                                mp == seg_str || mp.rsplit('.').next() == Some(seg)
-                            })
-                            .unwrap_or(false);
-                        if same_module && ctor.field_type_reprs.is_empty() {
-                            let field_names: Vec<Option<String>> = ctor
-                                .field_names
-                                .iter()
-                                .map(|n| n.as_deref().map(String::from))
-                                .collect();
-                            let kind = match def.kind {
-                                crate::sema::Sema::TypeDefKind::Adt => RecordLitKind::Adt,
-                                crate::sema::Sema::TypeDefKind::Record => RecordLitKind::Record,
-                                crate::sema::Sema::TypeDefKind::Newtype => RecordLitKind::Newtype,
-                                crate::sema::Sema::TypeDefKind::Alias => RecordLitKind::Record,
-                            };
-                            let inputs_offset = self.graph.inputs_pool.push(&[]);
-                            let node = self.graph.add_node(Node {
-                                kind: NodeKind::BinOp,
-                                input_count: 0,
-                                inputs_offset,
-                                compute_fn: CF_RECORD_CONSTRUCT,
-                            });
-                            self.graph.set_record_lit_info(node, RecordLitInfo {
-                                type_name: ctor.type_name.to_string(),
-                                field_names,
-                                constructor: ctor.name.to_string(),
-                                kind,
-                                field_tags: Vec::new(),
-                            });
-                            return node;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Cross-module constant access (Math.PI): sema has recorded the recv's expr key → mangled
-        // name in module_const_recv_exprs. On a hit, skip recv compilation and look up the mangled
-        // name in global_var_slots to emit compile_global_load, sharing the local global var path.
-        let recv_key = crate::sema::Sema::module_expr_key(
-            self.expr_key_module(),
-            recv.0 as u64,
-        );
+        // Use the module identity resolved by sema for aliases and nested receivers.
+        let recv_key = crate::sema::Sema::module_expr_key(self.expr_key_module(), recv.0 as u64);
         if let Some(mangled) = self.sema.module_const_recv_exprs.get(&recv_key) {
             if let Some(&slot) = self.global_var_slots.get(mangled.as_str()) {
                 return self.compile_global_load(slot);
+            }
+            if let Some(&sg) = self.func_subgraphs.get(mangled.as_str()) {
+                return self.compile_function_value(sg);
+            }
+            let owner = mangled.rsplit_once('.').map(|(path, _)| path);
+            if let Some(ctor) = self.sema.get_ctor_defs(field).into_iter().find(|ctor| {
+                ctor.field_type_reprs.is_empty()
+                    && crate::sema::Sema::module_logical_path(&ctor.def_module).as_deref() == owner
+                    && self.sema.ctor_visible_from(self.expr_key_module(), ctor)
+            }) {
+                if let Some(info) = self.ctor_field_info(ctor) {
+                    let inputs_offset = self.graph.inputs_pool.push(&[]);
+                    let node = self.graph.add_node(Node {
+                        kind: NodeKind::BinOp,
+                        input_count: 0,
+                        inputs_offset,
+                        compute_fn: CF_RECORD_CONSTRUCT,
+                    });
+                    self.graph.set_record_lit_info(
+                        node,
+                        RecordLitInfo {
+                            type_name: info.type_name,
+                            field_names: Vec::new(),
+                            constructor: ctor.name.to_string(),
+                            kind: info.kind,
+                            field_tags: Vec::new(),
+                        },
+                    );
+                    return node;
+                }
             }
         }
         let recv_node = self.compile_subexpr(recv);
@@ -260,7 +239,11 @@ impl<'a> IrBuilder<'a> {
     }
 
     /// Compile an index access.
-    pub(super) fn compile_index(&mut self, recv: crate::ast::Ast::ExprId, index: crate::ast::Ast::ExprId) -> NodeId {
+    pub(super) fn compile_index(
+        &mut self,
+        recv: crate::ast::Ast::ExprId,
+        index: crate::ast::Ast::ExprId,
+    ) -> NodeId {
         let recv_node = self.compile_subexpr(recv);
         let index_node = self.compile_subexpr(index);
         let inputs_offset = self.graph.inputs_pool.push(&[recv_node, index_node]);
@@ -286,7 +269,10 @@ impl<'a> IrBuilder<'a> {
         let recv_node = self.compile_subexpr(recv);
         let start_node = self.compile_subexpr(start);
         let end_node = self.compile_subexpr(end);
-        let inputs_offset = self.graph.inputs_pool.push(&[recv_node, start_node, end_node]);
+        let inputs_offset = self
+            .graph
+            .inputs_pool
+            .push(&[recv_node, start_node, end_node]);
         let node = self.graph.add_node(Node {
             kind: NodeKind::BinOp,
             input_count: 3,
@@ -300,14 +286,17 @@ impl<'a> IrBuilder<'a> {
     /// Compile a record construction (by positional args + type name).
     ///
     /// Used for `Err(args)` / `IOError(args)` and similar constructor calls; field names are auto-generated as `_0`, `_1`, ...
-    pub(super) fn compile_record_like(&mut self, type_name: &str, args: &[crate::ast::Ast::ExprId]) -> NodeId {
+    pub(super) fn compile_record_like(
+        &mut self,
+        type_name: &str,
+        args: &[crate::ast::Ast::ExprId],
+    ) -> NodeId {
         let mut inputs = Vec::with_capacity(args.len());
         for &arg in args {
             inputs.push(self.compile_subexpr(arg));
         }
-        let field_names: Vec<Option<String>> = (0..args.len())
-            .map(|i| Some(format!("_{}", i)))
-            .collect();
+        let field_names: Vec<Option<String>> =
+            (0..args.len()).map(|i| Some(format!("_{}", i))).collect();
         let inputs_offset = self.graph.inputs_pool.push(&inputs);
         let node = self.graph.add_node(Node {
             kind: NodeKind::BinOp,
@@ -337,7 +326,11 @@ impl<'a> IrBuilder<'a> {
 
     /// Compile a record construction expression.
     /// Allocation sites marked non-escaping by the analyzer use the stack-alloc compute_fn (288).
-    pub(super) fn compile_record_lit(&mut self, expr_id: crate::ast::Ast::ExprId, fields: &[crate::ast::Ast::RecordFieldExpr<'_>]) -> NodeId {
+    pub(super) fn compile_record_lit(
+        &mut self,
+        expr_id: crate::ast::Ast::ExprId,
+        fields: &[crate::ast::Ast::RecordFieldExpr<'_>],
+    ) -> NodeId {
         let mut inputs = Vec::with_capacity(fields.len());
         let mut field_names = Vec::with_capacity(fields.len());
         for field in fields {
@@ -401,7 +394,8 @@ impl<'a> IrBuilder<'a> {
             inputs_offset,
             compute_fn: CF_RECORD_EXTEND, // record_extend
         });
-        self.graph.set_record_extend_info(node, RecordExtendInfo { update_names });
+        self.graph
+            .set_record_extend_info(node, RecordExtendInfo { update_names });
         node
     }
 
@@ -422,7 +416,12 @@ impl<'a> IrBuilder<'a> {
     /// Compile an array construction expression.
     /// Allocation sites marked non-escaping by the analyzer use the stack-alloc compute_fn (289).
     /// When `fill` is present (`[value, ..count]`), uses compute_array_fill (321).
-    pub(super) fn compile_array_lit(&mut self, expr_id: crate::ast::Ast::ExprId, elements: &[crate::ast::Ast::ExprRef], fill: Option<(crate::ast::Ast::ExprRef, crate::ast::Ast::ExprRef)>) -> NodeId {
+    pub(super) fn compile_array_lit(
+        &mut self,
+        expr_id: crate::ast::Ast::ExprId,
+        elements: &[crate::ast::Ast::ExprRef],
+        fill: Option<(crate::ast::Ast::ExprRef, crate::ast::Ast::ExprRef)>,
+    ) -> NodeId {
         if let Some((value, count)) = fill {
             let val_node = self.compile_subexpr(value);
             let count_node = self.compile_subexpr(count);
@@ -453,5 +452,4 @@ impl<'a> IrBuilder<'a> {
             compute_fn,
         })
     }
-
 }

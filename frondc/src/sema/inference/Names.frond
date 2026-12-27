@@ -1,13 +1,16 @@
 import std.core.types.Str
-import syntax.Ast
+import syntax.Ast.{AstArena}
+import types.Arena
 import types.Arena.{TypeArena, fresh_type_var, resolve}
+import sema.Envs
 import sema.Envs.{lookup_local}
-import sema.Semares.{SemaRes, cached_tail_seg, find_last_sub, get_ctor_def, get_expr}
+import sema.Semares
+import sema.Semares.{SemaRes, cached_tail_seg, get_ctor_def, get_expr}
 import sema.Ictx.{ICtx, current_this_type}
 import sema.inference.Diagnostics.{add_error_at}
 import sema.inference.FlowNarrow.{flow_lookup_narrowed}
 import sema.inference.Members.{try_implicit_this_field}
-import sema.inference.Privacy.{private_std_function}
+import sema.inference.Privacy.{ctor_privacy_error}
 import sema.inference.Subst.{freshen_type}
 
 // Resolve identifiers, local bindings, and module functions.
@@ -132,7 +135,27 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
             }
             match scope {
                 null => {}
-                owner => { return ident_binding_type(ctx, a, s, owner ?? 0, name) }
+                owner => {
+                    // A renamed constructor used as a function value must pass
+                    // the same privacy check as a direct constructor call.
+                    if owner == ctx.current_module_env &&
+                        s.member_aliases.has(ctx.current_module_name + "\u{0}" + name) {
+                        match Semares.ctor_defs_of(s, name).get(0) {
+                            null => {}
+                            ctor => {
+                                match ctor_privacy_error(ctx, s, ctor.type_name, ctor.name) {
+                                    null => {}
+                                    msg => {
+                                        val sp = ast.expr(expr).span
+                                        add_error_at(s, msg ?? "", sp.line, sp.column)
+                                        return fresh_type_var(a)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return ident_binding_type(ctx, a, s, owner ?? 0, name)
+                }
             }
             // During generic-instance replay, prefer the collected expression type. Create a fresh type variable only if none was recorded.
             match ctx.inst {
@@ -149,7 +172,8 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
             }
             val sp = ast.expr(expr).span
             val owner = s.func_sig_owners.get(name) ?? ""
-            if s.raw_owners.has(name) || s.private_functions.has(owner + "\u{0}" + name) {
+            if !Str.starts_with(ctx.current_module_name, "std/") &&
+                (s.raw_owners.has(name) || s.private_functions.has(owner + "\u{0}" + name)) {
                 add_error_at(s, "'{name}' is @internal (a stdlib implementation primitive)", sp.line, sp.column)
                 return fresh_type_var(a)
             }
@@ -199,12 +223,12 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                     match get_ctor_def(s, name) {
                         null => {}
                         c => {
-                            var m = c.def_module
-                            if Str.ends_with(m, ".frond") {
-                                m = Str.substring(m, 0, m.len() - 6)
+                            val m = Semares.module_logical_path(c.def_module) ?? c.def_module
+                            if Semares.module_member_is_accessible(s, m, name) {
+                                msg = "constructor '{name}' is not imported; use import {m}.\{{name}\} or the qualified form"
+                            } else {
+                                msg = "constructor '{name}' is private or not exported"
                             }
-                            m = Str.replace(m, "/", ".")
-                            msg = "constructor '{name}' of type '{c.type_name}' exists in module [{m}] — import it explicitly (e.g. import {m}.\{{c.type_name}\}) or use the qualified form"
                         },
                     }
                 }
@@ -215,36 +239,6 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
         },
         _ => { fresh_type_var(a) }
     }
-}
-
-// For modules in the same directory, look for free functions in sibling module environments.
-pub fun lookup_sibling_module_fn(ctx: ICtx, s: SemaRes, mod_path: str, self_env: u32, method: str): u32? {
-    val dot_pos = find_last_sub(mod_path, ".")
-    if dot_pos < 0 {
-        return null
-    }
-    val dir_prefix = Str.substring(mod_path, 0, dot_pos as usize)
-    val sibling_prefix = "{dir_prefix}."
-    val keys = s.module_envs.keys()
-    var i: usize = 0
-    while i < keys.len() {
-        val path = keys[i]
-        if Str.starts_with(path, sibling_prefix) && path != mod_path {
-            match s.module_envs.get(path) {
-                null => {}
-                env_id => {
-                    if env_id != self_env {
-                        match lookup_local(s.env, env_id ?? 0, method) {
-                            null => {}
-                            ty => { if !private_std_function(ctx, s, path, method) { return ty } }
-                        }
-                    }
-                },
-            }
-        }
-        i = i + 1
-    }
-    null
 }
 
 pub fun has_module_tail(s: SemaRes, name: str): bool {

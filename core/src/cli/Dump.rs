@@ -19,9 +19,7 @@
 
 use std::fmt::Write as _;
 
-use crate::sema::Sema::{
-    InheritedMethodInstance, SemaResult, TraitDefaultInstance, TypeRepr,
-};
+use crate::sema::Sema::{InheritedMethodInstance, SemaResult, TraitDefaultInstance, TypeRepr};
 use crate::tooling::Common::Pipeline as CommonPipeline;
 use crate::types::{TypeArena, TypeHandle};
 
@@ -32,9 +30,17 @@ use crate::types::{TypeArena, TypeHandle};
 /// `std/` stays a user entry. Mirrors frondc's Main.dump_sema_entry rule.
 fn canonical_std_entry_name(entry_path: &str, source: &str) -> String {
     let norm = entry_path.replace('\\', "/");
+    if let Some(idx) = norm.rfind("/frondc/src/") {
+        let key = &norm[idx + "/frondc/src/".len()..];
+        if (key.starts_with("builtin/") || key.starts_with("runtime/abi/"))
+            && crate::module::StdlibEmbed::find(key) == Some(source)
+        {
+            return key.to_string();
+        }
+    }
     if let Some(idx) = norm.rfind("/std/") {
         let rel = &norm[idx + 5..];
-        let key = if rel.starts_with("builtin/") {
+        let key = if rel.starts_with("builtin/") || rel.starts_with("runtime/abi/") {
             rel.to_string()
         } else {
             format!("std/{rel}")
@@ -78,11 +84,16 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
     }
 
     // ── types ──────────────────────────────────────────────────────────
-    let mut type_names: Vec<&str> = s.type_def_index.keys().map(|k| s.symbols.resolve(*k)).collect();
+    let mut type_names: Vec<&str> = s
+        .type_def_index
+        .keys()
+        .map(|k| s.symbols.resolve(*k))
+        .collect();
     type_names.sort_unstable();
     let _ = writeln!(out, "! types {}", type_names.len());
     for name in type_names {
-        let idx = s.type_def_idx(name)
+        let idx = s
+            .type_def_idx(name)
             .expect("name listed from type_def_index keys");
         let td = &s.type_defs[&idx];
         let _ = writeln!(
@@ -90,11 +101,22 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
             "type {} kind={:?} params=[{}] bases=[{}]",
             name,
             td.kind,
-            td.type_params.iter().map(|t| t.as_ref()).collect::<Vec<_>>().join(","),
-            td.bases.iter().map(|b| b.as_ref()).collect::<Vec<_>>().join(","),
+            td.type_params
+                .iter()
+                .map(|t| t.as_ref())
+                .collect::<Vec<_>>()
+                .join(","),
+            td.bases
+                .iter()
+                .map(|b| b.as_ref())
+                .collect::<Vec<_>>()
+                .join(","),
         );
         if let Some(target) = td.target_type_name.as_deref() {
-            let rendered = td.target_type.map(|h| ty_str(ta, h)).unwrap_or_else(|| "-".into());
+            let rendered = td
+                .target_type
+                .map(|h| ty_str(ta, h))
+                .unwrap_or_else(|| "-".into());
             let _ = writeln!(out, "  alias-target {} : {}", target, rendered);
         }
         // Constructors: records hold their fields in constructors[0]; ADTs
@@ -106,7 +128,10 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
                 .zip(ctor.field_types.iter())
                 .enumerate()
                 .map(|(i, (n, &h))| {
-                    let name = n.as_deref().map(|s| s.to_string()).unwrap_or_else(|| format!("#{}", i));
+                    let name = n
+                        .as_deref()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("#{}", i));
                     format!("{}: {}", name, ty_str(ta, h))
                 })
                 .collect::<Vec<_>>()
@@ -120,11 +145,23 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
                 .map(repr_str)
                 .collect::<Vec<_>>()
                 .join(",");
-            let ret = m.return_type_repr.as_ref().map(repr_str).unwrap_or_else(|| "-".into());
+            let ret = m
+                .return_type_repr
+                .as_ref()
+                .map(repr_str)
+                .unwrap_or_else(|| "-".into());
             let _ = write!(
                 out,
                 "  method {} {} pub={} body={} async={} throws={} retref={} params=[{}] ret={}",
-                i, m.name, m.is_pub, m.has_body, m.is_async, m.is_throwing, m.return_is_ref, params, ret,
+                i,
+                m.name,
+                m.is_pub,
+                m.has_body,
+                m.is_async,
+                m.is_throwing,
+                m.return_is_ref,
+                params,
+                ret,
             );
             if let Some(k) = m.intrinsic.as_ref() {
                 let _ = write!(out, " intrinsic={:?}", k);
@@ -137,35 +174,53 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
     }
 
     // ── traits ─────────────────────────────────────────────────────────
-    let mut trait_names: Vec<&str> = s.trait_def_index.keys().map(|k| s.symbols.resolve(*k)).collect();
+    let mut trait_names: Vec<&str> = s
+        .trait_def_index
+        .keys()
+        .map(|k| s.symbols.resolve(*k))
+        .collect();
     trait_names.sort_unstable();
     let _ = writeln!(out, "! traits {}", trait_names.len());
     for name in trait_names {
-        let idx = s.trait_def_idx(name)
+        let idx = s
+            .trait_def_idx(name)
             .expect("name listed from trait_def_index keys");
         let td = &s.trait_defs[&idx];
         let _ = writeln!(
             out,
             "trait {} parents=[{}]",
             name,
-            td.parents.iter().map(|p| p.as_ref()).collect::<Vec<_>>().join(","),
+            td.parents
+                .iter()
+                .map(|p| p.as_ref())
+                .collect::<Vec<_>>()
+                .join(","),
         );
         for m in td.methods.iter() {
             let _ = writeln!(
                 out,
                 "  method {} params={} ret={} async={} body={}",
-                m.name, m.param_count, ty_str(ta, m.return_type), m.is_async, m.has_body,
+                m.name,
+                m.param_count,
+                ty_str(ta, m.return_type),
+                m.is_async,
+                m.has_body,
             );
         }
     }
 
     // ── funcs ──────────────────────────────────────────────────────────
     // Keys include execution mode; sort raw keys for stable output.
-    let mut func_keys: Vec<&str> = s.func_sig_index.keys().map(|k| s.symbols.resolve(*k)).collect();
+    let mut func_keys: Vec<&str> = s
+        .func_sig_index
+        .keys()
+        .map(|k| s.symbols.resolve(*k))
+        .collect();
     func_keys.sort_unstable();
     let _ = writeln!(out, "! funcs {}", func_keys.len());
     for key in func_keys {
-        let idx = s.func_sig_idx(key)
+        let idx = s
+            .func_sig_idx(key)
             .expect("key listed from func_sig_index keys");
         let f = &s.func_sigs[&idx];
         let _ = writeln!(
@@ -173,11 +228,19 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
             "func {}::{} params=[{}] ret={} async={} throws={} refs=[{}] retref={}",
             f.module_name,
             f.name,
-            f.type_params.iter().map(|t| t.as_ref()).collect::<Vec<_>>().join(","),
+            f.type_params
+                .iter()
+                .map(|t| t.as_ref())
+                .collect::<Vec<_>>()
+                .join(","),
             ty_str(ta, f.return_type),
             f.is_async,
             f.is_throwing,
-            f.param_is_ref.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
+            f.param_is_ref
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
             f.return_is_ref,
         );
     }
@@ -188,23 +251,40 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
     monos.sort_by_key(|m| m.instance_id);
     let _ = writeln!(out, "! monomorph {}", monos.len());
     for m in monos {
-        let args = m.type_args.iter().map(|&h| ty_str(ta, h)).collect::<Vec<_>>().join(",");
+        let args = m
+            .type_args
+            .iter()
+            .map(|&h| ty_str(ta, h))
+            .collect::<Vec<_>>()
+            .join(",");
         let _ = writeln!(
             out,
             "mono {} {}::{} args=[{}] ret={} async={}",
-            m.instance_id, m.module_name, m.func_name, args, ty_str(ta, m.return_type), m.is_async,
+            m.instance_id,
+            m.module_name,
+            m.func_name,
+            args,
+            ty_str(ta, m.return_type),
+            m.is_async,
         );
     }
 
     // ── trait default instances ────────────────────────────────────────
     let mut tdefs: Vec<&TraitDefaultInstance> = s.trait_default_instances.iter().collect();
     tdefs.sort_by(|a, b| {
-        (a.type_name.as_ref(), a.trait_name.as_ref(), a.method_idx)
-            .cmp(&(b.type_name.as_ref(), b.trait_name.as_ref(), b.method_idx))
+        (a.type_name.as_ref(), a.trait_name.as_ref(), a.method_idx).cmp(&(
+            b.type_name.as_ref(),
+            b.trait_name.as_ref(),
+            b.method_idx,
+        ))
     });
     let _ = writeln!(out, "! trait-defaults {}", tdefs.len());
     for t in tdefs {
-        let _ = writeln!(out, "tdef {} : {}.{}", t.type_name, t.trait_name, t.method_idx);
+        let _ = writeln!(
+            out,
+            "tdef {} : {}.{}",
+            t.type_name, t.trait_name, t.method_idx
+        );
     }
 
     // ── inherited-method instances ─────────────────────────────────────
@@ -229,8 +309,11 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
     });
     let _ = writeln!(out, "! witness {}", wits.len());
     for w in wits {
-        let mut slots: Vec<(&str, u16)> =
-            w.method_slots.iter().map(|(k, v)| (k.as_ref(), *v)).collect();
+        let mut slots: Vec<(&str, u16)> = w
+            .method_slots
+            .iter()
+            .map(|(k, v)| (k.as_ref(), *v))
+            .collect();
         slots.sort_unstable();
         let slots_str = slots
             .iter()
@@ -241,16 +324,27 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let _ = writeln!(out, "wit {} for {} : {}", w.trait_name, w.type_name, slots_str);
+        let _ = writeln!(
+            out,
+            "wit {} for {} : {}",
+            w.trait_name, w.type_name, slots_str
+        );
     }
 
     // ── field ids ──────────────────────────────────────────────────────
-    let mut fids: Vec<&str> = s.field_id_map.keys().map(|k| s.symbols.resolve(*k)).collect();
+    let mut fids: Vec<&str> = s
+        .field_id_map
+        .keys()
+        .map(|k| s.symbols.resolve(*k))
+        .collect();
     fids.sort_unstable();
     let _ = writeln!(out, "! field-ids {}", fids.len());
     for key in fids {
         let display = key.replace('\x00', ".");
-        let fid = s.symbols.find(key).and_then(|k| s.field_id_map.get(&k).copied())
+        let fid = s
+            .symbols
+            .find(key)
+            .and_then(|k| s.field_id_map.get(&k).copied())
             .expect("key listed from field_id_map keys");
         let _ = writeln!(out, "fid {} = {}", display, fid);
     }
@@ -270,7 +364,11 @@ fn render(out: &mut String, ta: &TypeArena, s: &SemaResult) {
     }
 
     // ── stats (address-keyed tables: sizes only) ───────────────────────
-    let mono_local_exprs: usize = s.monomorph_instances.iter().map(|m| m.expr_types.len()).sum();
+    let mono_local_exprs: usize = s
+        .monomorph_instances
+        .iter()
+        .map(|m| m.expr_types.len())
+        .sum();
     let _ = writeln!(
         out,
         "! stats\nexpr_types={} resolved_types={} call_instantiations={} field_accesses={} method_dispatches={} mono_local_expr_types={} coroutines={}",
@@ -378,16 +476,26 @@ pub fn dump_tyops() {
     // A coercion preserves the diverging expression's type in either position.
     let never = a.make(Type::Never);
     match a.unify(never, i32h) {
-        Ok(()) => line!("unify never i32 -> ok display(never-slot)={}", a.display(never)),
+        Ok(()) => line!(
+            "unify never i32 -> ok display(never-slot)={}",
+            a.display(never)
+        ),
         Err(e) => line!("unify never i32 -> err {}", ue(&e)),
     }
     let uk2 = a.make(Type::Unknown);
     match a.unify(uk2, never) {
-        Ok(()) => line!("unify unknown never -> ok slots={},{}", a.display(uk2), a.display(never)),
+        Ok(()) => line!(
+            "unify unknown never -> ok slots={},{}",
+            a.display(uk2),
+            a.display(never)
+        ),
         Err(e) => line!("unify unknown never -> err {}", ue(&e)),
     }
     match a.unify(i32h, uk2) {
-        Ok(()) => line!("unify i32 unknown -> ok display(unknown-slot)={}", a.display(uk2)),
+        Ok(()) => line!(
+            "unify i32 unknown -> ok display(unknown-slot)={}",
+            a.display(uk2)
+        ),
         Err(e) => line!("unify i32 unknown -> err {}", ue(&e)),
     }
 
@@ -425,11 +533,31 @@ pub fn dump_tyops() {
 
     // §8 records: same ok / field-count err / display (named + positional).
     let rec1 = a.make_record(
-        vec![FieldType { name: Some("x".into()), ty: i32h }, FieldType { name: None, ty: strh }].into(),
+        vec![
+            FieldType {
+                name: Some("x".into()),
+                ty: i32h,
+            },
+            FieldType {
+                name: None,
+                ty: strh,
+            },
+        ]
+        .into(),
         Some("Pt".into()),
     );
     let rec2 = a.make_record(
-        vec![FieldType { name: Some("x".into()), ty: i32h }, FieldType { name: None, ty: strh }].into(),
+        vec![
+            FieldType {
+                name: Some("x".into()),
+                ty: i32h,
+            },
+            FieldType {
+                name: None,
+                ty: strh,
+            },
+        ]
+        .into(),
         None,
     );
     line!("record display -> {}", a.display(rec1));
@@ -437,7 +565,14 @@ pub fn dump_tyops() {
         Ok(()) => line!("unify rec rec -> ok"),
         Err(e) => line!("unify rec rec -> err {}", ue(&e)),
     }
-    let rec3 = a.make_record(vec![FieldType { name: Some("x".into()), ty: i32h }].into(), None);
+    let rec3 = a.make_record(
+        vec![FieldType {
+            name: Some("x".into()),
+            ty: i32h,
+        }]
+        .into(),
+        None,
+    );
     match a.unify(rec1, rec3) {
         Ok(()) => line!("unify rec rec1 -> ok"),
         Err(e) => line!("unify rec rec1 -> err {}", ue(&e)),
@@ -531,7 +666,16 @@ pub fn dump_tyops() {
     let sd1 = a.make_sender(i32h);
     let rc1 = a.make_receiver(i32h);
     let ff1 = a.make_foreign_fn(i32h);
-    line!("generics display -> {} {} {} {} {} {} {}", a.display(ch1), a.display(asy1), a.display(lz1), a.display(at1), a.display(sd1), a.display(rc1), a.display(ff1));
+    line!(
+        "generics display -> {} {} {} {} {} {} {}",
+        a.display(ch1),
+        a.display(asy1),
+        a.display(lz1),
+        a.display(at1),
+        a.display(sd1),
+        a.display(rc1),
+        a.display(ff1)
+    );
     let ch2 = a.make_channel(i32h);
     match a.unify(ch1, ch2) {
         Ok(()) => line!("unify channel -> ok"),
@@ -577,9 +721,22 @@ pub fn dump_tyops() {
     let to1 = a.make_trait_object(
         "Ord".into(),
         vec![
-            TraitMethodSig { name: "lt".into(), param_count: 1, return_type: i32h, is_async: false, has_body: true },
-            TraitMethodSig { name: "cmp".into(), param_count: 2, return_type: i32h, is_async: true, has_body: false },
-        ].into(),
+            TraitMethodSig {
+                name: "lt".into(),
+                param_count: 1,
+                return_type: i32h,
+                is_async: false,
+                has_body: true,
+            },
+            TraitMethodSig {
+                name: "cmp".into(),
+                param_count: 2,
+                return_type: i32h,
+                is_async: true,
+                has_body: false,
+            },
+        ]
+        .into(),
     );
     line!("traitobject display -> {}", a.display(to1));
     match a.unify(t1, to1) {
@@ -602,10 +759,19 @@ pub fn dump_tyops() {
         Ok(()) => line!("unify_kind var star -> ok resolve={:?}", a.resolve_kind(kv)),
         Err(()) => line!("unify_kind var star -> err"),
     }
-    let vk = a.fresh_type_var_with_kind(SemKind::Arrow { param: Box::new(SemKind::Star), result: Box::new(SemKind::Star) });
+    let vk = a.fresh_type_var_with_kind(SemKind::Arrow {
+        param: Box::new(SemKind::Star),
+        result: Box::new(SemKind::Star),
+    });
     line!("kind_of arrowvar -> {:?}", a.kind_of(vk));
-    let k1 = SemKind::Arrow { param: Box::new(SemKind::Star), result: Box::new(SemKind::Star) };
-    let k2 = SemKind::Arrow { param: Box::new(SemKind::Star), result: Box::new(SemKind::Star) };
+    let k1 = SemKind::Arrow {
+        param: Box::new(SemKind::Star),
+        result: Box::new(SemKind::Star),
+    };
+    let k2 = SemKind::Arrow {
+        param: Box::new(SemKind::Star),
+        result: Box::new(SemKind::Star),
+    };
     match a.unify_kind(&k1, &k2) {
         Ok(()) => line!("unify_kind arrow arrow -> ok"),
         Err(()) => line!("unify_kind arrow arrow -> err"),
@@ -617,13 +783,19 @@ pub fn dump_tyops() {
     }
     let kv2 = a.fresh_kind_var();
     match a.unify_kind(&kv2, &k1) {
-        Ok(()) => line!("unify_kind var arrow -> ok resolve={:?}", a.resolve_kind(kv2)),
+        Ok(()) => line!(
+            "unify_kind var arrow -> ok resolve={:?}",
+            a.resolve_kind(kv2)
+        ),
         Err(()) => line!("unify_kind var arrow -> err"),
     }
 
     // §18 var-with-kind unify failure (kind mismatch → TypeMismatch).
     let vstar = a.fresh_type_var();
-    let varrow = a.fresh_type_var_with_kind(SemKind::Arrow { param: Box::new(SemKind::Star), result: Box::new(SemKind::Star) });
+    let varrow = a.fresh_type_var_with_kind(SemKind::Arrow {
+        param: Box::new(SemKind::Star),
+        result: Box::new(SemKind::Star),
+    });
     match a.unify(vstar, varrow) {
         Ok(()) => line!("unify vstar varrow -> ok"),
         Err(e) => line!("unify vstar varrow -> err {}", ue(&e)),
@@ -690,7 +862,11 @@ pub fn dump_load(entry_path: &str) {
     let entry_module = match parser.parse_module(entry_path) {
         Ok(m) => m,
         Err(err) => {
-            let _ = writeln!(out, "! fatal\nparsefail {}:{}: {}", err.line, err.column, err.message);
+            let _ = writeln!(
+                out,
+                "! fatal\nparsefail {}:{}: {}",
+                err.line, err.column, err.message
+            );
             print!("{}", out);
             return;
         }
@@ -717,7 +893,11 @@ pub fn dump_load(entry_path: &str) {
     let mut logical: Vec<String> = loader
         .loaded_keys()
         .into_iter()
-        .map(|k| k.strip_suffix(".frond").map(|s| s.replace('/', ".")).unwrap_or(k))
+        .map(|k| {
+            k.strip_suffix(".frond")
+                .map(|s| s.replace('/', "."))
+                .unwrap_or(k)
+        })
         .collect();
     logical.sort_unstable();
     let _ = writeln!(out, "! modules {}", logical.len());
@@ -733,7 +913,12 @@ pub fn dump_load(entry_path: &str) {
             LoadError::ModuleNotFound { path } => {
                 let _ = writeln!(out, "not_found {}", path);
             }
-            LoadError::ParseFailed { path, line, column, message } => {
+            LoadError::ParseFailed {
+                path,
+                line,
+                column,
+                message,
+            } => {
                 let _ = writeln!(out, "parsefail {} {}:{}: {}", path, line, column, message);
             }
             LoadError::CircularImport { path } => {

@@ -3,9 +3,9 @@
 use bumpalo::Bump;
 use std::path::Path;
 
+use super::Index::WorkspaceIndex;
 use crate::module::ModuleLoader;
 use crate::sema::Sema::{SemaResult, TypeArena};
-use super::Index::WorkspaceIndex;
 
 use crate::pass::Analyzer;
 use crate::tooling::Common::Diagnostic::Diagnostic;
@@ -69,6 +69,7 @@ pub enum DeclSignature {
     Import {
         module_path: Vec<String>,
         items: Option<Vec<String>>,
+        alias: Option<String>,
     },
     Other,
 }
@@ -133,7 +134,12 @@ impl DocState {
         let signatures = extract_decl_signatures(module);
         // Declaration signatures refer to types by arena index. The same
         // index can describe a different annotation after an edit.
-        let types: Vec<_> = module.arena.types.iter().map(|ty| format!("{:?}", ty.node)).collect();
+        let types: Vec<_> = module
+            .arena
+            .types
+            .iter()
+            .map(|ty| format!("{:?}", ty.node))
+            .collect();
         let body_edit = self
             .prev_decls
             .as_ref()
@@ -206,8 +212,10 @@ fn hash_string(s: &str) -> u64 {
 pub fn extract_symbols(module: &crate::ast::Ast::Module) -> Vec<SymbolInfo> {
     use crate::ast::Ast::Decl;
 
-    module.declarations.iter().filter_map(|decl| {
-        match &decl.node {
+    module
+        .declarations
+        .iter()
+        .filter_map(|decl| match &decl.node {
             Decl::FunDecl { name, .. } => Some(SymbolInfo {
                 name: name.to_string(),
                 kind: SymbolKind::Function,
@@ -221,8 +229,8 @@ pub fn extract_symbols(module: &crate::ast::Ast::Module) -> Vec<SymbolInfo> {
                 col: decl.span.column,
             }),
             _ => None,
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 /// Extract declaration signatures from a module (ignores function bodies).
@@ -230,17 +238,28 @@ pub fn extract_symbols(module: &crate::ast::Ast::Module) -> Vec<SymbolInfo> {
 pub fn extract_decl_signatures(module: &crate::ast::Ast::Module) -> Vec<DeclSignature> {
     use crate::ast::Ast::{Decl, TypeDef};
 
-    module.declarations.iter().map(|decl| {
-        match &decl.node {
-            Decl::FunDecl { name, params, return_type, type_params, .. } => {
-                DeclSignature::Fun {
-                    name: name.to_string(),
-                    params: params.iter().map(|p| format!("{:?}", p)).collect(),
-                    return_type: return_type.map(|t| format!("{:?}", t)),
-                    type_params: type_params.iter().map(|t| t.name.to_string()).collect(),
-                }
-            }
-            Decl::TypeDecl { name, type_params, def, .. } => {
+    module
+        .declarations
+        .iter()
+        .map(|decl| match &decl.node {
+            Decl::FunDecl {
+                name,
+                params,
+                return_type,
+                type_params,
+                ..
+            } => DeclSignature::Fun {
+                name: name.to_string(),
+                params: params.iter().map(|p| format!("{:?}", p)).collect(),
+                return_type: return_type.map(|t| format!("{:?}", t)),
+                type_params: type_params.iter().map(|t| t.name.to_string()).collect(),
+            },
+            Decl::TypeDecl {
+                name,
+                type_params,
+                def,
+                ..
+            } => {
                 let members = match def {
                     TypeDef::Record { fields, .. } => {
                         fields.iter().map(|f| f.name.to_string()).collect()
@@ -257,24 +276,31 @@ pub fn extract_decl_signatures(module: &crate::ast::Ast::Module) -> Vec<DeclSign
                     members,
                 }
             }
-            Decl::TraitDecl { name, type_params, methods, .. } => {
-                DeclSignature::Trait {
-                    name: name.to_string(),
-                    type_params: type_params.iter().map(|t| t.name.to_string()).collect(),
-                    methods: methods.iter().map(|m| m.name.to_string()).collect(),
-                }
-            }
-            Decl::ImportDecl { module_path, items, .. } => {
-                DeclSignature::Import {
-                    module_path: module_path.iter().map(|s| s.to_string()).collect(),
-                    items: items.as_ref().map(|is| {
-                        is.iter().map(|i| format!("{i:?}")).collect()
-                    }),
-                }
-            }
+            Decl::TraitDecl {
+                name,
+                type_params,
+                methods,
+                ..
+            } => DeclSignature::Trait {
+                name: name.to_string(),
+                type_params: type_params.iter().map(|t| t.name.to_string()).collect(),
+                methods: methods.iter().map(|m| m.name.to_string()).collect(),
+            },
+            Decl::ImportDecl {
+                module_path,
+                items,
+                alias,
+                ..
+            } => DeclSignature::Import {
+                module_path: module_path.iter().map(|s| s.to_string()).collect(),
+                items: items
+                    .as_ref()
+                    .map(|is| is.iter().map(|i| format!("{i:?}")).collect()),
+                alias: alias.map(str::to_string),
+            },
             _ => DeclSignature::Other,
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 /// Check if two sets of declarations differ in API (affects other modules).

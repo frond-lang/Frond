@@ -10,6 +10,22 @@
 import std.collections.List
 import std.collections.Map
 import syntax.Ast
+import syntax.Ast.{
+    Span, Vis, Kind, Ip, LBody, BOp, UOp, COp, ExprN, Rfe, Marm, SelArm, StmtN, Rft, TypeN, Plit,
+    Prf, PatN, Attr, Prm, Tp, Tb, Cfl, Cd, Del, Atd, Ii, Md, TypeD, ItemsK, Decl, Sd, Se, Ss, St,
+    Spn, AstArena, ModuleAst, Priv, Pub, KStar, KArrow, IpLit, IpExpr, LBlock, LExpr, Add, Sub, Mul,
+    Div, Mod, Neq, And, Or, BitAnd, BitOr, BitXor, Shl, Shr, ConcatList, Range, RangeIncl, ElvisOp,
+    Not, Neg, BitNot, AddA, SubA, MulA, DivA, ModA, BitAndA, BitOrA, BitXorA, ShlA, ShrA, IntLit,
+    FloatLit, BoolLit, CharLit, StrLit, StrInterp, NullLit, VoidLit, Ident, AssignE, CompAssignE,
+    BinaryE, UnaryE, AsCast, RefOfE, DerefE, CallE, MethodCallE, FieldAccessE, IndexE, SliceE,
+    SafeAccessE, SafeMethodCallE, PropagateE, NonNullAssertE, ElvisE, ArrayLitE, RecordLitE,
+    RecordExtendE, LambdaE, IfE, BlockE, MatchE, AtomicE, LazyE, SelectE, InlineTraitE, SelRecv,
+    SelTimeout, ValDeclS, VarDeclS, AssignS, FieldAssignS, CompAssignS, ExprS, ReturnS, DeferS,
+    ThrowS, BreakS, ContinueS, ForS, WhileS, LoopS, LocalDeclS, TNamed, TThis, TRawPtr, TFunction,
+    TKindAnn, PLInt, PLFloat, PLBool, PLChar, PLStr, PLNull, PWild, PLit, PVar, PCtor, PRecord, POr,
+    PGuard, AdtD, RecordD, AliasD, NewtypeD, NoItems, Items, FunDeclD, TypeDeclD, TraitDeclD,
+    ImportDeclD, PackDeclD, ExprDeclD
+}
 
 // ── writer ────────────────────────────────────────────────────────
 
@@ -215,10 +231,10 @@ fun rlbody(r: OR): LBody {
 fun wbop(o: OW, v: BOp): void {
     match v {
         Add => { wi(o, 0) } Sub => { wi(o, 1) } Mul => { wi(o, 2) }
-        Div => { wi(o, 3) } Mod => { wi(o, 4) } Eq => { wi(o, 5) }
-        Neq => { wi(o, 6) } RefEq => { wi(o, 7) } RefNeq => { wi(o, 8) }
-        Lt => { wi(o, 9) } Gt => { wi(o, 10) } LtEq => { wi(o, 11) }
-        GtEq => { wi(o, 12) } And => { wi(o, 13) } Or => { wi(o, 14) }
+        Div => { wi(o, 3) } Mod => { wi(o, 4) } Ast.Eq => { wi(o, 5) }
+        Neq => { wi(o, 6) } Ast.RefEq => { wi(o, 7) } Ast.RefNeq => { wi(o, 8) }
+        Ast.Lt => { wi(o, 9) } Ast.Gt => { wi(o, 10) } Ast.LtEq => { wi(o, 11) }
+        Ast.GtEq => { wi(o, 12) } And => { wi(o, 13) } Or => { wi(o, 14) }
         BitAnd => { wi(o, 15) } BitOr => { wi(o, 16) } BitXor => { wi(o, 17) }
         Shl => { wi(o, 18) } Shr => { wi(o, 19) } ConcatList => { wi(o, 20) }
         Range => { wi(o, 21) } RangeIncl => { wi(o, 22) } ElvisOp => { wi(o, 23) }
@@ -228,8 +244,8 @@ fun wbop(o: OW, v: BOp): void {
 fun rbop(r: OR): BOp {
     match ri(r) {
         0 => { Add } 1 => { Sub } 2 => { Mul } 3 => { Div } 4 => { Mod }
-        5 => { Eq } 6 => { Neq } 7 => { RefEq } 8 => { RefNeq } 9 => { Lt }
-        10 => { Gt } 11 => { LtEq } 12 => { GtEq } 13 => { And } 14 => { Or }
+        5 => { Ast.Eq } 6 => { Neq } 7 => { Ast.RefEq } 8 => { Ast.RefNeq } 9 => { Ast.Lt }
+        10 => { Ast.Gt } 11 => { Ast.LtEq } 12 => { Ast.GtEq } 13 => { And } 14 => { Or }
         15 => { BitAnd } 16 => { BitOr } 17 => { BitXor } 18 => { Shl }
         19 => { Shr } 20 => { ConcatList } 21 => { Range } 22 => { RangeIncl }
         _ => { ElvisOp }
@@ -448,13 +464,13 @@ fun wtypen(o: OW, v: TypeN): void {
     match v {
         TNamed(n) => { wi(o, 0); wstr(o, n) }
         TThis => { wi(o, 1) }
-        TGeneric(n, args) => { wi(o, 2); wstr(o, n); warr_i(o, args) }
-        TNullable(t) => { wi(o, 3); wi(o, t) }
-        TRef(t) => { wi(o, 4); wi(o, t) }
+        Ast.TGeneric(n, args) => { wi(o, 2); wstr(o, n); warr_i(o, args) }
+        Ast.TNullable(t) => { wi(o, 3); wi(o, t) }
+        Ast.TRef(t) => { wi(o, 4); wi(o, t) }
         TRawPtr(t) => { wi(o, 5); wi(o, t) }
         TFunction(ps, r) => { wi(o, 6); warr_i(o, ps); wi(o, r) }
-        TRecord(fs) => { wi(o, 7); wi(o, fs.len() as i64); var i: usize = 0; while i < fs.len() { wrft(o, fs[i]); i = i + 1 } }
-        TArray(t, n) => { wi(o, 8); wi(o, t); wopt_i(o, n) }
+        Ast.TRecord(fs) => { wi(o, 7); wi(o, fs.len() as i64); var i: usize = 0; while i < fs.len() { wrft(o, fs[i]); i = i + 1 } }
+        Ast.TArray(t, n) => { wi(o, 8); wi(o, t); wopt_i(o, n) }
         TKindAnn(t, k) => { wi(o, 9); wi(o, t); wkind(o, k) }
     }
 }
@@ -463,9 +479,9 @@ fun rtypen(r: OR): TypeN {
     match ri(r) {
         0 => { TNamed(rstr(r)) }
         1 => { TThis }
-        2 => { TGeneric(rstr(r), rarr_i(r)) }
-        3 => { TNullable(ri(r)) }
-        4 => { TRef(ri(r)) }
+        2 => { Ast.TGeneric(rstr(r), rarr_i(r)) }
+        3 => { Ast.TNullable(ri(r)) }
+        4 => { Ast.TRef(ri(r)) }
         5 => { TRawPtr(ri(r)) }
         6 => { val ps = rarr_i(r); TFunction(ps, ri(r)) }
         7 => {
@@ -476,9 +492,9 @@ fun rtypen(r: OR): TypeN {
                 fs.push(rrft(r))
                 i = i + 1
             }
-            TRecord(fs.as_array())
+            Ast.TRecord(fs.as_array())
         },
-        8 => { val t = ri(r); TArray(t, ropt_i(r)) }
+        8 => { val t = ri(r); Ast.TArray(t, ropt_i(r)) }
         _ => { val t = ri(r); TKindAnn(t, rkind(r)) }
     }
 }
@@ -751,7 +767,7 @@ fun wdecl(o: OW, v: Decl): void {
             wi(o, atds.len() as i64); i = 0; while i < atds.len() { watd(o, atds[i]); i = i + 1 }
             wi(o, methods.len() as i64); i = 0; while i < methods.len() { wmd(o, methods[i]); i = i + 1 }
         },
-        ImportDeclD(path, items, vis) => { wi(o, 3); warr_str(o, path); witemsk(o, items); wvis(o, vis) }
+        ImportDeclD(path, items, alias, vis) => { wi(o, 3); warr_str(o, path); witemsk(o, items); wopt_str(o, alias); wvis(o, vis) }
         PackDeclD(vis, name) => { wi(o, 4); wvis(o, vis); wstr(o, name) }
         ExprDeclD(expr, stmt) => { wi(o, 5); wi(o, expr); wopt_i(o, stmt) }
     }
@@ -859,7 +875,7 @@ fun rdecl(r: OR): Decl {
             TraitDeclD(vis, name, tps.as_array(), bases.as_array(), ats.as_array(),
                 mds.as_array())
         },
-        3 => { val p = rarr_str(r); val items = ritemsk(r); ImportDeclD(p, items, rvis(r)) }
+        3 => { val p = rarr_str(r); val items = ritemsk(r); val alias = ropt_str(r); ImportDeclD(p, items, alias, rvis(r)) }
         4 => { PackDeclD(rvis(r), rstr(r)) }
         _ => { ExprDeclD(ri(r), ropt_i(r)) }
     }

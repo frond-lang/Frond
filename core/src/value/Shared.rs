@@ -1,7 +1,9 @@
 //! Engine-local wrappers promote to synchronized, snapshot-backed storage
 //! when first captured by a thread or placed in an already shared object.
 //! A local channel can still carry arbitrary Values and preserve aliases.
-use super::{record_tagged_ptr, value_equals, HeapObj, Registry, Scalar, Transfer::Snapshot, Value};
+use super::{
+    record_tagged_ptr, value_equals, HeapObj, Registry, Scalar, Transfer::Snapshot, Value,
+};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use rustc_hash::FxHashSet;
 use std::cell::RefCell;
@@ -247,7 +249,9 @@ impl Published {
         match value {
             Value::Scalar(s) => Ok(Self::Scalar(*s)),
             Value::Str(s) => Ok(Self::Str(s.clone())),
-            _ => Ok(Self::Other(Arc::new(Snapshot::payload_raw(value, changes)?))),
+            _ => Ok(Self::Other(Arc::new(Snapshot::payload_raw(
+                value, changes,
+            )?))),
         }
     }
 
@@ -377,9 +381,10 @@ impl AtomicValue {
     }
 
     fn check_local_write(&self, value: &Value) -> Result<(), String> {
-        if reaches_local(value, |obj| {
-            matches!(obj, HeapObj::AtomicVal(a) if std::ptr::eq(a, self))
-        }) {
+        if reaches_local(
+            value,
+            |obj| matches!(obj, HeapObj::AtomicVal(a) if std::ptr::eq(a, self)),
+        ) {
             return Err(CYCLIC_VALUE.into());
         }
         Ok(())
@@ -641,9 +646,11 @@ impl ChannelValue {
                     unreachable!()
                 };
                 changes.0.push(Promotion::Channel(self.clone(), previous));
-                changes.1.extend(pending.into_iter().map(|value| {
-                    PendingPromotion::Channel(data.clone(), self.id, value)
-                }));
+                changes.1.extend(
+                    pending
+                        .into_iter()
+                        .map(|value| PendingPromotion::Channel(data.clone(), self.id, value)),
+                );
                 Ok(data)
             }
         }
@@ -667,7 +674,8 @@ impl ChannelValue {
         let shared = match &mut *self.storage.borrow_mut() {
             ChannelStorage::Local(q) => {
                 if reaches_local(&value, |obj| {
-                    obj.channel().is_some_and(|ch| std::ptr::eq(ch.as_ref(), self))
+                    obj.channel()
+                        .is_some_and(|ch| std::ptr::eq(ch.as_ref(), self))
                 }) {
                     return Err(ChannelSendError::Cyclic);
                 }

@@ -1,5 +1,5 @@
 // Import std.io.Console.{print, println} to use console I/O. Formatting uses std.core.reflect.
-// The host and native backend both bind the declarations in builtin/io/Raw.frond.
+// The host and native backend both bind the declarations in runtime/abi/host/Platform/Raw.frond.
 // Output returns Throw<void, IOError>. Input returns Throw<str?, IOError> with null at EOF.
 
 // __stdout_write_raw(s: str): i32 → Throw<void, IOError>

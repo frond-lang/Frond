@@ -9,7 +9,10 @@
 // g_{n+1} = (g_n + x/g_n) / 2, negative returns NaN, 0 returns 0
 // First normalize x to [1, 4) to extract even exponent e, iterate on mantissa then restore with ldexp
 
-import std.math.Round.{ldexp_f32_impl, ldexp_f64_impl}
+import std.math.Round.{
+    floor_f16_impl, floor_f32_impl, floor_f64_impl, floor_f128_impl,
+    ldexp_f16_impl, ldexp_f32_impl, ldexp_f64_impl, ldexp_f128_impl
+}
 import std.core.reflect.Reflect
 
 @export

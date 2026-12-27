@@ -8,7 +8,11 @@ impl<'a> IrBuilder<'a> {
     ///
     /// A simplified free-variable analysis: traverse common Expr variants collecting identifier
     /// references; the caller excludes lambda parameters and checks outer-scope bindings.
-    pub(super) fn collect_free_idents_expr(&self, expr_id: crate::ast::Ast::ExprId, names: &mut Vec<String>) {
+    pub(super) fn collect_free_idents_expr(
+        &self,
+        expr_id: crate::ast::Ast::ExprId,
+        names: &mut Vec<String>,
+    ) {
         use crate::ast::Ast::LambdaBody;
         let spanned = self.current_module().arena.expr(expr_id);
         match &spanned.node {
@@ -109,7 +113,9 @@ impl<'a> IrBuilder<'a> {
                 self.collect_free_idents_expr(*rhs, names);
             }
             // Slice: `recv[start..end]` (`inclusive` does not affect ident collection).
-            crate::ast::Ast::Expr::Slice { recv, start, end, .. } => {
+            crate::ast::Ast::Expr::Slice {
+                recv, start, end, ..
+            } => {
                 self.collect_free_idents_expr(*recv, names);
                 self.collect_free_idents_expr(*start, names);
                 self.collect_free_idents_expr(*end, names);
@@ -150,7 +156,9 @@ impl<'a> IrBuilder<'a> {
             crate::ast::Ast::Expr::Select(arms) => {
                 for arm in arms {
                     match arm {
-                        crate::ast::Ast::SelectArm::Receive { channel_expr, body, .. } => {
+                        crate::ast::Ast::SelectArm::Receive {
+                            channel_expr, body, ..
+                        } => {
                             self.collect_free_idents_expr(*channel_expr, names);
                             self.collect_free_idents_expr(*body, names);
                         }
@@ -176,7 +184,11 @@ impl<'a> IrBuilder<'a> {
 
     /// Recursively collect Ident names in a statement (statement version of
     /// `collect_free_idents_expr`).
-    pub(super) fn collect_free_idents_stmt(&self, stmt_id: crate::ast::Ast::StmtId, names: &mut Vec<String>) {
+    pub(super) fn collect_free_idents_stmt(
+        &self,
+        stmt_id: crate::ast::Ast::StmtId,
+        names: &mut Vec<String>,
+    ) {
         let spanned = self.current_module().arena.stmt(stmt_id);
         match &spanned.node {
             crate::ast::Ast::Stmt::ValDecl { value, .. }
@@ -229,7 +241,6 @@ impl<'a> IrBuilder<'a> {
             },
         }
     }
-
 }
 
 // =========================================================================
@@ -257,7 +268,14 @@ impl<'a> IrBuilder<'a> {
     ) {
         let arena = &self.current_module().arena;
         let mut lambda_params: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        Self::place_walk_expr(arena, body, false, address_taken, lambda_captured, &mut lambda_params);
+        Self::place_walk_expr(
+            arena,
+            body,
+            false,
+            address_taken,
+            lambda_captured,
+            &mut lambda_params,
+        );
         for p in lambda_params {
             lambda_captured.remove(&p);
         }
@@ -418,7 +436,9 @@ impl<'a> IrBuilder<'a> {
                 Self::place_walk_expr(arena, *recv, in_lambda, at, lc, lp);
                 Self::place_walk_expr(arena, *index, in_lambda, at, lc, lp);
             }
-            Ast::Expr::Slice { recv, start, end, .. } => {
+            Ast::Expr::Slice {
+                recv, start, end, ..
+            } => {
                 Self::place_walk_expr(arena, *recv, in_lambda, at, lc, lp);
                 Self::place_walk_expr(arena, *start, in_lambda, at, lc, lp);
                 Self::place_walk_expr(arena, *end, in_lambda, at, lc, lp);
@@ -452,7 +472,11 @@ impl<'a> IrBuilder<'a> {
                 };
                 Self::place_walk_expr(arena, body_expr, true, at, lc, lp);
             }
-            Ast::Expr::If { cond, then_branch, else_branch } => {
+            Ast::Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
                 Self::place_walk_expr(arena, *cond, in_lambda, at, lc, lp);
                 Self::place_walk_expr(arena, *then_branch, in_lambda, at, lc, lp);
                 if let Some(e) = else_branch {
@@ -504,7 +528,9 @@ impl<'a> IrBuilder<'a> {
     ) {
         use crate::ast::Ast;
         match arm {
-            Ast::SelectArm::Receive { channel_expr, body, .. } => {
+            Ast::SelectArm::Receive {
+                channel_expr, body, ..
+            } => {
                 Self::place_walk_expr(arena, *channel_expr, in_lambda, at, lc, lp);
                 Self::place_walk_expr(arena, *body, in_lambda, at, lc, lp);
             }

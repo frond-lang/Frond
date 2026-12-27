@@ -7,16 +7,16 @@
 //! - [`Report`]: report formatting (text / JSON)
 
 pub mod Registry;
-pub mod Rules;
 pub mod Report;
+pub mod Rules;
 
-pub use Registry::{RuleRegistry, LintConfig};
+pub use Registry::{LintConfig, RuleRegistry};
 
-use std::fs;
-use bumpalo::Bump;
-use crate::tooling::Common::Pipeline;
-use crate::tooling::Common::Diagnostic::{Diagnostic, Severity, Category, Range};
 use crate::pass::Analyzer;
+use crate::tooling::Common::Diagnostic::{Category, Diagnostic, Range, Severity};
+use crate::tooling::Common::Pipeline;
+use bumpalo::Bump;
+use std::fs;
 
 /// Lint a single file: parse → sema → analyze → run rules.
 /// Never exits; returns all diagnostics collected.
@@ -51,9 +51,16 @@ pub fn lint_source(path: &str, source: &str, config: &LintConfig) -> Vec<Diagnos
     }
 
     let module = &parse_result.module;
-    let (_, sema, diagnostics) = Pipeline::check_modules(&loader, &std_keys, &dep_keys, module, path);
+    let (_, sema, diagnostics) =
+        Pipeline::check_modules(&loader, &std_keys, &dep_keys, module, path);
     all_diag.extend(diagnostics);
     let analysis = Analyzer::analyze(module, &module.arena, &sema);
-    all_diag.extend(RuleRegistry::new().run_all(module, &module.arena, &sema, Some(&analysis), config));
+    all_diag.extend(RuleRegistry::new().run_all(
+        module,
+        &module.arena,
+        &sema,
+        Some(&analysis),
+        config,
+    ));
     all_diag
 }

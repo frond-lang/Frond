@@ -2,7 +2,7 @@
 // Nodes hold [next, source, restored, cursor, parent, hash link], an Immix
 // header and payload, then one relocation per traced field. Unmanaged
 // references are program constants and are valid for the process lifetime.
-import builtin.address.Raw.{raw_copy, raw_load, raw_os_free, raw_store}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_load, raw_os_free, raw_store}
 import std.core.mem.internal.Storage.{zeroed}
 import std.core.mem.internal.WordBuffer.{buffer_free, buffer_get, buffer_len, buffer_new, buffer_push}
 import memory.target.heap.Immix.{extent, owner, publish_blocks, rt_frond_gc_alloc}

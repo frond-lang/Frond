@@ -8,5 +8,5 @@
 pub mod Diagnostic;
 pub mod Pipeline;
 
-pub use Diagnostic::{Severity, Category, Range, Pos, Suggestion, expr_range, stmt_range};
-pub use Pipeline::{ParseResult, SemaOutcome, SemaIncrementalOutcome};
+pub use Diagnostic::{expr_range, stmt_range, Category, Pos, Range, Severity, Suggestion};
+pub use Pipeline::{ParseResult, SemaIncrementalOutcome, SemaOutcome};

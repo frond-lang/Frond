@@ -1,15 +1,20 @@
 import backend.Llvm
-import syntax.Ast
+import syntax.Ast.{AstArena, Md, ModuleAst, Vis, Decl, Prm, Se, Spn, Ss, St, Tb, Tp, TypeN, Priv}
 import sema.Semares
+import sema.Semares.{MB, SemaRes}
 import sema.Envs
+import sema.Envs.{EnvA}
 import sema.Relate.{types_equal}
 import sema.Data
-import sema.Mono
+import sema.Data.{Ctor, TDef, Mono}
+import sema.Mono as MonoFns
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty}
+import types.Ty as SemTy
 import std.collections.List
 import std.collections.Map
-import backend.Declarations.{Declarations}
+import backend.Declarations.{Declarations as CollectedDecls}
 import backend.Symbols.{env_of_module, fn_key, mangle, mangled_mod_fn}
 import backend.Target.{current_module}
 import backend.instance.Generics.{args_resolvable, inst_param_ty}
@@ -19,6 +24,7 @@ import backend.layout.Types.{agg_kind, llty_for_h, record_name_of, sanitize_arg,
 import backend.lower.Globals.{collect_gvars}
 import memory.Escape.{has_result_slot}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Ordinary calls use (receiver, method). A default body also has a key
 // including its declaring trait, so super never replaces an override.
@@ -148,7 +154,7 @@ fun register_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
 // after resolve_tn_flat and type_args substitution. The return type comes from Mono.return_type, with Async unwrapped
 // as in register_fn. The LLVM name frond_g<id>_<fn> is unique to the instance.
 pub fun register_instance_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
-    cache: Map<str, u64>, tables: Mono.FTabs, inst: Data.Mono): Throw<void, FfiError> {
+    cache: Map<str, u64>, tables: MonoFns.FTabs, inst: Mono): Throw<void, FfiError> {
     val mode = if inst.is_async { "async" } else { "sync" }
     val key = "{inst.module_name}\u{0}{inst.func_name}\u{0}{mode}"
     val default_key = "{inst.module_name}\u{0}{inst.func_name}"
@@ -169,11 +175,11 @@ pub fun register_instance_fn(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: S
 }
 
 fun register_instance_fn_decl(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
-    cache: Map<str, u64>, tables: Mono.FTabs, inst: Data.Mono, key: str): Throw<void, FfiError> {
+    cache: Map<str, u64>, tables: MonoFns.FTabs, inst: Mono, key: str): Throw<void, FfiError> {
     match tables.decls.get(key) {
         null => throw FfiError(Other, "slice 6: no declaration for instance '{inst.func_name}' in '{inst.module_name}'")
         sd0 => {
-            val sd = sd0 ?? Mono.m_decls_dummy()
+            val sd = sd0 ?? MonoFns.m_decls_dummy()
             match sd.decl {
                 FunDeclD(_, _, tps, ps, irt, _, asynchronous, _, _, _) => {
                     // Resolve the signature in the declaration module context so unqualified names such as List and
@@ -252,10 +258,10 @@ fun register_instance_fn_decl(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
 
 // Register generic instances discovered while replaying function bodies. Recheck unresolved instances at later call sites.
 pub fun register_pending_instances(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
-    cache: Map<str, u64>, ftab: Mono.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>): Throw<void, FfiError> {
+    cache: Map<str, u64>, ftab: MonoFns.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>): Throw<void, FfiError> {
     var ii: usize = 0
     while ii < s.monomorph_instances.len() {
-        val inst = s.monomorph_instances.get(ii) ?? Data.Mono(0, "", "", [], 0, false, 0)
+        val inst = s.monomorph_instances.get(ii) ?? Mono(0, "", "", [], 0, false, 0)
         if inst.type_args.len() > 0 && inst_rows.get("{inst.instance_id}") == null
             && args_resolvable(a, s, inst.type_args) {
             var dmast: ModuleAst? = null
@@ -277,9 +283,9 @@ pub fun register_pending_instances(lib: Lib, ctx: u64, module: u64, a: TypeArena
                         Error(_) => {}
                         Ok(_) => {
                             val key = "{inst.module_name}\u{0}{inst.func_name}"
-                            match Mono.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
+                            match MonoFns.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
                                 null => {}
-                                inst_decl => match (inst_decl ?? Mono.m_decls_dummy()).decl {
+                                inst_decl => match (inst_decl ?? MonoFns.m_decls_dummy()).decl {
                                 FunDeclD(_, _, _, ips, _, ibody, _, _, _, _) => {
                                     attach_instance_body(ips, ibody, inst.module_name, dma ?? entry, inst.instance_id)
                                 },
@@ -584,13 +590,13 @@ pub fun record_upcast(a: TypeArena, s: SemaRes, child: u32, target: u32): bool {
 // Register a generic type-method instance dynamically at its call site. The receiver is TAdt(canonical, args),
 // and this uses the receiver instance type. Substitute type_params with args for parameters and the return type
 // through inst_param_ty. Use the declaring Md body and mark fn_inst_id as -2 so emission can replay it with
-// Mono.replay_method_body, including the this binding.
+// MonoFns.replay_method_body, including the this binding.
 fun register_method_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, recv_h: u32, method: str, eid: i64,
     asynchronous: bool): Throw<i64, FfiError> {
     val rh = Arena.resolve(a, recv_h)
     match Arena.get(a, rh) {
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             val parts = Arena.adt_parts(a, rh)
             val canon = parts.a
             var args: u32[] = []
@@ -797,7 +803,7 @@ pub fun mark_reachable(ri: usize): void {
 
 // Keep each row’s LLVM prototype, parameters, declaration source, and instance ID aligned.
 pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
-    entry: ModuleAst, dep_mods: List<ModuleAst>, root_env: u32, declarations: Declarations, runtime: bool): Throw<Mono.FTabs, FfiError> {
+    entry: ModuleAst, dep_mods: List<ModuleAst>, root_env: u32, declarations: CollectedDecls, runtime: bool): Throw<MonoFns.FTabs, FfiError> {
     reset_record_layouts(a, s)
     base_decls = Map.empty<str, BaseDecl>()
     base_cache = Map.empty<str, u32>()
@@ -862,11 +868,11 @@ pub fun register_declarations(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
         i = i + 1
     }
     // Register generic instances collected by semantic analysis. inst_rows records which instances are already registered.
-    val ftab = Mono.ftabs_new()
-    Mono.ftabs_register(ftab, entry)
+    val ftab = MonoFns.ftabs_new()
+    MonoFns.ftabs_register(ftab, entry)
     var tmi: usize = 0
     while tmi < dep_mods.len() {
-        Mono.ftabs_register(ftab, dep_mods.get(tmi) ?? entry)
+        MonoFns.ftabs_register(ftab, dep_mods.get(tmi) ?? entry)
         tmi = tmi + 1
     }
     register_pending_instances(lib, ctx, module, a, s, cache, ftab, entry, dep_mods)?

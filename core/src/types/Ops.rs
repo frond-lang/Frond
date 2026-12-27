@@ -7,7 +7,7 @@
 // static DESC constants are no longer generated.
 
 use crate::value::ValueTag;
-use crate::value::{Char, F128, F16, ValueArena, ValueHandle};
+use crate::value::{Char, ValueArena, ValueHandle, F128, F16};
 
 /// Type operations trait: describes the conversion semantics between a raw byte buffer
 /// and a `ValueArena` handle for a given type. All methods are hot paths and
@@ -422,8 +422,7 @@ impl TypeOps for I128Ops {
     fn equal(&self, a: *const u8, b: *const u8) -> bool {
         // SAFETY: both pointers point to valid i128 values.
         unsafe {
-            std::ptr::read_unaligned(a as *const i128)
-                == std::ptr::read_unaligned(b as *const i128)
+            std::ptr::read_unaligned(a as *const i128) == std::ptr::read_unaligned(b as *const i128)
         }
     }
     #[inline]
@@ -499,8 +498,7 @@ impl TypeOps for U128Ops {
     fn equal(&self, a: *const u8, b: *const u8) -> bool {
         // SAFETY: both pointers point to valid u128 values.
         unsafe {
-            std::ptr::read_unaligned(a as *const u128)
-                == std::ptr::read_unaligned(b as *const u128)
+            std::ptr::read_unaligned(a as *const u128) == std::ptr::read_unaligned(b as *const u128)
         }
     }
     #[inline]
@@ -667,8 +665,7 @@ impl TypeOps for BoolOps {
     fn equal(&self, a: *const u8, b: *const u8) -> bool {
         // SAFETY: both pointers point to valid bool values.
         unsafe {
-            std::ptr::read_unaligned(a as *const bool)
-                == std::ptr::read_unaligned(b as *const bool)
+            std::ptr::read_unaligned(a as *const bool) == std::ptr::read_unaligned(b as *const bool)
         }
     }
     #[inline]

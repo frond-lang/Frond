@@ -8,7 +8,8 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| [std/builtin](../std/builtin/) | Raw 原语声明与必要的包声明 |
+| [builtin](src/builtin/) | 需要编译器按 Frond 语言语义识别、验证或降低的原语 |
+| [runtime/abi](src/runtime/abi/) | 随编译器嵌入的四个稳定 ABI facade，区分宿主能力、核心目标原语和目标平台适配 |
 | [std/core/mem](../std/core/mem/) 和 [std/core/atomics](../std/core/atomics/) | 对齐、显式存储、游标、页链、位图、字缓冲区及原子操作 |
 | [std/os/internal](../std/os/internal/) | 进程创建与捕获、线程、事件、条件变量和句柄 |
 | [src/memory](src/memory/) | 包装逃逸判断和自举 Region 钩子 |
@@ -16,9 +17,9 @@
 | [src/backend/lower](src/backend/lower/) | 生成调用、返回、数组、引用写入和 FFI |
 | [src/backend/runtime](src/backend/runtime/) | 选择目标组件、生成描述符与根帧、绑定原语和目标 ABI |
 
-自举时，[Sources](src/backend/runtime/Sources.frond) 从编译器入口定位 `src/memory/target`，从 `--std` 定位标准库。[Bundle](src/backend/runtime/Bundle.frond) 逐文件打包源码、模块标识、指纹、目标 triple 和 ABI 版本。每代自举都读取当前源码。普通应用使用编译器内置版本，无需携带编译器源码目录。尚无内置数据的 Rust 种子编译普通应用时，从标准库同级的 `frondc/src` 读取目标策略。
+自举时，[Sources](src/backend/runtime/Sources.frond) 从编译器入口定位 `src/memory/target`，从 `--std` 定位标准库，并从嵌入数据或源码根的 `frondc/src/runtime/abi` 读取 runtime ABI。[Bundle](src/backend/runtime/Bundle.frond) 逐文件打包源码、模块标识、指纹、目标 triple 和 ABI 版本。每代自举都读取当前源码。普通应用使用编译器内置版本，无需携带编译器源码目录。尚无内置数据的 Rust 种子编译普通应用时，从标准库同级的 `frondc/src` 读取目标策略。
 
-开发时可将 `FRONDC_RUNTIME` 设为同时含有 `std/` 和 `frondc/src/` 的可信源码根，例如在工作区根目录执行 `$env:FRONDC_RUNTIME = (Resolve-Path Frond).Path`。清除覆盖可用 `Remove-Item Env:FRONDC_RUNTIME`。修改目标策略后需要重新自举，才能更新编译器内置的版本。
+开发时可将 `FRONDC_RUNTIME` 设为同时含有 `std/`、`frondc/src/builtin/`、`frondc/src/runtime/abi/` 和 `frondc/src/` 的可信源码根，例如在工作区根目录执行 `$env:FRONDC_RUNTIME = (Resolve-Path Frond).Path`。清除覆盖可用 `Remove-Item Env:FRONDC_RUNTIME`。修改目标策略后需要重新自举，才能更新编译器内置的版本。
 
 [Back](src/backend/Back.frond) 在同一次编译中先生成应用可达函数，再按用途选择目标模块。[TargetModules](src/backend/runtime/TargetModules.frond) 为每个文件单独解析语法树和模块作用域，先预声明再绑定显式导入，允许回收阶段相互引用。目标模块只能使用允许的标量类型、静态全局初值和直接调用。语句与表达式检查也覆盖所有依赖，拒绝隐式分配、泛型实例、未知调用和反向依赖。
 
@@ -212,7 +213,7 @@ Windows x86_64 的原生内存回归在八种优化和回收配置下分别运�
 
 ### 源码、兼容和重现
 
-生产分配与回收策略位于 Frond 的 `frondc/src` 和 `std/core`，普通程序的回收代码随可达的目标模块一起进入一个 LLVM 模块和一个 `.o`。`std/builtin` 只保留 `Raw` 原语与必要的 pack。Rust 宿主的 `@extern("C")` 适配实现位于 `core/src/ffi/host/`，仅供 Rust 宿主构建使用，不会进入原生 Frond 程序。Rust 宿主的线程操作现在共占五项，计算函数表从 `352` 项增加到 `357` 项，旧 `.fndo` 文件需要用新宿主重新构建。
+生产分配与回收策略位于 Frond 的 `frondc/src` 和 `std/core`，普通程序的回收代码随可达的目标模块一起进入一个 LLVM 模块和一个 `.o`。`builtin/` 只保留语言语义原语。宿主 FFI、目标平台 raw 声明和运行时 ABI 位于 `runtime/abi/` 并由编译器二进制嵌入，`std/<module>/internal` 放所属标准库模块的私有实现。Rust 宿主的 `@extern("C")` 适配实现位于 `core/src/ffi/host/`，仅供 Rust 宿主构建使用，不会进入原生 Frond 程序。Rust 宿主的线程操作现在共占五项，计算函数表从 `352` 项增加到 `357` 项，旧 `.fndo` 文件需要用新宿主重新构建。
 
 可在工作区根目录运行以下命令。
 

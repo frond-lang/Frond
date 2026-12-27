@@ -1,6 +1,7 @@
 import backend.Llvm
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TI32, TI64, TI8}
 import std.collections.Map
 import backend.layout.Scalar.{llty_for, opaque_ptr}
 import backend.runtime.Externals.{external_fn, has_external, register_external}

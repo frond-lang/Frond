@@ -7,9 +7,9 @@
 //! - [`Index`]: workspace indexing and query
 //! - [`Handlers`]: LSP request/notification handlers
 
-pub mod Server;
 pub mod DocState;
-pub mod Index;
 pub mod Handlers;
+pub mod Index;
+pub mod Server;
 
 pub use Server::LspTransport;

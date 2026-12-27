@@ -6,10 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build and release (e.g. v0.3.0-beta)'
+        description: 'Tag to build and release (e.g. v0.4.0-beta)'
         required: true
+      transition_host:
+        description: 'Use the Rust host once to create a native seed during the runtime ABI transition'
+        type: boolean
+        required: false
+        default: false
       seed_tag:
-        description: 'Existing native release used to bootstrap this release'
+        description: 'Compatible native release used to bootstrap this release; ignored in transition mode'
         required: false
         default: 'v0.3.0-beta'
 
@@ -17,8 +22,8 @@ permissions:
   contents: write
 
 jobs:
-  # Each release is bootstrapped by the matching native compiler from the
-  # previous release. Rust is not installed or used in this workflow.
+  # Use a native release seed by default. The explicit host transition is only
+  # for producing the first native release after a compiler ABI migration.
   native:
     name: native (${{ matrix.target }})
     strategy:
@@ -41,6 +46,7 @@ jobs:
             target: x86_64-w64-windows-gnu
             archive: zip
           - os: windows-11-vs2026-arm
+            msvc-arch: amd64_arm64
             target: aarch64-w64-windows-gnu
             archive: zip
 
@@ -67,7 +73,23 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Install GNU coreutils for native seed verification
+        if: runner.os == 'macOS' && inputs.transition_host != true
+        shell: bash
+        run: |
+          brew install coreutils
+          echo "$(brew --prefix)/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - id: transition
+        if: inputs.transition_host == true
+        uses: ./Frond/.github/actions/setup-frond
+        with:
+          msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
+          prefetch-triple: ${{ matrix.target }}
+          build-rust-host: 'true'
+
       - name: Download native bootstrap package
+        if: inputs.transition_host != true
         id: seed
         shell: bash
         env:
@@ -81,7 +103,12 @@ jobs:
           gh release download "$SEED_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "$archive" \
+            --pattern "$archive.sha256" \
             --dir "$seed_root/archive"
+          (
+            cd "$seed_root/archive"
+            sha256sum --check "$archive.sha256"
+          )
           python - "$seed_root/archive/$archive" "$seed_root/tree" <<'PY'
           import pathlib
           import sys
@@ -99,28 +126,50 @@ jobs:
           else:
               raise SystemExit(f'unsupported native seed archive: {archive}')
           PY
+          (
+            cd "$seed_root/tree"
+            sha256sum --check MANIFEST.sha256
+          )
           suffix=''
           if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
           test -s "$seed_root/tree/bin/fronc$suffix"
           test -s "$seed_root/tree/assets/toolchain/VERSION"
+          grep -Fx "target: ${{ matrix.target }}" "$seed_root/tree/VERSION"
           echo "fronc=$seed_root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
           echo "toolchain=$seed_root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"
 
       - name: Select macOS SDK for native linking
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && inputs.transition_host != true
         shell: bash
         run: |
           if [ ! -f "${{ steps.seed.outputs.toolchain }}/linkview/libSystem.tbd" ]; then
             echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
           fi
 
-      - name: Build standalone native compiler
+      - name: Build standalone native compiler from native seed
+        if: inputs.transition_host != true
         shell: bash
         run: |
           set -euxo pipefail
           python Frond/.github/scripts/build-native-release.py \
             --seed-fronc "${{ steps.seed.outputs.fronc }}" \
             --toolchain "${{ steps.seed.outputs.toolchain }}" \
+            --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
+            --target "${{ matrix.target }}" \
+            --source-root "$GITHUB_WORKSPACE/Frond" \
+            --output "$GITHUB_WORKSPACE/dist/fronc-${{ matrix.target }}" \
+            --version "${{ inputs.tag || github.ref_name }}"
+
+      - name: Build transition release and produce a compatible native seed
+        if: inputs.transition_host == true
+        shell: bash
+        env:
+          FRONDC_TOOLCHAIN: ${{ github.workspace }}/tests/functional/llvm_probe/assets/toolchain
+        run: |
+          set -euxo pipefail
+          python Frond/.github/scripts/build-native-release.py \
+            --host "${{ steps.transition.outputs.frond-bin }}" \
+            --toolchain "$FRONDC_TOOLCHAIN" \
             --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
             --target "${{ matrix.target }}" \
             --source-root "$GITHUB_WORKSPACE/Frond" \

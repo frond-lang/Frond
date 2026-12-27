@@ -9,6 +9,7 @@ import backend.lower.Globals.{heap_context_override_slot, heap_context_pointer}
 import backend.instance.Registry.{mark_reachable, registered_count, row_handle, row_module, row_name, row_params, row_type}
 import std.core.types.Str
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 fun invoke(lib: Lib, b: u64, ft: u64, fnref: u64, args: u64[]): Throw<u64, FfiError> {
     if args.len() == 0 { return Llvm.build_call2_0(lib, b, ft, fnref, "") }
@@ -21,7 +22,7 @@ fun export_owner(name: str): str {
     if name == "rt_aes_gcm_seal" || name == "rt_aes_gcm_open" { return "std/crypto/internal/Gcm.frond" }
     if name == "rt_ecdsa_p256_verify" || name == "rt_ecdsa_p384_verify" { return "std/crypto/internal/Ecdsa.frond" }
     if Str.starts_with(name, "rt_net_") { return "std/net/internal/Sockets.frond" }
-    if name == "rt_ffi_signature" { return "std/ffi/internal/Signature.frond" }
+    if name == "rt_ffi_signature" || name == "rt_ffi_call_signature" { return "std/ffi/internal/Signature.frond" }
     if name == "rt_embed_open" || name == "rt_embed_close" { return "std/io/internal/Platform.frond" }
     if name == "rt_os_set_cwd" || name == "rt_os_disk_space_into" || name == "rt_file_copy_raw" || name == "rt_file_chmod_raw" ||
         name == "rt_fs_realpath_into" || name == "rt_dir_list_into" { return "std/io/internal/Platform.frond" }
@@ -47,12 +48,12 @@ fun export_owner(name: str): str {
 }
 
 fun primitive_owner(name: str): str {
-    if name == "raw_task_io" || name == "raw_task_wait_io" { return "builtin/thread/Raw.frond" }
+    if name == "raw_task_io" || name == "raw_task_wait_io" { return "runtime/abi/target/Platform/Raw.frond" }
     if Str.starts_with(name, "raw_os_") && socket_signature(Str.substring(name, 7, name.len())) != "" {
-        return "builtin/socket/Raw.frond"
+        return "runtime/abi/target/Platform/Raw.frond"
     }
     if name == "raw_load_atomic" || name == "raw_store_atomic" || name == "raw_cas" || name == "raw_cas_acquire" ||
-        name == "raw_fetch_add" { return "builtin/atomics/Raw.frond" }
+        name == "raw_fetch_add" { return "runtime/abi/target/Core/Raw.frond" }
     if name == "raw_shared_guard" || name == "raw_thread_entry" || name == "raw_task_entry" || name == "raw_invoke" || name == "raw_darwin" ||
         name == "raw_os_ConvertThreadToFiber" || name == "raw_os_ConvertFiberToThread" ||
         name == "raw_os_CreateFiberEx" || name == "raw_os_SwitchToFiber" || name == "raw_os_DeleteFiber" ||
@@ -61,20 +62,23 @@ fun primitive_owner(name: str): str {
         name == "raw_os_sched_yield" || name == "raw_os_nanosleep" || name == "raw_os_clock_gettime" ||
         name == "raw_worker_entry" || Str.starts_with(name, "raw_os_pthread_") ||
         name == "raw_os_CreateThread" || name == "raw_os_CreateEventW" || name == "raw_os_SetEvent" {
-        return "builtin/thread/Raw.frond"
+        return "runtime/abi/target/Platform/Raw.frond"
     }
     if name == "raw_dispose" || name == "raw_os_WaitForSingleObject" || name == "raw_os_CloseHandle" {
-        return "builtin/handles/Raw.frond"
+        return "runtime/abi/target/Platform/Raw.frond"
     }
     if name == "raw_os_malloc" || name == "raw_os_calloc" || name == "raw_os_free" ||
-        name == "raw_os_exit" || name == "raw_os_putchar" || name == "raw_os___instant_now_ns" {
-        return "builtin/address/Raw.frond"
+        name == "raw_os_putchar" {
+        return "runtime/abi/target/Core/Raw.frond"
+    }
+    if name == "raw_os_exit" || name == "raw_os___instant_now_ns" {
+        return "runtime/abi/target/Platform/Raw.frond"
     }
     if Str.starts_with(name, "raw_os_") && file_signature(Str.substring(name, 7, name.len())) != "" {
-        return "builtin/filesystem/Raw.frond"
+        return "runtime/abi/target/Platform/Raw.frond"
     }
-    if name == "raw_environment" || Str.starts_with(name, "raw_os_") { return "builtin/process/Raw.frond" }
-    "builtin/address/Raw.frond"
+    if name == "raw_environment" || Str.starts_with(name, "raw_os_") { return "runtime/abi/target/Platform/Raw.frond" }
+    "runtime/abi/target/Core/Raw.frond"
 }
 
 // Export names mirror the declarations already selected by the user module.
@@ -106,7 +110,8 @@ pub fun bind_exports(lib: Lib, ctx: u64): Throw<void, FfiError> {
         // log_write stays eligible for inlining into the reference barrier.
         if Str.starts_with(name, "rt_") {
             if export_owner(name) != row_module(r) {
-                throw FfiError(Other, "wrong module for target entry " + name)
+                throw FfiError(Other, "wrong module for target entry " + name +
+                    ": expected " + export_owner(name) + ", got " + row_module(r))
             }
             val symbol = "__" + Str.substring(name, 3, name.len())
             val export_fn = take_runtime_fn(symbol)

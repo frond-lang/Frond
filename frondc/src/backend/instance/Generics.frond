@@ -1,11 +1,14 @@
-import syntax.Ast
+import syntax.Ast.{AstArena, ExprN, TypeN}
 import sema.Semares
+import sema.Semares.{SemaRes}
 import sema.Data
 import sema.Mono
 import sema.Populate.{expand_type_alias}
 import sema.Relate.{match_type_param, types_equal}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty}
+import types.Ty as SemTy
 import std.collections.List
 import std.collections.Map
 import backend.layout.Types.{sanitize_arg}
@@ -59,7 +62,7 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
     // Match by name.
     var hit: i64 = -1
     match raw {
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             val p = Arena.adt_parts(a, r)
             if p.b.len() == 0 {
                 var k: usize = 0
@@ -71,7 +74,7 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
                 }
             }
         },
-        TGeneric(_) => {
+        SemTy.TGeneric(_) => {
             val p2 = Arena.generic_parts(a, r)
             if p2.b.len() == 0 {
                 var k2: usize = 0
@@ -90,7 +93,7 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
     }
     // Recurse through structural types.
     match raw {
-        TArray(_) => {
+        SemTy.TArray(_) => {
             val pp = Arena.array_parts(a, r)
             if Arena.array_is_fixed(a, r) {
                 Arena.make_fixed_array(a, subst_ty_d(a, tps, args, pp.a, depth - 1), pp.b)
@@ -98,10 +101,10 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
                 Arena.make_array(a, subst_ty_d(a, tps, args, pp.a, depth - 1), pp.b)
             }
         },
-        TNullable(_) => {
+        SemTy.TNullable(_) => {
             Arena.make_nullable(a, subst_ty_d(a, tps, args, Arena.nullable_inner(a, r), depth - 1))
         },
-        TRef(_) => {
+        SemTy.TRef(_) => {
             val ref = Arena.ref_parts(a, r)
             Arena.make_ref(a, subst_ty_d(a, tps, args, ref.a, depth - 1), ref.b)
         },
@@ -110,7 +113,7 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
             val tp = Arena.thr_parts(a, r)
             Arena.make_throw(a, subst_ty_d(a, tps, args, tp.a, depth - 1), subst_ty_d(a, tps, args, tp.b, depth - 1))
         },
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             val p = Arena.adt_parts(a, r)
             var na: u32[] = []
             var i: usize = 0
@@ -120,7 +123,7 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
             }
             Arena.make_adt(a, p.a, na)
         },
-        TGeneric(_) => {
+        SemTy.TGeneric(_) => {
             val p2 = Arena.generic_parts(a, r)
             var na2: u32[] = []
             var i2: usize = 0
@@ -139,7 +142,7 @@ fun subst_ty_d(a: TypeArena, tps: str[], args: u32[], h: u32, depth: i64): u32 {
 fun generic_bind_of(a: TypeArena, s: SemaRes, h: u32): TPair? {
     val r = Arena.resolve(a, h)
     match Arena.get(a, r) {
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             val p = Arena.adt_parts(a, r)
             match Semares.get_type_def(s, p.a) {
                 null => {}
@@ -297,8 +300,8 @@ pub fun args_resolvable(a: TypeArena, s: SemaRes, args: u32[]): bool {
         // Check the normalized shape to avoid rejecting an instance needed at the call site.
         val r = Arena.resolve(a, sanitize_arg(a, s, args[i]))
         match Arena.get(a, r) {
-            TTypeVar(_) | TUnknown | TVoid | TGeneric(_) => { return false }
-            TAdt(_) => {
+            TTypeVar(_) | TUnknown | TVoid | SemTy.TGeneric(_) => { return false }
+            SemTy.TAdt(_) => {
                 val p2 = Arena.adt_parts(a, r)
                 if p2.b.len() > 0 {
                     if !args_resolvable(a, s, p2.b) {
@@ -311,12 +314,12 @@ pub fun args_resolvable(a: TypeArena, s: SemaRes, args: u32[]): bool {
                     }
                 }
             },
-            TArray(_) => {
+            SemTy.TArray(_) => {
                 if !args_resolvable(a, s, [(Arena.array_parts(a, r)).a]) {
                     return false
                 }
             },
-            TNullable(_) => {
+            SemTy.TNullable(_) => {
                 if !args_resolvable(a, s, [Arena.nullable_inner(a, r)]) {
                     return false
                 }
@@ -369,12 +372,12 @@ fun match_type_pattern(a: TypeArena, s: SemaRes, ast: AstArena, ref: i64,
             var actual_name = ""
             var actual_args: u32[] = []
             match Arena.get(a, resolved) {
-                TAdt(_) => {
+                SemTy.TAdt(_) => {
                     val p = Arena.adt_parts(a, resolved)
                     actual_name = p.a
                     actual_args = p.b
                 },
-                TGeneric(_) => {
+                SemTy.TGeneric(_) => {
                     val p = Arena.generic_parts(a, resolved)
                     actual_name = p.a
                     actual_args = p.b
@@ -388,11 +391,11 @@ fun match_type_pattern(a: TypeArena, s: SemaRes, ast: AstArena, ref: i64,
                     actual_name = "Async"
                     actual_args = [Arena.async_value(a, resolved)]
                 },
-                TArray(_) => {
+                SemTy.TArray(_) => {
                     actual_name = "array"
                     actual_args = [Arena.array_parts(a, resolved).a]
                 },
-                TNullable(_) => {
+                SemTy.TNullable(_) => {
                     actual_name = "nullable"
                     actual_args = [Arena.nullable_inner(a, resolved)]
                 },
@@ -415,28 +418,28 @@ fun match_type_pattern(a: TypeArena, s: SemaRes, ast: AstArena, ref: i64,
         },
         TArray(elem, _) => {
             match Arena.get(a, resolved) {
-                TArray(_) => match_type_pattern(a, s, ast, elem,
+                SemTy.TArray(_) => match_type_pattern(a, s, ast, elem,
                     Arena.array_parts(a, resolved).a, module_name, tps, bindings)
                 _ => false
             }
         },
         TNullable(inner) => {
             match Arena.get(a, resolved) {
-                TNullable(_) => match_type_pattern(a, s, ast, inner,
+                SemTy.TNullable(_) => match_type_pattern(a, s, ast, inner,
                     Arena.nullable_inner(a, resolved), module_name, tps, bindings)
                 _ => false
             }
         },
         TRef(inner) => {
             match Arena.get(a, resolved) {
-                TRef(_) => !Arena.ref_parts(a, resolved).b && match_type_pattern(a, s, ast, inner,
+                SemTy.TRef(_) => !Arena.ref_parts(a, resolved).b && match_type_pattern(a, s, ast, inner,
                     Arena.ref_parts(a, resolved).a, module_name, tps, bindings)
                 _ => false
             }
         },
         TRawPtr(inner) => {
             match Arena.get(a, resolved) {
-                TRef(_) => Arena.ref_parts(a, resolved).b && match_type_pattern(a, s, ast, inner,
+                SemTy.TRef(_) => Arena.ref_parts(a, resolved).b && match_type_pattern(a, s, ast, inner,
                     Arena.ref_parts(a, resolved).a, module_name, tps, bindings)
                 _ => false
             }

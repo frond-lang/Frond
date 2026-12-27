@@ -2,11 +2,13 @@ import backend.Llvm
 import backend.Target.{current_module, target_aarch64, target_windows}
 import backend.runtime.Trap
 import backend.runtime.Externals.{external_fn}
-import syntax.Ast
+import syntax.Ast.{COp, DivA, ModA, ShlA, ShrA, TypeN}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TF128, TF64, TI32, TI64}
 import std.collections.Map
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 pub fun ty_kind(t: Ty): i64 {
     match t {

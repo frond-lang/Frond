@@ -2,9 +2,9 @@
 // Display — type display formatting (TypeDisplay).
 // =========================================================================
 
+use super::Arena::*;
 use super::Tag::*;
 use super::Ty::*;
-use super::Arena::*;
 use std::fmt;
 
 /// Formatting wrapper for `Type`: a `type_var` follows the `bound` chain to display the
@@ -24,12 +24,27 @@ impl fmt::Display for TypeDisplay<'_> {
             Type::Never => f.write_str("!"),
             Type::Unknown => f.write_str("?"),
             // Builtin scalars + Str/Null/Lib: emit the source spelling directly.
-            Type::Bool | Type::Char
-            | Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128
-            | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128
-            | Type::Isize | Type::Usize
-            | Type::F16 | Type::F32 | Type::F64 | Type::F128
-            | Type::Str | Type::Null | Type::Lib => f.write_str(t.source_name()),
+            Type::Bool
+            | Type::Char
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::I128
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::U128
+            | Type::Isize
+            | Type::Usize
+            | Type::F16
+            | Type::F32
+            | Type::F64
+            | Type::F128
+            | Type::Str
+            | Type::Null
+            | Type::Lib => f.write_str(t.source_name()),
             Type::Fn(_) => {
                 let (params, return_type) = self.arena.fn_parts(resolved);
                 f.write_str("(")?;
@@ -62,7 +77,11 @@ impl fmt::Display for TypeDisplay<'_> {
                 fmt_type_args(f, self.arena, type_args)
             }
             Type::Nullable(_) => {
-                write!(f, "{}?", self.arena.display(self.arena.nullable_inner(resolved)))
+                write!(
+                    f,
+                    "{}?",
+                    self.arena.display(self.arena.nullable_inner(resolved))
+                )
             }
             Type::Ref(_) => {
                 let (inner, is_raw) = self.arena.ref_parts(resolved);

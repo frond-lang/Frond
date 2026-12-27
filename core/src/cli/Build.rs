@@ -57,7 +57,13 @@ pub fn cmd_build(output: Option<String>, opt_level_cli: Option<u8>) {
     }
 
     let size_kb = fndo_data.len() as f64 / 1024.0;
-    eprintln!("Compiled {} → {} ({:.1} KB, {} nodes, {} subgraphs, opt-level {})",
-        manifest.package.entry, out_path, size_kb,
-        graph.nodes.len(), graph.subgraphs.len(), opt_level as u8);
+    eprintln!(
+        "Compiled {} → {} ({:.1} KB, {} nodes, {} subgraphs, opt-level {})",
+        manifest.package.entry,
+        out_path,
+        size_kb,
+        graph.nodes.len(),
+        graph.subgraphs.len(),
+        opt_level as u8
+    );
 }

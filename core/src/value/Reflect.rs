@@ -1,6 +1,9 @@
 //! Value formatting and layout queries for reflection and string conversion.
 
-use super::{record_tagged_ptr, HeapObj, RecordRef, Registry, Scalar, ShapeKind, ThrowPayload, Value, F16, F128};
+use super::{
+    record_tagged_ptr, HeapObj, RecordRef, Registry, Scalar, ShapeKind, ThrowPayload, Value, F128,
+    F16,
+};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
@@ -13,7 +16,9 @@ fn format_scalar(sv: &Scalar) -> String {
             super::ValueTag::Char => {
                 let c = sv.char_val;
                 // Code point → Unicode scalar value → char (covers all valid code points, including non-ASCII)
-                char::from_u32(c).map(|ch| ch.to_string()).unwrap_or_else(|| format!("U+{:04X}", c))
+                char::from_u32(c)
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_else(|| format!("U+{:04X}", c))
             }
             super::ValueTag::I8 => sv.i8_val.to_string(),
             super::ValueTag::I16 => sv.i16_val.to_string(),
@@ -25,8 +30,12 @@ fn format_scalar(sv: &Scalar) -> String {
             super::ValueTag::U64 => sv.u64_val.to_string(),
             super::ValueTag::Isize => sv.isize_val.to_string(),
             super::ValueTag::Usize => sv.usize_val.to_string(),
-            super::ValueTag::I128 => i128::from_ne_bytes(std::mem::transmute(sv.i128_val)).to_string(),
-            super::ValueTag::U128 => u128::from_ne_bytes(std::mem::transmute(sv.u128_val)).to_string(),
+            super::ValueTag::I128 => {
+                i128::from_ne_bytes(std::mem::transmute(sv.i128_val)).to_string()
+            }
+            super::ValueTag::U128 => {
+                u128::from_ne_bytes(std::mem::transmute(sv.u128_val)).to_string()
+            }
             super::ValueTag::F16 => format!("{:?}", F16(sv.f16_val)),
             super::ValueTag::F32 => sv.f32_val.to_string(),
             super::ValueTag::F64 => sv.f64_val.to_string(),
@@ -85,7 +94,9 @@ pub fn format_value(v: &Value, _depth: u32) -> String {
                 work.push(Visit(field));
             }
             Element(obj, i) => {
-                let HeapObj::Array(array) = obj.as_ref() else { unreachable!() };
+                let HeapObj::Array(array) = obj.as_ref() else {
+                    unreachable!()
+                };
                 if i != 0 {
                     out.push_str(", ");
                 }
@@ -118,7 +129,11 @@ pub fn format_value(v: &Value, _depth: u32) -> String {
                 out.push('(');
                 work.push(Leave(id, ")"));
                 if shape.kind == ShapeKind::Newtype {
-                    work.push(Visit(if record.field_count() == 0 { Value::VOID } else { record.field(0) }));
+                    work.push(Visit(if record.field_count() == 0 {
+                        Value::VOID
+                    } else {
+                        record.field(0)
+                    }));
                 } else if record.field_count() != 0 {
                     work.push(Field(record, 0));
                 }
@@ -193,26 +208,28 @@ pub fn reflect_layout_alignment(v: &Value) -> u32 {
 fn value_size(v: &Value) -> u32 {
     match v {
         Value::Null | Value::Void => 0,
-        Value::Scalar(sv) => {
-            match sv.tag() {
-                super::ValueTag::Bool => 1,
-                super::ValueTag::Char => 4,
-                super::ValueTag::I8 | super::ValueTag::U8 => 1,
-                super::ValueTag::I16 | super::ValueTag::U16 | super::ValueTag::F16 => 2,
-                super::ValueTag::I32 | super::ValueTag::U32 | super::ValueTag::F32 => 4,
-                super::ValueTag::I64 | super::ValueTag::U64 | super::ValueTag::F64 | super::ValueTag::Isize | super::ValueTag::Usize => 8,
-                super::ValueTag::I128 | super::ValueTag::U128 | super::ValueTag::F128 => 16,
-                _ => unreachable!("non-scalar tag in ScalarValue"),
-            }
-        }
+        Value::Scalar(sv) => match sv.tag() {
+            super::ValueTag::Bool => 1,
+            super::ValueTag::Char => 4,
+            super::ValueTag::I8 | super::ValueTag::U8 => 1,
+            super::ValueTag::I16 | super::ValueTag::U16 | super::ValueTag::F16 => 2,
+            super::ValueTag::I32 | super::ValueTag::U32 | super::ValueTag::F32 => 4,
+            super::ValueTag::I64
+            | super::ValueTag::U64
+            | super::ValueTag::F64
+            | super::ValueTag::Isize
+            | super::ValueTag::Usize => 8,
+            super::ValueTag::I128 | super::ValueTag::U128 | super::ValueTag::F128 => 16,
+            _ => unreachable!("non-scalar tag in ScalarValue"),
+        },
         Value::Str(_) => 16,
-        Value::Record(rec) => (0..rec.field_count()).map(|i| value_size(&rec.field(i))).sum(),
-        Value::Ref(r) => {
-            match &**r {
-                HeapObj::Array(_) => 16,
-                _ => 8,
-            }
-        }
+        Value::Record(rec) => (0..rec.field_count())
+            .map(|i| value_size(&rec.field(i)))
+            .sum(),
+        Value::Ref(r) => match &**r {
+            HeapObj::Array(_) => 16,
+            _ => 8,
+        },
     }
 }
 
@@ -220,25 +237,28 @@ fn value_size(v: &Value) -> u32 {
 fn value_alignment(v: &Value) -> u32 {
     match v {
         Value::Null | Value::Void => 1,
-        Value::Scalar(sv) => {
-            match sv.tag() {
-                super::ValueTag::Bool => 1,
-                super::ValueTag::Char => 4,
-                super::ValueTag::I8 | super::ValueTag::U8 => 1,
-                super::ValueTag::I16 | super::ValueTag::U16 | super::ValueTag::F16 => 2,
-                super::ValueTag::I32 | super::ValueTag::U32 | super::ValueTag::F32 => 4,
-                super::ValueTag::I64 | super::ValueTag::U64 | super::ValueTag::F64 | super::ValueTag::Isize | super::ValueTag::Usize => 8,
-                super::ValueTag::I128 | super::ValueTag::U128 | super::ValueTag::F128 => 16,
-                _ => unreachable!("non-scalar tag in ScalarValue"),
-            }
-        }
+        Value::Scalar(sv) => match sv.tag() {
+            super::ValueTag::Bool => 1,
+            super::ValueTag::Char => 4,
+            super::ValueTag::I8 | super::ValueTag::U8 => 1,
+            super::ValueTag::I16 | super::ValueTag::U16 | super::ValueTag::F16 => 2,
+            super::ValueTag::I32 | super::ValueTag::U32 | super::ValueTag::F32 => 4,
+            super::ValueTag::I64
+            | super::ValueTag::U64
+            | super::ValueTag::F64
+            | super::ValueTag::Isize
+            | super::ValueTag::Usize => 8,
+            super::ValueTag::I128 | super::ValueTag::U128 | super::ValueTag::F128 => 16,
+            _ => unreachable!("non-scalar tag in ScalarValue"),
+        },
         Value::Str(_) => 8,
-        Value::Record(rec) => (0..rec.field_count()).map(|i| value_alignment(&rec.field(i))).max().unwrap_or(1),
-        Value::Ref(r) => {
-            match &**r {
-                HeapObj::Array(_) => 8,
-                _ => 8,
-            }
-        }
+        Value::Record(rec) => (0..rec.field_count())
+            .map(|i| value_alignment(&rec.field(i)))
+            .max()
+            .unwrap_or(1),
+        Value::Ref(r) => match &**r {
+            HeapObj::Array(_) => 8,
+            _ => 8,
+        },
     }
 }

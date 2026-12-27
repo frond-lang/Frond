@@ -131,12 +131,7 @@ impl ConstraintSolver {
 
     /// Convenience method for adding a trait bound constraint.
     #[inline]
-    pub fn add_trait_bound(
-        &mut self,
-        ty: TypeHandle,
-        trait_name: &str,
-        type_args: &[TypeHandle],
-    ) {
+    pub fn add_trait_bound(&mut self, ty: TypeHandle, trait_name: &str, type_args: &[TypeHandle]) {
         self.add(Constraint::TraitBound {
             ty,
             trait_name: trait_name.into(),
@@ -252,7 +247,11 @@ impl ConstraintSolver {
                             });
                         }
                     }
-                    Constraint::TraitBound { ty, trait_name, type_args } => {
+                    Constraint::TraitBound {
+                        ty,
+                        trait_name,
+                        type_args,
+                    } => {
                         let resolved = arena.resolve(ty);
                         // ty is still a TypeVar: re-enqueue for the next round.
                         if matches!(arena.get(resolved), Type::TypeVar(_)) {
@@ -297,7 +296,9 @@ impl ConstraintSolver {
                             // When type_id is None, defer to check_module.
                         }
                     }
-                    Constraint::Narrow { original, narrowed, .. } => {
+                    Constraint::Narrow {
+                        original, narrowed, ..
+                    } => {
                         // Narrowing constraint: on a specific path `original` is narrowed to
                         // `narrowed`.
                         // Solving strategy: if `original` is an unbound TypeVar, bind it to
@@ -313,7 +314,9 @@ impl ConstraintSolver {
                             // Already bound: try unify (narrowed type must be a subtype of the
                             // original).
                             match arena.unify(r_orig, r_narrow) {
-                                Ok(()) => { changed = true; }
+                                Ok(()) => {
+                                    changed = true;
+                                }
                                 Err(_) => {
                                     // Narrowing conflicts with the original type: record but do
                                     // not abort.
@@ -522,7 +525,6 @@ impl ConstraintSolver {
         self.candidates.clear();
     }
 }
-
 
 // =========================================================================
 // Termination tests — the fixpoint loop no longer has an iteration cap; these

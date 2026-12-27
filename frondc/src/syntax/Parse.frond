@@ -6,10 +6,37 @@
 
 import std.collections.List
 import memory.Region.{tokens_begin, tokens_ready, tokens_end}
-import syntax.Lex.{AmpAmp, AmpEq, Ampersand, At, Bang, CaretEq, CharLiteral, Colon, Comma, Dot, DotDot, DotDotEq, Ellipsis, Eof, EqGt, Err, FalseLiteral, FloatLiteral, GtGt, GtGtEq, Identifier, IntLiteral, KwAs, KwAsync, KwAtomic, KwBreak, KwChannel, KwContinue, KwDefer, KwElse, KwFor, KwFun, KwIf, KwImport, KwIn, KwLazy, KwLoop, KwMatch, KwOverride, KwPack, KwPub, KwReturn, KwSelect, KwSuper, KwThis, KwThrow, KwTrait, KwType, KwVal, KwVar, KwWhile, LBrace, LBracket, LParen, LtLtEq, Minus, MinusEq, MinusGt, NullLiteral, PercentEq, Pipe, PipeEq, PlusEq, Question, QuestionDot, QuestionQuestion, RBrace, RBracket, RParen, RawBlock, SlashEq, Star, StarEq, StringLiteral, Tilde, TrueLiteral, tokenize_bytes}
+import syntax.Lex
+import syntax.Lex.{
+    TokKind, Tk, IntLiteral, FloatLiteral, CharLiteral, StringLiteral, TrueLiteral, FalseLiteral,
+    NullLiteral, KwFun, KwType, KwTrait, KwOverride, KwPack, KwPub, KwImport, KwAs, KwVal, KwVar,
+    KwMatch, KwIf, KwElse, KwAsync, KwChannel, KwSelect, KwAtomic, KwLoop, KwFor, KwIn, KwWhile,
+    KwBreak, KwContinue, KwReturn, KwThrow, KwLazy, KwDefer, KwThis, KwSuper, Identifier, Minus,
+    Star, AmpAmp, Bang, Ampersand, QuestionDot, QuestionQuestion, Question, DotDot, DotDotEq,
+    Ellipsis, PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmpEq, PipeEq, CaretEq, GtGt, LtLtEq,
+    GtGtEq, Tilde, EqGt, MinusGt, LParen, RParen, LBracket, RBracket, LBrace, RBrace, Comma, Colon,
+    Dot, Pipe, At, RawBlock, Eof, Err, tokenize_bytes
+}
 import syntax.Ast
-import syntax.parser.Literal.{codepoint_to_str, contains_interpolation, decode_utf8, is_trim_empty, parse_char_value, parse_u64, split_float_suffix, split_int_suffix, unescape_string}
-import syntax.parser.Operator.{lookup_binary_op, min_precedence, slice_precedence}
+import syntax.Ast.{
+    Span, Vis, Kind, Ip, LBody, BOp, UOp, COp, ExprN, Rfe, Marm, SelArm, StmtN, Rft, TypeN, Plit,
+    Prf, PatN, Attr, Prm, Tp, Tb, Cfl, Cd, Del, Atd, Ii, Md, TypeD, ItemsK, Decl, Sd, Se, Ss, St,
+    Spn, AstArena, ModuleAst, Priv, Pub, KStar, KArrow, IpLit, IpExpr, LBlock, Not, Neg, BitNot,
+    AddA, SubA, MulA, DivA, ModA, BitAndA, BitOrA, BitXorA, ShlA, ShrA, IntLit, FloatLit, BoolLit,
+    CharLit, StrLit, StrInterp, NullLit, VoidLit, Ident, AssignE, BinaryE, UnaryE, AsCast, RefOfE,
+    DerefE, CallE, MethodCallE, FieldAccessE, IndexE, SliceE, SafeAccessE, SafeMethodCallE,
+    PropagateE, NonNullAssertE, ArrayLitE, RecordLitE, RecordExtendE, LambdaE, IfE, BlockE, MatchE,
+    AtomicE, LazyE, SelectE, InlineTraitE, SelRecv, SelTimeout, ValDeclS, VarDeclS, AssignS,
+    FieldAssignS, CompAssignS, ExprS, ReturnS, DeferS, ThrowS, BreakS, ContinueS, ForS, WhileS,
+    LoopS, LocalDeclS, TNamed, TThis, TRawPtr, TFunction, PLInt, PLFloat, PLBool, PLChar, PLStr,
+    PLNull, PWild, PLit, PVar, PCtor, PRecord, POr, AdtD, RecordD, AliasD, NewtypeD, NoItems, Items,
+    FunDeclD, TypeDeclD, TraitDeclD, ImportDeclD, PackDeclD, ExprDeclD
+}
+import syntax.parser.Literal.{
+    split_int_suffix, split_float_suffix, parse_u64, decode_utf8, parse_char_value,
+    contains_interpolation, codepoint_to_str, is_trim_empty, unescape_string
+}
+import syntax.parser.Operator.{min_precedence, slice_precedence, lookup_binary_op}
 
 pub type PErr = PErr(pub line: i64, pub column: i64, pub message: str)
 
@@ -767,7 +794,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         val nspan = Span(name_tok.line, name_tok.column)
         val this_type = if is_ref_receiver {
             val this_ty = ast.alloc_type(nspan, TThis)
-            ast.alloc_type(nspan, TRef(this_ty))
+            ast.alloc_type(nspan, Ast.TRef(this_ty))
         } else {
             ast.alloc_type(nspan, TThis)
         }
@@ -830,8 +857,14 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         } else {
             NoItems
         }
+        val alias = if items == NoItems && match_token(KwAs) {
+            val alias_tok = expect(Identifier, "expected module alias")?
+            lexeme_of(alias_tok)
+        } else {
+            null
+        }
         Ok(Sd(Span(use_tok.line, use_tok.column),
-            ImportDeclD(module_path.as_array(), items, visibility)))
+            ImportDeclD(module_path.as_array(), items, alias, visibility)))
     }
 
     fun &parse_import_item(): Throw<Ii, PErr> {
@@ -1010,14 +1043,14 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
             val prev = previous()
             val span = Span(prev.line, prev.column)
             val inner = parse_type()?
-            return Ok(ast.alloc_type(span, TRef(inner)))
+            return Ok(ast.alloc_type(span, Ast.TRef(inner)))
         }
         if match_token(AmpAmp) {
             val prev = previous()
             val span = Span(prev.line, prev.column)
             val inner = parse_type()?
-            val inner_ref = ast.alloc_type(span, TRef(inner))
-            return Ok(ast.alloc_type(span, TRef(inner_ref)))
+            val inner_ref = ast.alloc_type(span, Ast.TRef(inner))
+            return Ok(ast.alloc_type(span, Ast.TRef(inner_ref)))
         }
         if match_token(Star) {
             val prev = previous()
@@ -1086,12 +1119,12 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         while true {
             if match_token(Question) {
                 val span = ast.ty(ty).span
-                ty = ast.alloc_type(span, TNullable(ty))
+                ty = ast.alloc_type(span, Ast.TNullable(ty))
             } else if match_token(QuestionQuestion) {
                 var span = ast.ty(ty).span
-                ty = ast.alloc_type(span, TNullable(ty))
+                ty = ast.alloc_type(span, Ast.TNullable(ty))
                 span = ast.ty(ty).span
-                ty = ast.alloc_type(span, TNullable(ty))
+                ty = ast.alloc_type(span, Ast.TNullable(ty))
             } else if check(LBracket) {
                 ty = parse_array_type_suffix(ty)?
             } else {
@@ -1112,7 +1145,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
             }
         }
         expect(RBracket, "expected ']'")?
-        Ok(ast.alloc_type(Span(bracket.line, bracket.column), TArray(ty, size)))
+        Ok(ast.alloc_type(Span(bracket.line, bracket.column), Ast.TArray(ty, size)))
     }
 
     fun &parse_primary_type(): Throw<i64, PErr> {
@@ -1136,7 +1169,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
                     }
                 }
                 expect(RBracket, "expected ']'")?
-                ty = ast.alloc_type(span, TArray(ty, size))
+                ty = ast.alloc_type(span, Ast.TArray(ty, size))
             }
             return Ok(ty)
         }
@@ -1156,7 +1189,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
                     }
                 }
                 expect(RBracket, "expected ']'")?
-                ty = ast.alloc_type(span, TArray(ty, size))
+                ty = ast.alloc_type(span, Ast.TArray(ty, size))
             }
             return Ok(ty)
         }
@@ -1173,7 +1206,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
                 args.push(parse_type()?)
             }
             expect_close_angle("expected '>' to close type parameters")?
-            ast.alloc_type(span, TGeneric(name, args.as_array()))
+            ast.alloc_type(span, Ast.TGeneric(name, args.as_array()))
         } else {
             ast.alloc_type(span, TNamed(name))
         }
@@ -1187,7 +1220,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
                 }
             }
             expect(RBracket, "expected ']'")?
-            ty = ast.alloc_type(span, TArray(ty, size))
+            ty = ast.alloc_type(span, Ast.TArray(ty, size))
         }
         Ok(ty)
     }
@@ -1235,7 +1268,7 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         if fields.len() == 0 {
             return Ok(ast.alloc_type(span, TNamed("void")))
         }
-        Ok(ast.alloc_type(span, TRecord(fields.as_array())))
+        Ok(ast.alloc_type(span, Ast.TRecord(fields.as_array())))
     }
 
     // ── Expression parsing ──
@@ -1304,14 +1337,14 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
             val prev = previous()
             val span = Span(prev.line, prev.column)
             val inner = parse_cast_type()?
-            return Ok(ast.alloc_type(span, TRef(inner)))
+            return Ok(ast.alloc_type(span, Ast.TRef(inner)))
         }
         if match_token(AmpAmp) {
             val prev = previous()
             val span = Span(prev.line, prev.column)
             val inner = parse_cast_type()?
-            val inner_ref = ast.alloc_type(span, TRef(inner))
-            return Ok(ast.alloc_type(span, TRef(inner_ref)))
+            val inner_ref = ast.alloc_type(span, Ast.TRef(inner))
+            return Ok(ast.alloc_type(span, Ast.TRef(inner_ref)))
         }
         if match_token(Star) {
             val prev = previous()
@@ -1332,12 +1365,12 @@ pub type Parser = Parser(src: u8[], toks: Tk[], current: i64, ast: AstArena, err
         while true {
             if match_token(Question) {
                 var span = ast.ty(ty).span
-                ty = ast.alloc_type(span, TNullable(ty))
+                ty = ast.alloc_type(span, Ast.TNullable(ty))
             } else if match_token(QuestionQuestion) {
                 var span = ast.ty(ty).span
-                ty = ast.alloc_type(span, TNullable(ty))
+                ty = ast.alloc_type(span, Ast.TNullable(ty))
                 span = ast.ty(ty).span
-                ty = ast.alloc_type(span, TNullable(ty))
+                ty = ast.alloc_type(span, Ast.TNullable(ty))
             } else if check(LBracket) {
                 ty = parse_array_type_suffix(ty)?
             } else {

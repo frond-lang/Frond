@@ -184,7 +184,7 @@ mod handle_lifetime_tests {
     fn join_engine() -> Arc<Engine<Multi>> {
         let arena = bumpalo::Bump::new();
         let path = "JoinTest.frond";
-        let source = "import std.os.Thread
+        let source = "import std.os.Thread.{JoinHandle, ThreadError}
             fun observe_join(task: Async<Throw<i32, ThreadError>>): void { val _ = task.await() }
             fun main(worker: JoinHandle<i32>): void { val _ = worker.join().await() }";
         let parsed = Pipeline::parse_entry_module_lsp(&arena, source, path);
@@ -193,12 +193,18 @@ mod handle_lifetime_tests {
         let (loader, std, deps) = Pipeline::load_all_modules(module, path, None);
         let (types, sema, _) = Pipeline::check_modules(&loader, &std, &deps, module, path);
         assert!(sema.errors.is_empty(), "{:?}", sema.errors);
-        let modules = loader.builtin_modules().map(|(_, m)| m)
+        let modules = loader
+            .builtin_modules()
+            .map(|(_, m)| m)
             .chain(std.iter().filter_map(|key| loader.get_module_by_key(key)))
             .collect();
-        let graph = IrBuilder::new(&sema, &types, module).with_builtins(modules).build();
+        let graph = IrBuilder::new(&sema, &types, module)
+            .with_builtins(modules)
+            .build();
         assert!(graph.ir_errors.is_empty(), "{:?}", graph.ir_errors);
-        let EngineRef::Multi(engine) = EngineRef::new(graph) else { panic!("expected async join") };
+        let EngineRef::Multi(engine) = EngineRef::new(graph) else {
+            panic!("expected async join")
+        };
         engine
     }
 
@@ -218,26 +224,49 @@ mod handle_lifetime_tests {
             done.send(()).unwrap();
             result
         });
-        let owner = Handle(Arc::new(HandleInner { worker: Mutex::new(Some(worker)), finished }));
+        let owner = Handle(Arc::new(HandleInner {
+            worker: Mutex::new(Some(worker)),
+            finished,
+        }));
         let weak = Arc::downgrade(&owner.0);
         let alias = keep_alias.then(|| Value::ref_val(HeapObj::ThreadHandle(owner.clone())));
         let argument = Value::ref_val(HeapObj::ThreadHandle(owner));
-        let first = engine.init_entry_frame(engine.graph.entry_subgraph.unwrap(), Some(vec![argument]));
+        let first =
+            engine.init_entry_frame(engine.graph.entry_subgraph.unwrap(), Some(vec![argument]));
         engine.process_frame(first, &queue);
         let event = engine.frames.borrow()[&first].suspend_event.unwrap();
-        let RuntimeEvent::AsyncJoin(id) = event else { panic!("expected a pending join") };
+        let RuntimeEvent::AsyncJoin(id) = event else {
+            panic!("expected a pending join")
+        };
         let root = crate::ir::Ir::FrameId(id.0);
-        let handle = engine.async_join_runtime.borrow().active_handle(root).unwrap();
-        let Some(HeapObj::AsyncVal(task)) = handle.heap_obj() else { unreachable!() };
-        let observer = engine.graph.sg_names.iter().position(|n| n.ends_with("observe_join")).unwrap();
-        let second = engine.init_entry_frame(SubGraphId(observer as u32), Some(vec![handle.clone()]));
+        let handle = engine
+            .async_join_runtime
+            .borrow()
+            .active_handle(root)
+            .unwrap();
+        let Some(HeapObj::AsyncVal(task)) = handle.heap_obj() else {
+            unreachable!()
+        };
+        let observer = engine
+            .graph
+            .sg_names
+            .iter()
+            .position(|n| n.ends_with("observe_join"))
+            .unwrap();
+        let second =
+            engine.init_entry_frame(SubGraphId(observer as u32), Some(vec![handle.clone()]));
         engine.process_frame(second, &queue);
         assert_eq!(engine.event_waiters.borrow()[&event], [first, second]);
 
         // Drive the wrapper until it polls the blocked worker and parks.
         for _ in 0..32 {
-            if engine.timer_runtime.borrow().next_deadline().is_some() { break; }
-            let id = ready.borrow_mut().pop_front().expect("join failed to suspend");
+            if engine.timer_runtime.borrow().next_deadline().is_some() {
+                break;
+            }
+            let id = ready
+                .borrow_mut()
+                .pop_front()
+                .expect("join failed to suspend");
             engine.process_frame(id, &queue);
         }
         assert!(engine.timer_runtime.borrow().next_deadline().is_some());
@@ -247,7 +276,9 @@ mod handle_lifetime_tests {
         engine.cancel_frame(second, &queue);
         assert_eq!(task.status(), AsyncStatus::Cancelling);
         for _ in 0..32 {
-            let Some(id) = ready.borrow_mut().pop_front() else { break };
+            let Some(id) = ready.borrow_mut().pop_front() else {
+                break;
+            };
             engine.process_frame(id, &queue);
         }
         assert_eq!(task.status(), AsyncStatus::Cancelled);

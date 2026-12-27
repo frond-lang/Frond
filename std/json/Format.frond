@@ -2,7 +2,9 @@
 //
 // Mirrors Parse.frond — the two round-trip on everything the pack can
 // produce. NaN/Infinity format as null (JSON.stringify semantics).
-//
+
+import std.json.Json.{Json, JEntry, JStr, JNum, JBool, JNull, JArr, JObj}
+
 // Serialize a Json value to JSON text (no inter-token whitespace).
 // The container arms recurse through this function directly — safe since
 // the builtin Reflect format was renamed to `repr` (no bare-name collision)

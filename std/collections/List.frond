@@ -39,10 +39,10 @@
 
 import std.core.mem
 
-// (type stays non-pub, same house rule as the four hash containers: the
-// MODULE name carries `List.empty()`; the type itself is only reached through
-// inference. A pub type would shadow the module name and break the call.)
-type List<T> = List(buf: T[], count: usize) {
+// The module and the generic type intentionally share the `List` name.
+// Import and type contexts resolve them independently, so `List.from(...)`
+// remains a module call while `List<T>` is available for explicit annotations.
+pub type List<T> = List(buf: T[], count: usize) {
 
     pub fun len(): usize { count }
 

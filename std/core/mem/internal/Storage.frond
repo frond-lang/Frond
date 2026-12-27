@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_os_calloc, raw_os_malloc, raw_trap}
+import runtime.abi.target.Core.Raw.{raw_os_calloc, raw_os_malloc, raw_trap}
 
 // Each returned buffer is owned by the caller and paired with raw_os_free.
 fun reserve(bytes: u64): u64 {

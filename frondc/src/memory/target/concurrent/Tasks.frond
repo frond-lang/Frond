@@ -3,8 +3,9 @@
 // entry, cancel on last waiter, waiter count].
 // A control contains [next, prev, fiber, entry, deadline, dependency,
 // cancellation, cleanup depth, GC frame (one direct handle root)].
-import builtin.address.Raw.{raw_load, raw_store, raw_os_free, raw_os___instant_now_ns, raw_trap}
-import builtin.thread.Raw.{raw_invoke, raw_task_entry, raw_task_io}
+import runtime.abi.target.Core.Raw.{raw_load, raw_store, raw_os_free, raw_trap}
+import runtime.abi.target.Platform.Raw.{raw_os___instant_now_ns}
+import runtime.abi.target.Platform.Raw.{raw_invoke, raw_task_entry, raw_task_io}
 import memory.target.concurrent.Events.{close_waiter, generation, park}
 import memory.target.lxr.Lxr.{rt_frond_gc_pop, rt_frond_gc_push, rt_frond_gc_write}
 import std.core.mem.internal.Storage.{zeroed}

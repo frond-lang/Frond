@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_load, raw_load8}
+import runtime.abi.target.Core.Raw.{raw_load, raw_load8, raw_store8}
 
 fun space(c: u8): bool { c == 32 || (c >= 9 && c <= 13) }
 
@@ -37,4 +37,78 @@ fun rt_ffi_signature(text: u64, names: u64): i32 {
         pos = pos + 1
         while pos < limit && space(raw_load8(pos)) { pos = pos + 1 }
     }
+}
+
+fun same_atom(left: u64, left_end: u64, right: u64, right_end: u64): bool {
+    if left_end - left != right_end - right { return false }
+    var i = 0u64
+    while left + i < left_end {
+        if raw_load8(left + i) != raw_load8(right + i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fun array_atom(start: u64, end: u64): bool {
+    end - start >= 3 && raw_load8(end - 2) == 91 && raw_load8(end - 1) == 93
+}
+
+fun string_atom(start: u64, end: u64): bool {
+    end - start == 3 && raw_load8(start) == 115 && raw_load8(start + 1) == 116 && raw_load8(start + 2) == 114
+}
+
+fun pointer_atom(start: u64, end: u64): bool {
+    if end == start { return false }
+    if raw_load8(start) == 42 { return true }
+    // cstr and cbuf have the same single-pointer calling convention.
+    end - start == 4 && raw_load8(start) == 99 && (
+        (raw_load8(start + 1) == 115 && raw_load8(start + 2) == 116 && raw_load8(start + 3) == 114) ||
+        (raw_load8(start + 1) == 98 && raw_load8(start + 2) == 117 && raw_load8(start + 3) == 102))
+}
+
+fun integer_atom(start: u64, end: u64): bool {
+    if end == start || array_atom(start, end) { return false }
+    val first = raw_load8(start)
+    // Lookup has already checked the atom vocabulary.
+    first == 105 || first == 117 || first == 98 ||
+        (end - start == 4 && first == 99 && raw_load8(start + 1) == 104)
+}
+
+// Validate the source argument types against the retained lookup signature.
+// Each output byte says whether that source argument contributes a length.
+// The source descriptor uses word for normalized integer values and ptr for
+// references. Array descriptors retain the exact scalar element spelling.
+fun rt_ffi_call_signature(text: u64, source: u64, modes: u64): i32 {
+    var pos = text + 8
+    val limit = pos + raw_load(text)
+    var expected = source + 8
+    val expected_limit = expected + raw_load(source)
+    var index = 0u64
+    while pos < limit && space(raw_load8(pos)) { pos = pos + 1 }
+    while expected < expected_limit {
+        if pos == limit { return 0 }
+        val start = pos
+        while pos < limit && raw_load8(pos) != 44 { pos = pos + 1 }
+        var end = pos
+        while end > start && space(raw_load8(end - 1)) { end = end - 1 }
+        val source_start = expected
+        while expected < expected_limit && raw_load8(expected) != 44 { expected = expected + 1 }
+        var expanded = 0u8
+        if raw_load8(source_start) == 119 {
+            if !integer_atom(start, end) && !pointer_atom(start, end) { return 0 }
+        } else if raw_load8(source_start) == 112 {
+            if !integer_atom(start, end) && !pointer_atom(start, end) { return 0 }
+        } else if string_atom(source_start, expected) || array_atom(source_start, expected) {
+            if same_atom(start, end, source_start, expected) { expanded = 1u8 }
+            else if !pointer_atom(start, end) { return 0 }
+        } else if !same_atom(start, end, source_start, expected) { return 0 }
+        raw_store8(modes + index, expanded)
+        index = index + 1
+        if expected < expected_limit { expected = expected + 1 }
+        if pos < limit {
+            pos = pos + 1
+            while pos < limit && space(raw_load8(pos)) { pos = pos + 1 }
+        }
+    }
+    if pos == limit { 1 } else { 0 }
 }

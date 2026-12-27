@@ -1,6 +1,6 @@
 // Target-only byte kernels. Lengths are byte counts supplied by the array
 // and string ABI. Keep the caller's buffers alive without allocating here.
-import builtin.address.Raw.{raw_load8, raw_store8, raw_trap}
+import runtime.abi.target.Core.Raw.{raw_load8, raw_store8, raw_trap}
 
 fun hex_digit(n: u8): u8 {
     if n < 10 { n + 48 } else { n + 87 }

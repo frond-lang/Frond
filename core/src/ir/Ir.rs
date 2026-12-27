@@ -810,9 +810,10 @@ impl ValueTable {
     pub fn retained_capacity_bytes(&self) -> usize {
         self.values.capacity() * std::mem::size_of::<Value>()
             + self.ready.capacity() * std::mem::size_of::<u8>()
-            + self.dirty_gen.as_ref().map_or(0, |stamps| {
-                stamps.capacity() * std::mem::size_of::<u32>()
-            })
+            + self
+                .dirty_gen
+                .as_ref()
+                .map_or(0, |stamps| stamps.capacity() * std::mem::size_of::<u32>())
             + self.dirty_list.capacity() * std::mem::size_of::<u32>()
     }
 
@@ -882,7 +883,11 @@ impl ValueTable {
         let last_byte = (end - 1) >> 3;
         for byte in first_byte..=last_byte {
             let low_bit = if byte == first_byte { start & 7 } else { 0 };
-            let high_bit = if byte == last_byte { ((end - 1) & 7) + 1 } else { 8 };
+            let high_bit = if byte == last_byte {
+                ((end - 1) & 7) + 1
+            } else {
+                8
+            };
             let mask = (((1u16 << high_bit) - 1) & !((1u16 << low_bit) - 1)) as u8;
             let ready = self.ready[byte] & mask;
             self.ready[byte] &= !mask;
@@ -935,7 +940,10 @@ impl std::fmt::Debug for ValueTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ValueTable")
             .field("len", &self.values.len())
-            .field("ready_count", &(0..self.values.len()).filter(|&i| self.is_ready(i)).count())
+            .field(
+                "ready_count",
+                &(0..self.values.len()).filter(|&i| self.is_ready(i)).count(),
+            )
             .finish()
     }
 }
@@ -1025,7 +1033,10 @@ pub enum ConstValue {
     Bool(bool),
     Char(u32),
     /// String reference: (offset, len) into DataFlowGraph.string_pool.
-    Str { offset: u32, len: u32 },
+    Str {
+        offset: u32,
+        len: u32,
+    },
     Null,
     Void,
 }
@@ -1052,9 +1063,9 @@ impl ConstValue {
             ConstValue::F16(bits) => crate::value::Value::f16(crate::value::F16(*bits)),
             ConstValue::F128(bytes) => crate::value::Value::f128(crate::value::F128(*bytes)),
             ConstValue::Bool(v) => crate::value::Value::bool_val(*v),
-            ConstValue::Char(cp) => crate::value::Value::char_val(
-                char::from_u32(*cp).unwrap_or('\0'),
-            ),
+            ConstValue::Char(cp) => {
+                crate::value::Value::char_val(char::from_u32(*cp).unwrap_or('\0'))
+            }
             ConstValue::Str { offset, len } => {
                 let off = *offset as usize;
                 let end = off + *len as usize;
@@ -1068,7 +1079,7 @@ impl ConstValue {
 
     /// Constructs a ConstValue from a Value (used by ConstFold to generate new constants).
     pub fn from_value(v: &crate::value::Value) -> Option<ConstValue> {
-        use crate::value::{ValueTag, Value};
+        use crate::value::{Value, ValueTag};
         match v {
             Value::Scalar(sv) => match sv.tag() {
                 ValueTag::I8 => Some(ConstValue::I8(unsafe { sv.i8_val })),
@@ -1076,7 +1087,8 @@ impl ConstValue {
                 ValueTag::I32 => Some(ConstValue::I32(unsafe { sv.i32_val })),
                 ValueTag::I64 => Some(ConstValue::I64(unsafe { sv.i64_val })),
                 ValueTag::I128 => {
-                    let bits = unsafe { (sv.i128_val[0] as u128) | ((sv.i128_val[1] as u128) << 64) };
+                    let bits =
+                        unsafe { (sv.i128_val[0] as u128) | ((sv.i128_val[1] as u128) << 64) };
                     Some(ConstValue::I128(bits as i128))
                 }
                 ValueTag::U8 => Some(ConstValue::U8(unsafe { sv.u8_val })),
@@ -1084,7 +1096,8 @@ impl ConstValue {
                 ValueTag::U32 => Some(ConstValue::U32(unsafe { sv.u32_val })),
                 ValueTag::U64 => Some(ConstValue::U64(unsafe { sv.u64_val })),
                 ValueTag::U128 => {
-                    let bits = unsafe { (sv.u128_val[0] as u128) | ((sv.u128_val[1] as u128) << 64) };
+                    let bits =
+                        unsafe { (sv.u128_val[0] as u128) | ((sv.u128_val[1] as u128) << 64) };
                     Some(ConstValue::U128(bits))
                 }
                 ValueTag::Isize => Some(ConstValue::Isize(unsafe { sv.isize_val })),
@@ -1266,7 +1279,10 @@ pub enum SuspendState {
     NotSuspended,
     WaitingSubgraph(FrameId),
     /// A defer body is running. Remember how the parent should finish.
-    WaitingDefer { child: FrameId, cancelled: bool },
+    WaitingDefer {
+        child: FrameId,
+        cancelled: bool,
+    },
     WaitingEvent(NodeId),
 }
 
@@ -1552,10 +1568,14 @@ impl Frame {
             + self.pending_inputs.capacity() * std::mem::size_of::<u16>()
             + self.ready_queue.capacity() * std::mem::size_of::<NodeId>()
             + self.defer_stack.capacity() * std::mem::size_of::<RuntimeDefer>()
-            + self.defer_stack.iter().map(|defer| {
-                defer.captured_nodes.capacity() * std::mem::size_of::<NodeId>()
-                    + defer.captured_values.capacity() * std::mem::size_of::<Value>()
-            }).sum::<usize>()
+            + self
+                .defer_stack
+                .iter()
+                .map(|defer| {
+                    defer.captured_nodes.capacity() * std::mem::size_of::<NodeId>()
+                        + defer.captured_values.capacity() * std::mem::size_of::<Value>()
+                })
+                .sum::<usize>()
             + self.select_timers.capacity() * std::mem::size_of::<(usize, TimerId)>()
             + self.branch_relays.capacity() * std::mem::size_of::<(NodeId, NodeId)>()
             + self.construct_cache.capacity() * std::mem::size_of::<(u32, Value)>()
@@ -1565,11 +1585,19 @@ impl Frame {
                     + cache.2.capacity() * std::mem::size_of::<u16>()
                     + cache.3.capacity() * std::mem::size_of::<NodeId>()
             })
-            + self.hot_body.as_ref().map_or(0, |(_, frame)| frame.retained_capacity_bytes())
+            + self
+                .hot_body
+                .as_ref()
+                .map_or(0, |(_, frame)| frame.retained_capacity_bytes())
     }
 
     /// Creates a new frame; value_table and pending_inputs are initialized to the subgraph's node count.
-    pub fn new(id: FrameId, subgraph_id: SubGraphId, node_count: usize, graph: std::sync::Arc<DataFlowGraph>) -> Self {
+    pub fn new(
+        id: FrameId,
+        subgraph_id: SubGraphId,
+        node_count: usize,
+        graph: std::sync::Arc<DataFlowGraph>,
+    ) -> Self {
         Self {
             graph,
             value_table: ValueTable::with_unready(node_count),
@@ -1598,11 +1626,11 @@ impl Frame {
         }
     }
 
-
     /// Sets a node's output value (local NodeId).
     #[inline(always)]
     pub fn set_value(&mut self, node: NodeId, value: Value, consumer_count: u16) {
-        self.value_table.set_value(node.0 as usize, value, consumer_count);
+        self.value_table
+            .set_value(node.0 as usize, value, consumer_count);
     }
 
     /// Slot count of the frame's value table (bounds check for off-engine
@@ -1657,9 +1685,7 @@ impl Frame {
     /// the Value clone removes an Arc incref/decref pair per cell op.
     pub(crate) fn peek_value_by_global(&self, global_node: NodeId) -> Option<&Value> {
         let local = global_node.0.wrapping_sub(self.node_offset);
-        if (local as usize) < self.value_table.len()
-            && self.value_table.is_ready(local as usize)
-        {
+        if (local as usize) < self.value_table.len() && self.value_table.is_ready(local as usize) {
             return Some(&self.value_table.values[local as usize]);
         }
         // SAFETY: parent/root frames strictly outlive their children, and the
@@ -1826,16 +1852,16 @@ pub fn scalar_type_name_to_tag(name: &str) -> Option<u8> {
 /// type_name stores the owning type name (not the constructor name); constructor stores the constructor name (for ADTs).
 #[derive(Debug, Clone)]
 pub struct RecordLitInfo {
-        pub type_name: String,
-        pub field_names: Vec<Option<String>>,
-        pub constructor: String,
-        pub kind: RecordLitKind,
-        /// Per-field storage tags for the packed record layout (乙②):
-        /// a `ValueTag` byte for scalar fields packed at native width,
-        /// 0xFF for a generic 24B Value slot. Empty = shape unknown /
-        /// fully generic (unpacked).
-        pub field_tags: Vec<u8>,
-    }
+    pub type_name: String,
+    pub field_names: Vec<Option<String>>,
+    pub constructor: String,
+    pub kind: RecordLitKind,
+    /// Per-field storage tags for the packed record layout (乙②):
+    /// a `ValueTag` byte for scalar fields packed at native width,
+    /// 0xFF for a generic 24B Value slot. Empty = shape unknown /
+    /// fully generic (unpacked).
+    pub field_tags: Vec<u8>,
+}
 
 /// Closure construction node info (indexed by NodeId; None for non-closure-construction nodes).
 ///
@@ -2126,10 +2152,16 @@ pub type ComputeFn = fn(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> N
 /// Shared slow path for all scalar kernels. Allocate the batch only after
 /// finding a second ready node with matching operands and operation types.
 #[inline(never)]
-fn compute_ready_batch(frame: &Frame, node: NodeId, ctx: &EvalContext, info: BatchInfo) -> Option<Vec<(NodeId, Value)>> {
-    let mut matches = frame.ready_queue.iter().copied().filter(|local| {
-        ctx.graph.batch_info((ctx.node_start + local.0) as usize) == Some(info)
-    });
+fn compute_ready_batch(
+    frame: &Frame,
+    node: NodeId,
+    ctx: &EvalContext,
+    info: BatchInfo,
+) -> Option<Vec<(NodeId, Value)>> {
+    let mut matches =
+        frame.ready_queue.iter().copied().filter(|local| {
+            ctx.graph.batch_info((ctx.node_start + local.0) as usize) == Some(info)
+        });
     let second = matches.next()?;
     let mut locals = vec![NodeId(node.0.wrapping_sub(ctx.node_start)), second];
     locals.extend(matches);
@@ -2140,20 +2172,66 @@ fn compute_ready_batch(frame: &Frame, node: NodeId, ctx: &EvalContext, info: Bat
 fn is_checked_integer_arithmetic(cf: ComputeFnId) -> bool {
     matches!(
         cf,
-        CF_DIV_I32 | CF_MOD_I32 | CF_DIV_I64 | CF_MOD_I64 | CF_DIV_I128 | CF_MOD_I128
-            | CF_SHL_I32 | CF_SHR_I32 | CF_SHL_I64 | CF_SHR_I64 | CF_SHL_I128 | CF_SHR_I128
-            | CF_DIV_I8 | CF_MOD_I8 | CF_SHL_I8 | CF_SHR_I8
-            | CF_DIV_I16 | CF_MOD_I16 | CF_SHL_I16 | CF_SHR_I16
-            | CF_DIV_I32_FULL | CF_MOD_I32_FULL | CF_SHL_I32_FULL | CF_SHR_I32_FULL
-            | CF_DIV_I64_FULL | CF_MOD_I64_FULL | CF_SHL_I64_FULL | CF_SHR_I64_FULL
-            | CF_DIV_I128_FULL | CF_MOD_I128_FULL | CF_SHL_I128_FULL | CF_SHR_I128_FULL
-            | CF_DIV_U8 | CF_MOD_U8 | CF_SHL_U8 | CF_SHR_U8
-            | CF_DIV_U16 | CF_MOD_U16 | CF_SHL_U16 | CF_SHR_U16
-            | CF_DIV_U32 | CF_MOD_U32 | CF_SHL_U32 | CF_SHR_U32
-            | CF_DIV_U64 | CF_MOD_U64 | CF_SHL_U64 | CF_SHR_U64
-            | CF_DIV_U128 | CF_MOD_U128 | CF_SHL_U128 | CF_SHR_U128
-            | CF_DIV_ISIZE | CF_MOD_ISIZE | CF_SHL_ISIZE | CF_SHR_ISIZE
-            | CF_DIV_USIZE | CF_MOD_USIZE | CF_SHL_USIZE | CF_SHR_USIZE
+        CF_DIV_I32
+            | CF_MOD_I32
+            | CF_DIV_I64
+            | CF_MOD_I64
+            | CF_DIV_I128
+            | CF_MOD_I128
+            | CF_SHL_I32
+            | CF_SHR_I32
+            | CF_SHL_I64
+            | CF_SHR_I64
+            | CF_SHL_I128
+            | CF_SHR_I128
+            | CF_DIV_I8
+            | CF_MOD_I8
+            | CF_SHL_I8
+            | CF_SHR_I8
+            | CF_DIV_I16
+            | CF_MOD_I16
+            | CF_SHL_I16
+            | CF_SHR_I16
+            | CF_DIV_I32_FULL
+            | CF_MOD_I32_FULL
+            | CF_SHL_I32_FULL
+            | CF_SHR_I32_FULL
+            | CF_DIV_I64_FULL
+            | CF_MOD_I64_FULL
+            | CF_SHL_I64_FULL
+            | CF_SHR_I64_FULL
+            | CF_DIV_I128_FULL
+            | CF_MOD_I128_FULL
+            | CF_SHL_I128_FULL
+            | CF_SHR_I128_FULL
+            | CF_DIV_U8
+            | CF_MOD_U8
+            | CF_SHL_U8
+            | CF_SHR_U8
+            | CF_DIV_U16
+            | CF_MOD_U16
+            | CF_SHL_U16
+            | CF_SHR_U16
+            | CF_DIV_U32
+            | CF_MOD_U32
+            | CF_SHL_U32
+            | CF_SHR_U32
+            | CF_DIV_U64
+            | CF_MOD_U64
+            | CF_SHL_U64
+            | CF_SHR_U64
+            | CF_DIV_U128
+            | CF_MOD_U128
+            | CF_SHL_U128
+            | CF_SHR_U128
+            | CF_DIV_ISIZE
+            | CF_MOD_ISIZE
+            | CF_SHL_ISIZE
+            | CF_SHR_ISIZE
+            | CF_DIV_USIZE
+            | CF_MOD_USIZE
+            | CF_SHL_USIZE
+            | CF_SHR_USIZE
     )
 }
 
@@ -2732,7 +2810,12 @@ pub fn build_compute_fn_table() -> Vec<ComputeFn> {
 /// storage-versioning pass (`Builder::Versioning`) attaches version edges that
 /// make CSE/LICM see mutations through shared Arcs directly.
 pub fn aliasing_read_cfs() -> [ComputeFnId; 4] {
-    [CF_RECORD_FIELD_GET, CF_ARRAY_INDEX, CF_ARRAY_LEN, CF_PATTERN_ADT_FIELD_GET]
+    [
+        CF_RECORD_FIELD_GET,
+        CF_ARRAY_INDEX,
+        CF_ARRAY_LEN,
+        CF_PATTERN_ADT_FIELD_GET,
+    ]
 }
 
 // =========================================================================
@@ -2793,17 +2876,41 @@ pub fn effect_class(cf: ComputeFnId) -> EffectClass {
     match cf.0 {
         // ── Pure: arithmetic/comparison ranges, excluding checked integer
         // operations whose failure exits the current function ──
-        1..=5 | 8..=27 | 48..=50 | 53..=64 | 67..=83 | 90..=92
-            | 95..=97 | 100..=104 | 107..=109 | 112..=116 | 119..=121
-            | 124..=128 | 131..=133 | 136..=140 | 143..=145 | 148..=152
-            | 155..=157 | 160..=164 | 167..=169 | 172..=176 | 179..=181
-            | 184..=188 | 191..=193 | 196..=200 | 203..=205 | 208..=212
-            | 215..=217 | 220..=224 | 227..=229 | 232..=257 => Pure,
+        1..=5
+        | 8..=27
+        | 48..=50
+        | 53..=64
+        | 67..=83
+        | 90..=92
+        | 95..=97
+        | 100..=104
+        | 107..=109
+        | 112..=116
+        | 119..=121
+        | 124..=128
+        | 131..=133
+        | 136..=140
+        | 143..=145
+        | 148..=152
+        | 155..=157
+        | 160..=164
+        | 167..=169
+        | 172..=176
+        | 179..=181
+        | 184..=188
+        | 191..=193
+        | 196..=200
+        | 203..=205
+        | 208..=212
+        | 215..=217
+        | 220..=224
+        | 227..=229
+        | 232..=257 => Pure,
         34 | 258 | 259 | 263 | 272 | 274 | 276 | 285 | 340 => Pure, // reads/queries
-        341..=346 => Pure, // u128 comparisons (pure reads)
+        341..=346 => Pure,                                          // u128 comparisons (pure reads)
         290..=298 | 300..=305 => Pure, // string/obj/bool/f128 comparison
         // ── Reads of mutable state (aliasing) ──
-        30 | 32 | 35 | 273 => ReadMutable,      // field/array/pattern-ADT reads (aliasing_read_cfs)
+        30 | 32 | 35 | 273 => ReadMutable, // field/array/pattern-ADT reads (aliasing_read_cfs)
         268 | 279 | 306 | 312 | 331 | 332 => ReadMutable, // global/deref/memo/atomic/reflect-value reads
         // ── In-place writes ──
         33 | 280 | 299 | 307 | 313 | 314 | 315 | 351 => WriteMutable,
@@ -2812,12 +2919,69 @@ pub fn effect_class(cf: ComputeFnId) -> EffectClass {
         // ── Control flow / dispatch ──
         // A non-null assertion can panic. Hoisting it out of a guarded loop
         // would evaluate it even when the assertion's branch never runs.
-        6 | 7 | 51 | 52 | 65 | 66 | 84..=89 | 93 | 94 | 98 | 99 | 105 | 106
-            | 110 | 111 | 117 | 118 | 122 | 123 | 129 | 130 | 134 | 135
-            | 141 | 142 | 146 | 147 | 153 | 154 | 158 | 159 | 165 | 166
-            | 170 | 171 | 177 | 178 | 182 | 183 | 189 | 190 | 194 | 195
-            | 201 | 202 | 206 | 207 | 213 | 214 | 218 | 219 | 225 | 226
-            | 230 | 231 | 28 | 37 | 46 | 277 | 308 | 309 | 310 | 311 => ControlFlow,
+        6
+        | 7
+        | 51
+        | 52
+        | 65
+        | 66
+        | 84..=89
+        | 93
+        | 94
+        | 98
+        | 99
+        | 105
+        | 106
+        | 110
+        | 111
+        | 117
+        | 118
+        | 122
+        | 123
+        | 129
+        | 130
+        | 134
+        | 135
+        | 141
+        | 142
+        | 146
+        | 147
+        | 153
+        | 154
+        | 158
+        | 159
+        | 165
+        | 166
+        | 170
+        | 171
+        | 177
+        | 178
+        | 182
+        | 183
+        | 189
+        | 190
+        | 194
+        | 195
+        | 201
+        | 202
+        | 206
+        | 207
+        | 213
+        | 214
+        | 218
+        | 219
+        | 225
+        | 226
+        | 230
+        | 231
+        | 28
+        | 37
+        | 46
+        | 277
+        | 308
+        | 309
+        | 310
+        | 311 => ControlFlow,
         // ── Ordering ──
         47 => Seq, // CF_SEQ
         // ── Async runtime ──
@@ -2827,12 +2991,11 @@ pub fn effect_class(cf: ComputeFnId) -> EffectClass {
         // ── FFI ──
         322 | 334..=339 | 350 => Ffi,
         // ── Engine/frame effects ──
-        352..=356 => Runtime, // std.os.Thread
+        352..=356 => Runtime,       // std.os.Thread
         319 | 320 | 321 => Runtime, // defer register/run/block-register
         // ── Allocation (distinct object per run) ──
-        29 | 31 | 40 | 44 | 45 | 260 | 261 | 262 | 264 | 265 | 266 | 267 | 270 | 271
-        | 275 | 278 | 281 | 284 | 286 | 287 | 288 | 289 | 316 | 317 | 318 | 347 | 348
-        | 349 => Alloc,
+        29 | 31 | 40 | 44 | 45 | 260 | 261 | 262 | 264 | 265 | 266 | 267 | 270 | 271 | 275
+        | 278 | 281 | 284 | 286 | 287 | 288 | 289 | 316 | 317 | 318 | 347 | 348 | 349 => Alloc,
         // ── Pure value metadata (kept out of CSE/LICM pending W2 validation) ──
         323..=330 | 333 => PureMeta,
         // CF_NOOP: parameter placeholder passthrough.
@@ -3262,7 +3425,8 @@ pub struct DataFlowGraph {
     pub mem: Option<Arc<crate::solidify::Spec::GraphMemory>>,
     /// Lazily freeze a source-built program once. A loaded graph already
     /// has immutable backing in mem. Neither image holds live Values.
-    pub(crate) thread_image: std::sync::OnceLock<Result<Arc<crate::solidify::Spec::GraphMemory>, String>>,
+    pub(crate) thread_image:
+        std::sync::OnceLock<Result<Arc<crate::solidify::Spec::GraphMemory>, String>>,
     /// CSR offset table for SubGraph upvalue_outer_nodes (load path).
     /// Each element = (byte_offset_into_SgUpvalueNodes, count).
     /// Build path is empty (accessor falls back to SubGraph.upvalue_outer_nodes Vec).
@@ -3378,7 +3542,10 @@ impl DataFlowGraph {
         let mut bodies = vec![None; self.subgraphs.len()];
         for (index, sg) in self.subgraphs.iter().enumerate() {
             if sg.loop_kind == LoopKind::LoopBody {
-                if let Some(slot) = sg.loop_parent_sg.and_then(|parent| bodies.get_mut(parent.0 as usize)) {
+                if let Some(slot) = sg
+                    .loop_parent_sg
+                    .and_then(|parent| bodies.get_mut(parent.0 as usize))
+                {
                     slot.get_or_insert(SubGraphId(index as u32));
                 }
             }
@@ -3395,7 +3562,10 @@ impl DataFlowGraph {
     /// L3'': same-frame callee eligibility for `sg_idx` (false when the
     /// precompute never ran — LSP / sync-interpreter contexts).
     pub fn callee_same_frame(&self, sg_idx: usize) -> bool {
-        self.sg_callee_same_frame.get(sg_idx).copied().unwrap_or(false)
+        self.sg_callee_same_frame
+            .get(sg_idx)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// The subgraph's compiled scalar-chain program (None = ineligible).
@@ -3680,15 +3850,18 @@ impl DataFlowGraph {
     /// different `ctor_name`. Types that do not implement `Hash` are hashed
     /// via their `Debug` string.
     pub fn cse_metadata_hash(&self, idx: usize) -> u64 {
-        use std::hash::{Hash, Hasher};
         use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
         let mut h = DefaultHasher::new();
 
         macro_rules! hash_opt {
             ($field:ident) => {
                 match self.$field.get(idx).and_then(|o| o.as_ref()) {
                     None => 0u8.hash(&mut h),
-                    Some(v) => { 1u8.hash(&mut h); format!("{:?}", v).hash(&mut h); }
+                    Some(v) => {
+                        1u8.hash(&mut h);
+                        format!("{:?}", v).hash(&mut h);
+                    }
                 }
             };
         }
@@ -3719,9 +3892,21 @@ impl DataFlowGraph {
         hash_opt!(pattern_field_indices);
         hash_opt!(cast_target_types);
 
-        self.tail_call_flags.get(idx).copied().unwrap_or(false).hash(&mut h);
-        self.safe_op_flags.get(idx).copied().unwrap_or(false).hash(&mut h);
-        self.slice_inclusive.get(idx).copied().unwrap_or(false).hash(&mut h);
+        self.tail_call_flags
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
+            .hash(&mut h);
+        self.safe_op_flags
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
+            .hash(&mut h);
+        self.slice_inclusive
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
+            .hash(&mut h);
 
         h.finish()
     }
@@ -3937,8 +4122,7 @@ impl DataFlowGraph {
         debug_assert!(self.mem.is_none() && self.sg_uv_offsets.is_empty());
         for idx in 0..self.nodes.len() {
             if let Some(src) = self.await_event_sources.get(idx).and_then(|o| *o) {
-                self.await_event_sources[idx] =
-                    Some(f(NodeRefSite::NodeMeta, idx as u32, src));
+                self.await_event_sources[idx] = Some(f(NodeRefSite::NodeMeta, idx as u32, src));
             }
             if let Some(gb) = self.gate_branches.get(idx).and_then(|o| o.as_ref()) {
                 let new_cond = f(NodeRefSite::NodeMeta, idx as u32, gb.condition_input);
@@ -4026,11 +4210,11 @@ impl DataFlowGraph {
         // ── Recursively resolve redirects ──
         let resolve = |id: NodeId| -> NodeId {
             let mut cur = id;
-            while let Some(&next) = redirect.get(&cur) { cur = next; }
+            while let Some(&next) = redirect.get(&cur) {
+                cur = next;
+            }
             cur
         };
-
-
 
         // ── 1. Arrange live nodes grouped by function-level subgraph ──
         // Hoisted nodes appended by the pass layer (LICM/inline) live at the end
@@ -4051,22 +4235,36 @@ impl DataFlowGraph {
         // 1a. Keep hoisted nodes in old-id order. A containing function's
         // native range overrides the recorded owner, in subgraph-table order
         // when ranges overlap. Nodes outside those ranges keep their owner.
-        let mut hoisted: Vec<(usize, SubGraphId)> = self.hoisted_node.iter().enumerate()
+        let mut hoisted: Vec<(usize, SubGraphId)> = self
+            .hoisted_node
+            .iter()
+            .enumerate()
             .filter(|(_, flag)| **flag)
             .map(|(idx, _)| {
                 let owner = self.hoisted_owners[idx];
-                (idx, self.subgraphs.get(owner.0 as usize).map_or(owner, |sg| sg.id))
+                (
+                    idx,
+                    self.subgraphs
+                        .get(owner.0 as usize)
+                        .map_or(owner, |sg| sg.id),
+                )
             })
             .collect();
         let mut func_sgs = Vec::new();
         for sg in &self.subgraphs {
-            if sg.loop_kind != LoopKind::None || sg.loop_parent_sg.is_some() || sg.id.0 != sg.function_id {
+            if sg.loop_kind != LoopKind::None
+                || sg.loop_parent_sg.is_some()
+                || sg.id.0 != sg.function_id
+            {
                 continue;
             }
             func_sgs.push(sg.id.0);
             let (start, end) = sg.node_range;
             let first = hoisted.partition_point(|&(idx, _)| idx < start.0 as usize);
-            for (_, owner) in hoisted[first..].iter_mut().take_while(|(idx, _)| *idx < end.0 as usize) {
+            for (_, owner) in hoisted[first..]
+                .iter_mut()
+                .take_while(|(idx, _)| *idx < end.0 as usize)
+            {
                 *owner = sg.id;
             }
         }
@@ -4152,7 +4350,15 @@ impl DataFlowGraph {
                 // Branch-span boundary: flush that branch's hoisted nodes now —
                 // after its last native id, before whatever follows.
                 if let Some(q) = branch_hoisted.remove(&((old_idx + 1) as u32)) {
-                    flush_hoisted(&q, dead, redirect, &mut old_to_new, &mut new_to_old, &mut new_nodes, &self.nodes);
+                    flush_hoisted(
+                        &q,
+                        dead,
+                        redirect,
+                        &mut old_to_new,
+                        &mut new_to_old,
+                        &mut new_nodes,
+                        &self.nodes,
+                    );
                 }
             }
             // Boundaries the id scan never crossed (a branch ending exactly at
@@ -4163,7 +4369,15 @@ impl DataFlowGraph {
             for b in boundaries {
                 if (b as usize) <= end {
                     if let Some(q) = branch_hoisted.remove(&b) {
-                        flush_hoisted(&q, dead, redirect, &mut old_to_new, &mut new_to_old, &mut new_nodes, &self.nodes);
+                        flush_hoisted(
+                            &q,
+                            dead,
+                            redirect,
+                            &mut old_to_new,
+                            &mut new_to_old,
+                            &mut new_nodes,
+                            &self.nodes,
+                        );
                     }
                 }
             }
@@ -4171,7 +4385,15 @@ impl DataFlowGraph {
             // Hoisted live nodes (owner == this FUNCTION sg): still placed
             // after the function's native nodes (LICM loop-preheader hoists).
             if let Some(ids) = hoisted_by_owner.get(&sg.id) {
-                flush_hoisted(ids, dead, redirect, &mut old_to_new, &mut new_to_old, &mut new_nodes, &self.nodes);
+                flush_hoisted(
+                    ids,
+                    dead,
+                    redirect,
+                    &mut old_to_new,
+                    &mut new_to_old,
+                    &mut new_nodes,
+                    &self.nodes,
+                );
             }
         }
         // Leftover branch-hoisted nodes (boundary outside every function span —
@@ -4180,7 +4402,15 @@ impl DataFlowGraph {
         keys.sort_unstable();
         for k in keys {
             if let Some(q) = branch_hoisted.remove(&k) {
-                flush_hoisted(&q, dead, redirect, &mut old_to_new, &mut new_to_old, &mut new_nodes, &self.nodes);
+                flush_hoisted(
+                    &q,
+                    dead,
+                    redirect,
+                    &mut old_to_new,
+                    &mut new_to_old,
+                    &mut new_nodes,
+                    &self.nodes,
+                );
             }
         }
 
@@ -4206,8 +4436,7 @@ impl DataFlowGraph {
             let new_offset = new_inputs.len() as u32;
             for &old_in in old_inputs {
                 let resolved = resolve(old_in);
-                let new_in = old_to_new[resolved.0 as usize]
-                    .expect("rebuild: input node not live");
+                let new_in = old_to_new[resolved.0 as usize].expect("rebuild: input node not live");
                 new_inputs.push(new_in);
             }
             node.inputs_offset = new_offset;
@@ -4335,7 +4564,8 @@ impl DataFlowGraph {
             .map(|sg| dead_sgs.contains(&sg.id) || sg.node_range.0 == sg.node_range.1)
             .collect();
         if remove_sg.iter().any(|&r| r) {
-            let mut referenced: rustc_hash::FxHashSet<SubGraphId> = rustc_hash::FxHashSet::default();
+            let mut referenced: rustc_hash::FxHashSet<SubGraphId> =
+                rustc_hash::FxHashSet::default();
             if let Some(e) = self.entry_subgraph {
                 referenced.insert(e);
             }
@@ -4408,7 +4638,10 @@ impl DataFlowGraph {
                             sg.node_range.0 == sg.node_range.1,
                             "rebuild: non-empty sg {} (fn={} range=[{},{}) survived only via \
                              the removal veto — liveness closure missed an edge to it",
-                            sg.id.0, sg.function_id, sg.node_range.0.0, sg.node_range.1.0
+                            sg.id.0,
+                            sg.function_id,
+                            sg.node_range.0 .0,
+                            sg.node_range.1 .0
                         );
                         referenced.insert(SubGraphId(sg.function_id));
                         if let Some(p) = sg.loop_parent_sg {
@@ -4425,8 +4658,8 @@ impl DataFlowGraph {
             }
         }
         for (sg_idx, sg) in self.subgraphs.iter_mut().enumerate() {
-            let old_start = sg.node_range.0.0 as usize;
-            let old_end = (sg.node_range.1.0 as usize).min(total);
+            let old_start = sg.node_range.0 .0 as usize;
+            let old_end = (sg.node_range.1 .0 as usize).min(total);
             let sg_id = sg.id;
 
             // Removed subgraphs: dropped in step 6 — nothing to remap (their
@@ -4503,7 +4736,8 @@ impl DataFlowGraph {
 
             if removed_count > 0 {
                 let mut sg_old_to_new: Vec<u32> = vec![u32::MAX; self.subgraphs.len()];
-                let mut new_sgs: Vec<SubGraph> = Vec::with_capacity(self.subgraphs.len() - removed_count);
+                let mut new_sgs: Vec<SubGraph> =
+                    Vec::with_capacity(self.subgraphs.len() - removed_count);
                 for (i, sg) in std::mem::take(&mut self.subgraphs).into_iter().enumerate() {
                     if remove_sg[i] {
                         continue;
@@ -4512,9 +4746,8 @@ impl DataFlowGraph {
                     new_sgs.push(sg);
                 }
                 // Vetoed references guarantee map_sg never sees a removed id.
-                let map_sg = |id: SubGraphId| -> SubGraphId {
-                    SubGraphId(sg_old_to_new[id.0 as usize])
-                };
+                let map_sg =
+                    |id: SubGraphId| -> SubGraphId { SubGraphId(sg_old_to_new[id.0 as usize]) };
                 for sg in &mut new_sgs {
                     sg.id = map_sg(sg.id);
                     sg.function_id = map_sg(SubGraphId(sg.function_id)).0;
@@ -4594,7 +4827,6 @@ impl DataFlowGraph {
                 self.sg_initial_pending = Vec::new();
                 self.sg_initial_seed = Vec::new();
                 self.linear_plans = Vec::new();
-
             }
         }
 
@@ -4608,11 +4840,13 @@ impl DataFlowGraph {
         {
             let remap_ref = |site: NodeRefSite, owner: u32, id: NodeId| -> NodeId {
                 let r = resolve(id);
-                old_to_new[r.0 as usize].unwrap_or_else(|| panic!(
-                    "rebuild: node-ref door {:?} (owner {}) ref node {} not live — \
+                old_to_new[r.0 as usize].unwrap_or_else(|| {
+                    panic!(
+                        "rebuild: node-ref door {:?} (owner {}) ref node {} not live — \
                      liveness seeding diverged from the door enumeration",
-                    site, owner, r.0
-                ))
+                        site, owner, r.0
+                    )
+                })
             };
             self.map_node_refs(remap_ref);
         }
@@ -4669,46 +4903,46 @@ impl DataFlowGraph {
         old_to_new
     }
 
-/// Computes `nested_ranges` for all subgraphs: for each subgraph, the ranges
-/// of subgraphs DIRECTLY nested within its `node_range`. Called at build
-/// time, after every optimizer `rebuild`, and at `.fndo` load (v3: the section
-/// is no longer serialized — this is the derived source of truth). Empty
-/// ranges (collapsed or placeholder subgraphs) are never children.
-///
-/// O(SG.log SG): sort non-empty ranges by (start asc, end desc) and walk with
-/// a stack of open ancestors — each range's direct parent is the stack top
-/// after popping everything that has ended or does not contain it.
-pub fn compute_nested_ranges(&mut self) {
-    let mut ranges: Vec<(u32, u32, usize)> = self
-        .subgraphs
-        .iter()
-        .enumerate()
-        .filter(|(_, sg)| sg.node_range.0 .0 < sg.node_range.1 .0)
-        .map(|(i, sg)| (sg.node_range.0 .0, sg.node_range.1 .0, i))
-        .collect();
-    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    /// Computes `nested_ranges` for all subgraphs: for each subgraph, the ranges
+    /// of subgraphs DIRECTLY nested within its `node_range`. Called at build
+    /// time, after every optimizer `rebuild`, and at `.fndo` load (v3: the section
+    /// is no longer serialized — this is the derived source of truth). Empty
+    /// ranges (collapsed or placeholder subgraphs) are never children.
+    ///
+    /// O(SG.log SG): sort non-empty ranges by (start asc, end desc) and walk with
+    /// a stack of open ancestors — each range's direct parent is the stack top
+    /// after popping everything that has ended or does not contain it.
+    pub fn compute_nested_ranges(&mut self) {
+        let mut ranges: Vec<(u32, u32, usize)> = self
+            .subgraphs
+            .iter()
+            .enumerate()
+            .filter(|(_, sg)| sg.node_range.0 .0 < sg.node_range.1 .0)
+            .map(|(i, sg)| (sg.node_range.0 .0, sg.node_range.1 .0, i))
+            .collect();
+        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
 
-    let mut children: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.subgraphs.len()];
-    // Stack of (end, idx) of currently open ancestors (outermost first).
-    let mut stack: Vec<(u32, usize)> = Vec::new();
-    for &(start, end, idx) in &ranges {
-        // Pop everything that cannot contain this range.
-        while let Some(&(top_end, _)) = stack.last() {
-            if top_end <= start || end > top_end {
-                stack.pop();
-            } else {
-                break;
+        let mut children: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.subgraphs.len()];
+        // Stack of (end, idx) of currently open ancestors (outermost first).
+        let mut stack: Vec<(u32, usize)> = Vec::new();
+        for &(start, end, idx) in &ranges {
+            // Pop everything that cannot contain this range.
+            while let Some(&(top_end, _)) = stack.last() {
+                if top_end <= start || end > top_end {
+                    stack.pop();
+                } else {
+                    break;
+                }
             }
+            if let Some(&(_, parent_idx)) = stack.last() {
+                children[parent_idx].push((start, end));
+            }
+            stack.push((end, idx));
         }
-        if let Some(&(_, parent_idx)) = stack.last() {
-            children[parent_idx].push((start, end));
+        for (i, sg) in self.subgraphs.iter_mut().enumerate() {
+            sg.nested_ranges = std::mem::take(&mut children[i]);
         }
-        stack.push((end, idx));
     }
-    for (i, sg) in self.subgraphs.iter_mut().enumerate() {
-        sg.nested_ranges = std::mem::take(&mut children[i]);
-    }
-}
 
     /// W5: flatten every loop subgraph's `reset_condition_tree` roots into the
     /// mechanical `condition_tree_plan` — the same DFS the engine's
@@ -4785,7 +5019,10 @@ pub fn compute_nested_ranges(&mut self) {
                 if plan.reset_condition_tree.is_empty() {
                     return None;
                 }
-                Some((i, self.compute_condition_tree_plan(i, sg, &plan.reset_condition_tree)))
+                Some((
+                    i,
+                    self.compute_condition_tree_plan(i, sg, &plan.reset_condition_tree),
+                ))
             })
             .collect();
         for (i, computed) in plans {
@@ -4820,9 +5057,7 @@ pub fn compute_nested_ranges(&mut self) {
         // slots as 0.
         let param_end = sg_start.0 + loop_sg.param_count as u32;
         let is_in_sg = |gid: u32| gid >= param_end && gid < sg_end.0 && !is_nested(gid);
-        let is_pending_src = |gid: u32| {
-            (gid >= sg_start.0 && gid < param_end) || is_in_sg(gid)
-        };
+        let is_pending_src = |gid: u32| (gid >= sg_start.0 && gid < param_end) || is_in_sg(gid);
 
         let mut visited: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         let mut stack: Vec<NodeId> = roots.to_vec();
@@ -4847,10 +5082,7 @@ pub fn compute_nested_ranges(&mut self) {
             .map(|gid| {
                 let node = self.node(gid.0 as usize);
                 let inputs = self.inputs(node.inputs_offset, node.input_count);
-                let pending = inputs
-                    .iter()
-                    .filter(|&&inp| is_pending_src(inp.0))
-                    .count() as u16;
+                let pending = inputs.iter().filter(|&&inp| is_pending_src(inp.0)).count() as u16;
                 (gid, pending)
             })
             .collect()
@@ -4946,26 +5178,98 @@ pub const fn scalar_meta(tag: crate::value::ValueTag) -> Option<ScalarMeta> {
     let family = tag.family();
     Some(match tag {
         // 12 integer types (arith_base starts at 90, 12 indices each).
-        ValueTag::I8    => ScalarMeta { arith_base: 90,  family, is_float: false },
-        ValueTag::I16   => ScalarMeta { arith_base: 102, family, is_float: false },
-        ValueTag::I32   => ScalarMeta { arith_base: 114, family, is_float: false },
-        ValueTag::I64   => ScalarMeta { arith_base: 126, family, is_float: false },
-        ValueTag::I128  => ScalarMeta { arith_base: 138, family, is_float: false },
-        ValueTag::U8    => ScalarMeta { arith_base: 150, family, is_float: false },
-        ValueTag::U16   => ScalarMeta { arith_base: 162, family, is_float: false },
-        ValueTag::U32   => ScalarMeta { arith_base: 174, family, is_float: false },
-        ValueTag::U64   => ScalarMeta { arith_base: 186, family, is_float: false },
-        ValueTag::U128  => ScalarMeta { arith_base: 198, family, is_float: false },
-        ValueTag::Isize => ScalarMeta { arith_base: 210, family, is_float: false },
-        ValueTag::Usize => ScalarMeta { arith_base: 222, family, is_float: false },
+        ValueTag::I8 => ScalarMeta {
+            arith_base: 90,
+            family,
+            is_float: false,
+        },
+        ValueTag::I16 => ScalarMeta {
+            arith_base: 102,
+            family,
+            is_float: false,
+        },
+        ValueTag::I32 => ScalarMeta {
+            arith_base: 114,
+            family,
+            is_float: false,
+        },
+        ValueTag::I64 => ScalarMeta {
+            arith_base: 126,
+            family,
+            is_float: false,
+        },
+        ValueTag::I128 => ScalarMeta {
+            arith_base: 138,
+            family,
+            is_float: false,
+        },
+        ValueTag::U8 => ScalarMeta {
+            arith_base: 150,
+            family,
+            is_float: false,
+        },
+        ValueTag::U16 => ScalarMeta {
+            arith_base: 162,
+            family,
+            is_float: false,
+        },
+        ValueTag::U32 => ScalarMeta {
+            arith_base: 174,
+            family,
+            is_float: false,
+        },
+        ValueTag::U64 => ScalarMeta {
+            arith_base: 186,
+            family,
+            is_float: false,
+        },
+        ValueTag::U128 => ScalarMeta {
+            arith_base: 198,
+            family,
+            is_float: false,
+        },
+        ValueTag::Isize => ScalarMeta {
+            arith_base: 210,
+            family,
+            is_float: false,
+        },
+        ValueTag::Usize => ScalarMeta {
+            arith_base: 222,
+            family,
+            is_float: false,
+        },
         // 4 floating-point types (arith_base starts at 234, 6 indices each).
-        ValueTag::F16   => ScalarMeta { arith_base: 234, family, is_float: true },
-        ValueTag::F32   => ScalarMeta { arith_base: 240, family, is_float: true },
-        ValueTag::F64   => ScalarMeta { arith_base: 246, family, is_float: true },
-        ValueTag::F128  => ScalarMeta { arith_base: 252, family, is_float: true },
+        ValueTag::F16 => ScalarMeta {
+            arith_base: 234,
+            family,
+            is_float: true,
+        },
+        ValueTag::F32 => ScalarMeta {
+            arith_base: 240,
+            family,
+            is_float: true,
+        },
+        ValueTag::F64 => ScalarMeta {
+            arith_base: 246,
+            family,
+            is_float: true,
+        },
+        ValueTag::F128 => ScalarMeta {
+            arith_base: 252,
+            family,
+            is_float: true,
+        },
         // Non-arithmetic scalar types (bool/char, no arith_base).
-        ValueTag::Bool  => ScalarMeta { arith_base: 0,   family, is_float: false },
-        ValueTag::Char  => ScalarMeta { arith_base: 0,   family, is_float: false },
+        ValueTag::Bool => ScalarMeta {
+            arith_base: 0,
+            family,
+            is_float: false,
+        },
+        ValueTag::Char => ScalarMeta {
+            arith_base: 0,
+            family,
+            is_float: false,
+        },
         // Non-scalar tag: no arithmetic metadata.
         _ => return None,
     })
@@ -4974,5 +5278,3 @@ pub const fn scalar_meta(tag: crate::value::ValueTag) -> Option<ScalarMeta> {
 // =========================================================================
 // Effect classification tests (W1)
 // =========================================================================
-
-

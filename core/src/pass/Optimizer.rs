@@ -7,9 +7,8 @@
 //! See docs/superpowers/plans/2026-08-08-loop-opts-inline.md
 
 use crate::ir::Ir::{
-    CF_ARRAY_STORE, CF_CALL_LAUNCH, CF_GLOBAL_LOAD, CF_GLOBAL_STORE, CF_NOOP,
-    CF_RECORD_FIELD_SET, CF_SEQ, ConstValue, ComputeFnId, DataFlowGraph,
-    Node, NodeId, NodeKind, SubGraphId,
+    ComputeFnId, ConstValue, DataFlowGraph, Node, NodeId, NodeKind, SubGraphId, CF_ARRAY_STORE,
+    CF_CALL_LAUNCH, CF_GLOBAL_LOAD, CF_GLOBAL_STORE, CF_NOOP, CF_RECORD_FIELD_SET, CF_SEQ,
 };
 use crate::pass::Analyzer::{AnalysisReport, UnrollInfo};
 use pastey::paste;
@@ -22,7 +21,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 macro_rules! impl_cv_extract {
     ($cv:ident, $rust:ty, $name:ident) => {
         fn $name(cv: &ConstValue) -> Option<$rust> {
-            match cv { ConstValue::$cv(v) => Some(*v), _ => None }
+            match cv {
+                ConstValue::$cv(v) => Some(*v),
+                _ => None,
+            }
         }
     };
 }
@@ -57,92 +59,305 @@ pub fn try_fold(cf: ComputeFnId, args: &[ConstValue]) -> Option<ConstValue> {
     use crate::value as V;
     match cf.0 {
         // ── Legacy i32 arithmetic (1,3,5,6,7) ──
-        1  => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::I32(V::arith_add_i32(a, b))) }
-        3  => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::I32(V::arith_mul_i32(a, b))) }
-        5  => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::I32(V::arith_sub_i32(a, b))) }
-        6  => { let (a, b) = two(args, cv_i32)?; V::arith_div_i32(a, b).map(|v| ConstValue::I32(v)) }
-        7  => { let (a, b) = two(args, cv_i32)?; V::arith_mod_i32(a, b).map(|v| ConstValue::I32(v)) }
+        1 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::I32(V::arith_add_i32(a, b)))
+        }
+        3 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::I32(V::arith_mul_i32(a, b)))
+        }
+        5 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::I32(V::arith_sub_i32(a, b)))
+        }
+        6 => {
+            let (a, b) = two(args, cv_i32)?;
+            V::arith_div_i32(a, b).map(|v| ConstValue::I32(v))
+        }
+        7 => {
+            let (a, b) = two(args, cv_i32)?;
+            V::arith_mod_i32(a, b).map(|v| ConstValue::I32(v))
+        }
         // ── Legacy i32 comparison (4,8,9,10,11,12) → bool ──
-        4  => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::Bool(a <= b)) }
-        8  => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::Bool(a == b)) }
-        9  => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::Bool(a != b)) }
-        10 => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::Bool(a < b)) }
-        11 => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::Bool(a > b)) }
-        12 => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::Bool(a >= b)) }
+        4 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::Bool(a <= b))
+        }
+        8 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::Bool(a == b))
+        }
+        9 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::Bool(a != b))
+        }
+        10 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::Bool(a < b))
+        }
+        11 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::Bool(a > b))
+        }
+        12 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::Bool(a >= b))
+        }
         // ── Legacy f64 arithmetic (2,13,14,15) ──
-        2  => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::F64(V::arith_add_f64(a, b))) }
-        13 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::F64(V::arith_sub_f64(a, b))) }
-        14 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::F64(V::arith_mul_f64(a, b))) }
-        15 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::F64(V::arith_div_f64(a, b))) }
+        2 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::F64(V::arith_add_f64(a, b)))
+        }
+        13 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::F64(V::arith_sub_f64(a, b)))
+        }
+        14 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::F64(V::arith_mul_f64(a, b)))
+        }
+        15 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::F64(V::arith_div_f64(a, b)))
+        }
         // ── Legacy f64 comparison (16-21) → bool ──
-        16 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::Bool(a == b)) }
-        17 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::Bool(a != b)) }
-        18 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::Bool(a < b)) }
-        19 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::Bool(a > b)) }
-        20 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::Bool(a <= b)) }
-        21 => { let (a, b) = two(args, cv_f64)?; Some(ConstValue::Bool(a >= b)) }
+        16 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::Bool(a == b))
+        }
+        17 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::Bool(a != b))
+        }
+        18 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::Bool(a < b))
+        }
+        19 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::Bool(a > b))
+        }
+        20 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::Bool(a <= b))
+        }
+        21 => {
+            let (a, b) = two(args, cv_f64)?;
+            Some(ConstValue::Bool(a >= b))
+        }
         // ── Legacy bool (22,23,24,27) ──
-        22 => { let (a, b) = two(args, cv_bool)?; Some(ConstValue::Bool(V::arith_and_bool(a, b))) }
-        23 => { let (a, b) = two(args, cv_bool)?; Some(ConstValue::Bool(V::arith_or_bool(a, b))) }
-        24 => { let a = cv_bool(args.get(0)?)?; Some(ConstValue::Bool(V::arith_not_bool(a))) }
-        27 => { let (a, b) = two(args, cv_bool)?; Some(ConstValue::Bool(a == b)) }
+        22 => {
+            let (a, b) = two(args, cv_bool)?;
+            Some(ConstValue::Bool(V::arith_and_bool(a, b)))
+        }
+        23 => {
+            let (a, b) = two(args, cv_bool)?;
+            Some(ConstValue::Bool(V::arith_or_bool(a, b)))
+        }
+        24 => {
+            let a = cv_bool(args.get(0)?)?;
+            Some(ConstValue::Bool(V::arith_not_bool(a)))
+        }
+        27 => {
+            let (a, b) = two(args, cv_bool)?;
+            Some(ConstValue::Bool(a == b))
+        }
         // ── Legacy neg (25,26) ──
-        25 => { let a = cv_i32(args.get(0)?)?; Some(ConstValue::I32(V::arith_neg_i32(a))) }
-        26 => { let a = cv_f64(args.get(0)?)?; Some(ConstValue::F64(V::arith_neg_f64(a))) }
+        25 => {
+            let a = cv_i32(args.get(0)?)?;
+            Some(ConstValue::I32(V::arith_neg_i32(a)))
+        }
+        26 => {
+            let a = cv_f64(args.get(0)?)?;
+            Some(ConstValue::F64(V::arith_neg_f64(a)))
+        }
 
         // ── i64 arithmetic + comparison (48-59) ──
-        48 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::I64(V::arith_add_i64(a, b))) }
-        49 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::I64(V::arith_sub_i64(a, b))) }
-        50 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::I64(V::arith_mul_i64(a, b))) }
-        51 => { let (a, b) = two(args, cv_i64)?; V::arith_div_i64(a, b).map(|v| ConstValue::I64(v)) }
-        52 => { let (a, b) = two(args, cv_i64)?; V::arith_mod_i64(a, b).map(|v| ConstValue::I64(v)) }
-        53 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::Bool(a == b)) }
-        54 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::Bool(a != b)) }
-        55 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::Bool(a < b)) }
-        56 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::Bool(a > b)) }
-        57 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::Bool(a <= b)) }
-        58 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::Bool(a >= b)) }
-        59 => { let a = cv_i64(args.get(0)?)?; Some(ConstValue::I64(V::arith_neg_i64(a))) }
+        48 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::I64(V::arith_add_i64(a, b)))
+        }
+        49 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::I64(V::arith_sub_i64(a, b)))
+        }
+        50 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::I64(V::arith_mul_i64(a, b)))
+        }
+        51 => {
+            let (a, b) = two(args, cv_i64)?;
+            V::arith_div_i64(a, b).map(|v| ConstValue::I64(v))
+        }
+        52 => {
+            let (a, b) = two(args, cv_i64)?;
+            V::arith_mod_i64(a, b).map(|v| ConstValue::I64(v))
+        }
+        53 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::Bool(a == b))
+        }
+        54 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::Bool(a != b))
+        }
+        55 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::Bool(a < b))
+        }
+        56 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::Bool(a > b))
+        }
+        57 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::Bool(a <= b))
+        }
+        58 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::Bool(a >= b))
+        }
+        59 => {
+            let a = cv_i64(args.get(0)?)?;
+            Some(ConstValue::I64(V::arith_neg_i64(a)))
+        }
         // ── bitnot (60-61, 74) ──
-        60 => { let a = cv_i32(args.get(0)?)?; Some(ConstValue::I32(V::arith_bitnot_i32(a))) }
-        61 => { let a = cv_i64(args.get(0)?)?; Some(ConstValue::I64(V::arith_bitnot_i64(a))) }
-        74 => { let a = cv_i128(args.get(0)?)?; Some(ConstValue::I128(V::arith_bitnot_i128(a))) }
+        60 => {
+            let a = cv_i32(args.get(0)?)?;
+            Some(ConstValue::I32(V::arith_bitnot_i32(a)))
+        }
+        61 => {
+            let a = cv_i64(args.get(0)?)?;
+            Some(ConstValue::I64(V::arith_bitnot_i64(a)))
+        }
+        74 => {
+            let a = cv_i128(args.get(0)?)?;
+            Some(ConstValue::I128(V::arith_bitnot_i128(a)))
+        }
 
         // ── i128 arithmetic + comparison (62-73) ──
-        62 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::I128(V::arith_add_i128(a, b))) }
-        63 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::I128(V::arith_sub_i128(a, b))) }
-        64 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::I128(V::arith_mul_i128(a, b))) }
-        65 => { let (a, b) = two(args, cv_i128)?; V::arith_div_i128(a, b).map(|v| ConstValue::I128(v)) }
-        66 => { let (a, b) = two(args, cv_i128)?; V::arith_mod_i128(a, b).map(|v| ConstValue::I128(v)) }
-        67 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::Bool(a == b)) }
-        68 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::Bool(a != b)) }
-        69 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::Bool(a < b)) }
-        70 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::Bool(a > b)) }
-        71 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::Bool(a <= b)) }
-        72 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::Bool(a >= b)) }
-        73 => { let a = cv_i128(args.get(0)?)?; Some(ConstValue::I128(V::arith_neg_i128(a))) }
+        62 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::I128(V::arith_add_i128(a, b)))
+        }
+        63 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::I128(V::arith_sub_i128(a, b)))
+        }
+        64 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::I128(V::arith_mul_i128(a, b)))
+        }
+        65 => {
+            let (a, b) = two(args, cv_i128)?;
+            V::arith_div_i128(a, b).map(|v| ConstValue::I128(v))
+        }
+        66 => {
+            let (a, b) = two(args, cv_i128)?;
+            V::arith_mod_i128(a, b).map(|v| ConstValue::I128(v))
+        }
+        67 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::Bool(a == b))
+        }
+        68 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::Bool(a != b))
+        }
+        69 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::Bool(a < b))
+        }
+        70 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::Bool(a > b))
+        }
+        71 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::Bool(a <= b))
+        }
+        72 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::Bool(a >= b))
+        }
+        73 => {
+            let a = cv_i128(args.get(0)?)?;
+            Some(ConstValue::I128(V::arith_neg_i128(a)))
+        }
 
         // ── Bitwise i32 (75-77) ──
-        75 => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::I32(V::arith_bitand_i32(a, b))) }
-        76 => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::I32(V::arith_bitor_i32(a, b))) }
-        77 => { let (a, b) = two(args, cv_i32)?; Some(ConstValue::I32(V::arith_bitxor_i32(a, b))) }
+        75 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::I32(V::arith_bitand_i32(a, b)))
+        }
+        76 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::I32(V::arith_bitor_i32(a, b)))
+        }
+        77 => {
+            let (a, b) = two(args, cv_i32)?;
+            Some(ConstValue::I32(V::arith_bitxor_i32(a, b)))
+        }
         // ── Bitwise i64 (78-80) ──
-        78 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::I64(V::arith_bitand_i64(a, b))) }
-        79 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::I64(V::arith_bitor_i64(a, b))) }
-        80 => { let (a, b) = two(args, cv_i64)?; Some(ConstValue::I64(V::arith_bitxor_i64(a, b))) }
+        78 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::I64(V::arith_bitand_i64(a, b)))
+        }
+        79 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::I64(V::arith_bitor_i64(a, b)))
+        }
+        80 => {
+            let (a, b) = two(args, cv_i64)?;
+            Some(ConstValue::I64(V::arith_bitxor_i64(a, b)))
+        }
         // ── Bitwise i128 (81-83) ──
-        81 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::I128(V::arith_bitand_i128(a, b))) }
-        82 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::I128(V::arith_bitor_i128(a, b))) }
-        83 => { let (a, b) = two(args, cv_i128)?; Some(ConstValue::I128(V::arith_bitxor_i128(a, b))) }
+        81 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::I128(V::arith_bitand_i128(a, b)))
+        }
+        82 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::I128(V::arith_bitor_i128(a, b)))
+        }
+        83 => {
+            let (a, b) = two(args, cv_i128)?;
+            Some(ConstValue::I128(V::arith_bitxor_i128(a, b)))
+        }
         // ── Shifts i32 (84-85): shift amount is i32 ──
-        84 => { let a = cv_i32(args.get(0)?)?; let s = cv_i32(args.get(1)?)?; V::arith_shl_i32(a, s).map(|v| ConstValue::I32(v)) }
-        85 => { let a = cv_i32(args.get(0)?)?; let s = cv_i32(args.get(1)?)?; V::arith_shr_i32(a, s).map(|v| ConstValue::I32(v)) }
+        84 => {
+            let a = cv_i32(args.get(0)?)?;
+            let s = cv_i32(args.get(1)?)?;
+            V::arith_shl_i32(a, s).map(|v| ConstValue::I32(v))
+        }
+        85 => {
+            let a = cv_i32(args.get(0)?)?;
+            let s = cv_i32(args.get(1)?)?;
+            V::arith_shr_i32(a, s).map(|v| ConstValue::I32(v))
+        }
         // ── Shifts i64 (86-87) ──
-        86 => { let a = cv_i64(args.get(0)?)?; let s = cv_i32(args.get(1)?)?; V::arith_shl_i64(a, s).map(|v| ConstValue::I64(v)) }
-        87 => { let a = cv_i64(args.get(0)?)?; let s = cv_i32(args.get(1)?)?; V::arith_shr_i64(a, s).map(|v| ConstValue::I64(v)) }
+        86 => {
+            let a = cv_i64(args.get(0)?)?;
+            let s = cv_i32(args.get(1)?)?;
+            V::arith_shl_i64(a, s).map(|v| ConstValue::I64(v))
+        }
+        87 => {
+            let a = cv_i64(args.get(0)?)?;
+            let s = cv_i32(args.get(1)?)?;
+            V::arith_shr_i64(a, s).map(|v| ConstValue::I64(v))
+        }
         // ── Shifts i128 (88-89) ──
-        88 => { let a = cv_i128(args.get(0)?)?; let s = cv_i32(args.get(1)?)?; V::arith_shl_i128(a, s).map(|v| ConstValue::I128(v)) }
-        89 => { let a = cv_i128(args.get(0)?)?; let s = cv_i32(args.get(1)?)?; V::arith_shr_i128(a, s).map(|v| ConstValue::I128(v)) }
+        88 => {
+            let a = cv_i128(args.get(0)?)?;
+            let s = cv_i32(args.get(1)?)?;
+            V::arith_shl_i128(a, s).map(|v| ConstValue::I128(v))
+        }
+        89 => {
+            let a = cv_i128(args.get(0)?)?;
+            let s = cv_i32(args.get(1)?)?;
+            V::arith_shr_i128(a, s).map(|v| ConstValue::I128(v))
+        }
 
         // ── All primitive type arithmetic (90-257) ──
         id if id >= 90 && id <= 257 => fold_basic_range(id, args),
@@ -270,17 +485,26 @@ impl OptimizerContext {
     /// Whether any transformation occurred this round.
     #[inline]
     pub fn has_changes(&self) -> bool {
-        self.mutated || !self.dead.is_empty() || !self.redirect.is_empty() || !self.dead_sgs.is_empty()
+        self.mutated
+            || !self.dead.is_empty()
+            || !self.redirect.is_empty()
+            || !self.dead_sgs.is_empty()
     }
 }
 
 /// Checks whether a node has side effects (cannot be eliminated or redirected by CSE/CopyProp/DCE).
 fn has_side_effect(graph: &DataFlowGraph, idx: usize) -> bool {
-    graph.field_set_names.get(idx).map_or(false, |o| o.is_some())
-    || graph.global_store_slots.get(idx).map_or(false, |o| o.is_some())
-    || crate::ir::Ir::is_control_flow_compute_fn(graph.nodes[idx].compute_fn)
-    || graph.ffi_call_names.get(idx).map_or(false, |o| o.is_some())
-    || graph.tail_call_flags.get(idx).copied().unwrap_or(false)
+    graph
+        .field_set_names
+        .get(idx)
+        .map_or(false, |o| o.is_some())
+        || graph
+            .global_store_slots
+            .get(idx)
+            .map_or(false, |o| o.is_some())
+        || crate::ir::Ir::is_control_flow_compute_fn(graph.nodes[idx].compute_fn)
+        || graph.ffi_call_names.get(idx).map_or(false, |o| o.is_some())
+        || graph.tail_call_flags.get(idx).copied().unwrap_or(false)
 }
 
 // =========================================================================
@@ -318,13 +542,17 @@ pub fn compute_live_nodes(graph: &DataFlowGraph, ctx: &OptimizerContext) -> FxHa
     let mut stack: Vec<NodeId> = Vec::new();
     let add = |id: NodeId, live: &mut FxHashSet<NodeId>, stack: &mut Vec<NodeId>| {
         let r = ctx.resolve(id);
-        if live.insert(r) { stack.push(r); }
+        if live.insert(r) {
+            stack.push(r);
+        }
     };
 
     // Seeds 1: every metadata NodeId through the door.
     let mut refs: Vec<NodeId> = Vec::new();
     graph.for_each_node_ref(|_site, _owner, id| refs.push(id));
-    for id in refs { add(id, &mut live, &mut stack); }
+    for id in refs {
+        add(id, &mut live, &mut stack);
+    }
 
     // Seeds 2: side-effecting nodes (never removable by node DCE).
     for idx in 0..graph.nodes.len() {
@@ -344,7 +572,9 @@ pub fn compute_live_nodes(graph: &DataFlowGraph, ctx: &OptimizerContext) -> FxHa
         }
         meta.clear();
         graph.node_meta_refs(idx, &mut meta);
-        for &id in &meta { add(id, &mut live, &mut stack); }
+        for &id in &meta {
+            add(id, &mut live, &mut stack);
+        }
     }
     live
 }
@@ -371,8 +601,8 @@ pub fn compute_liveness(graph: &DataFlowGraph, ctx: &OptimizerContext) -> Livene
         if sg.id.0 != sg.function_id {
             continue;
         }
-        let start = sg.node_range.0.0 as usize;
-        let end = (sg.node_range.1.0 as usize).min(total);
+        let start = sg.node_range.0 .0 as usize;
+        let end = (sg.node_range.1 .0 as usize).min(total);
         for idx in start..end {
             node_owner[idx] = sg.function_id;
         }
@@ -393,13 +623,19 @@ pub fn compute_liveness(graph: &DataFlowGraph, ctx: &OptimizerContext) -> Livene
         let entry_func = graph.subgraphs[entry_sg.0 as usize].function_id;
         let mut func_stack: Vec<u32> = Vec::new();
         let push_func = |f: u32, funcs: &mut FxHashSet<u32>, stack: &mut Vec<u32>| {
-            if funcs.insert(f) { stack.push(f); }
+            if funcs.insert(f) {
+                stack.push(f);
+            }
         };
         push_func(entry_func, &mut funcs, &mut func_stack);
         // Concrete-type virtual dispatch may reach these impls without any
         // static Call edge.
         for sg in graph.vtable_fallback_dispatch.values() {
-            push_func(graph.subgraphs[sg.0 as usize].function_id, &mut funcs, &mut func_stack);
+            push_func(
+                graph.subgraphs[sg.0 as usize].function_id,
+                &mut funcs,
+                &mut func_stack,
+            );
         }
         // Retained nodes grouped by owning function. Unattributed retained
         // nodes are attributed to the entry function — the conservative
@@ -414,23 +650,49 @@ pub fn compute_liveness(graph: &DataFlowGraph, ctx: &OptimizerContext) -> Livene
             funcs_of.entry(owner).or_default().push(idx);
         }
         while let Some(f) = func_stack.pop() {
-            let Some(nodes_of_f) = funcs_of.get(&f) else { continue };
+            let Some(nodes_of_f) = funcs_of.get(&f) else {
+                continue;
+            };
             for &idx in nodes_of_f {
                 if let Some(t) = graph.call_targets.get(idx).and_then(|o| *o) {
-                    push_func(graph.subgraphs[t.0 as usize].function_id, &mut funcs, &mut func_stack);
+                    push_func(
+                        graph.subgraphs[t.0 as usize].function_id,
+                        &mut funcs,
+                        &mut func_stack,
+                    );
                 }
                 if let Some(ci) = graph.closure_infos.get(idx).and_then(|o| o.as_ref()) {
-                    push_func(graph.subgraphs[ci.subgraph_id.0 as usize].function_id, &mut funcs, &mut func_stack);
+                    push_func(
+                        graph.subgraphs[ci.subgraph_id.0 as usize].function_id,
+                        &mut funcs,
+                        &mut func_stack,
+                    );
                 }
                 if let Some(pi) = graph.partial_infos.get(idx).and_then(|o| o.as_ref()) {
-                    push_func(graph.subgraphs[pi.subgraph_id.0 as usize].function_id, &mut funcs, &mut func_stack);
+                    push_func(
+                        graph.subgraphs[pi.subgraph_id.0 as usize].function_id,
+                        &mut funcs,
+                        &mut func_stack,
+                    );
                 }
                 if let Some(li) = graph.lazy_construct_infos.get(idx).and_then(|o| o.as_ref()) {
-                    push_func(graph.subgraphs[li.thunk_sg.0 as usize].function_id, &mut funcs, &mut func_stack);
+                    push_func(
+                        graph.subgraphs[li.thunk_sg.0 as usize].function_id,
+                        &mut funcs,
+                        &mut func_stack,
+                    );
                 }
-                if let Some(ti) = graph.trait_construct_infos.get(idx).and_then(|o| o.as_ref()) {
+                if let Some(ti) = graph
+                    .trait_construct_infos
+                    .get(idx)
+                    .and_then(|o| o.as_ref())
+                {
                     for m in &ti.methods {
-                        push_func(graph.subgraphs[m.subgraph_id.0 as usize].function_id, &mut funcs, &mut func_stack);
+                        push_func(
+                            graph.subgraphs[m.subgraph_id.0 as usize].function_id,
+                            &mut funcs,
+                            &mut func_stack,
+                        );
                     }
                 }
                 // Gate/select branch targets: normally same-function, but
@@ -443,18 +705,30 @@ pub fn compute_liveness(graph: &DataFlowGraph, ctx: &OptimizerContext) -> Livene
                 // stay alive.
                 if let Some(gb) = graph.gate_branches.get(idx).and_then(|o| o.as_ref()) {
                     for (_, bsg, _) in &gb.branches {
-                        push_func(graph.subgraphs[bsg.0 as usize].function_id, &mut funcs, &mut func_stack);
+                        push_func(
+                            graph.subgraphs[bsg.0 as usize].function_id,
+                            &mut funcs,
+                            &mut func_stack,
+                        );
                     }
                 }
                 if let Some(si) = graph.select_infos.get(idx).and_then(|o| o.as_ref()) {
                     for sb in &si.branches {
-                        push_func(graph.subgraphs[sb.subgraph_id.0 as usize].function_id, &mut funcs, &mut func_stack);
+                        push_func(
+                            graph.subgraphs[sb.subgraph_id.0 as usize].function_id,
+                            &mut funcs,
+                            &mut func_stack,
+                        );
                     }
                 }
             }
         }
     }
-    Liveness { nodes, funcs, node_owner }
+    Liveness {
+        nodes,
+        funcs,
+        node_owner,
+    }
 }
 
 // =========================================================================
@@ -476,12 +750,18 @@ pub fn pass_const_fold(graph: &mut DataFlowGraph, ctx: &mut OptimizerContext) {
 
         for idx in 0..node_count {
             let id = NodeId(idx as u32);
-            if !ctx.is_live(id) { continue; }
+            if !ctx.is_live(id) {
+                continue;
+            }
             let node = graph.nodes[idx];
-            if node.kind == NodeKind::Const { continue; }
+            if node.kind == NodeKind::Const {
+                continue;
+            }
             // Side-effecting nodes cannot be folded: inputs of writeback targets change at runtime,
             // and the initial constant value cannot replace the runtime computation.
-            if has_side_effect(graph, idx) { continue; }
+            if has_side_effect(graph, idx) {
+                continue;
+            }
 
             let inputs = graph.inputs_pool.get(node.inputs_offset, node.input_count);
             let mut arg_values: Vec<ConstValue> = Vec::with_capacity(inputs.len());
@@ -489,21 +769,31 @@ pub fn pass_const_fold(graph: &mut DataFlowGraph, ctx: &mut OptimizerContext) {
             for &input in inputs {
                 let resolved = ctx.resolve(input);
                 // Writeback targets' runtime values change; cannot be used as constant sources
-                if wb_targets.contains(&resolved) { all_const = false; break; }
+                if wb_targets.contains(&resolved) {
+                    all_const = false;
+                    break;
+                }
                 let ridx = resolved.0 as usize;
                 match graph.const_values.get(ridx).and_then(|o| o.as_ref()) {
                     Some(cv) => arg_values.push(cv.clone()),
-                    None => { all_const = false; break; }
+                    None => {
+                        all_const = false;
+                        break;
+                    }
                 }
             }
-            if !all_const || arg_values.is_empty() { continue; }
+            if !all_const || arg_values.is_empty() {
+                continue;
+            }
 
             if let Some(result) = try_fold(node.compute_fn, &arg_values) {
                 folded_this_round.push((idx, result));
             }
         }
 
-        if folded_this_round.is_empty() { break; }
+        if folded_this_round.is_empty() {
+            break;
+        }
 
         // Modify the original node in place to Const
         for (idx, cv) in folded_this_round {
@@ -543,7 +833,11 @@ pub fn pass_const_fold(graph: &mut DataFlowGraph, ctx: &mut OptimizerContext) {
 /// merged (previously blocked). The metadata hash ensures nodes with different
 /// per-node metadata (pattern_field_indices/pattern_ctor_names/field_access_infos,
 /// etc.) are not incorrectly merged.
-pub fn pass_cse(graph: &DataFlowGraph, ctx: &mut OptimizerContext, pure_set: &FxHashSet<ComputeFnId>) {
+pub fn pass_cse(
+    graph: &DataFlowGraph,
+    ctx: &mut OptimizerContext,
+    pure_set: &FxHashSet<ComputeFnId>,
+) {
     let mut seen: FxHashMap<(ComputeFnId, Vec<NodeId>, u64), NodeId> = FxHashMap::default();
     let wb_targets: FxHashSet<NodeId> = FxHashSet::default(); // WriteBack machinery deleted (B/C 2026-08-22)
     let regions = crate::ir::Region::RegionTree::build(graph);
@@ -551,15 +845,27 @@ pub fn pass_cse(graph: &DataFlowGraph, ctx: &mut OptimizerContext, pure_set: &Fx
 
     for (idx, node) in graph.nodes.iter().enumerate() {
         let id = NodeId(idx as u32);
-        if !ctx.is_live(id) { continue; }
+        if !ctx.is_live(id) {
+            continue;
+        }
         // Skip already-redirected nodes (avoid repeatedly producing the same redirect)
-        if ctx.redirect.contains_key(&id) { continue; }
-        if !pure_set.contains(&node.compute_fn) { continue; }
-        if node.kind == NodeKind::Gate { continue; }
+        if ctx.redirect.contains_key(&id) {
+            continue;
+        }
+        if !pure_set.contains(&node.compute_fn) {
+            continue;
+        }
+        if node.kind == NodeKind::Gate {
+            continue;
+        }
         // Side-effecting nodes cannot be redirected (writeback/field_set/global_store, etc.)
-        if has_side_effect(graph, idx) { continue; }
+        if has_side_effect(graph, idx) {
+            continue;
+        }
         // Writeback targets' runtime values change; cannot serve as CSE merge targets or sources
-        if wb_targets.contains(&id) { continue; }
+        if wb_targets.contains(&id) {
+            continue;
+        }
 
         let inputs = graph.inputs_pool.get(node.inputs_offset, node.input_count);
         let resolved: Vec<NodeId> = inputs.iter().map(|&i| ctx.resolve(i)).collect();
@@ -583,8 +889,8 @@ pub fn pass_cse(graph: &DataFlowGraph, ctx: &mut OptimizerContext, pure_set: &Fx
                     if e == d {
                         true // same subgraph — historical behavior
                     } else {
-                        let dup_in_loop =
-                            graph.subgraphs[d.0 as usize].loop_kind != crate::ir::Ir::LoopKind::None;
+                        let dup_in_loop = graph.subgraphs[d.0 as usize].loop_kind
+                            != crate::ir::Ir::LoopKind::None;
                         let dup_is_anchor = {
                             let sg = &graph.subgraphs[d.0 as usize];
                             sg.entry_node == id || sg.return_node == id
@@ -620,13 +926,23 @@ pub fn pass_copy_prop(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
     let passthrough = passthrough_set();
     for (idx, node) in graph.nodes.iter().enumerate() {
         let id = NodeId(idx as u32);
-        if !ctx.is_live(id) { continue; }
+        if !ctx.is_live(id) {
+            continue;
+        }
         // Skip already-redirected nodes (avoid repeatedly producing the same redirect)
-        if ctx.redirect.contains_key(&id) { continue; }
-        if node.input_count != 1 { continue; }
-        if !passthrough.contains(&node.compute_fn) { continue; }
+        if ctx.redirect.contains_key(&id) {
+            continue;
+        }
+        if node.input_count != 1 {
+            continue;
+        }
+        if !passthrough.contains(&node.compute_fn) {
+            continue;
+        }
         // Side-effecting nodes cannot be redirected (writeback/field_set/global_store, etc.)
-        if has_side_effect(graph, idx) { continue; }
+        if has_side_effect(graph, idx) {
+            continue;
+        }
         let inputs = graph.inputs_pool.get(node.inputs_offset, node.input_count);
         let src = ctx.resolve(inputs[0]);
         // Avoid self-loops
@@ -664,23 +980,30 @@ fn collect_refs(graph: &DataFlowGraph, ctx: &OptimizerContext, idx: usize, out: 
 ///    removing dead candidates that are depended upon by retained nodes from the dead set
 /// 3. Handle the case where a redirect target is dead: if the redirect target is dead, the redirect key
 ///    is also dead
-pub fn pass_dce(graph: &DataFlowGraph, ctx: &mut OptimizerContext, pure_set: &FxHashSet<ComputeFnId>) {
+pub fn pass_dce(
+    graph: &DataFlowGraph,
+    ctx: &mut OptimizerContext,
+    pure_set: &FxHashSet<ComputeFnId>,
+) {
     let live = compute_live_nodes(graph, ctx);
 
     // Step 1: Mark pure computation nodes not in the live set as dead candidates
     for (idx, node) in graph.nodes.iter().enumerate() {
         let id = NodeId(idx as u32);
-        if live.contains(&id) { continue; }
-        if !ctx.is_live(id) { continue; }
+        if live.contains(&id) {
+            continue;
+        }
+        if !ctx.is_live(id) {
+            continue;
+        }
         // W1: kind gate via is_launch_kind — launch kinds and Const are never
         // deletable; the pure-computation kinds go through the pure set.
-        let is_pure_calc = if crate::ir::Ir::is_launch_kind(node.kind)
-            || node.kind == NodeKind::Const
-        {
-            false
-        } else {
-            pure_set.contains(&node.compute_fn)
-        };
+        let is_pure_calc =
+            if crate::ir::Ir::is_launch_kind(node.kind) || node.kind == NodeKind::Const {
+                false
+            } else {
+                pure_set.contains(&node.compute_fn)
+            };
         if is_pure_calc {
             ctx.dead.insert(id);
         }
@@ -693,18 +1016,24 @@ pub fn pass_dce(graph: &DataFlowGraph, ctx: &mut OptimizerContext, pure_set: &Fx
     let mut refs_buf: Vec<NodeId> = Vec::new();
     for idx in 0..graph.nodes.len() {
         let id = NodeId(idx as u32);
-        if ctx.dead.contains(&id) || ctx.redirect.contains_key(&id) { continue; }
+        if ctx.dead.contains(&id) || ctx.redirect.contains_key(&id) {
+            continue;
+        }
         refs_buf.clear();
         collect_refs(graph, ctx, idx, &mut refs_buf);
         for r in &refs_buf {
-            if ctx.dead.remove(r) { preserve_stack.push(*r); }
+            if ctx.dead.remove(r) {
+                preserve_stack.push(*r);
+            }
         }
     }
     while let Some(n) = preserve_stack.pop() {
         refs_buf.clear();
         collect_refs(graph, ctx, n.0 as usize, &mut refs_buf);
         for r in &refs_buf {
-            if ctx.dead.remove(r) { preserve_stack.push(*r); }
+            if ctx.dead.remove(r) {
+                preserve_stack.push(*r);
+            }
         }
     }
 
@@ -715,14 +1044,18 @@ pub fn pass_dce(graph: &DataFlowGraph, ctx: &mut OptimizerContext, pure_set: &Fx
         let mut changed = false;
         let keys: Vec<NodeId> = ctx.redirect.keys().copied().collect();
         for key in keys {
-            if ctx.dead.contains(&key) { continue; }
+            if ctx.dead.contains(&key) {
+                continue;
+            }
             let target = ctx.resolve(key);
             if ctx.dead.contains(&target) {
                 ctx.dead.insert(key);
                 changed = true;
             }
         }
-        if !changed { break; }
+        if !changed {
+            break;
+        }
     }
 }
 
@@ -799,10 +1132,9 @@ pub fn pass_ctor_prop(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
     for g in 0..node_count {
         if let Some(gb) = graph.gate_branches_at(g) {
             for (_, tgt, params) in gb.branches.iter() {
-                launcher_of.entry(tgt.0).or_insert((
-                    g as u32,
-                    params.iter().map(|p| p.0).collect(),
-                ));
+                launcher_of
+                    .entry(tgt.0)
+                    .or_insert((g as u32, params.iter().map(|p| p.0).collect()));
             }
         }
     }
@@ -897,7 +1229,9 @@ pub fn pass_ctor_prop(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
                     fsg = Some(tgt.0);
                 }
             }
-            let (Some(tsg), fsg) = (tsg, fsg) else { return None };
+            let (Some(tsg), fsg) = (tsg, fsg) else {
+                return None;
+            };
             arms.push((gb.condition_input.0, arm_ctor(tsg as usize)?));
             let Some(fsg) = fsg else { break };
             // Descend into the wrap: the next gate is the wrap's own Gate node.
@@ -928,7 +1262,9 @@ pub fn pass_ctor_prop(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
     let mut roots: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     for t in 0..node_count {
         let n = graph.node(t);
-        if n.compute_fn.0 != 272 /* CF_PATTERN_CTOR_MATCH */ {
+        if n.compute_fn.0 != 272
+        /* CF_PATTERN_CTOR_MATCH */
+        {
             continue;
         }
         let tid = NodeId(t as u32);
@@ -939,20 +1275,23 @@ pub fn pass_ctor_prop(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
         if ins.is_empty() {
             continue;
         }
-        let Some(tctor) = graph.pattern_ctor_name(t) else { continue };
+        let Some(tctor) = graph.pattern_ctor_name(t) else {
+            continue;
+        };
         let ttype = graph.pattern_type_name(t);
         let mut chain: Vec<u32> = Vec::new();
-        let Some(root) = resolve(ins[0].0, &mut chain) else { continue };
-        let Some(arms) = enumerate(root) else { continue };
+        let Some(root) = resolve(ins[0].0, &mut chain) else {
+            continue;
+        };
+        let Some(arms) = enumerate(root) else {
+            continue;
+        };
         roots.entry(root).or_default().extend(chain.iter().copied());
         // Exact ctor match (v1: no inheritance walk — non-exact simply folds
         // nothing and keeps the runtime test).
         let hits: Vec<u32> = arms
             .iter()
-            .filter(|(_, (cty, cctr))| {
-                cctr == tctor
-                    && ttype.map_or(true, |w| cty == w)
-            })
+            .filter(|(_, (cty, cctr))| cctr == tctor && ttype.map_or(true, |w| cty == w))
             .map(|(cond, _)| *cond)
             .collect();
         if hits.len() == 1 {
@@ -969,8 +1308,7 @@ pub fn pass_ctor_prop(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
     // sgs lose their launcher) and reclaim the chain nodes.
     if changed {
         for (&root, chain) in roots.iter() {
-            let chain_set: rustc_hash::FxHashSet<u32> =
-                chain.iter().copied().collect();
+            let chain_set: rustc_hash::FxHashSet<u32> = chain.iter().copied().collect();
             let mut ok = true;
             for &cnode in std::iter::once(&root).chain(chain.iter()) {
                 for &ds in graph.downstream_slice(cnode as usize) {
@@ -989,7 +1327,9 @@ pub fn pass_ctor_prop(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
             if !ok {
                 continue;
             }
-            let Some(gb) = graph.gate_branches_at(root as usize) else { continue };
+            let Some(gb) = graph.gate_branches_at(root as usize) else {
+                continue;
+            };
             let cond = gb.condition_input;
             ctx.redirect.insert(NodeId(root), cond);
             ctx.dead.insert(NodeId(root));
@@ -1044,23 +1384,29 @@ pub fn pass_func_dce(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
 
 /// Determines whether a u128 value is a power of two, returning log2 (0 means 2^0=1).
 fn power_of_two(v: u128) -> Option<u32> {
-    if v == 0 { return None; }
+    if v == 0 {
+        return None;
+    }
     let n = v.trailing_zeros();
-    if (1u128 << n) == v { Some(n) } else { None }
+    if (1u128 << n) == v {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 /// Extracts an unsigned u128 value from ConstValue (for power-of-two checking).
 fn cv_to_u128(cv: &ConstValue) -> Option<u128> {
     match cv {
-        ConstValue::I8(v)   => Some((*v as i128) as u128),
-        ConstValue::I16(v)  => Some((*v as i128) as u128),
-        ConstValue::I32(v)  => Some((*v as i128) as u128),
-        ConstValue::I64(v)  => Some((*v as i128) as u128),
+        ConstValue::I8(v) => Some((*v as i128) as u128),
+        ConstValue::I16(v) => Some((*v as i128) as u128),
+        ConstValue::I32(v) => Some((*v as i128) as u128),
+        ConstValue::I64(v) => Some((*v as i128) as u128),
         ConstValue::I128(v) => Some(*v as u128),
-        ConstValue::U8(v)   => Some(*v as u128),
-        ConstValue::U16(v)  => Some(*v as u128),
-        ConstValue::U32(v)  => Some(*v as u128),
-        ConstValue::U64(v)  => Some(*v as u128),
+        ConstValue::U8(v) => Some(*v as u128),
+        ConstValue::U16(v) => Some(*v as u128),
+        ConstValue::U32(v) => Some(*v as u128),
+        ConstValue::U64(v) => Some(*v as u128),
         ConstValue::U128(v) => Some(*v),
         ConstValue::Isize(v) => Some((*v as i128) as u128),
         ConstValue::Usize(v) => Some(*v as u128),
@@ -1081,7 +1427,8 @@ fn mul_to_shl(cf: ComputeFnId) -> Option<ComputeFnId> {
     if id >= 90 && id <= 233 {
         let offset = id - 90;
         let op = offset % 12;
-        if op == 2 { // mul
+        if op == 2 {
+            // mul
             let type_base = id - op;
             return Some(ComputeFnId(type_base + 8)); // shl
         }
@@ -1100,7 +1447,8 @@ fn div_to_shr(cf: ComputeFnId) -> Option<ComputeFnId> {
         let offset = id - 90;
         let op = offset % 12;
         let type_idx = offset / 12;
-        if op == 3 && type_idx >= 5 { // div and unsigned type (starting from u8)
+        if op == 3 && type_idx >= 5 {
+            // div and unsigned type (starting from u8)
             let type_base = id - op;
             return Some(ComputeFnId(type_base + 9)); // shr
         }
@@ -1117,7 +1465,8 @@ fn mod_to_bitand(cf: ComputeFnId) -> Option<ComputeFnId> {
         let offset = id - 90;
         let op = offset % 12;
         let type_idx = offset / 12;
-        if op == 4 && type_idx >= 5 { // mod and unsigned type (starting from u8)
+        if op == 4 && type_idx >= 5 {
+            // mod and unsigned type (starting from u8)
             let type_base = id - op;
             return Some(ComputeFnId(type_base + 5)); // bitand
         }
@@ -1129,15 +1478,15 @@ fn mod_to_bitand(cf: ComputeFnId) -> Option<ComputeFnId> {
 /// Used for the mod→bitand transformation: changes the constant from `2^n` to `2^n - 1` (same type).
 fn cv_set_u128(cv: &ConstValue, val: u128) -> Option<ConstValue> {
     match cv {
-        ConstValue::I8(_)   => val.try_into().ok().map(ConstValue::I8),
-        ConstValue::I16(_)  => val.try_into().ok().map(ConstValue::I16),
-        ConstValue::I32(_)  => val.try_into().ok().map(ConstValue::I32),
-        ConstValue::I64(_)  => val.try_into().ok().map(ConstValue::I64),
+        ConstValue::I8(_) => val.try_into().ok().map(ConstValue::I8),
+        ConstValue::I16(_) => val.try_into().ok().map(ConstValue::I16),
+        ConstValue::I32(_) => val.try_into().ok().map(ConstValue::I32),
+        ConstValue::I64(_) => val.try_into().ok().map(ConstValue::I64),
         ConstValue::I128(_) => Some(ConstValue::I128(val as i128)),
-        ConstValue::U8(_)   => val.try_into().ok().map(ConstValue::U8),
-        ConstValue::U16(_)  => val.try_into().ok().map(ConstValue::U16),
-        ConstValue::U32(_)  => val.try_into().ok().map(ConstValue::U32),
-        ConstValue::U64(_)  => val.try_into().ok().map(ConstValue::U64),
+        ConstValue::U8(_) => val.try_into().ok().map(ConstValue::U8),
+        ConstValue::U16(_) => val.try_into().ok().map(ConstValue::U16),
+        ConstValue::U32(_) => val.try_into().ok().map(ConstValue::U32),
+        ConstValue::U64(_) => val.try_into().ok().map(ConstValue::U64),
         ConstValue::U128(_) => Some(ConstValue::U128(val)),
         ConstValue::Isize(_) => val.try_into().ok().map(ConstValue::Isize),
         ConstValue::Usize(_) => val.try_into().ok().map(ConstValue::Usize),
@@ -1167,33 +1516,56 @@ pub fn pass_strength_reduction(graph: &mut DataFlowGraph, ctx: &mut OptimizerCon
 
     for idx in 0..node_count {
         let id = NodeId(idx as u32);
-        if !ctx.is_live(id) { continue; }
+        if !ctx.is_live(id) {
+            continue;
+        }
         let node = graph.nodes[idx];
-        if node.kind != NodeKind::BinOp { continue; }
-        if has_side_effect(graph, idx) { continue; }
+        if node.kind != NodeKind::BinOp {
+            continue;
+        }
+        if has_side_effect(graph, idx) {
+            continue;
+        }
 
         let cf = node.compute_fn;
 
         // Try multiplication → left shift
         if let Some(shl_cf) = mul_to_shl(cf) {
-            let inputs: Vec<NodeId> = graph.inputs_pool.get(node.inputs_offset, node.input_count).to_vec();
-            if inputs.len() != 2 { continue; }
+            let inputs: Vec<NodeId> = graph
+                .inputs_pool
+                .get(node.inputs_offset, node.input_count)
+                .to_vec();
+            if inputs.len() != 2 {
+                continue;
+            }
 
             // Check whether either input is a power-of-two constant
             for which in 0..2 {
                 let other = 1 - which;
                 let resolved = ctx.resolve(inputs[which]);
-                if wb_targets.contains(&resolved) { continue; }
+                if wb_targets.contains(&resolved) {
+                    continue;
+                }
                 let ridx = resolved.0 as usize;
-                let Some(cv) = graph.const_values.get(ridx).and_then(|o| o.as_ref()) else { continue; };
-                let Some(val) = cv_to_u128(cv) else { continue; };
-                let Some(n) = power_of_two(val) else { continue; };
-                if n == 0 { continue; } // x*1 should be handled by ConstFold
+                let Some(cv) = graph.const_values.get(ridx).and_then(|o| o.as_ref()) else {
+                    continue;
+                };
+                let Some(val) = cv_to_u128(cv) else {
+                    continue;
+                };
+                let Some(n) = power_of_two(val) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                } // x*1 should be handled by ConstFold
 
                 // Safety check: the constant node must not be referenced by other nodes
                 // (otherwise changing its value would affect other users).
                 // downstreams == 1 means only the current multiplication node references it.
-                if graph.downstreams[ridx].len() != 1 { continue; }
+                if graph.downstreams[ridx].len() != 1 {
+                    continue;
+                }
 
                 // In-place rewrite: compute_fn → shl
                 graph.nodes[idx].compute_fn = shl_cf;
@@ -1225,20 +1597,37 @@ pub fn pass_strength_reduction(graph: &mut DataFlowGraph, ctx: &mut OptimizerCon
 
         // Try unsigned division → logical right shift
         if let Some(shr_cf) = div_to_shr(cf) {
-            let inputs: Vec<NodeId> = graph.inputs_pool.get(node.inputs_offset, node.input_count).to_vec();
-            if inputs.len() != 2 { continue; }
+            let inputs: Vec<NodeId> = graph
+                .inputs_pool
+                .get(node.inputs_offset, node.input_count)
+                .to_vec();
+            if inputs.len() != 2 {
+                continue;
+            }
 
             // The divisor must be the second input (division is not commutative)
             let divisor_resolved = ctx.resolve(inputs[1]);
-            if wb_targets.contains(&divisor_resolved) { continue; }
+            if wb_targets.contains(&divisor_resolved) {
+                continue;
+            }
             let didx = divisor_resolved.0 as usize;
-            let Some(dcv) = graph.const_values.get(didx).and_then(|o| o.as_ref()) else { continue; };
-            let Some(dval) = cv_to_u128(dcv) else { continue; };
-            let Some(n) = power_of_two(dval) else { continue; };
-            if n == 0 { continue; } // x/1 should be handled by ConstFold
+            let Some(dcv) = graph.const_values.get(didx).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            let Some(dval) = cv_to_u128(dcv) else {
+                continue;
+            };
+            let Some(n) = power_of_two(dval) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            } // x/1 should be handled by ConstFold
 
             // Safety check: the constant node must not be referenced by other nodes
-            if graph.downstreams[didx].len() != 1 { continue; }
+            if graph.downstreams[didx].len() != 1 {
+                continue;
+            }
 
             // In-place rewrite: compute_fn → shr
             graph.nodes[idx].compute_fn = shr_cf;
@@ -1263,20 +1652,37 @@ pub fn pass_strength_reduction(graph: &mut DataFlowGraph, ctx: &mut OptimizerCon
 
         // Try unsigned modulo → bitmask
         if let Some(bitand_cf) = mod_to_bitand(cf) {
-            let inputs: Vec<NodeId> = graph.inputs_pool.get(node.inputs_offset, node.input_count).to_vec();
-            if inputs.len() != 2 { continue; }
+            let inputs: Vec<NodeId> = graph
+                .inputs_pool
+                .get(node.inputs_offset, node.input_count)
+                .to_vec();
+            if inputs.len() != 2 {
+                continue;
+            }
 
             // The modulo divisor is the second input (not commutative)
             let divisor_resolved = ctx.resolve(inputs[1]);
-            if wb_targets.contains(&divisor_resolved) { continue; }
+            if wb_targets.contains(&divisor_resolved) {
+                continue;
+            }
             let didx = divisor_resolved.0 as usize;
-            let Some(dcv) = graph.const_values.get(didx).and_then(|o| o.as_ref()) else { continue; };
-            let Some(dval) = cv_to_u128(dcv) else { continue; };
-            let Some(n) = power_of_two(dval) else { continue; };
-            if n == 0 { continue; } // x%1 should be handled by ConstFold
+            let Some(dcv) = graph.const_values.get(didx).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            let Some(dval) = cv_to_u128(dcv) else {
+                continue;
+            };
+            let Some(n) = power_of_two(dval) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            } // x%1 should be handled by ConstFold
 
             // Safety check: the constant node must not be referenced by other nodes
-            if graph.downstreams[didx].len() != 1 { continue; }
+            if graph.downstreams[didx].len() != 1 {
+                continue;
+            }
 
             // In-place rewrite: compute_fn mod → bitand
             graph.nodes[idx].compute_fn = bitand_cf;
@@ -1298,7 +1704,9 @@ pub fn pass_strength_reduction(graph: &mut DataFlowGraph, ctx: &mut OptimizerCon
         }
     }
 
-    if changed { ctx.mutated = true; }
+    if changed {
+        ctx.mutated = true;
+    }
 }
 
 // =========================================================================
@@ -1315,9 +1723,7 @@ pub fn pass_strength_reduction(graph: &mut DataFlowGraph, ctx: &mut OptimizerCon
 /// under W2 together with storage versioning.
 fn is_store_node(graph: &DataFlowGraph, idx: usize) -> bool {
     let cf = graph.nodes[idx].compute_fn;
-    cf == CF_RECORD_FIELD_SET
-        || cf == CF_ARRAY_STORE
-        || cf == CF_GLOBAL_STORE
+    cf == CF_RECORD_FIELD_SET || cf == CF_ARRAY_STORE || cf == CF_GLOBAL_STORE
 }
 
 /// DSE pass: eliminates store nodes whose results are not consumed.
@@ -1352,8 +1758,12 @@ pub fn pass_dse(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
     // all_refs: traverse all non-dead, non-redirect-key nodes
     for idx in 0..graph.nodes.len() {
         let id = NodeId(idx as u32);
-        if ctx.dead.contains(&id) { continue; }
-        if ctx.redirect.contains_key(&id) { continue; }
+        if ctx.dead.contains(&id) {
+            continue;
+        }
+        if ctx.redirect.contains_key(&id) {
+            continue;
+        }
         let node = graph.nodes[idx];
         let inputs = graph.inputs_pool.get(node.inputs_offset, node.input_count);
         for &inp in inputs {
@@ -1363,7 +1773,9 @@ pub fn pass_dse(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
         if let Some(gb) = graph.gate_branches.get(idx).and_then(|o| o.as_ref()) {
             all_refs.insert(ctx.resolve(gb.condition_input));
             for (_, _, params) in &gb.branches {
-                for &p in params { all_refs.insert(ctx.resolve(p)); }
+                for &p in params {
+                    all_refs.insert(ctx.resolve(p));
+                }
             }
         }
         if let Some(si) = graph.select_infos.get(idx).and_then(|o| o.as_ref()) {
@@ -1375,7 +1787,9 @@ pub fn pass_dse(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
     // read_refs: built only from non-store-class nodes in the live set
     for &nid in &live {
         let idx = nid.0 as usize;
-        if is_store_node(graph, idx) { continue; }
+        if is_store_node(graph, idx) {
+            continue;
+        }
         let node = graph.nodes[idx];
         let inputs = graph.inputs_pool.get(node.inputs_offset, node.input_count);
         for &inp in inputs {
@@ -1384,7 +1798,9 @@ pub fn pass_dse(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
         if let Some(gb) = graph.gate_branches.get(idx).and_then(|o| o.as_ref()) {
             read_refs.insert(ctx.resolve(gb.condition_input));
             for (_, _, params) in &gb.branches {
-                for &p in params { read_refs.insert(ctx.resolve(p)); }
+                for &p in params {
+                    read_refs.insert(ctx.resolve(p));
+                }
             }
         }
         if let Some(si) = graph.select_infos.get(idx).and_then(|o| o.as_ref()) {
@@ -1399,11 +1815,17 @@ pub fn pass_dse(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
     for sg in &graph.subgraphs {
         struct_refs.insert(ctx.resolve(sg.return_node));
         struct_refs.insert(ctx.resolve(sg.entry_node));
-        if let Some(c) = sg.cond_node { struct_refs.insert(ctx.resolve(c)); }
-        if let Some(n) = sg.iter_next_node { struct_refs.insert(ctx.resolve(n)); }
+        if let Some(c) = sg.cond_node {
+            struct_refs.insert(ctx.resolve(c));
+        }
+        if let Some(n) = sg.iter_next_node {
+            struct_refs.insert(ctx.resolve(n));
+        }
         for entry in &sg.defer_table {
             struct_refs.insert(ctx.resolve(entry.trigger_node));
-            for &cap in &entry.captured_inputs { struct_refs.insert(ctx.resolve(cap)); }
+            for &cap in &entry.captured_inputs {
+                struct_refs.insert(ctx.resolve(cap));
+            }
         }
         for decl in &sg.event_source_decls {
             struct_refs.insert(ctx.resolve(decl.node));
@@ -1426,23 +1848,37 @@ pub fn pass_dse(graph: &DataFlowGraph, ctx: &mut OptimizerContext) {
 
     for (idx, node) in graph.nodes.iter().enumerate() {
         let id = NodeId(idx as u32);
-        if !ctx.is_live(id) { continue; }
-        if !live.contains(&id) { continue; } // Nodes not in the live set are already handled by DCE
+        if !ctx.is_live(id) {
+            continue;
+        }
+        if !live.contains(&id) {
+            continue;
+        } // Nodes not in the live set are already handled by DCE
 
         // Only process store-class nodes
-        if !is_store_node(graph, idx) { continue; }
+        if !is_store_node(graph, idx) {
+            continue;
+        }
 
         // Safety check: do not eliminate control-flow/tail-call nodes
-        if crate::ir::Ir::is_control_flow_compute_fn(graph.nodes[idx].compute_fn) { continue; }
-        if graph.tail_call_flags.get(idx).copied().unwrap_or(false) { continue; }
+        if crate::ir::Ir::is_control_flow_compute_fn(graph.nodes[idx].compute_fn) {
+            continue;
+        }
+        if graph.tail_call_flags.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
 
         // Safety check: do not eliminate nodes referenced by sub-graph structure
-        if struct_refs.contains(&id) { continue; }
+        if struct_refs.contains(&id) {
+            continue;
+        }
 
         // Rebuild safety check: if the store node is referenced by any retained node's inputs,
         // eliminating it would cause rebuild to panic. all_refs covers the downstreams check
         // (having active downstreams ⟹ in all_refs), so no separate downstreams check is needed.
-        if all_refs.contains(&id) { continue; }
+        if all_refs.contains(&id) {
+            continue;
+        }
 
         let cf = node.compute_fn;
 
@@ -1534,7 +1970,12 @@ pub fn optimize_with_analysis(
     analysis: Option<&AnalysisReport>,
     level: OptLevel,
 ) {
-    optimize_graph(graph, analysis.is_some(), analysis.map(|r| &r.loop_analysis), level);
+    optimize_graph(
+        graph,
+        analysis.is_some(),
+        analysis.map(|r| &r.loop_analysis),
+        level,
+    );
 }
 
 /// Compile pipeline entry. Compute loop facts after pruning, when needed.
@@ -1724,7 +2165,9 @@ pub fn pass_licm(
         for &inv_node_id in invariants {
             let src_idx = inv_node_id.0 as usize;
             let src_node = graph.nodes[src_idx];
-            let old_inputs = graph.inputs_pool.get(src_node.inputs_offset, src_node.input_count);
+            let old_inputs = graph
+                .inputs_pool
+                .get(src_node.inputs_offset, src_node.input_count);
 
             // Compute new inputs: invariants referenced inside body_sg → cloned node, external references → keep original NodeId
             let mut new_inputs: Vec<NodeId> = Vec::with_capacity(old_inputs.len());
@@ -1848,8 +2291,9 @@ pub fn pass_loop_unroll(
             for bidx in body_content_start..body_content_end {
                 let src_node = graph.nodes[bidx];
                 let old_id = NodeId(bidx as u32);
-                let old_inputs =
-                    graph.inputs_pool.get(src_node.inputs_offset, src_node.input_count);
+                let old_inputs = graph
+                    .inputs_pool
+                    .get(src_node.inputs_offset, src_node.input_count);
 
                 let mut new_inputs: Vec<NodeId> = Vec::with_capacity(old_inputs.len());
                 for &old_in in old_inputs {
@@ -2019,7 +2463,7 @@ fn collect_inline_candidates(graph: &DataFlowGraph) -> Vec<InlineCandidate> {
         }
 
         // Node count limit
-        let callee_size = (callee_sg.node_range.1.0 - callee_sg.node_range.0.0) as usize;
+        let callee_size = (callee_sg.node_range.1 .0 - callee_sg.node_range.0 .0) as usize;
         if callee_size > MAX_INLINE_NODES {
             continue;
         }
@@ -2029,7 +2473,7 @@ fn collect_inline_candidates(graph: &DataFlowGraph) -> Vec<InlineCandidate> {
         // and CF_SEQ would reference a node unreachable from the callee frame → wrong return value
         // → caller logic corruption.
         let ret = callee_sg.return_node;
-        if ret.0 < callee_sg.node_range.0.0 || ret.0 >= callee_sg.node_range.1.0 {
+        if ret.0 < callee_sg.node_range.0 .0 || ret.0 >= callee_sg.node_range.1 .0 {
             continue;
         }
 
@@ -2045,9 +2489,7 @@ fn collect_inline_candidates(graph: &DataFlowGraph) -> Vec<InlineCandidate> {
                 break;
             }
             // Parameter placeholder nodes (cf=CF_NOOP, const=false) skip the pure_set check
-            if cn.compute_fn != crate::ir::Ir::CF_NOOP
-                && !pure_set.contains(&cn.compute_fn)
-            {
+            if cn.compute_fn != crate::ir::Ir::CF_NOOP && !pure_set.contains(&cn.compute_fn) {
                 safe_body = false;
                 break;
             }
@@ -2061,7 +2503,9 @@ fn collect_inline_candidates(graph: &DataFlowGraph) -> Vec<InlineCandidate> {
                     break;
                 }
             }
-            if !safe_body { break; }
+            if !safe_body {
+                break;
+            }
         }
         if !safe_body {
             continue;
@@ -2090,8 +2534,7 @@ fn collect_inline_candidates(graph: &DataFlowGraph) -> Vec<InlineCandidate> {
         // misidentified as a function-level sub-graph), the post-inline CF_SEQ would reference nodes
         // unreachable from the caller frame, causing pending_inputs to never reach zero → deadlock.
         let caller_range = graph.subgraphs[caller_func_sg.0 as usize].node_range;
-        let call_inputs =
-            graph.inputs_pool.get(node.inputs_offset, node.input_count);
+        let call_inputs = graph.inputs_pool.get(node.inputs_offset, node.input_count);
         let mut inputs_in_range = true;
         for &inp in call_inputs {
             if inp.0 < caller_range.0 .0 || inp.0 >= caller_range.1 .0 {
@@ -2122,9 +2565,9 @@ fn inline_call(graph: &mut DataFlowGraph, ctx: &mut OptimizerContext, candidate:
 
     // Get the Call node's inputs (the first param_count are arguments; there may be an effect dependency at the end)
     let call_node_struct = graph.nodes[call_node.0 as usize];
-    let call_inputs =
-        graph.inputs_pool.get(call_node_struct.inputs_offset, call_node_struct.input_count);
-
+    let call_inputs = graph
+        .inputs_pool
+        .get(call_node_struct.inputs_offset, call_node_struct.input_count);
 
     // Build a mapping from callee-internal NodeId → NodeId in the caller
     let mut node_map: FxHashMap<u32, NodeId> = FxHashMap::default();
@@ -2155,15 +2598,16 @@ fn inline_call(graph: &mut DataFlowGraph, ctx: &mut OptimizerContext, candidate:
     let body_end = callee_end.0 as usize;
 
     // Snapshot body node info (ends the immutable borrow of graph so that the subsequent add_node_raw mutable borrow is allowed)
-    let body_snapshots: Vec<(usize, NodeKind, ComputeFnId, Vec<NodeId>)> =
-        (body_start..body_end)
-            .map(|src_idx| {
-                let src_node = graph.nodes[src_idx];
-                let old_inputs =
-                    graph.inputs_pool.get(src_node.inputs_offset, src_node.input_count).to_vec();
-                (src_idx, src_node.kind, src_node.compute_fn, old_inputs)
-            })
-            .collect();
+    let body_snapshots: Vec<(usize, NodeKind, ComputeFnId, Vec<NodeId>)> = (body_start..body_end)
+        .map(|src_idx| {
+            let src_node = graph.nodes[src_idx];
+            let old_inputs = graph
+                .inputs_pool
+                .get(src_node.inputs_offset, src_node.input_count)
+                .to_vec();
+            (src_idx, src_node.kind, src_node.compute_fn, old_inputs)
+        })
+        .collect();
 
     // Hoist owner: the INNERMOST same-function sg containing the call site
     // (the arm / loop-body the call lives in), not the function-level sg.
@@ -2264,4 +2708,3 @@ fn inline_call(graph: &mut DataFlowGraph, ctx: &mut OptimizerContext, candidate:
 }
 
 // ==================== Stability-policy tests ====================
-

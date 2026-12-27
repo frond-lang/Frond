@@ -1,5 +1,5 @@
 import types.Arena.{TypeArena, foreign_fn_ret, fresh_type_var, make, make_adt, make_foreign_fn, make_throw, resolve}
-import types.Ty.{Ty}
+import types.Ty.{Ty, TBool, TU16, TU32, TU64, TStr, TVoid}
 import sema.Semares.{SemaRes}
 import sema.Ictx.{ICtx}
 import sema.inference.Unify.{unify_or_constrain}

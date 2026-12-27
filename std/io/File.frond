@@ -7,7 +7,7 @@
 // Value.makeRecordWithNames(type_name="Name", ...) can be recognized on the Frond side.
 //
 // The underlying @extern("C") primitives (__file_open_raw / __file_close / __file_read_into etc.)
-// are declared in builtin/io/Raw.frond. This file defines Frond wrappers that convert C raw return values to Throw.
+// are declared in runtime/abi/host/Platform/Raw.frond. This file defines Frond wrappers that convert C raw return values to Throw.
 // async function bodies currently call synchronous primitives directly; spawn semantics will be added once the IR/Engine async model is ready.
 
 import std.core.mem.Mem

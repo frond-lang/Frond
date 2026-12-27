@@ -25,7 +25,9 @@ impl<'a> InferContext<'a> {
                 }
                 numeric_lit!(self, suffix, expected, int_suffix_to_type, is_int, I32)
             }
-            Expr::FloatLit { suffix, .. } => numeric_lit!(self, suffix, expected, float_suffix_to_type, is_float, F64),
+            Expr::FloatLit { suffix, .. } => {
+                numeric_lit!(self, suffix, expected, float_suffix_to_type, is_float, F64)
+            }
             Expr::BoolLit(_) => self.make_builtin(Type::Bool),
             Expr::CharLit(_) => self.make_builtin(Type::Char),
             Expr::StrLit(_) => self.make_builtin(Type::Str),
@@ -48,7 +50,10 @@ impl<'a> InferContext<'a> {
                 let ty = self.arena.make_nullable(tv);
                 if let Some(exp) = expected {
                     if let Err(e) = self.try_widen_unify(exp, ty) {
-                        self.add_error(&format!("null literal incompatible with expected type: {}", e));
+                        self.add_error(&format!(
+                            "null literal incompatible with expected type: {}",
+                            e
+                        ));
                     }
                 }
                 ty
@@ -56,7 +61,20 @@ impl<'a> InferContext<'a> {
             Expr::VoidLit => self.make_builtin(Type::Void),
 
             // ── Identifiers ──
-            Expr::Ident(_) => {
+            Expr::Ident(name) => {
+                // A local binding and a module qualifier take precedence over
+                // a constructor of the same spelling.
+                if !self.in_recv_position && self.current_module_env.is_some()
+                    && self.sema_result.env.binding_scope(env, name) == self.current_module_env
+                {
+                    if let Some(binding) = self.sema_result.env.lookup(env, name) {
+                        if let Some(ty) = self.infer_constructor_value(
+                            expr, ast, name, None, binding, expected,
+                        ) {
+                            return ty;
+                        }
+                    }
+                }
                 // Bug K: a bare nullary constructor (e.g. `None` for `type Opt<T> = | Some(T) | None`)
                 // is registered in the env as the ADT value `Opt<rigid_T>`. Because `freshen_type`
                 // deliberately skips rigid TypeVars, looking it up leaves the rigid `T` unbound, so
@@ -65,7 +83,9 @@ impl<'a> InferContext<'a> {
                 // constructor with the expected type's type arguments directly.
                 if let Some(expected) = expected {
                     if let Expr::Ident(name) = &ast.expr(expr).node {
-                        if let Some(ty) = self.infer_nullary_ctor_with_expected(expr, name, expected) {
+                        if let Some(ty) =
+                            self.infer_nullary_ctor_with_expected(expr, name, expected)
+                        {
                             return ty;
                         }
                     }
@@ -224,31 +244,24 @@ impl<'a> InferContext<'a> {
             Expr::Call { .. } => self.infer_call_expr(expr, ast, env, expected),
 
             // ── Method calls ──
-            Expr::MethodCall { .. }
-            | Expr::SafeMethodCall { .. } => self.infer_method_call_expr(expr, ast, env, expected),
+            Expr::MethodCall { .. } | Expr::SafeMethodCall { .. } => {
+                self.infer_method_call_expr(expr, ast, env, expected)
+            }
 
             // ── Field access ──
             Expr::FieldAccess { recv, field } => {
-                // Qualified-name syntax: Type.Ctor (qualified access of a zero-argument constructor)
+                // A type-qualified constructor has no runtime receiver.
                 if let Expr::Ident(type_name) = &ast.expr(*recv).node {
-                    if let Some((ctor_type_name, field_type_reprs)) =
-                        self.check_qualified_ctor(type_name, field)
+                    let local = self.sema_result.env.binding_scope(env, type_name)
+                        .is_some_and(|scope| Some(scope) != self.current_module_env
+                            && scope != self.sema_result.env.root());
+                    if let Some((owner, fields)) = self.check_qualified_ctor(type_name, field)
+                        .filter(|_| !local)
                     {
-                        if field_type_reprs.is_empty() {
-                            // Zero-argument constructor: return Adt(type_name)
-                            return self.arena.make_adt(ctor_type_name, Box::new([]));
+                        if fields.is_empty() {
+                            return self.arena.make_adt(owner, Box::new([]));
                         }
-                        // Constructor with arguments in FieldAccess: report an error
-                        let span = ast.expr(expr).span;
-                        self.add_error_at(
-                            &format!(
-                                "constructor '{}' of type '{}' requires arguments; use {}('{}') syntax",
-                                field, type_name, field, type_name
-                            ),
-                            span.line,
-                            span.column,
-                        );
-                        return self.arena.fresh_type_var();
+                        return self.constructor_function_type(expr, ast, owner, field, &fields);
                     }
                 }
 
@@ -270,13 +283,23 @@ impl<'a> InferContext<'a> {
                 let recv_resolved = self.arena.resolve(recv_ty);
                 if let Type::ModuleRef(_) = self.arena.get(recv_resolved) {
                     let (path, module_env) = self.arena.module_ref_parts(recv_resolved);
-                    if self.sema_result.env.lookup_local(module_env, field).is_some() {
+                    if let Some(binding) = self.sema_result.env.lookup_local(module_env, field) {
                         let mangled = format!("{}.{}", path, field);
                         let recv_key = crate::sema::Sema::module_expr_key(
                             &self.current_module_name,
                             recv.0 as u64,
                         );
-                        self.sema_result.module_const_recv_exprs.insert(recv_key, mangled);
+                        self.sema_result
+                            .module_const_recv_exprs
+                            .insert(recv_key, mangled);
+                        if self.can_access_module_member(path, field) {
+                            let path = path.to_owned();
+                            if let Some(ty) = self.infer_constructor_value(
+                                expr, ast, field, Some(&path), binding, expected,
+                            ) {
+                                return ty;
+                            }
+                        }
                     }
                 }
                 let span = ast.expr(expr).span;
@@ -316,7 +339,9 @@ impl<'a> InferContext<'a> {
                     _ => self.arena.fresh_type_var(),
                 }
             }
-            Expr::Slice { recv, start, end, .. } => {
+            Expr::Slice {
+                recv, start, end, ..
+            } => {
                 let recv_ty = self.infer_expr(*recv, ast, env, None);
                 let _ = self.infer_expr(*start, ast, env, None);
                 let _ = self.infer_expr(*end, ast, env, None);
@@ -364,7 +389,10 @@ impl<'a> InferContext<'a> {
                     // coalesced type while they are being inferred.
                     let right_ty = self.infer_expr(*rhs, ast, env, Some(inner));
                     if let Err(e) = self.try_widen_unify(inner, right_ty) {
-                        self.add_error(&format!("?? default value incompatible with Nullable inner type: {}", e));
+                        self.add_error(&format!(
+                            "?? default value incompatible with Nullable inner type: {}",
+                            e
+                        ));
                     }
                     inner
                 } else if let Type::Throw(_) = self.arena.get(rl) {
@@ -372,7 +400,10 @@ impl<'a> InferContext<'a> {
                     let value_ty = self.arena.throw_parts(rl).0;
                     let right_ty = self.infer_expr(*rhs, ast, env, Some(value_ty));
                     if let Err(e) = self.try_widen_unify(value_ty, right_ty) {
-                        self.add_error(&format!("?? default value incompatible with Throw value type: {}", e));
+                        self.add_error(&format!(
+                            "?? default value incompatible with Throw value type: {}",
+                            e
+                        ));
                     }
                     value_ty
                 } else if matches!(self.arena.get(rl), Type::TypeVar(_) | Type::Unknown) {
@@ -487,7 +518,8 @@ impl<'a> InferContext<'a> {
                 } else {
                     first_ty
                 };
-                self.arena.make_array(final_elem, Some(elements.len() as u64))
+                self.arena
+                    .make_array(final_elem, Some(elements.len() as u64))
             }
 
             // ── Record literals ──
@@ -530,14 +562,23 @@ impl<'a> InferContext<'a> {
                     }
                     _ => {
                         let span = ast.expr(expr).span;
-                        self.add_error_at("record extend requires record type", span.line, span.column);
+                        self.add_error_at(
+                            "record extend requires record type",
+                            span.line,
+                            span.column,
+                        );
                         self.arena.fresh_type_var()
                     }
                 }
             }
 
             // ── Lambda ──
-            Expr::Lambda { params, body, is_async, return_type } => {
+            Expr::Lambda {
+                params,
+                body,
+                is_async,
+                return_type,
+            } => {
                 // Lambda requires an explicit return type annotation.
                 if return_type.is_none() {
                     self.add_error("lambda requires an explicit return type annotation: fun(params): T { ... }");
@@ -583,8 +624,12 @@ impl<'a> InferContext<'a> {
                     let raw_ty = self.type_from_ast(*rt, ast);
                     let declared_ty = self.wrap_async_return(raw_ty, *is_async);
                     self.check_async_body_task_result(
-                        "lambda", declared_ty, body_ty, *is_async,
-                        lambda_span.line, lambda_span.column,
+                        "lambda",
+                        declared_ty,
+                        body_ty,
+                        *is_async,
+                        lambda_span.line,
+                        lambda_span.column,
                     );
                 }
                 self.expected_return = saved_expected_return;
@@ -611,7 +656,8 @@ impl<'a> InferContext<'a> {
                         // reuses the HM-pass capture table).
                         if self.instantiation_ctx.is_none() {
                             let key = module_expr_key(&self.current_module_name, expr.0 as u64);
-                            self.sema_result.put_captures(key, &self.current_module_name, captures);
+                            self.sema_result
+                                .put_captures(key, &self.current_module_name, captures);
                         }
                     }
                 }
@@ -625,7 +671,10 @@ impl<'a> InferContext<'a> {
                         lambda_span.column,
                     ) {
                         self.add_error_at(
-                            &format!("lambda body type incompatible with declared return type: {}", e),
+                            &format!(
+                                "lambda body type incompatible with declared return type: {}",
+                                e
+                            ),
                             lambda_span.line,
                             lambda_span.column,
                         );
@@ -633,7 +682,15 @@ impl<'a> InferContext<'a> {
                     // Non-void declared return type with no trailing expression and no
                     // return/throw would silently return garbage at runtime — reject it.
                     if let LambdaBody::Block(b) = body {
-                        self.check_missing_return_value("lambda", annot_ty, *b, body_ty, ast, lambda_span.line, lambda_span.column);
+                        self.check_missing_return_value(
+                            "lambda",
+                            annot_ty,
+                            *b,
+                            body_ty,
+                            ast,
+                            lambda_span.line,
+                            lambda_span.column,
+                        );
                     }
                     // Sync lambda declaring Throw with a bare non-Throw tail —
                     // the from_datetime_utc/scanln leak class.
@@ -642,7 +699,15 @@ impl<'a> InferContext<'a> {
                             LambdaBody::Block(b) => *b,
                             LambdaBody::Expression(e) => *e,
                         };
-                        self.check_throw_tail_wrapped("lambda", annot_ty, body_root, body_ty, ast, lambda_span.line, lambda_span.column);
+                        self.check_throw_tail_wrapped(
+                            "lambda",
+                            annot_ty,
+                            body_root,
+                            body_ty,
+                            ast,
+                            lambda_span.line,
+                            lambda_span.column,
+                        );
                     }
                     annot_ty
                 } else {
@@ -668,7 +733,11 @@ impl<'a> InferContext<'a> {
             }
 
             // ── if expressions ──
-            Expr::If { cond, then_branch, else_branch } => {
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
                 let cond_ty = self.infer_expr(*cond, ast, env, None);
                 let bool_ty = self.make_builtin(Type::Bool);
                 self.unify_or_constrain(cond_ty, bool_ty);
@@ -699,7 +768,9 @@ impl<'a> InferContext<'a> {
                     Expr::BoolLit(false) => Some(else_ty),
                     _ => None,
                 };
-                if let Some(never) = reachable.filter(|&t| matches!(self.arena.get(self.arena.resolve(t)), Type::Never)) {
+                if let Some(never) = reachable
+                    .filter(|&t| matches!(self.arena.get(self.arena.resolve(t)), Type::Never))
+                {
                     never
                 } else {
                     peer_type(self.arena, &[then_ty, else_ty])
@@ -717,7 +788,11 @@ impl<'a> InferContext<'a> {
                         // ExprInfo for all expressions (it processes all statements
                         // independently of sema's divergence analysis).
                         let span = ast.stmt(stmt).span;
-                        self.add_warning_at("unreachable code after throw/return/break/continue", span.line, span.column);
+                        self.add_warning_at(
+                            "unreachable code after throw/return/break/continue",
+                            span.line,
+                            span.column,
+                        );
                     }
                     let stmt_ty = self.infer_stmt(stmt, ast, child_env);
                     // Detect divergence: direct control-flow exits (return/throw/break/
@@ -738,7 +813,11 @@ impl<'a> InferContext<'a> {
                     if diverges {
                         // Trailing expression after a diverging statement is unreachable.
                         let span = ast.expr(*te).span;
-                        self.add_warning_at("unreachable code after throw/return/break/continue", span.line, span.column);
+                        self.add_warning_at(
+                            "unreachable code after throw/return/break/continue",
+                            span.line,
+                            span.column,
+                        );
                         // Still infer the trailing expression so the IR builder has
                         // ExprInfo for it (it processes all expressions independently
                         // of sema's divergence analysis). The block's type is Never
@@ -781,7 +860,11 @@ impl<'a> InferContext<'a> {
                     let child_env = self.sema_result.env.child(env);
                     self.flow_ctx.push_scope();
                     match arm {
-                        crate::ast::Ast::SelectArm::Receive { channel_expr, binding, body } => {
+                        crate::ast::Ast::SelectArm::Receive {
+                            channel_expr,
+                            binding,
+                            body,
+                        } => {
                             // Infer the channel expression's type and extract the element type for the binding.
                             let chan_ty = self.infer_expr(*channel_expr, ast, child_env, None);
                             let resolved = self.arena.resolve(chan_ty);
@@ -827,6 +910,90 @@ impl<'a> InferContext<'a> {
         }
     }
 
+    // Restrict the search to the actual import before using the expected
+    // function's return type to disambiguate constructors with the same name.
+    fn infer_constructor_value(
+        &mut self,
+        expr: ExprId,
+        ast: &AstArena<'_>,
+        name: &str,
+        module: Option<&str>,
+        binding: TypeHandle,
+        expected: Option<TypeHandle>,
+    ) -> Option<TypeHandle> {
+        let binding = self.arena.resolve(binding);
+        if !matches!(self.arena.get(binding), Type::Fn(_) | Type::Adt(_)) {
+            return None;
+        }
+        let signature = expected.map(|ty| self.arena.resolve(ty))
+            .filter(|&ty| matches!(self.arena.get(ty), Type::Fn(_)));
+        if signature.is_none() && !matches!(self.arena.get(binding), Type::Fn(_)) {
+            return None;
+        }
+        let mut candidates = match module {
+            Some(path) => self.sema_result.module_constructors(&self.current_module_name, path, name)?,
+            None => self.visible_value_constructors(name),
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        if let Some(sig) = signature {
+            let (params, ret) = self.arena.fn_parts(sig);
+            let ret = self.arena.resolve(ret);
+            let owner = match self.arena.get(ret) {
+                Type::Adt(_) => Some(self.arena.adt_parts(ret).0),
+                Type::Generic(_) => Some(self.arena.generic_parts(ret).0),
+                _ => None,
+            };
+            if candidates.len() > 1 {
+                candidates.retain(|c| c.field_type_reprs.len() == params.len()
+                    && owner.is_none_or(|key| c.type_name.as_ref() == key));
+            }
+        }
+        let [ctor] = candidates.as_slice() else {
+            return None;
+        };
+        if ctor.field_type_reprs.is_empty() {
+            return None;
+        }
+        let (owner, name, fields) = (ctor.type_name.clone(), ctor.name.clone(), ctor.field_type_reprs.clone());
+        Some(self.constructor_function_type(expr, ast, owner, &name, &fields))
+    }
+
+    fn constructor_function_type(
+        &mut self,
+        expr: ExprId,
+        ast: &AstArena<'_>,
+        owner: Box<str>,
+        name: &str,
+        fields: &[TypeRepr],
+    ) -> TypeHandle {
+        if let Some(msg) = self.ctor_privacy_error(&owner, name) {
+            let span = ast.expr(expr).span;
+            self.add_error_at(&msg, span.line, span.column);
+            return self.arena.make(Type::Unknown);
+        }
+        let module = self.instantiation_ctx.as_ref()
+            .map(|ctx| &ctx.module_name)
+            .unwrap_or(&self.current_module_name);
+        self.sema_result.record_ctor_resolution(module, expr.0 as u64, &owner);
+        // A single set of fresh variables relates the result to all fields,
+        // including occurrences nested inside arrays and generic containers.
+        let mut args = Vec::new();
+        self.type_binding_stack.push();
+        if let Some(idx) = self.sema_result.type_def_idx(&owner) {
+            for param in &self.sema_result.type_defs[&idx].type_params {
+                let arg = self.arena.fresh_type_var();
+                self.type_binding_stack.insert_top(param, arg);
+                args.push(arg);
+            }
+        }
+        let params = fields.iter().map(|r| self.type_repr_to_handle(r)).collect();
+        self.pop_type_bindings();
+        let result = self.arena.make_adt(owner, args.into_boxed_slice());
+        self.arena.make_fn(params, result)
+    }
+
     /// Bug K: when a bare nullary constructor (e.g. `None`) is used in a context with a
     /// concrete expected ADT type (e.g. `val x: Opt<i32> = None`), instantiate the
     /// constructor's owning type with the expected type's type arguments so the generic
@@ -842,7 +1009,7 @@ impl<'a> InferContext<'a> {
         expected: TypeHandle,
     ) -> Option<TypeHandle> {
         // Only consider names registered as constructors.
-        let ctors = self.sema_result.get_ctor_defs(name);
+        let ctors = self.visible_value_constructors(name);
         if ctors.is_empty() {
             return None;
         }
@@ -892,7 +1059,10 @@ impl<'a> InferContext<'a> {
             .record_ctor_resolution(&rec_mod, expr.0 as u64, &type_name);
         // Build the concrete instantiation: OwnerType<expected_args...>.
         // exp_args is already resolved/concrete (it came from the type annotation).
-        Some(self.arena.make_adt(type_name, exp_args.to_vec().into_boxed_slice()))
+        Some(
+            self.arena
+                .make_adt(type_name, exp_args.to_vec().into_boxed_slice()),
+        )
     }
 
     /// S5 ambiguity hardening (zero-silence ruling): `Ident(name)` in VALUE
@@ -917,7 +1087,7 @@ impl<'a> InferContext<'a> {
         if self.in_recv_position {
             return false;
         }
-        let ctors = self.sema_result.get_ctor_defs(name);
+        let ctors = self.visible_value_constructors(name);
         if ctors.len() < 2 {
             return false;
         }
@@ -939,7 +1109,9 @@ impl<'a> InferContext<'a> {
                 _ => None,
             }
         };
-        let Some(winner) = owner_hit else { return false };
+        let Some(winner) = owner_hit else {
+            return false;
+        };
         if !ctors.iter().any(|c| c.type_name.as_ref() == winner) {
             return false;
         }
@@ -981,6 +1153,20 @@ impl<'a> InferContext<'a> {
                     );
                     return self.arena.fresh_type_var();
                 }
+                if !self.is_compiler_module() && self.sema_result.env.binding_scope(env, name) == self.current_module_env {
+                    let denied = self.sema_result
+                        .selected_constructors(&self.current_module_name, name)
+                        .and_then(|ctors| {
+                            ctors.iter().find_map(|ctor| {
+                                self.ctor_privacy_error(&ctor.type_name, &ctor.name)
+                            })
+                        });
+                    if let Some(msg) = denied {
+                        let span = ast.expr(expr).span;
+                        self.add_error_at(&msg, span.line, span.column);
+                        return self.arena.make(Type::Unknown);
+                    }
+                }
                 // sema v2: prefer the flow-narrowing result (path-sensitive type refinement).
                 if let Some(narrowed_ty) = self.flow_ctx.lookup_narrowed(name) {
                     return narrowed_ty;
@@ -1007,7 +1193,9 @@ impl<'a> InferContext<'a> {
                         if let Some(field_ty) = self.try_implicit_this_field(this_ty, name) {
                             self.pending_implicit_this = Some((
                                 expr,
-                                crate::sema::Sema::ImplicitThisAccess::Field((*name).to_string().into_boxed_str()),
+                                crate::sema::Sema::ImplicitThisAccess::Field(
+                                    (*name).to_string().into_boxed_str(),
+                                ),
                             ));
                             return field_ty;
                         }
@@ -1029,7 +1217,9 @@ impl<'a> InferContext<'a> {
                         if let Some(field_ty) = self.try_implicit_this_field(this_ty, name) {
                             self.pending_implicit_this = Some((
                                 expr,
-                                crate::sema::Sema::ImplicitThisAccess::Field((*name).to_string().into_boxed_str()),
+                                crate::sema::Sema::ImplicitThisAccess::Field(
+                                    (*name).to_string().into_boxed_str(),
+                                ),
                             ));
                             return field_ty;
                         }
@@ -1066,19 +1256,23 @@ impl<'a> InferContext<'a> {
                     let mut msg = format!("undefined variable '{}'", name);
                     if let Some(owners) = self.sema_result.func_sig_owners.get(&**name) {
                         if owners.iter().any(|owner| {
-                            crate::module::StdlibEmbed::is_primitive(owner)
-                                || (owner.starts_with("std/") && module_logical_path(owner)
-                                    .and_then(|path| self.sema_result.module_envs.get(&path))
-                                    .is_some_and(|&scope| self.private_std_function(scope, name)))
+                            crate::module::StdlibEmbed::is_abi_module(owner)
+                                || (owner.starts_with("std/")
+                                    && module_logical_path(owner)
+                                        .and_then(|path| self.sema_result.module_envs.get(&path))
+                                        .is_some_and(|&scope| {
+                                            self.private_std_function(scope, name)
+                                        }))
                         }) {
-                            msg = format!("'{}' is @internal (a stdlib implementation primitive)", name);
+                            msg = format!(
+                                "'{}' is @internal (a stdlib implementation primitive)",
+                                name
+                            );
                             found = true;
                         } else if !owners.is_empty() {
                             let mods: Vec<String> = owners
                                 .iter()
-                                .map(|o| {
-                                    o.strip_suffix(".frond").unwrap_or(o).replace('/', ".")
-                                })
+                                .map(|o| o.strip_suffix(".frond").unwrap_or(o).replace('/', "."))
                                 .collect();
                             msg = format!(
                                 "function '{}' exists in module(s) [{}] — import it explicitly (e.g. import {}.{{{}}}) or use the qualified form",
@@ -1111,17 +1305,20 @@ impl<'a> InferContext<'a> {
                         }
                     }
                     if !found {
-                        let ctors = self.sema_result.get_ctor_defs(&**name);
-                        if let Some(first) = ctors.first() {
-                            let m = first
-                                .def_module
-                                .strip_suffix(".frond")
-                                .unwrap_or(&first.def_module)
-                                .replace('/', ".");
-                            msg = format!(
-                                "constructor '{}' of type '{}' exists in module [{}] — import it explicitly (e.g. import {}.{{{}}}) or use the qualified form",
-                                name, first.type_name, m, m, first.type_name
-                            );
+                        let ctors = self.sema_result.get_ctor_defs(name);
+                        let importable = ctors.iter().find(|ctor| {
+                            self.sema_result.ctor_visible_from(&self.current_module_name, ctor)
+                                && self.ctor_privacy_error(&ctor.type_name, &ctor.name).is_none()
+                        });
+                        if let Some(ctor) = importable {
+                            if let Some(owner) = module_logical_path(&ctor.def_module) {
+                                msg = format!(
+                                    "constructor '{name}' of type '{}' exists in module [{owner}] — import it explicitly (e.g. import {owner}.{{{name}}}) or use the qualified form",
+                                    ctor.type_name,
+                                );
+                            }
+                        } else if !ctors.is_empty() {
+                            msg = format!("constructor '{name}' is private or not exported");
                         }
                     }
                     msg
@@ -1184,7 +1381,11 @@ impl<'a> InferContext<'a> {
                     }
                 };
                 match op {
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod => {
                         let rl = self.arena.resolve(left_unwrapped);
                         let rr = self.arena.resolve(right_unwrapped);
                         // Bug I: arrays support NO arithmetic. `+` previously type-checked
@@ -1237,8 +1438,14 @@ impl<'a> InferContext<'a> {
                         self.unify_or_constrain(left_unwrapped, right_unwrapped);
                         left_unwrapped
                     }
-                    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::RefEq | BinaryOp::RefNeq
-                    | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
+                    BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::RefEq
+                    | BinaryOp::RefNeq
+                    | BinaryOp::Lt
+                    | BinaryOp::Gt
+                    | BinaryOp::LtEq
+                    | BinaryOp::GtEq => {
                         let rl = self.arena.resolve(left_unwrapped);
                         let rr = self.arena.resolve(right_unwrapped);
                         // Nullable operands peel to the inner numeric for the
@@ -1258,9 +1465,12 @@ impl<'a> InferContext<'a> {
                             Type::Nullable(_) => self.arena.nullable_inner(rr),
                             _ => rr,
                         };
-                        if self.arena.get(l_cmp).is_numeric() && self.arena.get(r_cmp).is_numeric() {
+                        if self.arena.get(l_cmp).is_numeric() && self.arena.get(r_cmp).is_numeric()
+                        {
                             // Bug #73/#74: same strict checking for comparison ops.
-                            self.check_numeric_binop_compat(ast, *lhs, *rhs, l_cmp, r_cmp, bin_span);
+                            self.check_numeric_binop_compat(
+                                ast, *lhs, *rhs, l_cmp, r_cmp, bin_span,
+                            );
                             // v2 convergence: comparison ops use peer_type_binary to unify operand types.
                             let peer_ty = peer_type_binary(
                                 self.arena,
@@ -1288,8 +1498,11 @@ impl<'a> InferContext<'a> {
                         self.unify_or_constrain(right_unwrapped, bool_ty);
                         bool_ty
                     }
-                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
-                    | BinaryOp::Shl | BinaryOp::Shr => {
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => {
                         self.unify_or_constrain(left_unwrapped, right_unwrapped);
                         left_unwrapped
                     }
@@ -1309,13 +1522,24 @@ impl<'a> InferContext<'a> {
                         // Operands may be ANY integer type: the IR lowering wraps each operand in an
                         // explicit i64 cast node (implicit numeric promotion was removed language-wide,
                         // Bug #60; requiring i64 here made every `0..n` fail — Bug #92).
-                        for (side_name, side_ty) in [("start", left_unwrapped), ("end", right_unwrapped)] {
+                        for (side_name, side_ty) in
+                            [("start", left_unwrapped), ("end", right_unwrapped)]
+                        {
                             let rs = self.arena.resolve(side_ty);
                             let is_int = matches!(
                                 self.arena.get(rs),
-                                Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128
-                                    | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128
-                                    | Type::Isize | Type::Usize
+                                Type::I8
+                                    | Type::I16
+                                    | Type::I32
+                                    | Type::I64
+                                    | Type::I128
+                                    | Type::U8
+                                    | Type::U16
+                                    | Type::U32
+                                    | Type::U64
+                                    | Type::U128
+                                    | Type::Isize
+                                    | Type::Usize
                             );
                             if !is_int {
                                 let ty_str = format!("{}", self.arena.display(rs));
@@ -1326,10 +1550,8 @@ impl<'a> InferContext<'a> {
                                 );
                             }
                         }
-                        self.arena.make_generic(
-                            "RangeIterator".into(),
-                            Box::new([]),
-                        )
+                        self.arena
+                            .make_generic("RangeIterator".into(), Box::new([]))
                     }
                     BinaryOp::Elvis => {
                         let rl = self.arena.resolve(left_ty);
@@ -1353,7 +1575,10 @@ impl<'a> InferContext<'a> {
                             let value_ty = self.arena.throw_parts(rl).0;
                             // Unify rhs with value_ty to ensure the default value's type is compatible.
                             if let Err(e) = self.try_widen_unify(value_ty, right_ty) {
-                                self.add_error(&format!("?? default value incompatible with Throw value type: {}", e));
+                                self.add_error(&format!(
+                                    "?? default value incompatible with Throw value type: {}",
+                                    e
+                                ));
                             }
                             return value_ty;
                         }
@@ -1417,7 +1642,9 @@ impl<'a> InferContext<'a> {
 
                 if let Some(tname) = trait_name {
                     // Verify method completeness: every required method (without a body) in trait_def must appear in the inline_trait.
-                    let missing: Vec<String> = if let Some(trait_def) = self.sema_result.get_trait_def(&tname) {
+                    let missing: Vec<String> = if let Some(trait_def) =
+                        self.sema_result.get_trait_def(&tname)
+                    {
                         trait_def
                             .methods
                             .iter()
@@ -1439,7 +1666,9 @@ impl<'a> InferContext<'a> {
                     };
                     let span = ast.expr(expr).span;
                     for msg in missing {
-                        self.sema_result.errors.push(SemaError::new(&msg, span.line, span.column));
+                        self.sema_result
+                            .errors
+                            .push(SemaError::new(&msg, span.line, span.column));
                     }
 
                     // Type-check each method body: bind types for parameters (use the annotation if present, otherwise a fresh_type_var),
@@ -1453,7 +1682,9 @@ impl<'a> InferContext<'a> {
                                     Some(ta) => self.type_from_ast(ta, ast),
                                     None => self.arena.fresh_type_var(),
                                 };
-                                self.sema_result.env.define(method_env, param.name, param_ty);
+                                self.sema_result
+                                    .env
+                                    .define(method_env, param.name, param_ty);
                             }
                             let prev_return = self.expected_return;
                             let prev_in_defer = self.in_defer;
@@ -1469,10 +1700,8 @@ impl<'a> InferContext<'a> {
                         }
                     }
 
-                    self.arena.make_trait_object(
-                        tname,
-                        method_sigs.into_boxed_slice(),
-                    )
+                    self.arena
+                        .make_trait_object(tname, method_sigs.into_boxed_slice())
                 } else {
                     let span = ast.expr(expr).span;
                     self.sema_result.errors.push(SemaError::new(
@@ -1486,5 +1715,4 @@ impl<'a> InferContext<'a> {
             _ => unreachable!("infer_inline_trait_expr called on non-InlineTrait expression"),
         }
     }
-
 }

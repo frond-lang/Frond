@@ -1,7 +1,10 @@
 import std.collections.List
-import syntax.Ast
+import syntax.Ast.{AstArena, Marm}
+import types.Ty as Module
+import types.Arena
 import types.Arena.{TypeArena, adt_parts, resolve, thr_parts}
-import sema.Data
+import sema.Data.{TDef, TAlias}
+import sema.Semares
 import sema.Semares.{SemaRes, cached_tail_seg, get_ctor_def, get_type_def}
 import sema.Ictx.{ICtx}
 import sema.inference.Constructors.{is_upper_name}
@@ -54,14 +57,15 @@ fun normalize_pattern(s: SemaRes, ast: AstArena, pat: i64): List<NP> {
     match ast.pat(pat).node {
         PWild => { out.push(NPWild) }
         PVar(name) => {
-            if is_upper_name(name) {
-                out.push(NPCtor(PCAdt(name), List.empty<NP>()))
+            val original = Semares.selected_member_name(s, s.current_module_name, name)
+            if is_upper_name(original) {
+                out.push(NPCtor(PCAdt(original), List.empty<NP>()))
             } else {
                 out.push(NPWild)
             }
         },
         PCtor(name, patterns) => {
-            val bare = cached_tail_seg(s, name)
+            val bare = cached_tail_seg(s, Semares.selected_member_name(s, s.current_module_name, name))
             val ctor = PCAdt(bare)
             // Form the Cartesian product of subpattern alternatives.
             var alternatives = List.empty<List<NP>>()
@@ -147,7 +151,7 @@ fun ctor_arity_and_fields(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32, ct
                     val field_ty = if name == "Ok" { p.a } else { p.b }
                     AF(1, [field_ty])
                 },
-                TAdt(_) => {
+                Module.TAdt(_) => {
                     val parts = adt_parts(a, resolved)
                     match get_type_def(s, parts.a) {
                         null => { AF(0, []) }
@@ -195,7 +199,7 @@ fun ctor_arity_and_fields(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32, ct
 fun type_all_ctors(ctx: ICtx, a: TypeArena, s: SemaRes, col_type: u32): List<PC>? {
     val resolved = resolve(a, col_type)
     match Arena.get(a, resolved) {
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val name = adt_parts(a, resolved).a
             match get_type_def(s, name) {
                 null => { null }
@@ -468,7 +472,7 @@ fun witness_str(ctx: ICtx, a: TypeArena, s: SemaRes, matrix: List<List<NP>>, col
         ri = ri + 1
     }
     match ty {
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val type_name = adt_parts(a, resolved).a
             var ctor_names: str[] = []
             match get_type_def(s, type_name) {
@@ -593,7 +597,7 @@ pub fun check_match_exhaustive(ctx: ICtx, a: TypeArena, s: SemaRes, ast: AstAren
     // Report non-exhaustiveness only for finite types such as ADTs and bool.
     var is_finite = false
     match Arena.get(a, resolve(a, scrutinee_ty)) {
-        TAdt(_) => { is_finite = true }
+        Module.TAdt(_) => { is_finite = true }
         TBool => { is_finite = true }
         _ => {},
     }

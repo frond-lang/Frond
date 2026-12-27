@@ -1,14 +1,18 @@
 import syntax.Ast
+import syntax.Ast.{Tb, AstArena, Md, ModuleAst, Vis, Decl, ExprN, Ip, Prm, Se, Spn, Ss, St, StmtN, Tp, TypeN, Priv}
 import sema.Semares
-import sema.Data
-import sema.Mono
+import sema.Semares.{SemaRes}
+import sema.Data.{Mono}
+import sema.Mono as MonoFns
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TVoid}
+import types.Ty as SemTy
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
 import backend.instance.Generics.{args_resolvable, inst_param_ty, match_param_arg, match_rt_pattern, subst_ty}
-import backend.instance.Registry.{MFound, instance_row, attach_instance_body, find_method_decl, find_method_decl_mode, register_instance_fn, register_pending_instances, registered_modules, row_instance, row_method_key, row_receiver}
+import backend.instance.Registry.{BaseDecl, base_declaration, MFound, instance_row, attach_instance_body, find_method_decl, find_method_decl_mode, register_instance_fn, register_pending_instances, registered_modules, row_instance, row_method_key, row_receiver}
 import backend.layout.Types.{sanitize_arg}
 import backend.lower.ExprTypes.{expr_ty, next_overlay_epoch}
 
@@ -228,19 +232,19 @@ fun child_type_from_base(a: TypeArena, s: SemaRes, child_name: str,
     var base_name = ""
     var base_args: u32[] = []
     match Arena.get(a, resolved) {
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             val p = Arena.adt_parts(a, resolved)
             base_name = p.a
             base_args = p.b
         },
-        TGeneric(_) => {
+        SemTy.TGeneric(_) => {
             val p = Arena.generic_parts(a, resolved)
             base_name = p.a
             base_args = p.b
         },
         _ => { return null },
     }
-    val decl = Registry.base_declaration(child_name)
+    val decl = base_declaration(child_name)
     val td = Semares.declared_type(s, child_name)
     if decl == null || td == null { return null }
     var bi: usize = 0
@@ -288,11 +292,11 @@ fun collect_factory_args(a: TypeArena, s: SemaRes, names: str[],
 
 // A value passed to a typed helper supplies a useful factory result type even
 // when no method on the value itself has type-bearing arguments.
-fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
-    g: Data.Mono, ast: AstArena, caller_module: str,
+fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: MonoFns.FTabs,
+    g: Mono, ast: AstArena, caller_module: str,
     calls: i64[], indices: usize[]): u32[] {
-    val fd = Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
-    val factory_ast = Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async)
+    val fd = MonoFns.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+    val factory_ast = MonoFns.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async)
     if fd == null || factory_ast == null { return [] }
     var factory_tps: str[] = []
     var factory_rt: i64? = null
@@ -314,12 +318,12 @@ fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
                     Ident(name) => { callee_name = name }
                     _ => { ci = ci + 1; continue }
                 }
-                val owner = Mono.ftabs_resolve_owner(ftab, callee_name, caller_module)
+                val owner = MonoFns.ftabs_resolve_owner(ftab, callee_name, caller_module)
                 if owner == null { ci = ci + 1; continue }
                 val call_async = s.function_async_calls.get(
                     Semares.module_expr_key(caller_module, calls[ci])) ?? false
-                val call_sd = Mono.ftabs_decl_mode(ftab, owner!, callee_name, call_async)
-                val call_ast = Mono.ftabs_arena_mode(ftab, owner!, callee_name, call_async)
+                val call_sd = MonoFns.ftabs_decl_mode(ftab, owner!, callee_name, call_async)
+                val call_ast = MonoFns.ftabs_arena_mode(ftab, owner!, callee_name, call_async)
                 if call_sd == null || call_ast == null { ci = ci + 1; continue }
                 var params: Prm[] = []
                 match call_sd!.decl {
@@ -345,7 +349,7 @@ fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
                             null => {}
                             rt => {
                                 match fa.ty(rt ?? 0).node {
-                                    TGeneric(name, _) => {
+                                    Ast.TGeneric(name, _) => {
                                         factory_name = Semares.resolve_type_key_in(s, g.module_name, name)
                                     }
                                     _ => {}
@@ -376,19 +380,19 @@ fun derive_by_expected_args(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
 }
 
 // A zero-argument generic factory can infer type arguments from the expected return type at the call site.
-fun derive_by_return_type(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
-    g: Data.Mono, mname: str, eid: i64): u32[] {
+fun derive_by_return_type(a: TypeArena, s: SemaRes, ftab: MonoFns.FTabs,
+    g: Mono, mname: str, eid: i64): u32[] {
     var result_h = 0u32
     match expr_ty(a, s, mname, eid) {
         Error(_) => { return [] }
         Ok(h) => { result_h = h }
     }
-    match Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
+    match MonoFns.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
         null => { return [] }
         sd0 => {
-            match (sd0 ?? Mono.m_decls_dummy()).decl {
+            match (sd0 ?? MonoFns.m_decls_dummy()).decl {
                 FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
-                    match Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
+                    match MonoFns.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
                         null => { return [] }
                         ast0 => {
                             var type_params: str[] = []
@@ -426,12 +430,12 @@ fun derive_by_return_type(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
 // First substitute the current instance’s type arguments, then infer from the return type or subsequent method calls.
 // Register the ordinary monomorphized instance when inference succeeds; return null when information is insufficient.
 pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
-    cache: Map<str, u64>, ftab: Mono.FTabs, ghost_id: i64, mname: str, eid: i64,
+    cache: Map<str, u64>, ftab: MonoFns.FTabs, ghost_id: i64, mname: str, eid: i64,
     caller_body: i64, caller_ast: AstArena?): i64? {
     match s.monomorph_instances.get(ghost_id as usize) {
         null => null
         g0 => {
-            val g = g0 ?? Data.Mono(0, "", "", [], 0, false, 0)
+            val g = g0 ?? Mono(0, "", "", [], 0, false, 0)
             if g.type_args.len() == 0 {
                 return null
             }
@@ -497,17 +501,17 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
             if dargs.len() == 0 && g.type_args.len() == 1 {
                 val rh = Semares.get_expr(s, mname, eid) ?? 0u32
                 match Arena.get(a, Arena.resolve(a, rh)) {
-                    TArray(_) => {
+                    SemTy.TArray(_) => {
                         if Arena.get(a, Arena.resolve(a, g.type_args[0])) == TVoid &&
                             Arena.get(a, Arena.resolve(a, Arena.array_parts(a, Arena.resolve(a, rh)).a)) == TVoid {
                             void_element = true
                             dargs = g.type_args
                         }
                     },
-                    TAdt(_) | TGeneric(_) => {
+                    SemTy.TAdt(_) | SemTy.TGeneric(_) => {
                         val result = sanitize_arg(a, s, rh)
                         val parts = Arena.adt_parts(a, result)
-                        val decl = Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+                        val decl = MonoFns.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
                         if decl != null && parts.b.len() == 1 &&
                             Arena.get(a, Arena.resolve(a, parts.b[0])) == TVoid {
                             match decl!.decl {
@@ -529,17 +533,17 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
             }
             // Ordinary recursive calls can be revisited during replay. Share
             // one instance for each concrete signature, including derived ones.
-            val cache_key = Mono.mono_cache_key(a, g.module_name, g.func_name, dargs, g.is_async)
+            val cache_key = MonoFns.mono_cache_key(a, g.module_name, g.func_name, dargs, g.is_async)
             val previous = s.monomorph_index.get(cache_key)
             if previous != null && instance_row("{previous!}") != null { return previous }
             // A shared placeholder such as empty<T> may have differently
             // constrained uses in this same body. Keep its row unregistered.
             val vid = if previous != null { previous! } else { s.monomorph_instances.len() as i64 }
             if previous == null {
-                s.monomorph_instances.push(Data.Mono(vid, g.func_name, g.module_name, dargs, 0u32, g.is_async, 0i64))
+                s.monomorph_instances.push(Mono(vid, g.func_name, g.module_name, dargs, 0u32, g.is_async, 0i64))
             }
             match register_instance_fn(lib, ctx, module, a, s, cache, ftab,
-                s.monomorph_instances.get(vid as usize) ?? Data.Mono(0, "", "", [], 0, false, 0)) {
+                s.monomorph_instances.get(vid as usize) ?? Mono(0, "", "", [], 0, false, 0)) {
                 Error(_) => null
                 Ok(_) => {
                     var dmast: ModuleAst? = null
@@ -554,8 +558,8 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
                     match dmast {
                         null => null
                         dma => {
-                            match (Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
-                                ?? Mono.m_decls_dummy()).decl {
+                            match (MonoFns.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async)
+                                ?? MonoFns.m_decls_dummy()).decl {
                                 FunDeclD(_, _, _, ips, _, ibody, _, _, _, _) => {
                                     attach_instance_body(ips, ibody, g.module_name, dma ?? (registered_modules().get(0) ?? ModuleAst("", null,
                                         AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), [])), vid)
@@ -573,16 +577,16 @@ pub fun derive_ghost_instance(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: 
 }
 
 // Infer receiver type parameters from method arguments, then match the factory return type to infer factory arguments.
-fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
+fun derive_by_use(a: TypeArena, s: SemaRes, ftab: MonoFns.FTabs, g: Mono,
     use_method: str, use_args: i64[], mname: str): u32[] {
     // Factory declaration: return-type AST node, type-parameter names, and arena.
     var f_rt: i64? = null
     var f_tps: str[] = []
     var f_ast: AstArena? = null
-    match Mono.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
+    match MonoFns.ftabs_decl_mode(ftab, g.module_name, g.func_name, g.is_async) {
         null => { return [] }
         fd0 => {
-            match (fd0 ?? Mono.m_decls_dummy()).decl {
+            match (fd0 ?? MonoFns.m_decls_dummy()).decl {
                 FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
                     var k: usize = 0
                     while k < tps.len() {
@@ -595,7 +599,7 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
             }
         },
     }
-    match Mono.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
+    match MonoFns.ftabs_arena_mode(ftab, g.module_name, g.func_name, g.is_async) {
         null => {}
         fa1 => { f_ast = if true { fa1 } else { null } }
     }
@@ -606,7 +610,7 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
         null => { return [] }
         r0 => {
             match fav.ty(r0 ?? 0).node {
-                TGeneric(gn, _) => Semares.resolve_type_key_in(s, g.module_name, gn)
+                Ast.TGeneric(gn, _) => Semares.resolve_type_key_in(s, g.module_name, gn)
                 TNamed(nn) => Semares.resolve_type_key_in(s, g.module_name, nn)
                 _ => { return [] }
             }
@@ -681,7 +685,7 @@ fun derive_by_use(a: TypeArena, s: SemaRes, ftab: Mono.FTabs, g: Data.Mono,
 
 // Replay inference for the concrete instance before registering nested calls discovered during replay.
 pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, cache: Map<str, u64>,
-    ftab: Mono.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>, mono_inprog: Map<str, i64>, r: usize): void {
+    ftab: MonoFns.FTabs, entry: ModuleAst, dep_mods: List<ModuleAst>, mono_inprog: Map<str, i64>, r: usize): void {
     cur_gtps = []
     cur_gargs = []
     val rid = row_instance(r)
@@ -690,10 +694,10 @@ pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, ca
         match s.monomorph_instances.get(rid as usize) {
             null => {}
             m2 => {
-                val mi2 = m2 ?? Data.Mono(0, "", "", [], 0, false, 0)
-                Mono.replay_instance_types(a, s, mi2, ftab, mono_inprog)
-                match (Mono.ftabs_decl_mode(ftab, mi2.module_name, mi2.func_name, mi2.is_async)
-                    ?? Mono.m_decls_dummy()).decl {
+                val mi2 = m2 ?? Mono(0, "", "", [], 0, false, 0)
+                MonoFns.replay_instance_types(a, s, mi2, ftab, mono_inprog)
+                match (MonoFns.ftabs_decl_mode(ftab, mi2.module_name, mi2.func_name, mi2.is_async)
+                    ?? MonoFns.m_decls_dummy()).decl {
                     FunDeclD(_, _, gtps2, _, _, _, _, _, _, _) => {
                         var gn: str[] = []
                         var gk: usize = 0
@@ -736,7 +740,7 @@ pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, ca
                         mf0 => {
                             val mf = mf0 ?? MFound([], Md("", [], [], null, 0i64, false, null, Priv, false),
                                 registered_modules().get(0) ?? ModuleAst("", null, AstArena(List.empty<Se>(), List.empty<Ss>(), List.empty<St>(), List.empty<Spn>()), []), "")
-                            Mono.replay_method_body(a, s, mf.tps, mf.md.params, mf.md.rt, mf.md.is_async,
+                            MonoFns.replay_method_body(a, s, mf.tps, mf.md.params, mf.md.rt, mf.md.is_async,
                                 mf.md.body ?? 0, margs, mrecv, mf.mast.arena, ftab, mono_inprog, mf.mname)
                             cur_gtps = mf.tps
                             cur_gargs = margs

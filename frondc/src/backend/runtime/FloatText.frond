@@ -6,8 +6,10 @@ import backend.runtime.Externals.{external_fn, has_external, register_external, 
 import backend.runtime.Tracing.{root_value}
 import std.collections.Map
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TF16, TF32, TF64, TU16, TU8}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Raw.str passes a length-delimited string and a one-byte status array.
 // A private NUL-terminated copy is needed even for slices of string literals.

@@ -8,11 +8,12 @@ import std.io.Path
 import std.core.types.Str
 import std.os.Proc
 import module.Loader.{join_path, read_text}
+import module.Toml
 import module.Toml.{manifest_from}
 
-fun norm_path(p: str): str { Str.replace(p, "\\", "/") }
+pub fun norm_path(p: str): str { Str.replace(p, "\\", "/") }
 
-fun parent_dir_of(p: str): str {
+pub fun parent_dir_of(p: str): str {
     val idx = Path.last_index_of(p, '/')
     if idx <= 0 {
         ""
@@ -39,7 +40,7 @@ async fun find_root_toml(entry: str): Async<str?> {
 }
 
 // Manifest status section: root=no, root=bad, or root=yes followed by four fields.
-async fun render_manifest(entry: str): Async<str> {
+pub async fun render_manifest(entry: str): Async<str> {
     val header = "! manifest\n"
     match find_root_toml(entry).await() {
         null => { header + "root=no\n" }
@@ -85,7 +86,7 @@ async fun bundled_std_root(): Async<str?> {
                     null => null,
                     root => {
                         val candidate = root.join_str("std")
-                        val probe = candidate.join_str("builtin/io/Raw.frond")
+                        val probe = candidate.join_str("core/pack.frond")
                         match Fs.exists(probe).await() {
                             Ok(true) => candidate.to_str(),
                             _ => null,
@@ -99,9 +100,9 @@ async fun bundled_std_root(): Async<str?> {
 
 // Resolve the standard-library root in this order: --std, FRONDC_STD_ROOT,
 // the package beside the running compiler, then an upward search from CWD for
-// <dir>/std/builtin/io/Raw.frond. An empty string means the value was not
+// <dir>/std/core/pack.frond. An empty string means the value was not
 // provided. This follows the convention used by Env.get.
-async fun resolve_std_root(flag: str): Async<str?> {
+pub async fun resolve_std_root(flag: str): Async<str?> {
     if flag != "" {
         return norm_path(flag)
     }
@@ -118,7 +119,7 @@ async fun resolve_std_root(flag: str): Async<str?> {
         Ok(cwd) => {
             var dir = norm_path(cwd.to_str())
             while dir != "" {
-                val probe = join_path(dir, "std/builtin/io/Raw.frond")
+                val probe = join_path(dir, "std/core/pack.frond")
                 match Fs.exists(Path.from(probe)).await() {
                     Ok(true) => { return join_path(dir, "std") }
                     _ => {}

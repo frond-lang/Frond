@@ -12,7 +12,9 @@
 //! and `ir/Ir.rs`'s `build_compute_fn_table` references them through `super::Compute::`.
 
 use super::Ir::*;
-use crate::engine::{notify_downstream, prepare_defer_frame_sync, prepare_frame_nodes, switch_subgraph};
+use crate::engine::{
+    notify_downstream, prepare_defer_frame_sync, prepare_frame_nodes, switch_subgraph,
+};
 use crate::value::Value;
 
 // =========================================================================
@@ -95,7 +97,9 @@ pub fn make_error_throw(type_name: &str, msg: &str) -> Value {
         message: msg.to_string(),
         is_error_subtype: true,
     }));
-    Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Err(err_val) }))
+    Value::ref_val(HeapObj::ThrowVal(ThrowValue {
+        payload: ThrowPayload::Err(err_val),
+    }))
 }
 
 /// Constructs a Throw error value for arithmetic errors (divide by zero, shift out of bounds).
@@ -209,7 +213,11 @@ fn array_type_name(arr: &crate::value::ArrayValue) -> String {
         None => TYPE_NAME_ARRAY.to_string(),
         Some(first) => {
             let first_name = reflect_type_name(first);
-            if arr.elements.iter().all(|e| reflect_type_name(e) == first_name) {
+            if arr
+                .elements
+                .iter()
+                .all(|e| reflect_type_name(e) == first_name)
+            {
                 format!("{}[]", first_name)
             } else {
                 TYPE_NAME_ARRAY.to_string()
@@ -226,7 +234,9 @@ fn reflect_type_name(v: &Value) -> String {
         Value::Void => TYPE_NAME_VOID.to_string(),
         Value::Str(_) => TYPE_NAME_STR.to_string(),
         Value::Scalar(value) => value.tag().type_name().to_string(),
-        Value::Record(rec) => crate::sema::Sema::display_type_name(&rec.shape().type_name).to_string(),
+        Value::Record(rec) => {
+            crate::sema::Sema::display_type_name(&rec.shape().type_name).to_string()
+        }
         Value::Ref(r) => match &**r {
             crate::value::HeapObj::Array(arr) => array_type_name(arr),
             crate::value::HeapObj::LazyVal(_) => "Lazy".to_string(),
@@ -254,7 +264,6 @@ fn reflect_type_name(v: &Value) -> String {
         },
     }
 }
-
 
 // =========================================================================
 // compute_fn generation macros — batch-generate type-specialized compute functions.
@@ -311,7 +320,11 @@ pub fn force_input(frame: &mut Frame, global_node: NodeId) -> Value {
 /// values are already forced, so cloning them would only add an `Arc` counter
 /// update for heap-backed values. Lazy inputs retain the existing force path.
 #[inline]
-fn with_forced_input<T>(frame: &mut Frame, global_node: NodeId, read: impl FnOnce(&Value) -> T) -> T {
+fn with_forced_input<T>(
+    frame: &mut Frame,
+    global_node: NodeId,
+    read: impl FnOnce(&Value) -> T,
+) -> T {
     let value = frame.get_value_by_global_ref(global_node);
     if matches!(value, Value::Ref(r) if matches!(&**r, crate::value::HeapObj::LazyVal(_))) {
         return read(&force_input(frame, global_node));
@@ -355,7 +368,9 @@ macro_rules! compute_bin_batch_results {
         }
         let mut dst = vec![0 as $rust; n];
         crate::value::$batch_fn(&mut dst, &a, &b, $op);
-        $locals.iter().zip(dst.iter())
+        $locals
+            .iter()
+            .zip(dst.iter())
             .map(|(&lid, &v)| (lid, Value::$ctor(v)))
             .collect::<Vec<_>>()
     }};
@@ -378,7 +393,9 @@ macro_rules! compute_cmp_batch_results {
         }
         let mut mask = vec![0u8; n];
         crate::value::$batch_fn(&mut mask, &a, &b, $op);
-        $locals.iter().zip(mask.iter())
+        $locals
+            .iter()
+            .zip(mask.iter())
             .map(|(&lid, &m)| (lid, Value::bool_val(m != 0)))
             .collect::<Vec<_>>()
     }};
@@ -399,7 +416,9 @@ macro_rules! compute_unary_batch_results {
         }
         let mut dst = vec![0 as $rust; n];
         crate::value::batch_unaryop(&mut dst, &a, $op);
-        $locals.iter().zip(dst.iter())
+        $locals
+            .iter()
+            .zip(dst.iter())
             .map(|(&lid, &v)| (lid, Value::$ctor(v)))
             .collect::<Vec<_>>()
     }};
@@ -422,61 +441,278 @@ pub fn do_simd_batch(
     let _ = (BinOp::Add, CmpOp::Eq, UnaryOp::Neg); // suppress unused imports
     let graph = &frame.graph;
 
-    if locals.is_empty() { return None; }
+    if locals.is_empty() {
+        return None;
+    }
 
     match info {
-        BatchInfo { tag, op: BatchOp::Bin(op) } => {
+        BatchInfo {
+            tag,
+            op: BatchOp::Bin(op),
+        } => {
             match tag {
-                ValueTag::I32 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, i32, i32, as_i32, batch_binop_i32, op)),
-                ValueTag::I64 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, i64, i64, as_i64, batch_binop_i64, op)),
-                ValueTag::F32 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, f32, f32, as_f32, batch_binop_f32, op)),
-                ValueTag::F64 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, f64, f64, as_f64, batch_binop_f64, op)),
-                ValueTag::I8 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, i8, i8, as_i8, batch_binop, op)),
-                ValueTag::I16 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, i16, i16, as_i16, batch_binop, op)),
-                ValueTag::U8 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, u8, u8, as_u8, batch_binop, op)),
-                ValueTag::U16 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, u16, u16, as_u16, batch_binop, op)),
-                ValueTag::U32 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, u32, u32, as_u32, batch_binop, op)),
-                ValueTag::U64 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, u64, u64, as_u64, batch_binop, op)),
-                ValueTag::I128 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, i128, i128, as_i128, batch_binop, op)),
-                ValueTag::U128 => Some(compute_bin_batch_results!(frame, graph, locals, node_start, u128, u128, as_u128, batch_binop, op)),
-                ValueTag::Isize => Some(compute_bin_batch_results!(frame, graph, locals, node_start, isize, isize_val, as_isize, batch_binop, op)),
-                ValueTag::Usize => Some(compute_bin_batch_results!(frame, graph, locals, node_start, usize, usize_val, as_usize, batch_binop, op)),
+                ValueTag::I32 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    i32,
+                    i32,
+                    as_i32,
+                    batch_binop_i32,
+                    op
+                )),
+                ValueTag::I64 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    i64,
+                    i64,
+                    as_i64,
+                    batch_binop_i64,
+                    op
+                )),
+                ValueTag::F32 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    f32,
+                    f32,
+                    as_f32,
+                    batch_binop_f32,
+                    op
+                )),
+                ValueTag::F64 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    f64,
+                    f64,
+                    as_f64,
+                    batch_binop_f64,
+                    op
+                )),
+                ValueTag::I8 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    i8,
+                    i8,
+                    as_i8,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::I16 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    i16,
+                    i16,
+                    as_i16,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::U8 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    u8,
+                    u8,
+                    as_u8,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::U16 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    u16,
+                    u16,
+                    as_u16,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::U32 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    u32,
+                    u32,
+                    as_u32,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::U64 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    u64,
+                    u64,
+                    as_u64,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::I128 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    i128,
+                    i128,
+                    as_i128,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::U128 => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    u128,
+                    u128,
+                    as_u128,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::Isize => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    isize,
+                    isize_val,
+                    as_isize,
+                    batch_binop,
+                    op
+                )),
+                ValueTag::Usize => Some(compute_bin_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    usize,
+                    usize_val,
+                    as_usize,
+                    batch_binop,
+                    op
+                )),
                 _ => None, // F16/F128/Bool/Char → unsupported, fall back to single-node path
             }
         }
-        BatchInfo { tag, op: BatchOp::Cmp(op) } => {
+        BatchInfo {
+            tag,
+            op: BatchOp::Cmp(op),
+        } => {
             match tag {
-                ValueTag::F32 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, f32, as_f32, batch_cmp_f32, op)),
-                ValueTag::F64 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, f64, as_f64, batch_cmp_f64, op)),
-                ValueTag::I32 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, i32, as_i32, batch_cmp, op)),
-                ValueTag::I64 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, i64, as_i64, batch_cmp, op)),
-                ValueTag::I8 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, i8, as_i8, batch_cmp, op)),
-                ValueTag::I16 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, i16, as_i16, batch_cmp, op)),
-                ValueTag::U8 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, u8, as_u8, batch_cmp, op)),
-                ValueTag::U16 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, u16, as_u16, batch_cmp, op)),
-                ValueTag::U32 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, u32, as_u32, batch_cmp, op)),
-                ValueTag::U64 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, u64, as_u64, batch_cmp, op)),
-                ValueTag::I128 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, i128, as_i128, batch_cmp, op)),
-                ValueTag::U128 => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, u128, as_u128, batch_cmp, op)),
-                ValueTag::Isize => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, isize, as_isize, batch_cmp, op)),
-                ValueTag::Usize => Some(compute_cmp_batch_results!(frame, graph, locals, node_start, usize, as_usize, batch_cmp, op)),
+                ValueTag::F32 => Some(compute_cmp_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    f32,
+                    as_f32,
+                    batch_cmp_f32,
+                    op
+                )),
+                ValueTag::F64 => Some(compute_cmp_batch_results!(
+                    frame,
+                    graph,
+                    locals,
+                    node_start,
+                    f64,
+                    as_f64,
+                    batch_cmp_f64,
+                    op
+                )),
+                ValueTag::I32 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, i32, as_i32, batch_cmp, op
+                )),
+                ValueTag::I64 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, i64, as_i64, batch_cmp, op
+                )),
+                ValueTag::I8 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, i8, as_i8, batch_cmp, op
+                )),
+                ValueTag::I16 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, i16, as_i16, batch_cmp, op
+                )),
+                ValueTag::U8 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, u8, as_u8, batch_cmp, op
+                )),
+                ValueTag::U16 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, u16, as_u16, batch_cmp, op
+                )),
+                ValueTag::U32 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, u32, as_u32, batch_cmp, op
+                )),
+                ValueTag::U64 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, u64, as_u64, batch_cmp, op
+                )),
+                ValueTag::I128 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, i128, as_i128, batch_cmp, op
+                )),
+                ValueTag::U128 => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, u128, as_u128, batch_cmp, op
+                )),
+                ValueTag::Isize => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, isize, as_isize, batch_cmp, op
+                )),
+                ValueTag::Usize => Some(compute_cmp_batch_results!(
+                    frame, graph, locals, node_start, usize, as_usize, batch_cmp, op
+                )),
                 _ => None, // F16/F128/Bool/Char → unsupported
             }
         }
-        BatchInfo { tag, op: BatchOp::Unary(op) } => {
+        BatchInfo {
+            tag,
+            op: BatchOp::Unary(op),
+        } => {
             match tag {
-                ValueTag::I32 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, i32, i32, as_i32, op)),
-                ValueTag::I64 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, i64, i64, as_i64, op)),
-                ValueTag::I8 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, i8, i8, as_i8, op)),
-                ValueTag::I16 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, i16, i16, as_i16, op)),
-                ValueTag::U8 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, u8, u8, as_u8, op)),
-                ValueTag::U16 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, u16, u16, as_u16, op)),
-                ValueTag::U32 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, u32, u32, as_u32, op)),
-                ValueTag::U64 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, u64, u64, as_u64, op)),
-                ValueTag::I128 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, i128, i128, as_i128, op)),
-                ValueTag::U128 => Some(compute_unary_batch_results!(frame, graph, locals, node_start, u128, u128, as_u128, op)),
-                ValueTag::Isize => Some(compute_unary_batch_results!(frame, graph, locals, node_start, isize, isize_val, as_isize, op)),
-                ValueTag::Usize => Some(compute_unary_batch_results!(frame, graph, locals, node_start, usize, usize_val, as_usize, op)),
+                ValueTag::I32 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, i32, i32, as_i32, op
+                )),
+                ValueTag::I64 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, i64, i64, as_i64, op
+                )),
+                ValueTag::I8 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, i8, i8, as_i8, op
+                )),
+                ValueTag::I16 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, i16, i16, as_i16, op
+                )),
+                ValueTag::U8 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, u8, u8, as_u8, op
+                )),
+                ValueTag::U16 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, u16, u16, as_u16, op
+                )),
+                ValueTag::U32 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, u32, u32, as_u32, op
+                )),
+                ValueTag::U64 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, u64, u64, as_u64, op
+                )),
+                ValueTag::I128 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, i128, i128, as_i128, op
+                )),
+                ValueTag::U128 => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, u128, u128, as_u128, op
+                )),
+                ValueTag::Isize => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, isize, isize_val, as_isize, op
+                )),
+                ValueTag::Usize => Some(compute_unary_batch_results!(
+                    frame, graph, locals, node_start, usize, usize_val, as_usize, op
+                )),
                 _ => None, // F16/F128/F32/F64/Bool/Char → unsupported
             }
         }
@@ -738,16 +974,16 @@ macro_rules! impl_float_ops {
 }
 
 // Integer type expansion (12 types × 12 ops = 144 functions)
-impl_int_ops!(i8,    i8,    i8,    as_i8);
-impl_int_ops!(i16,   i16,   i16,   as_i16);
-impl_int_ops!(i32,   i32,   i32,   as_i32);
-impl_int_ops!(i64,   i64,   i64,   as_i64);
-impl_int_ops!(i128,  i128,  i128,  as_i128);
-impl_int_ops!(u8,    u8,    u8,    as_u8);
-impl_int_ops!(u16,   u16,   u16,   as_u16);
-impl_int_ops!(u32,   u32,   u32,   as_u32);
-impl_int_ops!(u64,   u64,   u64,   as_u64);
-impl_int_ops!(u128,  u128,  u128,  as_u128);
+impl_int_ops!(i8, i8, i8, as_i8);
+impl_int_ops!(i16, i16, i16, as_i16);
+impl_int_ops!(i32, i32, i32, as_i32);
+impl_int_ops!(i64, i64, i64, as_i64);
+impl_int_ops!(i128, i128, i128, as_i128);
+impl_int_ops!(u8, u8, u8, as_u8);
+impl_int_ops!(u16, u16, u16, as_u16);
+impl_int_ops!(u32, u32, u32, as_u32);
+impl_int_ops!(u64, u64, u64, as_u64);
+impl_int_ops!(u128, u128, u128, as_u128);
 impl_int_ops!(isize, isize, isize_val, as_isize);
 impl_int_ops!(usize, usize, usize_val, as_usize);
 
@@ -787,7 +1023,11 @@ fn f128_sort_key(bits: u128) -> u128 {
     // Negative (sign=1): flip all bits → maps to [0, 0x7FFF...FFF].
     // Positive (sign=0): set the sign bit → maps to [0x8000...000, 0xFFFF...FFF].
     // This makes -0 < +0 (totalOrder semantics), -Inf < +Inf, etc.
-    if (bits >> 127) != 0 { !bits } else { bits | (1u128 << 127) }
+    if (bits >> 127) != 0 {
+        !bits
+    } else {
+        bits | (1u128 << 127)
+    }
 }
 
 // ---- F128 comparisons (unified via helper to eliminate 6x duplicated NaN-check logic) ----
@@ -796,8 +1036,15 @@ const F128_NONZERO_MASK: u128 = 0x7FFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
 /// Common F128 comparison dispatch: extracts bytes, checks NaN, delegates to `logic`.
 /// `nan_result` is the value returned when either operand is NaN (true for ne, false for all others).
 #[inline]
-fn f128_cmp_with<F>(frame: &mut Frame, node: NodeId, ctx: &EvalContext, nan_result: bool, logic: F) -> Value
-where F: FnOnce(u128, u128) -> bool
+fn f128_cmp_with<F>(
+    frame: &mut Frame,
+    node: NodeId,
+    ctx: &EvalContext,
+    nan_result: bool,
+    logic: F,
+) -> Value
+where
+    F: FnOnce(u128, u128) -> bool,
 {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let a = with_forced_input(frame, inputs[0], Value::as_f128);
@@ -836,13 +1083,15 @@ pub(crate) fn f128_ne_bits(ab: u128, bb: u128) -> bool {
 }
 /// lt: strict totalOrder; equal/both-zero/NaN → false.
 pub(crate) fn f128_lt_bits(ab: u128, bb: u128) -> bool {
-    !f128_is_nan(ab) && !f128_is_nan(bb)
+    !f128_is_nan(ab)
+        && !f128_is_nan(bb)
         && (ab | bb) & F128_NONZERO_MASK != 0
         && f128_sort_key(ab) < f128_sort_key(bb)
 }
 /// gt: strict totalOrder; equal/both-zero/NaN → false.
 pub(crate) fn f128_gt_bits(ab: u128, bb: u128) -> bool {
-    !f128_is_nan(ab) && !f128_is_nan(bb)
+    !f128_is_nan(ab)
+        && !f128_is_nan(bb)
         && (ab | bb) & F128_NONZERO_MASK != 0
         && f128_sort_key(ab) > f128_sort_key(bb)
 }
@@ -940,7 +1189,9 @@ pub fn compute_throw_wrap_err(frame: &mut Frame, node: NodeId, ctx: &EvalContext
         return NodeResult::Return(v);
     }
     // Any value becomes the Err payload directly (the original type is no longer wrapped as an Error record).
-    let throw_val = Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Err(v) }));
+    let throw_val = Value::ref_val(HeapObj::ThrowVal(ThrowValue {
+        payload: ThrowPayload::Err(v),
+    }));
     NodeResult::Return(throw_val)
 }
 
@@ -949,7 +1200,9 @@ pub fn compute_throw_ok(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> V
     use crate::value::{HeapObj, ThrowPayload, ThrowValue};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let val = force_input(frame, inputs[0]);
-    Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Ok(val) }))
+    Value::ref_val(HeapObj::ThrowVal(ThrowValue {
+        payload: ThrowPayload::Ok(val),
+    }))
 }
 
 /// compute_fn: wraps a value as `ThrowVal(Err(v))` (used by the `Err` constructor).
@@ -962,7 +1215,9 @@ pub fn compute_throw_err(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> 
     use crate::value::{HeapObj, ThrowPayload, ThrowValue};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let v = force_input(frame, inputs[0]);
-    Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Err(v) }))
+    Value::ref_val(HeapObj::ThrowVal(ThrowValue {
+        payload: ThrowPayload::Err(v),
+    }))
 }
 
 /// compute_fn (idx 46): the `?` operator (Propagate).
@@ -1011,7 +1266,8 @@ pub fn compute_propagate(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> 
 /// table is needed.
 pub fn compute_dyn_ffi_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let info = graph.dyn_ffi_info_ref(node.0 as usize)
+    let info = graph
+        .dyn_ffi_info_ref(node.0 as usize)
         .expect("compute_dyn_ffi_call: no dyn_ffi_info");
 
     // Use the recorded arg_count to separate real args from the trailing effect dependency.
@@ -1025,28 +1281,34 @@ pub fn compute_dyn_ffi_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
     let mut marshaled = match crate::ffi::Marshal::encode_args(&info.sig, &args) {
         Ok(m) => m,
         Err(e) => {
-            return make_error_throw("FfiError", &e);
+            return make_ffi_error("CallFailed", &e);
         }
     };
 
     // Resolve the symbol address by name (dlsym self-lookup + cache).
     let fn_ptr = match crate::ffi::Symbols::resolve(&info.symbol) {
         Some(ptr) => ptr,
-        None => return make_error_throw(
-            "FfiError",
-            &format!("FFI: symbol '{}' not found (dlsym self-lookup failed)", info.symbol),
-        ),
+        None => {
+            return make_ffi_error(
+                "SymbolNotFound",
+                &format!(
+                    "FFI: symbol '{}' not found (dlsym self-lookup failed)",
+                    info.symbol
+                ),
+            )
+        }
     };
 
     // ABI dynamic call (marshaled must outlive this call for str NULL buffers)
-    let result = match crate::ffi::Abi::CallDynamic::call_dynamic(&info.sig, fn_ptr, &marshaled.slots) {
-        Ok(ret) => {
-            // u8[] out-params: copy C-side mutations back into the array heap objects.
-            crate::ffi::Marshal::apply_writebacks(&mut marshaled);
-            crate::ffi::Marshal::decode_ret(&info.sig.ret, ret)
-        }
-        Err(e) => make_error_throw("FfiError", e),
-    };
+    let result =
+        match crate::ffi::Abi::CallDynamic::call_dynamic(&info.sig, fn_ptr, &marshaled.slots) {
+            Ok(ret) => {
+                // u8[] out-params: copy C-side mutations back into the array heap objects.
+                crate::ffi::Marshal::apply_writebacks(&mut marshaled);
+                crate::ffi::Marshal::decode_ret(&info.sig.ret, ret)
+            }
+            Err(e) => make_ffi_error("CallFailed", e),
+        };
     // Explicitly hold marshaled until after the call completes.
     drop(marshaled);
     result
@@ -1066,7 +1328,38 @@ pub fn compute_dyn_ffi_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
 /// Wraps a value as `ThrowVal(Ok(val))` (mirror of make_error_throw).
 fn make_ok_throw(val: Value) -> Value {
     use crate::value::{HeapObj, ThrowPayload, ThrowValue};
-    Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Ok(val) }))
+    Value::ref_val(HeapObj::ThrowVal(ThrowValue {
+        payload: ThrowPayload::Ok(val),
+    }))
+}
+
+/// Preserve the declared FfiError fields so callers can inspect and match kind.
+fn make_ffi_error(kind: &str, message: &str) -> Value {
+    use crate::value::{HeapObj, RecordRef, RecordShape, ShapeKind, ThrowPayload, ThrowValue};
+
+    fn shape(type_name: &str, constructor: &str, names: &[&str]) -> std::sync::Arc<RecordShape> {
+        let (field_packs, pack_offsets, value_region_bytes) =
+            RecordShape::compute_layout(&vec![crate::value::PACK_VALUE_SLOT; names.len()]);
+        std::sync::Arc::new(RecordShape {
+            type_name: type_name.into(),
+            constructor: constructor.into(),
+            field_names: names.iter().map(|name| Some((*name).into())).collect::<Vec<_>>().into(),
+            kind: ShapeKind::Adt,
+            field_packs,
+            pack_offsets,
+            value_region_bytes,
+            disc: crate::value::ctor_disc(type_name, constructor),
+        })
+    }
+
+    let kind = Value::Record(RecordRef::new(shape("FfiErrorKind", kind, &[]), vec![]));
+    let error = Value::Record(RecordRef::new(
+        shape("FfiError", "FfiError", &["kind", "message"]),
+        vec![kind, Value::str_val(message)],
+    ));
+    Value::ref_val(HeapObj::ThrowVal(ThrowValue {
+        payload: ThrowPayload::Err(error),
+    }))
 }
 
 fn thread_result(result: Result<Value, String>) -> Value {
@@ -1089,7 +1382,9 @@ fn thread_result(result: Result<Value, String>) -> Value {
                 disc: crate::value::ctor_disc("ThreadError", "ThreadError"),
             });
             let error = Value::Record(RecordRef::new(shape, vec![Value::str_from_string(message)]));
-            Value::ref_val(HeapObj::ThrowVal(ThrowValue { payload: ThrowPayload::Err(error) }))
+            Value::ref_val(HeapObj::ThrowVal(ThrowValue {
+                payload: ThrowPayload::Err(error),
+            }))
         }
     }
 }
@@ -1126,18 +1421,48 @@ pub fn compute_thread_is_finished(frame: &mut Frame, node: NodeId, ctx: &EvalCon
 pub fn lib_ret_kind_to_abi(tag: u8) -> crate::ffi::Abi::AbiType {
     use crate::ffi::Abi::AbiType;
     match tag {
-        1 => AbiType::Int { bits: 8, signed: true },
-        2 => AbiType::Int { bits: 16, signed: true },
-        3 => AbiType::Int { bits: 32, signed: true },
-        4 => AbiType::Int { bits: 64, signed: true },
-        5 => AbiType::Int { bits: 8, signed: false },
-        6 => AbiType::Int { bits: 16, signed: false },
-        7 => AbiType::Int { bits: 32, signed: false },
-        8 => AbiType::Int { bits: 64, signed: false },
+        1 => AbiType::Int {
+            bits: 8,
+            signed: true,
+        },
+        2 => AbiType::Int {
+            bits: 16,
+            signed: true,
+        },
+        3 => AbiType::Int {
+            bits: 32,
+            signed: true,
+        },
+        4 => AbiType::Int {
+            bits: 64,
+            signed: true,
+        },
+        5 => AbiType::Int {
+            bits: 8,
+            signed: false,
+        },
+        6 => AbiType::Int {
+            bits: 16,
+            signed: false,
+        },
+        7 => AbiType::Int {
+            bits: 32,
+            signed: false,
+        },
+        8 => AbiType::Int {
+            bits: 64,
+            signed: false,
+        },
         9 => AbiType::Float32,
         10 => AbiType::Float64,
-        11 => AbiType::Int { bits: 8, signed: false },  // bool
-        12 => AbiType::Int { bits: 32, signed: false }, // char
+        11 => AbiType::Int {
+            bits: 8,
+            signed: false,
+        }, // bool
+        12 => AbiType::Int {
+            bits: 32,
+            signed: false,
+        }, // char
         13 => AbiType::Ptr,
         _ => AbiType::Void,
     }
@@ -1147,9 +1472,20 @@ pub fn lib_ret_kind_to_abi(tag: u8) -> crate::ffi::Abi::AbiType {
 /// `lib_ret_kind_to_abi`; returns 0 (void) for anything else.
 pub fn abi_name_to_lib_ret_kind(name: &str) -> u8 {
     match name {
-        "i8" => 1, "i16" => 2, "i32" => 3, "i64" => 4, "isize" => 4,
-        "u8" => 5, "u16" => 6, "u32" => 7, "u64" => 8, "usize" => 8,
-        "f32" => 9, "f64" => 10, "bool" => 11, "char" => 12,
+        "i8" => 1,
+        "i16" => 2,
+        "i32" => 3,
+        "i64" => 4,
+        "isize" => 4,
+        "u8" => 5,
+        "u16" => 6,
+        "u32" => 7,
+        "u64" => 8,
+        "usize" => 8,
+        "f32" => 9,
+        "f64" => 10,
+        "bool" => 11,
+        "char" => 12,
         _ if name.starts_with('*') => 13,
         _ => 0,
     }
@@ -1174,8 +1510,9 @@ fn fnv64(bytes: &[u8]) -> u64 {
 /// Global extraction cache: content hash → extracted temp-file path. Ensures
 /// one write per distinct embedded blob per process (and, because the target
 /// file is hash-named, reuses files left by previous runs).
-static EMBED_CACHE: std::sync::OnceLock<std::sync::Mutex<rustc_hash::FxHashMap<u64, std::path::PathBuf>>> =
-    std::sync::OnceLock::new();
+static EMBED_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<rustc_hash::FxHashMap<u64, std::path::PathBuf>>,
+> = std::sync::OnceLock::new();
 
 /// Extract embedded resource bytes to the temp dir (hash-named, idempotent)
 /// and return the path.
@@ -1214,7 +1551,7 @@ fn open_lib_value(path: &str) -> Value {
                 crate::value::LibValue { shared },
             )))
         }
-        Err(e) => make_error_throw("FfiError", &format!("Lib.open('{}'): {}", path, e)),
+        Err(e) => make_ffi_error("OpenFailed", &format!("Lib.open('{}'): {}", path, e)),
     }
 }
 
@@ -1225,7 +1562,7 @@ pub fn compute_lib_open(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> V
     let path_val = force_input(frame, inputs[0]);
     match input_str(&path_val) {
         Some(path) => open_lib_value(path),
-        None => make_error_throw("FfiError", "Lib.open: path argument is not a str"),
+        None => make_ffi_error("Other", "Lib.open: path argument is not a str"),
     }
 }
 
@@ -1239,7 +1576,7 @@ pub fn compute_lib_embed(_frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
         .expect("compute_lib_embed: no embed_info") as usize;
     let (name, bytes) = match graph.resource(res_idx) {
         Some(r) => r,
-        None => return make_error_throw("FfiError", "Lib.embed: resource missing from artifact"),
+        None => return make_ffi_error("Other", "Lib.embed: resource missing from artifact"),
     };
     let bytes: &[u8] = bytes;
     match extract_embedded(&name, bytes) {
@@ -1247,7 +1584,7 @@ pub fn compute_lib_embed(_frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
             let p = path.to_string_lossy().into_owned();
             open_lib_value(&p)
         }
-        Err(e) => make_error_throw("FfiError", &format!("Lib.embed('{}'): {}", name, e)),
+        Err(e) => make_ffi_error("OpenFailed", &format!("Lib.embed('{}'): {}", name, e)),
     }
 }
 
@@ -1263,21 +1600,27 @@ pub fn compute_lib_lookup(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
 
     let shared = match lib_val.heap_obj() {
         Some(HeapObj::LibVal(LibValue { shared })) => shared.clone(),
-        _ => return make_error_throw("FfiError", "lib.lookup: receiver is not a Lib"),
+        _ => return make_ffi_error("Other", "lib.lookup: receiver is not a Lib"),
     };
     if shared.closed.load(std::sync::atomic::Ordering::SeqCst) {
-        return make_error_throw("FfiError", &format!("lib.lookup: library '{}' is closed", shared.path));
+        return make_ffi_error(
+            "LibClosed",
+            &format!("lib.lookup: library '{}' is closed", shared.path),
+        );
     }
     let (name, sig_str) = match (input_str(&name_val), input_str(&sig_val)) {
         (Some(n), Some(s)) => (n, s),
-        _ => return make_error_throw("FfiError", "lib.lookup: name and args signature must be str"),
+        _ => {
+            return make_ffi_error(
+                "BadSignature",
+                "lib.lookup: name and args signature must be str",
+            )
+        }
     };
-    let ret_tag = graph
-        .lib_ret_kind(node.0 as usize)
-        .unwrap_or(0);
+    let ret_tag = graph.lib_ret_kind(node.0 as usize).unwrap_or(0);
     let sig = match crate::ffi::Abi::parse_arg_sig(sig_str, lib_ret_kind_to_abi(ret_tag)) {
         Ok(s) => s,
-        Err(e) => return make_error_throw("FfiError", &format!("lib.lookup('{}'): {}", name, e)),
+        Err(e) => return make_ffi_error("BadSignature", &format!("lib.lookup('{}'): {}", name, e)),
     };
     match crate::platform::Dylib::symbol(shared.handle, name) {
         Some(addr) => make_ok_throw(Value::ref_val(HeapObj::ForeignFnVal(ForeignFnValue {
@@ -1286,9 +1629,12 @@ pub fn compute_lib_lookup(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
             sig,
             name: name.to_string(),
         }))),
-        None => make_error_throw(
-            "FfiError",
-            &format!("lib.lookup: symbol '{}' not found in '{}'", name, shared.path),
+        None => make_ffi_error(
+            "SymbolNotFound",
+            &format!(
+                "lib.lookup: symbol '{}' not found in '{}'",
+                name, shared.path
+            ),
         ),
     }
 }
@@ -1343,7 +1689,10 @@ pub fn compute_lib_close(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> 
     read_node_inputs!(frame, node, ctx, graph, _n, inputs);
     let lib_val = force_input(frame, inputs[0]);
     if let Some(HeapObj::LibVal(LibValue { shared })) = lib_val.heap_obj() {
-        if !shared.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if !shared
+            .closed
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             crate::platform::Dylib::close(shared.handle);
         }
     }
@@ -1360,37 +1709,45 @@ pub fn compute_ffn_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> V
     let ffn_val = force_input(frame, inputs[0]);
     let ffn = match ffn_val.heap_obj() {
         Some(HeapObj::ForeignFnVal(f)) => f.clone(),
-        _ => return make_error_throw("FfiError", "call: receiver is not a ForeignFn"),
+        _ => return make_ffi_error("Other", "call: receiver is not a ForeignFn"),
     };
     if ffn.shared.closed.load(std::sync::atomic::Ordering::SeqCst) {
-        return make_error_throw(
-            "FfiError",
-            &format!("call '{}': library '{}' is closed", ffn.name, ffn.shared.path),
+        return make_ffi_error(
+            "LibClosed",
+            &format!(
+                "call '{}': library '{}' is closed",
+                ffn.name, ffn.shared.path
+            ),
         );
     }
-    let arg_count = graph
-        .closure_call_arg_count(node.0 as usize)
-        .unwrap_or(0) as usize;
+    let arg_count = graph.closure_call_arg_count(node.0 as usize).unwrap_or(0) as usize;
     let mut args = Vec::with_capacity(arg_count);
     for i in 0..arg_count.min(inputs.len().saturating_sub(1)) {
         args.push(force_input(frame, inputs[i + 1]));
     }
+    // Evaluating an argument can close this library through another alias.
+    if ffn.shared.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        return make_ffi_error(
+            "LibClosed",
+            &format!("call '{}': library '{}' is closed", ffn.name, ffn.shared.path),
+        );
+    }
     let mut marshaled = match crate::ffi::Marshal::encode_args(&ffn.sig, &args) {
         Ok(m) => m,
-        Err(e) => return make_error_throw("FfiError", &format!("call '{}': {}", ffn.name, e)),
+        Err(e) => return make_ffi_error("CallFailed", &format!("call '{}': {}", ffn.name, e)),
     };
-    let result = match crate::ffi::Abi::CallDynamic::call_dynamic(&ffn.sig, ffn.addr, &marshaled.slots) {
-        Ok(ret) => {
-            crate::ffi::Marshal::apply_writebacks(&mut marshaled);
-            let v = crate::ffi::Marshal::decode_ret(&ffn.sig.ret, ret);
-            make_ok_throw(v)
-        }
-        Err(e) => make_error_throw("FfiError", &format!("call '{}': {}", ffn.name, e)),
-    };
+    let result =
+        match crate::ffi::Abi::CallDynamic::call_dynamic(&ffn.sig, ffn.addr, &marshaled.slots) {
+            Ok(ret) => {
+                crate::ffi::Marshal::apply_writebacks(&mut marshaled);
+                let v = crate::ffi::Marshal::decode_ret(&ffn.sig.ret, ret);
+                make_ok_throw(v)
+            }
+            Err(e) => make_ffi_error("CallFailed", &format!("call '{}': {}", ffn.name, e)),
+        };
     drop(marshaled);
     result
 }
-
 
 // =========================================================================
 // Standalone reflect compute_fns (290–291)
@@ -1539,9 +1896,7 @@ pub fn compute_reflect_field_value(frame: &mut Frame, node: NodeId, ctx: &EvalCo
         };
     }
     match v.heap_obj() {
-        Some(crate::value::HeapObj::Array(a)) => {
-            a.get(i as usize).unwrap_or(Value::NULL)
-        }
+        Some(crate::value::HeapObj::Array(a)) => a.get(i as usize).unwrap_or(Value::NULL),
         _ => Value::NULL,
     }
 }
@@ -1686,16 +2041,16 @@ pub fn compute_array_index(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
     }
     let idx = idx_raw as usize;
     if let Some(s) = recv_val.as_str() {
-        return s.chars().nth(idx).map(|c| Value::char_val(c)).unwrap_or_else(|| {
-            panic!("index {} out of bounds (len {})", idx, s.chars().count())
-        });
+        return s
+            .chars()
+            .nth(idx)
+            .map(|c| Value::char_val(c))
+            .unwrap_or_else(|| panic!("index {} out of bounds (len {})", idx, s.chars().count()));
     }
     match recv_val.heap_obj() {
-        Some(crate::value::HeapObj::Array(arr)) => {
-            arr.get(idx).unwrap_or_else(|| {
-                panic!("index {} out of bounds (len {})", idx, arr.len())
-            })
-        }
+        Some(crate::value::HeapObj::Array(arr)) => arr
+            .get(idx)
+            .unwrap_or_else(|| panic!("index {} out of bounds (len {})", idx, arr.len())),
         _ => panic!("index on non-indexable type"),
     }
 }
@@ -1724,9 +2079,7 @@ pub fn compute_slice(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Valu
             let clamped_start = start.min(s.len());
             let clamped_end = end.min(s.len());
             if clamped_start > clamped_end {
-                return make_err(&format!(
-                    "slice start {clamped_start} > end {clamped_end}"
-                ));
+                return make_err(&format!("slice start {clamped_start} > end {clamped_end}"));
             }
             return Value::str_val(&s[clamped_start..clamped_end]);
         }
@@ -1793,7 +2146,10 @@ pub fn compute_str_concat(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
     let make_err = |msg: &str| make_error_throw("TypeError", msg);
     match (lhs.as_str(), rhs.as_str()) {
         (Some(a), Some(b)) => {
-            let total_len = a.len().checked_add(b.len()).expect("string length overflow");
+            let total_len = a
+                .len()
+                .checked_add(b.len())
+                .expect("string length overflow");
             Value::str_from_parts([a, b].into_iter(), total_len)
         }
         _ => make_err("str concat on non-str operand"),
@@ -1822,7 +2178,9 @@ pub fn compute_str_multi_concat(frame: &mut Frame, node: NodeId, ctx: &EvalConte
     for v in &vals {
         match v.as_str() {
             Some(s) => {
-                total_len = total_len.checked_add(s.len()).expect("string length overflow");
+                total_len = total_len
+                    .checked_add(s.len())
+                    .expect("string length overflow");
             }
             None => return make_error_throw("TypeError", "str_multi_concat on non-str operand"),
         }
@@ -1854,15 +2212,22 @@ pub fn compute_str_array_join(frame: &mut Frame, node: NodeId, ctx: &EvalContext
         return make_error_throw("TypeError", "str_array_join: array element is not str");
     }
     let elements = &array.elements;
-    let mut total_len = sep.len().checked_mul(elements.len() - 1).expect("string length overflow");
+    let mut total_len = sep
+        .len()
+        .checked_mul(elements.len() - 1)
+        .expect("string length overflow");
     for element in elements {
         let Some(s) = element.as_str() else {
             return make_error_throw("TypeError", "str_array_join: array element is not str");
         };
-        total_len = total_len.checked_add(s.len()).expect("string length overflow");
+        total_len = total_len
+            .checked_add(s.len())
+            .expect("string length overflow");
     }
     let first = elements[0].as_str().unwrap();
-    let rest = elements[1..].iter().flat_map(|v| [sep, v.as_str().unwrap()]);
+    let rest = elements[1..]
+        .iter()
+        .flat_map(|v| [sep, v.as_str().unwrap()]);
     Value::str_from_parts(std::iter::once(first).chain(rest), total_len)
 }
 
@@ -1890,7 +2255,9 @@ pub fn compute_is_empty(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> V
 /// The slot index is obtained from `graph.global_load_slots[node]`.
 /// Global variables do not depend on the frame chain, so any function can read them correctly.
 pub fn compute_global_load(frame: &mut Frame, node: NodeId, _ctx: &EvalContext) -> Value {
-    let slot = frame.graph.global_load_slot(node.0 as usize)
+    let slot = frame
+        .graph
+        .global_load_slot(node.0 as usize)
         .expect("global_load node has no slot");
     let storage = &frame.graph.global_var_storage;
     let guard = storage[slot as usize].lock().unwrap();
@@ -1907,7 +2274,8 @@ pub fn compute_global_load(frame: &mut Frame, node: NodeId, _ctx: &EvalContext) 
 pub fn compute_global_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let val = force_input(frame, inputs[0]);
-    let slot = graph.global_store_slot(node.0 as usize)
+    let slot = graph
+        .global_store_slot(node.0 as usize)
         .expect("global_store node has no slot");
     let storage = &frame.graph.global_var_storage;
     *storage[slot as usize].lock().unwrap() = Some(val.clone());
@@ -1924,12 +2292,14 @@ pub fn compute_global_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
 pub fn compute_memo_check(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use std::hash::{Hash, Hasher};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let info = graph.memo_info(node.0 as usize)
+    let info = graph
+        .memo_info(node.0 as usize)
         .expect("memo_check node has no MemoInfo");
     let param_count = info.param_count as usize;
     // Build the cache key: hash the parameter values into a u64.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let param_vals: Vec<Value> = inputs[..param_count].iter()
+    let param_vals: Vec<Value> = inputs[..param_count]
+        .iter()
         .map(|&inp| frame.get_value_by_global(inp))
         .collect();
     for val in &param_vals {
@@ -1944,8 +2314,8 @@ pub fn compute_memo_check(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
     };
     static MEMO_SHAPE: std::sync::OnceLock<std::sync::Arc<crate::value::RecordShape>> =
         std::sync::OnceLock::new();
-    let shape = MEMO_SHAPE.get_or_init(|| {
-        {
+    let shape = MEMO_SHAPE
+        .get_or_init(|| {
             let (fp, po, vr) = crate::value::RecordShape::compute_layout(&[0xFF, 0xFF]);
             std::sync::Arc::new(crate::value::RecordShape {
                 type_name: "".into(),
@@ -1957,9 +2327,8 @@ pub fn compute_memo_check(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
                 value_region_bytes: vr,
                 disc: 0,
             })
-        }
-    })
-    .clone();
+        })
+        .clone();
     match hit_val {
         Some(cached) => {
             // Hit: return record(hit=true, value=cached).
@@ -1986,13 +2355,15 @@ pub fn compute_memo_check(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
 pub fn compute_memo_store(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use std::hash::{Hash, Hasher};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let info = graph.memo_info(node.0 as usize)
+    let info = graph
+        .memo_info(node.0 as usize)
         .expect("memo_store node has no MemoInfo");
     let param_count = info.param_count as usize;
     let result_val = force_input(frame, inputs[param_count]);
     // Build the cache key.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let param_vals: Vec<Value> = inputs[..param_count].iter()
+    let param_vals: Vec<Value> = inputs[..param_count]
+        .iter()
         .map(|&inp| frame.get_value_by_global(inp))
         .collect();
     for val in &param_vals {
@@ -2055,12 +2426,11 @@ pub fn compute_record_extend(frame: &mut Frame, node: NodeId, ctx: &EvalContext)
     // state, so derived shapes are cached by pointer key — zero allocation
     // after the first iteration.
     static EXTEND_SHAPES: std::sync::OnceLock<
-        std::sync::Mutex<rustc_hash::FxHashMap<(usize, u32), std::sync::Arc<crate::value::RecordShape>>>,
+        std::sync::Mutex<
+            rustc_hash::FxHashMap<(usize, u32), std::sync::Arc<crate::value::RecordShape>>,
+        >,
     > = std::sync::OnceLock::new();
-    let cache_key = (
-        std::sync::Arc::as_ptr(&base_shape) as usize,
-        node.0 as u32,
-    );
+    let cache_key = (std::sync::Arc::as_ptr(&base_shape) as usize, node.0 as u32);
     let shape = {
         let mut guard = EXTEND_SHAPES
             .get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
@@ -2072,7 +2442,10 @@ pub fn compute_record_extend(frame: &mut Frame, node: NodeId, ctx: &EvalContext)
             let mut names: Vec<Option<Box<str>>> =
                 base_shape.field_names.iter().map(|n| n.clone()).collect();
             for update_name in info.update_names.iter() {
-                if !names.iter().any(|n| n.as_deref() == Some(update_name.as_str())) {
+                if !names
+                    .iter()
+                    .any(|n| n.as_deref() == Some(update_name.as_str()))
+                {
                     names.push(Some(update_name.as_str().into()));
                 }
             }
@@ -2171,7 +2544,8 @@ pub fn compute_atomic_swap(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
     let recv = force_input(frame, inputs[0]);
     let new_val = force_input(frame, inputs[1]);
     match recv.heap_obj() {
-        Some(crate::value::HeapObj::AtomicVal(a)) => a.try_swap(new_val)
+        Some(crate::value::HeapObj::AtomicVal(a)) => a
+            .try_swap(new_val)
             .map(make_ok_throw)
             .unwrap_or_else(|message| make_error_throw("AtomicError", &message)),
         _ => make_ok_throw(Value::VOID),
@@ -2182,13 +2556,18 @@ pub fn compute_atomic_swap(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 ///
 /// Inputs: [Atomic<T>, expected, new]. If the current value equals `expected`,
 /// replaces it with `new` and returns true; otherwise returns false.
-pub fn compute_atomic_compare_exchange(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
+pub fn compute_atomic_compare_exchange(
+    frame: &mut Frame,
+    node: NodeId,
+    ctx: &EvalContext,
+) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let recv = force_input(frame, inputs[0]);
     let expected = force_input(frame, inputs[1]);
     let new_val = force_input(frame, inputs[2]);
     match recv.heap_obj() {
-        Some(crate::value::HeapObj::AtomicVal(a)) => a.try_compare_exchange(&expected, new_val)
+        Some(crate::value::HeapObj::AtomicVal(a)) => a
+            .try_compare_exchange(&expected, new_val)
             .map(Value::bool_val)
             .map(make_ok_throw)
             .unwrap_or_else(|message| make_error_throw("AtomicError", &message)),
@@ -2211,13 +2590,16 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
     let peeked = frame.peek_value_by_global(inputs[0]);
     let forced;
     let val: &Value = match peeked {
-        Some(v) if !matches!(v, Value::Ref(r) if matches!(**r, crate::value::HeapObj::LazyVal(_))) => v,
+        Some(v) if !matches!(v, Value::Ref(r) if matches!(**r, crate::value::HeapObj::LazyVal(_))) => {
+            v
+        }
         _ => {
             forced = force_input(frame, inputs[0]);
             &forced
         }
     };
-    let ctor_name = graph.pattern_ctor_name(node.0 as usize)
+    let ctor_name = graph
+        .pattern_ctor_name(node.0 as usize)
         .expect("pattern ctor match node has no ctor name");
     if val.is_null() {
         // Null gate (Builder attaches inputs[1] when the scrutinee's static
@@ -2228,8 +2610,13 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
         // typevar / untyped field) — keep the warning as fallback diagnostics.
         if n.input_count < 2 {
             let tn = graph.pattern_type_name(node.0 as usize);
-            eprintln!("[ctor-match-null] node={:?} local={:?} ctor={} type={:?}",
-                node, node.0 - frame.node_offset, ctor_name, tn);
+            eprintln!(
+                "[ctor-match-null] node={:?} local={:?} ctor={} type={:?}",
+                node,
+                node.0 - frame.node_offset,
+                ctor_name,
+                tn
+            );
         }
         return Value::bool_val(false);
     }
@@ -2245,7 +2632,10 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
         // compares and an inheritance walk per arm.
         Some(r) if r.shape().kind == crate::value::ShapeKind::Adt => {
             let shape = r.shape();
-            let set = graph.pattern_disc_sets.get(node.0 as usize).map_or(&[][..], Box::as_ref);
+            let set = graph
+                .pattern_disc_sets
+                .get(node.0 as usize)
+                .map_or(&[][..], Box::as_ref);
             if !set.is_empty() {
                 set.contains(&shape.disc)
             } else {
@@ -2266,41 +2656,43 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
             }
         }
         None => match val.heap_obj() {
-            Some(crate::value::HeapObj::ErrorVal(error)) =>
-                error_val_matches_ctor(error, ctor_name, type_name),
+            Some(crate::value::HeapObj::ErrorVal(error)) => {
+                error_val_matches_ctor(error, ctor_name, type_name)
+            }
             Some(crate::value::HeapObj::ThrowVal(tv)) => match &tv.payload {
                 crate::value::ThrowPayload::Ok(_) => ctor_name == CTOR_OK,
-            crate::value::ThrowPayload::Err(payload) => {
-                if ctor_name == CTOR_ERR || ctor_name == CTOR_ERR_ALT {
-                    true
-                } else {
-                    // User error-type constructor pattern (e.g. a `MyErr(e)` arm on
-                    // Throw<T, MyErr>): match against the THROWN PAYLOAD's constructor
-                    // (consistent with `Error(v)` arms, whose sub-patterns bind the
-                    // payload). Without this, any error arm not spelled Error/Err
-                    // could never match at runtime and fell into the fallback panic.
-                    match payload.as_record() {
-                        // User error-type constructor payload (e.g. a
-                        // `MyErr(e)` arm on Throw<T, MyErr>): match the
-                        // payload record's constructor/type via its shape.
-                        Some(r) => {
-                            let shape = r.shape();
-                            if shape.kind == crate::value::ShapeKind::Adt {
-                                shape.constructor.as_ref() == ctor_name
-                                    && type_name.map_or(true, |tn| shape.type_name.as_ref() == tn)
-                            } else {
-                                let tn = shape.type_name.as_ref();
-                                match type_name {
-                                    Some(want) => tn == want,
-                                    None => tn == ctor_name,
+                crate::value::ThrowPayload::Err(payload) => {
+                    if ctor_name == CTOR_ERR || ctor_name == CTOR_ERR_ALT {
+                        true
+                    } else {
+                        // User error-type constructor pattern (e.g. a `MyErr(e)` arm on
+                        // Throw<T, MyErr>): match against the THROWN PAYLOAD's constructor
+                        // (consistent with `Error(v)` arms, whose sub-patterns bind the
+                        // payload). Without this, any error arm not spelled Error/Err
+                        // could never match at runtime and fell into the fallback panic.
+                        match payload.as_record() {
+                            // User error-type constructor payload (e.g. a
+                            // `MyErr(e)` arm on Throw<T, MyErr>): match the
+                            // payload record's constructor/type via its shape.
+                            Some(r) => {
+                                let shape = r.shape();
+                                if shape.kind == crate::value::ShapeKind::Adt {
+                                    shape.constructor.as_ref() == ctor_name
+                                        && type_name
+                                            .map_or(true, |tn| shape.type_name.as_ref() == tn)
+                                } else {
+                                    let tn = shape.type_name.as_ref();
+                                    match type_name {
+                                        Some(want) => tn == want,
+                                        None => tn == ctor_name,
+                                    }
                                 }
                             }
+                            None => false,
                         }
-                        None => false,
                     }
                 }
-            }
-        },
+            },
             _ => false,
         },
     };
@@ -2316,16 +2708,20 @@ pub fn compute_pattern_ctor_match(frame: &mut Frame, node: NodeId, ctx: &EvalCon
 pub fn compute_pattern_adt_field_get(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let val = force_input(frame, inputs[0]);
-    let idx = graph.pattern_field_index(node.0 as usize)
-        .expect("pattern adt field get node has no field index")
-        as usize;
+    let idx = graph
+        .pattern_field_index(node.0 as usize)
+        .expect("pattern adt field get node has no field index") as usize;
     if let Some(r) = val.as_record() {
         if idx == 0 && graph.pattern_type_name(node.0 as usize) == Some(CTOR_ERR) {
             return val.record_field_get("message").unwrap_or(Value::VOID);
         }
         // Records/Adts/Newtypes share the single-block tail; Newtype's
         // single field is fields()[0].
-        return if idx < r.field_count() { r.field(idx) } else { Value::VOID };
+        return if idx < r.field_count() {
+            r.field(idx)
+        } else {
+            Value::VOID
+        };
     }
     match val.heap_obj() {
         Some(crate::value::HeapObj::ErrorVal(error)) => error_val_pattern_field(error, idx),
@@ -2363,24 +2759,43 @@ mod runtime_error_pattern_tests {
     fn runtime_error_matches_its_concrete_type_and_error_base() {
         let error = arithmetic_error();
         assert!(error_val_matches_ctor(&error, CTOR_ERR, Some(CTOR_ERR)));
-        assert!(error_val_matches_ctor(&error, "ArithmeticError", Some("ArithmeticError")));
+        assert!(error_val_matches_ctor(
+            &error,
+            "ArithmeticError",
+            Some("ArithmeticError")
+        ));
         assert!(error_val_matches_ctor(
             &error,
             "ArithmeticError",
             Some("std.core.error.Error.ArithmeticError"),
         ));
-        assert!(!error_val_matches_ctor(&error, "FieldError", Some("FieldError")));
-        assert!(!error_val_matches_ctor(&error, CTOR_ERR_ALT, Some(CTOR_ERR_ALT)));
+        assert!(!error_val_matches_ctor(
+            &error,
+            "FieldError",
+            Some("FieldError")
+        ));
+        assert!(!error_val_matches_ctor(
+            &error,
+            CTOR_ERR_ALT,
+            Some(CTOR_ERR_ALT)
+        ));
     }
 
     #[test]
     fn runtime_error_patterns_extract_the_message_only() {
         let error = arithmetic_error();
-        assert_eq!(error_val_pattern_field(&error, 0).as_str(), Some("integer divide by zero"));
+        assert_eq!(
+            error_val_pattern_field(&error, 0).as_str(),
+            Some("integer divide by zero")
+        );
         assert!(error_val_pattern_field(&error, 1).is_void());
-        let value = crate::value::HeapObj::ErrorVal(error).field_get("message").unwrap();
+        let value = crate::value::HeapObj::ErrorVal(error)
+            .field_get("message")
+            .unwrap();
         assert_eq!(value.as_str(), Some("integer divide by zero"));
-        assert!(crate::value::HeapObj::ErrorVal(arithmetic_error()).field_get("unknown").is_none());
+        assert!(crate::value::HeapObj::ErrorVal(arithmetic_error())
+            .field_get("unknown")
+            .is_none());
     }
 }
 
@@ -2405,7 +2820,11 @@ pub fn compute_pattern_str_eq(frame: &mut Frame, node: NodeId, ctx: &EvalContext
 /// Returns `false` when an operand is not a str (for Eq/Le/Ge), or returns
 /// `false` without panicking under `Ord` semantics.
 /// Uses `Str.compare` (`Ordering`) to avoid redundant allocations.
-fn str_compare_operands(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Option<std::cmp::Ordering> {
+fn str_compare_operands(
+    frame: &mut Frame,
+    node: NodeId,
+    ctx: &EvalContext,
+) -> Option<std::cmp::Ordering> {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let lhs = force_input(frame, inputs[0]);
     let rhs = force_input(frame, inputs[1]);
@@ -2432,11 +2851,17 @@ pub fn compute_gt_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Val
 }
 
 pub fn compute_le_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    Value::bool_val(matches!(str_compare_operands(frame, node, ctx), Some(std::cmp::Ordering::Less) | Some(std::cmp::Ordering::Equal)))
+    Value::bool_val(matches!(
+        str_compare_operands(frame, node, ctx),
+        Some(std::cmp::Ordering::Less) | Some(std::cmp::Ordering::Equal)
+    ))
 }
 
 pub fn compute_ge_str(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
-    Value::bool_val(matches!(str_compare_operands(frame, node, ctx), Some(std::cmp::Ordering::Greater) | Some(std::cmp::Ordering::Equal)))
+    Value::bool_val(matches!(
+        str_compare_operands(frame, node, ctx),
+        Some(std::cmp::Ordering::Greater) | Some(std::cmp::Ordering::Equal)
+    ))
 }
 
 /// compute_fn: generic type conversion — any value → str (idx 277).
@@ -2528,28 +2953,88 @@ pub(crate) fn cast_scalar_value(val: &Value, target_tag: crate::value::ValueTag)
         Value::Scalar(value) if matches!(value.tag(), ValueTag::F16 | ValueTag::F32 | ValueTag::F64 | ValueTag::F128)
     );
     // Read the source value uniformly as f64: floats use `as_float_f64`, integers use `as_int_i128 as f64`.
-    let src_f64 = if src_is_float { val.as_float_f64() } else { val.as_int_i128() as f64 };
+    let src_f64 = if src_is_float {
+        val.as_float_f64()
+    } else {
+        val.as_int_i128() as f64
+    };
 
     match target_tag {
-        ValueTag::I8 => Value::i8(if src_is_float { src_f64 as i8 } else { val.as_i8() }),
-        ValueTag::I16 => Value::i16(if src_is_float { src_f64 as i16 } else { val.as_i16() }),
-        ValueTag::I32 => Value::i32(if src_is_float { src_f64 as i32 } else { val.as_i32() }),
-        ValueTag::I64 => Value::i64(if src_is_float { src_f64 as i64 } else { val.as_i64() }),
-        ValueTag::I128 => Value::i128(if src_is_float { src_f64 as i128 } else { val.as_i128() }),
-        ValueTag::U8 => Value::u8(if src_is_float { src_f64 as u8 } else { val.as_u8() }),
-        ValueTag::U16 => Value::u16(if src_is_float { src_f64 as u16 } else { val.as_u16() }),
-        ValueTag::U32 => Value::u32(if src_is_float { src_f64 as u32 } else { val.as_u32() }),
-        ValueTag::U64 => Value::u64(if src_is_float { src_f64 as u64 } else { val.as_u64() }),
-        ValueTag::U128 => Value::u128(if src_is_float { src_f64 as u128 } else { val.as_u128() }),
-        ValueTag::Isize => Value::isize_val(if src_is_float { src_f64 as isize } else { val.as_isize() }),
-        ValueTag::Usize => Value::usize_val(if src_is_float { src_f64 as usize } else { val.as_usize() }),
+        ValueTag::I8 => Value::i8(if src_is_float {
+            src_f64 as i8
+        } else {
+            val.as_i8()
+        }),
+        ValueTag::I16 => Value::i16(if src_is_float {
+            src_f64 as i16
+        } else {
+            val.as_i16()
+        }),
+        ValueTag::I32 => Value::i32(if src_is_float {
+            src_f64 as i32
+        } else {
+            val.as_i32()
+        }),
+        ValueTag::I64 => Value::i64(if src_is_float {
+            src_f64 as i64
+        } else {
+            val.as_i64()
+        }),
+        ValueTag::I128 => Value::i128(if src_is_float {
+            src_f64 as i128
+        } else {
+            val.as_i128()
+        }),
+        ValueTag::U8 => Value::u8(if src_is_float {
+            src_f64 as u8
+        } else {
+            val.as_u8()
+        }),
+        ValueTag::U16 => Value::u16(if src_is_float {
+            src_f64 as u16
+        } else {
+            val.as_u16()
+        }),
+        ValueTag::U32 => Value::u32(if src_is_float {
+            src_f64 as u32
+        } else {
+            val.as_u32()
+        }),
+        ValueTag::U64 => Value::u64(if src_is_float {
+            src_f64 as u64
+        } else {
+            val.as_u64()
+        }),
+        ValueTag::U128 => Value::u128(if src_is_float {
+            src_f64 as u128
+        } else {
+            val.as_u128()
+        }),
+        ValueTag::Isize => Value::isize_val(if src_is_float {
+            src_f64 as isize
+        } else {
+            val.as_isize()
+        }),
+        ValueTag::Usize => Value::usize_val(if src_is_float {
+            src_f64 as usize
+        } else {
+            val.as_usize()
+        }),
         ValueTag::F16 => Value::f16(crate::value::F16::from_f64(src_f64)),
         ValueTag::F32 => Value::f32(src_f64 as f32),
         ValueTag::F64 => Value::f64(src_f64),
         // Use the precise `as_f128()` accessor: integer sources go through from_i128/from_u128, float sources go through to_f64 (already precisely rounded).
         ValueTag::F128 => Value::f128(val.as_f128()),
-        ValueTag::Bool => Value::bool_val(if src_is_float { src_f64 != 0.0 } else { val.as_int_i128() != 0 }),
-        ValueTag::Char => Value::char_val(char_from_u32_or_nul(if src_is_float { src_f64 as u32 } else { val.as_int_i128() as u32 })),
+        ValueTag::Bool => Value::bool_val(if src_is_float {
+            src_f64 != 0.0
+        } else {
+            val.as_int_i128() != 0
+        }),
+        ValueTag::Char => Value::char_val(char_from_u32_or_nul(if src_is_float {
+            src_f64 as u32
+        } else {
+            val.as_int_i128() as u32
+        })),
         _ => unreachable!("non-scalar target_tag {:?} in cast", target_tag),
     }
 }
@@ -2591,26 +3076,40 @@ pub fn compute_cast_array(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
     // Same-tag fast path (also covers empty arrays): value passes through.
     let same_tag = match &arr.scalar_soa {
         Some(column) => column.tag() == target_tag || arr.is_empty(),
-        None => arr.elements.first().is_none_or(|e| e.scalar_tag() == Some(target_tag)),
+        None => arr
+            .elements
+            .first()
+            .is_none_or(|e| e.scalar_tag() == Some(target_tag)),
     };
     if same_tag {
         return val;
     }
-    let converted = arr.scalar_soa.as_ref()
+    let converted = arr
+        .scalar_soa
+        .as_ref()
         .and_then(|column| column.cast_integers(target_tag))
         .unwrap_or_else(|| cast_array_elements(arr, target_tag));
     Value::ref_val(HeapObj::Array(ArrayValue {
-        elements: Vec::new(), fixed_size: arr.fixed_size,
-        elem_is_ref: false, scalar_soa: Some(converted),
+        elements: Vec::new(),
+        fixed_size: arr.fixed_size,
+        elem_is_ref: false,
+        scalar_soa: Some(converted),
     }))
 }
 
-fn cast_array_elements(arr: &crate::value::ArrayValue, target_tag: crate::value::ValueTag) -> crate::value::ScalarSoA {
+fn cast_array_elements(
+    arr: &crate::value::ArrayValue,
+    target_tag: crate::value::ValueTag,
+) -> crate::value::ScalarSoA {
     use crate::value::{ScalarSoA, ValueTag};
     let values = (0..arr.len()).map(|i| arr.get(i).unwrap());
     macro_rules! column {
         ($tag:ident, $read:ident) => {
-            ScalarSoA::$tag(values.map(|v| cast_scalar_value(&v, ValueTag::$tag).$read()).collect())
+            ScalarSoA::$tag(
+                values
+                    .map(|v| cast_scalar_value(&v, ValueTag::$tag).$read())
+                    .collect(),
+            )
         };
     }
     match target_tag {
@@ -2629,15 +3128,31 @@ fn cast_array_elements(arr: &crate::value::ArrayValue, target_tag: crate::value:
         ValueTag::Bool => column!(Bool, as_bool),
         ValueTag::F64 => column!(F64, as_f64),
         ValueTag::F128 => column!(F128, as_f128),
-        ValueTag::Char => ScalarSoA::Char(values.map(|v| cast_scalar_value(&v, target_tag).as_char() as u32).collect()),
-        ValueTag::F16 => ScalarSoA::F16(values.map(|v| {
-            let Value::Scalar(scalar) = cast_scalar_value(&v, ValueTag::F16) else { unreachable!() };
-            unsafe { scalar.f16_val }
-        }).collect()),
-        ValueTag::F32 => ScalarSoA::F32(values.map(|v| {
-            let Value::Scalar(scalar) = cast_scalar_value(&v, ValueTag::F32) else { unreachable!() };
-            unsafe { scalar.f32_val }
-        }).collect()),
+        ValueTag::Char => ScalarSoA::Char(
+            values
+                .map(|v| cast_scalar_value(&v, target_tag).as_char() as u32)
+                .collect(),
+        ),
+        ValueTag::F16 => ScalarSoA::F16(
+            values
+                .map(|v| {
+                    let Value::Scalar(scalar) = cast_scalar_value(&v, ValueTag::F16) else {
+                        unreachable!()
+                    };
+                    unsafe { scalar.f16_val }
+                })
+                .collect(),
+        ),
+        ValueTag::F32 => ScalarSoA::F32(
+            values
+                .map(|v| {
+                    let Value::Scalar(scalar) = cast_scalar_value(&v, ValueTag::F32) else {
+                        unreachable!()
+                    };
+                    unsafe { scalar.f32_val }
+                })
+                .collect(),
+        ),
         _ => unreachable!("non-scalar array cast target"),
     }
 }
@@ -2658,7 +3173,8 @@ pub fn compute_cast_scalar(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
     if val.is_null() {
         return Value::Null;
     }
-    let target_ty = graph.cast_target_type(node.0 as usize)
+    let target_ty = graph
+        .cast_target_type(node.0 as usize)
         .expect("cast_scalar node has no target type");
 
     let target_tag = match ValueTag::from_name(target_ty) {
@@ -2690,8 +3206,15 @@ pub fn compute_non_null_assert(frame: &mut Frame, node: NodeId, ctx: &EvalContex
     let v = force_input(frame, inputs[0]);
     if v.is_null() {
         let sg = &graph.subgraphs[frame.subgraph_id.0 as usize];
-        let name = graph.sg_names.get(sg.function_id as usize).map(String::as_str).unwrap_or("");
-        panic!("non-null assertion failed: value is null in {name} (function {}, node {})", sg.function_id, node.0);
+        let name = graph
+            .sg_names
+            .get(sg.function_id as usize)
+            .map(String::as_str)
+            .unwrap_or("");
+        panic!(
+            "non-null assertion failed: value is null in {name} (function {}, node {})",
+            sg.function_id, node.0
+        );
     }
     v
 }
@@ -2787,7 +3310,11 @@ pub fn compute_deref_read(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
             }
             crate::value::HeapObj::GlobalSlotRef { slot } => {
                 let storage = &graph.global_var_storage;
-                return storage[*slot as usize].lock().unwrap().clone().unwrap_or(Value::NULL);
+                return storage[*slot as usize]
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or(Value::NULL);
             }
             _ => {}
         }
@@ -2797,15 +3324,17 @@ pub fn compute_deref_read(frame: &mut Frame, node: NodeId, ctx: &EvalContext) ->
         Some(crate::value::HeapObj::Cell(c)) => c.get(),
         // Place refs read their location LIVE (SoA-aware for arrays), so
         // container mutations between ref creation and read are observed.
-        Some(crate::value::HeapObj::ArrayElemRef { arr, idx }) => {
-            place_read_array_elem(arr, idx)
-        }
+        Some(crate::value::HeapObj::ArrayElemRef { arr, idx }) => place_read_array_elem(arr, idx),
         Some(crate::value::HeapObj::RecordFieldRef { rec, field }) => {
             place_read_record_field(rec, field)
         }
         Some(crate::value::HeapObj::GlobalSlotRef { slot }) => {
             let storage = &graph.global_var_storage;
-            storage[*slot as usize].lock().unwrap().clone().unwrap_or(Value::NULL)
+            storage[*slot as usize]
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(Value::NULL)
         }
         _ => v,
     }
@@ -2819,9 +3348,9 @@ fn place_read_array_elem(arr: &Value, idx: &Value) -> Value {
         panic!("index {} out of bounds (negative index)", idx_raw);
     }
     match arr.heap_obj() {
-        Some(crate::value::HeapObj::Array(a)) => a.get(idx_raw as usize).unwrap_or_else(|| {
-            panic!("index {} out of bounds (len {})", idx_raw, a.len())
-        }),
+        Some(crate::value::HeapObj::Array(a)) => a
+            .get(idx_raw as usize)
+            .unwrap_or_else(|| panic!("index {} out of bounds (len {})", idx_raw, a.len())),
         _ => panic!("place ref: index on non-array value"),
     }
 }
@@ -2894,7 +3423,6 @@ pub fn compute_deref_write(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
     new_val
 }
 
-
 /// compute_fn: record field assignment (in-place mutation of a RecordValue's
 /// field; returns void).
 ///
@@ -2904,7 +3432,8 @@ pub fn compute_deref_write(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
 pub fn compute_record_field_set(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let new_value = force_input(frame, inputs[1]);
-    let field_name = graph.field_set_name(node.0 as usize)
+    let field_name = graph
+        .field_set_name(node.0 as usize)
         .expect("field set node has no field name");
     // &self semantics: mutate the Arc's underlying HeapObj directly, so the
     // change is visible to all owners. This is critical for iterator-style
@@ -3192,12 +3721,14 @@ pub fn compute_call_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
         let recv_val = force_input(frame, inputs[0]);
 
         let (target_sg, upvalues): (SubGraphId, Vec<Value>) =
-        if let Some(rec) = recv_val.as_record() {
-            // Concrete record/ADT passed as a trait-typed parameter: use the
-            // vtable_fallback_dispatch table to statically resolve the method subgraph
-            // by the value's type_name (from the shared shape).
-            let type_name: &str = rec.shape().type_name.as_ref();
-            let found = graph.vtable_fallback_dispatch.iter()
+            if let Some(rec) = recv_val.as_record() {
+                // Concrete record/ADT passed as a trait-typed parameter: use the
+                // vtable_fallback_dispatch table to statically resolve the method subgraph
+                // by the value's type_name (from the shared shape).
+                let type_name: &str = rec.shape().type_name.as_ref();
+                let found = graph
+                    .vtable_fallback_dispatch
+                    .iter()
                     .find(|((mi, tn), _)| *mi == method_idx && tn.as_ref() == type_name)
                     .map(|(_, sg)| *sg);
                 match found {
@@ -3220,26 +3751,26 @@ pub fn compute_call_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
                             closure_val: None,
                         });
                     }
-                None => {
-                    return NodeResult::Value(crate::value::Value::NULL);
-                }
-            }
-        } else {
-            match recv_val.heap_obj() {
-                Some(crate::value::HeapObj::TraitVal(tv)) => {
-                    let idx = method_idx as usize;
-                    match tv.method_values.get(idx).and_then(|v| v.heap_obj()) {
-                        Some(crate::value::HeapObj::Closure(c)) => {
-                            (SubGraphId(c.func_id), c.upvalues.clone())
-                        }
-                        _ => panic!("vtable method_idx {} is not a Closure", method_idx),
+                    None => {
+                        return NodeResult::Value(crate::value::Value::NULL);
                     }
                 }
-                _ => {
-                    return NodeResult::Value(crate::value::Value::NULL);
+            } else {
+                match recv_val.heap_obj() {
+                    Some(crate::value::HeapObj::TraitVal(tv)) => {
+                        let idx = method_idx as usize;
+                        match tv.method_values.get(idx).and_then(|v| v.heap_obj()) {
+                            Some(crate::value::HeapObj::Closure(c)) => {
+                                (SubGraphId(c.func_id), c.upvalues.clone())
+                            }
+                            _ => panic!("vtable method_idx {} is not a Closure", method_idx),
+                        }
+                    }
+                    _ => {
+                        return NodeResult::Value(crate::value::Value::NULL);
+                    }
                 }
-            }
-        };
+            };
 
         let is_async = graph.subgraphs[target_sg.0 as usize].has_suspend;
         let arity = (graph.subgraphs[target_sg.0 as usize].param_count as usize)
@@ -3278,8 +3809,9 @@ pub fn compute_gate_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
         .expect("Gate node has no branches");
 
     // Read the condition value.
-    let cond = frame.get_value_by_global_ref(branches.condition_input).as_bool();
-
+    let cond = frame
+        .get_value_by_global_ref(branches.condition_input)
+        .as_bool();
 
     // Select a branch (borrowed — no branch-inputs clone per Gate execution).
     let (target_sg, branch_inputs) = branches
@@ -3296,7 +3828,6 @@ pub fn compute_gate_launch(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
         .take(param_count)
         .map(|&n| frame.get_value_by_global(n))
         .collect();
-
 
     let gate_node_local = NodeId(node.0.wrapping_sub(frame.node_offset));
 
@@ -3353,9 +3884,9 @@ pub fn compute_await(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Node
 pub fn compute_channel_create(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let capacity = with_forced_input(frame, inputs[0], Value::as_usize);
-    Value::ref_val(crate::value::HeapObj::ChannelVal(
-        std::sync::Arc::new(crate::value::ChannelValue::new(capacity)),
-    ))
+    Value::ref_val(crate::value::HeapObj::ChannelVal(std::sync::Arc::new(
+        crate::value::ChannelValue::new(capacity),
+    )))
 }
 
 /// Send publishes readiness to the subscribed engines. Returning a normal
@@ -3381,7 +3912,9 @@ pub fn compute_channel_send(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
 pub fn compute_channel_close(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let ch_val = force_input(frame, inputs[0]);
-    let ch = ch_val.heap_obj().and_then(|h| h.channel())
+    let ch = ch_val
+        .heap_obj()
+        .and_then(|h| h.channel())
         .expect("close on non-channel value");
     ch.close();
     Value::VOID
@@ -3395,7 +3928,8 @@ pub fn compute_channel_close(frame: &mut Frame, node: NodeId, ctx: &EvalContext)
 pub fn compute_closure_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use crate::value::{Cell, Closure, HeapObj};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let info = graph.closure_info(node.0 as usize)
+    let info = graph
+        .closure_info(node.0 as usize)
         .expect("closure construct node has no ClosureInfo");
     // Wrap each upvalue in a Cell so that escaping closures (cross-function
     // calls) can persist upvalue mutations via the Cell's interior mutability.
@@ -3404,7 +3938,11 @@ pub fn compute_closure_construct(frame: &mut Frame, node: NodeId, ctx: &EvalCont
         .map(|&in_node| frame.get_value_by_global(in_node))
         .map(|v| Value::ref_val(HeapObj::Cell(Cell::new(v))))
         .collect();
-    let cell_bits = if upvalues.len() >= 8 { 0xFF } else { (1u8 << upvalues.len()) - 1 };
+    let cell_bits = if upvalues.len() >= 8 {
+        0xFF
+    } else {
+        (1u8 << upvalues.len()) - 1
+    };
     Value::ref_val(HeapObj::Closure(Closure {
         func_id: info.subgraph_id.0,
         arity: info.arity,
@@ -3470,7 +4008,8 @@ pub fn compute_trait_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContex
 pub fn compute_lazy_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use crate::value::{Closure, HeapObj, LazyValue};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let info = graph.lazy_construct_info(node.0 as usize)
+    let info = graph
+        .lazy_construct_info(node.0 as usize)
         .expect("lazy construct node has no LazyConstructInfo");
 
     // Collect upvalues from `inputs` into a Closure (used when the thunk is first forced).
@@ -3535,7 +4074,9 @@ pub fn force_lazy_value_sync(caller_frame: &mut Frame, lazy_val: &Value) -> Valu
 
     // Take the thunk Closure.
     let closure = {
-        let HeapObj::LazyVal(lazy) = &**arc else { return lazy_val.clone() };
+        let HeapObj::LazyVal(lazy) = &**arc else {
+            return lazy_val.clone();
+        };
         match &lazy.data {
             Some(v) => match v.heap_obj() {
                 Some(HeapObj::Closure(c)) => c.clone(),
@@ -3575,7 +4116,8 @@ pub fn force_lazy_value_sync(caller_frame: &mut Frame, lazy_val: &Value) -> Valu
 
     // Cache the result in the LazyValue (updated via the Mutex/AtomicBool's interior mutability).
     if let HeapObj::LazyVal(lazy) = &**arc {
-        lazy.forced.store(true, std::sync::atomic::Ordering::Relaxed);
+        lazy.forced
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         *lazy.cached.lock().unwrap() = Some(result.clone());
     }
 
@@ -3595,7 +4137,12 @@ fn reset_loop_frame_for_next_iteration(frame: &mut Frame, graph: &DataFlowGraph)
     let loop_sg_id = frame.subgraph_id;
     let (loop_kind, cond_node, return_node, iter_next_node) = {
         let sg = &graph.subgraphs[loop_sg_id.0 as usize];
-        (sg.loop_kind, sg.cond_node, sg.return_node, sg.iter_next_node)
+        (
+            sg.loop_kind,
+            sg.cond_node,
+            sg.return_node,
+            sg.iter_next_node,
+        )
     };
     let loop_offset = frame.node_offset;
 
@@ -3643,8 +4190,7 @@ fn reset_loop_frame_for_next_iteration(frame: &mut Frame, graph: &DataFlowGraph)
             if graph.node(cond_node.0 as usize).kind == NodeKind::Const {
                 if let Some(cv) = graph.const_value(cond_node.0 as usize) {
                     let handle = cv.to_value(graph.string_pool_slice());
-                    let consumer_count =
-                        graph.downstream_count(cond_node.0 as usize);
+                    let consumer_count = graph.downstream_count(cond_node.0 as usize);
                     frame.set_value(cond_local, handle, consumer_count);
                 }
             }
@@ -3775,7 +4321,8 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
                 let target_loop_kind = graph.subgraphs[pending.target_sg.0 as usize].loop_kind;
 
                 // LoopBody: loop-body reuse is not supported (thunks should not contain loops); fall back to a normal call.
-                let (child_start, child_end) = graph.subgraphs[pending.target_sg.0 as usize].node_range;
+                let (child_start, child_end) =
+                    graph.subgraphs[pending.target_sg.0 as usize].node_range;
                 let child_count = (child_end.0 - child_start.0) as usize;
                 let mut child_frame = Frame::new(
                     LOOPBODY_FALLBACK_FRAME_ID,
@@ -3787,7 +4334,8 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
 
                 // Inject arguments.
                 let child_offset = child_start.0 as usize;
-                let child_param_count = graph.subgraphs[pending.target_sg.0 as usize].param_count as usize;
+                let child_param_count =
+                    graph.subgraphs[pending.target_sg.0 as usize].param_count as usize;
                 for (i, arg) in pending.args.iter().enumerate().take(child_param_count) {
                     let lid = NodeId(i as u32);
                     let cc = graph.downstream_count(child_offset + i);
@@ -3798,7 +4346,10 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
                 // Set up the frame-chain pointers.
                 let same_function = graph.subgraphs[frame.subgraph_id.0 as usize].function_id
                     == graph.subgraphs[pending.target_sg.0 as usize].function_id
-                    && !pending.closure_val.as_ref().and_then(Value::heap_obj)
+                    && !pending
+                        .closure_val
+                        .as_ref()
+                        .and_then(Value::heap_obj)
                         .is_some_and(crate::value::HeapObj::is_detached_closure);
                 child_frame.parent_frame_ptr = if same_function {
                     frame as *mut Frame
@@ -3822,7 +4373,11 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
 
                 // Inject the return value into the current frame.
                 let consumer_count = graph.downstream_count(graph_node_id.0 as usize);
-                frame.set_value(pending.call_node_local, child_result.clone(), consumer_count);
+                frame.set_value(
+                    pending.call_node_local,
+                    child_result.clone(),
+                    consumer_count,
+                );
 
                 // Bug #65: do NOT unconditionally propagate ThrowVal(Err) as a Return
                 // signal here. A function call returning a Throw value is *data* that
@@ -3882,7 +4437,13 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
                     }
                 }
 
-                notify_downstream(frame, graph, pending.call_node_local, graph_node_id, NodeId(node_start));
+                notify_downstream(
+                    frame,
+                    graph,
+                    pending.call_node_local,
+                    graph_node_id,
+                    NodeId(node_start),
+                );
             }
             NodeResult::Return(v) => {
                 frame.control_signal = ControlSignal::Return(v);
@@ -3897,9 +4458,7 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
                 continue;
             }
             // Not supported on the sync path: async/await, channel/timer, select.
-            NodeResult::Await(_)
-            | NodeResult::Cancel(_)
-            | NodeResult::SelectWait(_) => {
+            NodeResult::Await(_) | NodeResult::Cancel(_) | NodeResult::SelectWait(_) => {
                 return Value::NULL;
             }
         }
@@ -3915,7 +4474,8 @@ fn run_frame_sync_inner(frame: &mut Frame, graph: &DataFlowGraph) -> Value {
 pub fn compute_partial_construct(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> Value {
     use crate::value::{HeapObj, PartialApplication};
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
-    let info = graph.partial_info(node.0 as usize)
+    let info = graph
+        .partial_info(node.0 as usize)
         .expect("partial construct node has no PartialInfo");
     let bound_args: Vec<Value> = inputs
         .iter()
@@ -3980,7 +4540,8 @@ pub fn compute_closure_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
     }
 
     // Read the actual argument count from metadata (excluding closure value and effect dependencies).
-    let arg_count = graph.closure_call_arg_count(node.0 as usize)
+    let arg_count = graph
+        .closure_call_arg_count(node.0 as usize)
         .expect("closure_call node has no arg_count") as usize;
     let new_args: Vec<Value> = inputs
         .iter()
@@ -3990,19 +4551,26 @@ pub fn compute_closure_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
         .collect();
 
     // Uniformly extract the launch info of the callable value.
-    let (func_id, upvalues, bound_args, needed_arity, self_upvalue_idx) = match callable_val.heap_obj() {
-        Some(HeapObj::Closure(c)) => {
-            let total_params = graph.subgraphs[c.func_id as usize].param_count as usize;
-            let needed = total_params.saturating_sub(c.upvalues.len());
-            let upvalues: Vec<Value> = c.upvalues.iter().map(|v| unwrap_cell(v)).collect();
-            (c.func_id, upvalues, Vec::new(), needed, c.self_upvalue_idx)
-        }
-        Some(HeapObj::Partial(p)) => {
-            let upvalues: Vec<Value> = p.upvalues.iter().map(|v| unwrap_cell(v)).collect();
-            (p.func_id, upvalues, p.bound_args.clone(), p.remaining_arity as usize, p.self_upvalue_idx)
-        }
-        _ => panic!("compute_closure_call: input is not callable (Closure or Partial)"),
-    };
+    let (func_id, upvalues, bound_args, needed_arity, self_upvalue_idx) =
+        match callable_val.heap_obj() {
+            Some(HeapObj::Closure(c)) => {
+                let total_params = graph.subgraphs[c.func_id as usize].param_count as usize;
+                let needed = total_params.saturating_sub(c.upvalues.len());
+                let upvalues: Vec<Value> = c.upvalues.iter().map(|v| unwrap_cell(v)).collect();
+                (c.func_id, upvalues, Vec::new(), needed, c.self_upvalue_idx)
+            }
+            Some(HeapObj::Partial(p)) => {
+                let upvalues: Vec<Value> = p.upvalues.iter().map(|v| unwrap_cell(v)).collect();
+                (
+                    p.func_id,
+                    upvalues,
+                    p.bound_args.clone(),
+                    p.remaining_arity as usize,
+                    p.self_upvalue_idx,
+                )
+            }
+            _ => panic!("compute_closure_call: input is not callable (Closure or Partial)"),
+        };
 
     // Chained partial application: insufficient new args -> produce a new Partial.
     if new_args.len() < needed_arity {
@@ -4016,7 +4584,9 @@ pub fn compute_closure_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
             bound_args: extended,
             remaining_arity: new_remaining as u8,
             self_upvalue_idx,
-            detached: callable_val.heap_obj().is_some_and(HeapObj::is_detached_closure),
+            detached: callable_val
+                .heap_obj()
+                .is_some_and(HeapObj::is_detached_closure),
         })));
     }
 
@@ -4032,9 +4602,15 @@ pub fn compute_closure_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
     // Recursive closure: inject the self reference into the upvalue slot at `self_upvalue_idx`.
     // Bounds check: prevent usize underflow and array out-of-bounds (`self_upvalue_idx` must fall within the upvalues range).
     if self_upvalue_idx >= 0 {
-        assert!(upvalues_len <= args.len(), "upvalues_len exceeds args.len()");
+        assert!(
+            upvalues_len <= args.len(),
+            "upvalues_len exceeds args.len()"
+        );
         let self_upvalue_idx = self_upvalue_idx as usize;
-        assert!(self_upvalue_idx < upvalues_len, "self_upvalue_idx out of bounds");
+        assert!(
+            self_upvalue_idx < upvalues_len,
+            "self_upvalue_idx out of bounds"
+        );
         let upvalues_start = args.len() - upvalues_len;
         let self_idx = upvalues_start + self_upvalue_idx;
         assert!(self_idx < args.len(), "self_idx out of bounds");
@@ -4051,7 +4627,11 @@ pub fn compute_closure_call(frame: &mut Frame, node: NodeId, ctx: &EvalContext) 
 }
 
 /// Request cancellation of a task owned by the current scheduler.
-pub fn compute_cancel_async_handle(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
+pub fn compute_cancel_async_handle(
+    frame: &mut Frame,
+    node: NodeId,
+    ctx: &EvalContext,
+) -> NodeResult {
     read_node_inputs!(frame, node, ctx, graph, n, inputs);
     let handle_val = force_input(frame, inputs[0]);
     // safe_op short-circuit: `?.cancel()` returns Null when the receiver is null.
@@ -4082,13 +4662,10 @@ pub fn compute_select_gate(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -
     let graph = ctx.graph;
     // Verify that the gate node actually has a bound SelectInfo.
     let info = graph.select_info_at(node.0 as usize);
-    let _ = info
-        .as_ref()
-        .expect("select gate node has no SelectInfo");
+    let _ = info.as_ref().expect("select gate node has no SelectInfo");
     let gate_local = NodeId(node.0.wrapping_sub(frame.node_offset));
     NodeResult::SelectWait(gate_local)
 }
-
 
 /// noop compute_fn (matches the real signature).
 pub fn noop_compute_real(_frame: &mut Frame, _node: NodeId, _ctx: &EvalContext) -> Value {
@@ -4105,10 +4682,18 @@ pub fn noop_compute_real(_frame: &mut Frame, _node: NodeId, _ctx: &EvalContext) 
 pub fn compute_const(_frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
     let graph = ctx.graph;
     if graph.const_cache_indices.len() == graph.node_count() {
-        return NodeResult::Value(graph.cached_const(node.0 as usize).cloned().unwrap_or(Value::VOID));
+        return NodeResult::Value(
+            graph
+                .cached_const(node.0 as usize)
+                .cloned()
+                .unwrap_or(Value::VOID),
+        );
     }
     if let Some(cv) = graph.const_value(node.0 as usize) {
-        NodeResult::Value(crate::engine::alloc_const_value(cv, graph.string_pool_slice()))
+        NodeResult::Value(crate::engine::alloc_const_value(
+            cv,
+            graph.string_pool_slice(),
+        ))
     } else {
         NodeResult::Value(Value::VOID)
     }
@@ -4262,7 +4847,9 @@ pub fn compute_defer_register(frame: &mut Frame, node: NodeId, ctx: &EvalContext
     // Push to the loop frame's defer_stack (via parent_frame_ptr). The loop frame persists
     // across iterations; reset_loop_iteration does not clear defer_stack.
     if !frame.parent_frame_ptr.is_null() {
-        unsafe { &mut *frame.parent_frame_ptr }.defer_stack.push(entry);
+        unsafe { &mut *frame.parent_frame_ptr }
+            .defer_stack
+            .push(entry);
     } else {
         frame.defer_stack.push(entry);
     }
@@ -4291,7 +4878,11 @@ pub fn compute_defer_register(frame: &mut Frame, node: NodeId, ctx: &EvalContext
 /// the root-frame chain, which misroutes inner calls' defers onto the outermost
 /// frame (observed: every recursion level's defer reading the deepest call's
 /// values).
-pub fn compute_block_defer_register(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> NodeResult {
+pub fn compute_block_defer_register(
+    frame: &mut Frame,
+    node: NodeId,
+    ctx: &EvalContext,
+) -> NodeResult {
     let graph = ctx.graph;
     let Some(body_subgraph) = graph.call_target(node.0 as usize) else {
         return NodeResult::Value(Value::VOID);
@@ -4308,7 +4899,11 @@ pub fn compute_block_defer_register(frame: &mut Frame, node: NodeId, ctx: &EvalC
 }
 /// LIFO cleanup for the synchronous evaluator. The scheduler uses
 /// finish_frame so an async defer can suspend and resume normally.
-pub fn run_defer_entries_sync(parent_frame: &Frame, defers: &[RuntimeDefer], graph: &DataFlowGraph) {
+pub fn run_defer_entries_sync(
+    parent_frame: &Frame,
+    defers: &[RuntimeDefer],
+    graph: &DataFlowGraph,
+) {
     for entry in defers.iter().rev() {
         let mut defer_frame = prepare_defer_frame_sync(parent_frame, entry.body_subgraph, graph);
         // Inject captured values: overwrite the value-table slots of the captured NodeIds
@@ -4337,7 +4932,10 @@ pub fn compute_defer_run(frame: &mut Frame, node: NodeId, ctx: &EvalContext) -> 
     }
     // An explicit drain uses the enclosing frame when present.
     let defers: Vec<RuntimeDefer> = if !frame.parent_frame_ptr.is_null() {
-        unsafe { &mut *frame.parent_frame_ptr }.defer_stack.drain(..).collect()
+        unsafe { &mut *frame.parent_frame_ptr }
+            .defer_stack
+            .drain(..)
+            .collect()
     } else {
         frame.defer_stack.drain(..).collect()
     };

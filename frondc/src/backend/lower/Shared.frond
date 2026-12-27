@@ -13,12 +13,14 @@ import backend.layout.Scalar.{tmp}
 import backend.Target.{target_data}
 import backend.runtime.Alloc.{alloc_record}
 import backend.runtime.Tracing.{root_value}
-import sema.Semares
+import sema.Semares.{SemaRes}
 import std.collections.Map
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty as SemTy
 import backend.layout.Types.{record_name_of}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 fun result_error(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena, s: SemaRes,
     result_h: u32, message: u64): Throw<u64, FfiError> {
@@ -26,7 +28,7 @@ fun result_error(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>, a: TypeArena,
     val error_h = Arena.resolve(a, parts.b)
     var error_name = ""
     match Arena.get(a, error_h) {
-        TAdt(_) | TGeneric(_) => { error_name = record_name_of(a, error_h) ?? "" }
+        SemTy.TAdt(_) | SemTy.TGeneric(_) => { error_name = record_name_of(a, error_h) ?? "" }
         _ => {}
     }
     if error_name != "Error" {

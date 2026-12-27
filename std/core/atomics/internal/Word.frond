@@ -1,4 +1,4 @@
-import builtin.atomics.Raw.{raw_cas, raw_fetch_add, raw_load_atomic, raw_store_atomic}
+import runtime.abi.target.Core.Raw.{raw_cas, raw_fetch_add, raw_load_atomic, raw_store_atomic}
 
 // Naturally aligned machine words. CAS returns the observed value.
 fun load_acquire(ptr: u64): u64 { raw_load_atomic(ptr) }

@@ -4,7 +4,11 @@
 
 # Frond
 
-Frond is a statically typed programming language. The self-hosted [native compiler](frondc/README.md) emits an object file and an executable from a `.frond` entry point. The Rust host builds and runs `.fndo` artifacts and remains in a Linux maintenance job for unit tests and differential checks. `.fndo` compatibility checks and Linux musl coverage run in manual maintenance workflows. Native functional and release checks run from the matching native compiler package. Native releases bootstrap from the previous native release.
+Frond is a statically typed programming language. The self-hosted [native compiler](frondc/README.md) emits an object file and an executable from a `.frond` entry point. Native functional, backend, memory/LXR, negative, fixed-point and package checks run against `fronc`. Rust unit tests and differential-oracle checks run in a scheduled/manual maintenance workflow. Current-format `.fndo` checks and Linux musl tests have separate manual maintenance workflows.
+
+The cross-release `.fndo` compatibility window ended when `v0.3.0-beta` was published on 2026-12-25. `.fndo` remains a Rust-host maintenance artifact and is not a native release format. During the current runtime ABI migration, CI uses a temporary Rust-host-built `.fndo` only to create the first native compiler for each target. All subsequent fixed-point and release checks use native `fronc`.
+
+The source repository is licensed under [MIT](LICENSE). See the [changelog](CHANGELOG.md) and [supported platform requirements](SUPPORTED_PLATFORMS.md).
 
 ## Native compiler
 
@@ -35,8 +39,7 @@ fronc native path/to/Main.frond
 
 The compiler finds the bundled standard library and link view beside its own
 executable. `--std`, `FRONDC_STD_ROOT` and `FRONDC_TOOLCHAIN` remain available
-for development and cross-target builds. The Rust `frond` binary remains available for legacy `.fndo` artifacts and
-interpreter-compatible development. New native releases bootstrap from the previous native release and do not require Rust.
+for development and cross-target builds. The Rust `frond` binary remains available for current-format `.fndo` maintenance and interpreter-compatible development. After the ABI transition release, subsequent native releases will bootstrap from the preceding compatible native release.
 
 ## Branch policy
 

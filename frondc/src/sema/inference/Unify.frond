@@ -1,12 +1,14 @@
 import std.collections.List
 import std.collections.Map
-import types.Arena.{TypeArena, adt_parts, array_is_fixed, array_parts, async_value, display, fn_parts, fresh_type_var, generic_parts, lazy_value, nullable_inner, record_fields, ref_parts, resolve, thr_parts, trait_parts}
-import sema.Data
+import types.Arena
+import types.Arena.{make_async, TypeArena, adt_parts, array_is_fixed, array_parts, async_value, display, fn_parts, fresh_type_var, generic_parts, lazy_value, nullable_inner, record_fields, ref_parts, resolve, thr_parts, trait_parts}
+import sema.Data.{TDef, WEnt, TAlias}
 import sema.Semares.{SemaRes, get_trait_def, get_type_def}
 import sema.Ictx.{ICtx, PropOperand, ReturnReq, ReturnReqKind, RRNullable, RRThrow, RRThrowStmt}
 import sema.Relate.{ty_is_numeric, type_contains_typevar}
 import sema.inference.Diagnostics.{add_error_at}
 import sema.inference.Solver.{solver_add_equality, solver_record_candidate, unify_ok}
+import types.Ty as Module
 
 // Check a fixed-length contract directionally. A dynamic source cannot prove
 // the length required by T[N], while T[N] can flow into a T[] destination.
@@ -18,10 +20,10 @@ fun fixed_array_length_mismatch_inner(a: TypeArena, expected: u32, actual: u32,
     if e == v { return null }
     match Arena.get(a, e) {
         TTypeVar(_) => { return null }
-        TArray(_) => {
+        Module.TArray(_) => {
             match Arena.get(a, v) {
                 TTypeVar(_) | TUnknown | TNever | TVoid => { return null }
-                TArray(_) => {
+                Module.TArray(_) => {
                     val ep = array_parts(a, e)
                     val vp = array_parts(a, v)
                     if array_is_fixed(a, e) {
@@ -46,9 +48,9 @@ fun fixed_array_length_mismatch_inner(a: TypeArena, expected: u32, actual: u32,
                 _ => { null },
             }
         },
-        TNullable(_) => {
+        Module.TNullable(_) => {
             match Arena.get(a, v) {
-                TNullable(_) => fixed_array_length_mismatch_inner(a,
+                Module.TNullable(_) => fixed_array_length_mismatch_inner(a,
                     nullable_inner(a, e), nullable_inner(a, v), depth + 1)
                 _ => fixed_array_length_mismatch_inner(a, nullable_inner(a, e), v, depth + 1)
             }
@@ -67,9 +69,9 @@ fun fixed_array_length_mismatch_inner(a: TypeArena, expected: u32, actual: u32,
                 _ => { fixed_array_length_mismatch_inner(a, ep.a, v, depth + 1) }
             }
         },
-        TRef(_) => {
+        Module.TRef(_) => {
             match Arena.get(a, v) {
-                TRef(_) => fixed_array_length_mismatch_inner(a,
+                Module.TRef(_) => fixed_array_length_mismatch_inner(a,
                     ref_parts(a, e).a, ref_parts(a, v).a, depth + 1)
                 _ => { null }
             }
@@ -81,9 +83,9 @@ fun fixed_array_length_mismatch_inner(a: TypeArena, expected: u32, actual: u32,
                 _ => { null }
             }
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             match Arena.get(a, v) {
-                TRecord(_) => {
+                Module.TRecord(_) => {
                     val ep = record_fields(a, e)
                     val vp = record_fields(a, v)
                     if ep.len() != vp.len() { return null }
@@ -119,9 +121,9 @@ fun fixed_array_length_mismatch_inner(a: TypeArena, expected: u32, actual: u32,
                 _ => { null }
             }
         },
-        TAdt(_) => {
+        Module.TAdt(_) => {
             match Arena.get(a, v) {
-                TAdt(_) => {
+                Module.TAdt(_) => {
                     val ep = adt_parts(a, e)
                     val vp = adt_parts(a, v)
                     if ep.a != vp.a || ep.b.len() != vp.b.len() { return null }
@@ -138,9 +140,9 @@ fun fixed_array_length_mismatch_inner(a: TypeArena, expected: u32, actual: u32,
                 _ => { null }
             }
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             match Arena.get(a, v) {
-                TGeneric(_) => {
+                Module.TGeneric(_) => {
                     val ep = generic_parts(a, e)
                     val vp = generic_parts(a, v)
                     if ep.a != vp.a || ep.b.len() != vp.b.len() { return null }
@@ -226,12 +228,12 @@ pub fun unwrap_leak_kind(a: TypeArena, target: u32, value: u32): str? {
     val ct = Arena.get(a, rt)
     val cv = Arena.get(a, rv)
     match ct {
-        TNullable(_) => { null }
+        Module.TNullable(_) => { null }
         TTypeVar(_) => { null }
         _ => {
             match cv {
                 TTypeVar(_) => { null }
-                TNullable(_) => { "nullable" }
+                Module.TNullable(_) => { "nullable" }
                 _ => {
                     match ct {
                         TThrow(_) => { null }
@@ -256,12 +258,12 @@ fun inheritance_substitutable(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, a
     val ra = resolve(a, arg)
     var pname = ""
     match Arena.get(a, rp) {
-        TAdt(_) => { pname = adt_parts(a, rp).a }
+        Module.TAdt(_) => { pname = adt_parts(a, rp).a }
         _ => { return SSNo }
     }
     var aname = ""
     match Arena.get(a, ra) {
-        TAdt(_) => { aname = adt_parts(a, ra).a }
+        Module.TAdt(_) => { aname = adt_parts(a, ra).a }
         _ => { return SSNo }
     }
     if pname == aname {
@@ -327,7 +329,7 @@ pub fun unify_call_arg(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, arg: u32
     // Allow covariance for the Error interface parameter, identified by the ADT name "Error".
     var param_is_error_iface = false
     match Arena.get(a, rp) {
-        TAdt(_) => {
+        Module.TAdt(_) => {
             if adt_parts(a, rp).a == "Error" {
                 param_is_error_iface = true
             }
@@ -366,7 +368,7 @@ pub fun unify_call_arg(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, arg: u32
             var tname: str? = null
             match Arena.get(a, rp) {
                 TTrait(_) => { tname = if true { trait_parts(a, rp).a } else { null } }
-                TAdt(_) => {
+                Module.TAdt(_) => {
                     val n = adt_parts(a, rp).a
                     if get_trait_def(s, n) != null {
                         tname = if true { n } else { null }
@@ -378,7 +380,7 @@ pub fun unify_call_arg(ctx: ICtx, a: TypeArena, s: SemaRes, param: u32, arg: u32
                 null => {}
                 tn => {
                     match Arena.get(a, ra) {
-                        TAdt(_) => {
+                        Module.TAdt(_) => {
                             val aname = adt_parts(a, ra).a
                             var has_witness = false
                             var wi: usize = 0
@@ -444,9 +446,9 @@ pub fun unify_return_type(ctx: ICtx, a: TypeArena, s: SemaRes, declared: u32, in
         mismatch => { add_error_at(s, "return type mismatch: {mismatch}", line, column) }
     }
     match declared_ty {
-        TNullable(_) => {
+        Module.TNullable(_) => {
             match inferred_ty {
-                TNullable(_) => { unify_ok(a, declared, inferred) }
+                Module.TNullable(_) => { unify_ok(a, declared, inferred) }
                 TVoid => { true }
                 _ => {
                     val inner = nullable_inner(a, r_declared)
@@ -546,9 +548,9 @@ pub fun try_widen_unify(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): TW {
     val c1 = Arena.get(a, r1)
     val c2 = Arena.get(a, r2)
     match c1 {
-        TNullable(_) => {
+        Module.TNullable(_) => {
             match c2 {
-                TNullable(_) => {
+                Module.TNullable(_) => {
                     val i1 = resolve(a, nullable_inner(a, r1))
                     val i2 = resolve(a, nullable_inner(a, r2))
                     if unify_ok(a, i1, i2) {
@@ -592,14 +594,14 @@ pub fun try_widen_unify(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): TW {
         },
         TVoid => {
             match c2 {
-                TNullable(_) => { return TWOk(r2) }
+                Module.TNullable(_) => { return TWOk(r2) }
                 TThrow(_) => { return TWOk(r2) }
                 _ => { return TWErr("type mismatch") }
             }
         },
         _ => {
             match c2 {
-                TNullable(_) => {
+                Module.TNullable(_) => {
                     if unify_ok(a, r1, nullable_inner(a, r2)) {
                         return TWOk(r2)
                     }
@@ -622,7 +624,7 @@ pub fun try_widen_unify(ctx: ICtx, a: TypeArena, t1: u32, t2: u32): TW {
 pub fun check_propagate(ctx: ICtx, a: TypeArena, s: SemaRes, resolved_inner: u32, inner_ty: u32,
     expected_return: u32?, line: i64, column: i64): u32 {
     match Arena.get(a, resolved_inner) {
-        TNullable(_) => {
+        Module.TNullable(_) => {
             check_propagation_operand(ctx, a, s, resolved_inner, expected_return,
                 ctx.in_defer, line, column)
             nullable_inner(a, resolved_inner)
@@ -652,7 +654,7 @@ fun check_propagation_operand(ctx: ICtx, a: TypeArena, s: SemaRes, operand: u32,
     if in_defer { return }
     val resolved = resolve(a, operand)
     match Arena.get(a, resolved) {
-        TNullable(_) => require_return_kind(ctx, a, s, expected_return, RRNullable, line, column)
+        Module.TNullable(_) => require_return_kind(ctx, a, s, expected_return, RRNullable, line, column)
         TThrow(_) => require_return_kind(ctx, a, s, expected_return,
             RRThrow(thr_parts(a, resolved).b), line, column)
         _ => {}
@@ -676,7 +678,7 @@ fun resolve_pending_propagations(ctx: ICtx, a: TypeArena, s: SemaRes, final: boo
                         pending.in_defer, pending.line, pending.column))
                 }
             }
-            TNullable(_) => {
+            Module.TNullable(_) => {
                 val value = nullable_inner(a, operand)
                 match try_widen_unify(ctx, a, pending.output, value) {
                     TWOk(_) => {}
@@ -728,7 +730,7 @@ fun check_return_requirement(ctx: ICtx, a: TypeArena, s: SemaRes, expected: u32,
     match kind {
         RRNullable => {
             match ty {
-                TNullable(_) => {}
+                Module.TNullable(_) => {}
                 TVoid => {}
                 _ => { report_return_requirement(s, kind, line, column) }
             }
@@ -762,7 +764,7 @@ fun check_throw_error_type(ctx: ICtx, a: TypeArena, s: SemaRes, source_error: u3
     var compatible = unify_ok(a, source_error, target_error)
     if !compatible {
         match Arena.get(a, resolve(a, target_error)) {
-            TAdt(_) => {
+            Module.TAdt(_) => {
                 if adt_parts(a, resolve(a, target_error)).a == "Error" {
                     compatible = true
                 }

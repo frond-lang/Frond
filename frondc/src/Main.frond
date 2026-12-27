@@ -11,30 +11,35 @@ import std.io.Path
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
-import syntax.Lex
-import syntax.Ast
+import syntax.Ast.{ModuleAst}
 import syntax.AstPrinter.{print_module}
 import syntax.Parse.{parse_module_text}
-import syntax.Dump.{canonical_std_entry_name, dump_ast, dump_tokens}
+import syntax.Dump.{dump_ast, dump_tokens}
 import syntax.AstCodec.{decode_module, encode_module}
-import module.Loader.{force_load_std, load_transitive_imports, new_loader, preload_defaults, read_text, render_graph}
+import module.Loader.{force_load_std, load_transitive_imports, new_loader, preload_defaults, read_text, render_graph, render_errors, Loader}
 import module.Manifest.{norm_path, parent_dir_of, render_manifest, resolve_std_root}
+import module.RuntimeAbiBuild.{generate as generate_runtime_abi}
 import module.Toml
 import module.StdPaths
+import module.AstDiskCache
 import module.AstDiskCache.{flush, warm}
 import types.Tyops
 import types.Arena
-import sema.Data
+import types.Arena.{TypeArena}
+import sema.Envs
 import sema.Envs.{root}
-import sema.Data.{SErr}
-import sema.Semares.{find_last_sub, new_semares}
+import sema.Data.{SErr, BodyTypes}
+import sema.Semares
+import sema.Semares.{find_last_sub, new_semares, SemaRes}
 import sema.Ictx.{new_ictx}
 import sema.Populate.{populate_module}
-import sema.Modenv.{predeclare_declarations, predeclare_declarations_with_origin, register_builtins, register_module_aliases}
+import sema.Modenv.{predeclare_declarations, register_builtins, register_module_aliases}
 import sema.Check.{check_module_with_env}
 import sema.Mono.{ftabs_new, ftabs_register}
 import sema.Sdump.{render}
 import backend.Back
+import backend.Back.{NativeOptions}
+import backend.Toolchain
 import backend.Toolchain.{link, toolchain_dir}
 import std.os.Info
 import std.os.Env
@@ -64,7 +69,7 @@ async fun dump_load_entry(entry_raw: str, std_root: str?, std_cache: Map<str, Mo
                     val loader = new_loader(std_root, std_cache)
                     preload_defaults(loader).await()
                     loader.search.push(parent_dir_of(entry))
-                    // Load the standard library first, then process imports so sibling-export lookups reuse the parse cache.
+                    // Share parsed standard-library modules across entries.
                     force_load_std(loader).await()
                     val dep_keys = load_transitive_imports(loader, entry_module).await()
                     // Preserve the dependency, module, and diagnostic order produced by the loader.
@@ -165,7 +170,8 @@ fun index_module_paths(loader: Loader, s: SemaRes): ModulePaths {
     while i < keys.len() {
         val path = key_to_logical(keys[i])
         logical.push(path)
-        if !(path == "std" || path.starts_with("std.") || path.starts_with("builtin.")) {
+        if !(path == "std" || Str.starts_with(path, "std.") || Str.starts_with(path, "builtin.") ||
+            Str.starts_with(path, "runtime.abi.")) {
             Semares.index_user_module(s, path)
         }
         i = i + 1
@@ -183,15 +189,20 @@ fun run_sema_core(loader: Loader, imports: List<str>, entry_module: ModuleAst,
         eprintln("module not found or private: " + loader.denied)
         return null
     }
+    if loader.errors.len() > 0 {
+        eprintln(render_errors(loader))
+        return null
+    }
     // The standard library is already registered from the manifest. Explicit imports add name bindings without repeating checks or instantiation.
     val dep_keys = List.empty<str>()
     var j: usize = 0
     while j < imports.len() {
         val key = imports.get(j) ?? ""
-        if !Str.starts_with(key, "std/") && !Str.starts_with(key, "builtin/") { dep_keys.push(key) }
+        if !Str.starts_with(key, "std/") && !Str.starts_with(key, "builtin/") &&
+            !Str.starts_with(key, "runtime/abi/") { dep_keys.push(key) }
         j = j + 1
     }
-    val a = types.Arena.new_interned_arena()
+    val a = Arena.new_interned_arena()
     val s = new_semares()
     if native { s.instance_types = Map.empty<str, BodyTypes>() }
     val ctx = new_ictx()
@@ -201,7 +212,7 @@ fun run_sema_core(loader: Loader, imports: List<str>, entry_module: ModuleAst,
     s.module_envs.set("std.layer", std_env)
     val paths = index_module_paths(loader, s)
     register_module_aliases(ctx, a, s, root_env, std_env, paths.logical)
-    val default_paths = StdPaths.default_paths()
+    val default_paths = StdPaths.compiler_paths()
     var i: usize = 0
     while i < default_paths.len() {
         match loader_module(loader, default_paths[i]) {
@@ -253,7 +264,7 @@ fun run_sema_core(loader: Loader, imports: List<str>, entry_module: ModuleAst,
         match loader_module(loader, std_paths[i]) {
             null => {}
             m => {
-                predeclare_declarations_with_origin(ctx, a, s, m, std_env, key_to_logical(std_paths[i]))
+                predeclare_declarations(ctx, a, s, m, std_env)
             },
         }
         i = i + 1
@@ -332,13 +343,14 @@ fun std_entry_module_name(entry: str, std_root: str): str {
     val prefix = std_root + "/"
     if !Str.starts_with(entry, prefix) {
         // Logical standard-library keys must never be minted by a relative user entry.
-        if Str.starts_with(entry, "builtin/") || Str.starts_with(entry, "std/") { return "./" + entry }
+        if Str.starts_with(entry, "builtin/") || Str.starts_with(entry, "runtime/abi/") ||
+            Str.starts_with(entry, "std/") { return "./" + entry }
         return entry
     }
     val b = entry.bytes()
     val rel = (b[prefix.len() as usize..entry.len() as usize]) as str
-    val key = if Str.starts_with(rel, "builtin/") { rel } else { "std/" + rel }
-    val bp = StdPaths.default_paths()
+    val key = if Str.starts_with(rel, "builtin/") || Str.starts_with(rel, "runtime/abi/") { rel } else { "std/" + rel }
+    val bp = StdPaths.compiler_paths()
     var i = 0 as usize
     while i < bp.len() {
         if bp[i] == key { return key }
@@ -553,7 +565,8 @@ fun native_dependencies(loader: Loader, paths: ModulePaths, entry_name: str): Li
         if path != "" && path != "std" {
             match tails.get(path) {
                 null => {
-                    if path.starts_with("builtin.") || path.starts_with("std.") {
+                    if Str.starts_with(path, "builtin.") || Str.starts_with(path, "std.") ||
+                        Str.starts_with(path, "runtime.abi.") {
                         libraries.push(i)
                     } else {
                         users.push(i)
@@ -832,6 +845,12 @@ async fun cmd_native(args: str[]): Async<void> {
 async fun main(): Async<void> {
     val args = Proc.args()
     val nargs = args.len() as i64
+    if nargs >= 1 && args[0] == "abi-gen" {
+        val source_root = if nargs >= 2 { args[1] } else { "" }
+        val result = generate_runtime_abi(source_root).await()
+        if result != 0 { Proc.exit(result) }
+        return
+    }
     if nargs >= 1 && args[0] == "tyops" {
         print(Tyops.run())
         return
@@ -841,7 +860,7 @@ async fun main(): Async<void> {
             cmd_native(args).await()
             return
         }
-        println("usage: frondc tyops|lex|parse|lexmany|parsemany|loaddeps|loadmany|check|checkmany|native [--run] [--std <dir>] <file>...")
+        println("usage: frondc abi-gen [<frond-source-root>]|tyops|lex|parse|lexmany|parsemany|loaddeps|loadmany|check|checkmany|native [--run] [--std <dir>] <file>...")
         Proc.exit(2)
         return
     }

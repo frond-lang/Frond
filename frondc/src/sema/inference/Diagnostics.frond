@@ -1,4 +1,5 @@
-import sema.Data
+import sema.Data.{new_err}
+import sema.Semares
 import sema.Semares.{SemaRes, add_warning}
 
 // Add an inference diagnostic to the current module’s semantic results.

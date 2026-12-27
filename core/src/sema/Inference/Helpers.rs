@@ -23,7 +23,10 @@ impl<'a> InferContext<'a> {
             Type::Async(_) => self.arena.async_value(declared),
             _ => return,
         };
-        if matches!(self.arena.get(self.arena.resolve(result_ty)), Type::Async(_) | Type::TypeVar(_) | Type::Unknown) {
+        if matches!(
+            self.arena.get(self.arena.resolve(result_ty)),
+            Type::Async(_) | Type::TypeVar(_) | Type::Unknown
+        ) {
             return;
         }
         self.add_error_at(
@@ -67,7 +70,11 @@ impl<'a> InferContext<'a> {
 
     /// Constructs the dedicated Type variant for a builtin generic type (Throw/Channel/Async/Lazy/Atomic/Sender/Receiver).
     /// Falls back to Type::Generic on arity mismatch (fault-tolerant; sema already constrains builtin generic arity).
-    pub(super) fn make_builtin_generic(&mut self, name: Box<str>, args: Box<[TypeHandle]>) -> TypeHandle {
+    pub(super) fn make_builtin_generic(
+        &mut self,
+        name: Box<str>,
+        args: Box<[TypeHandle]>,
+    ) -> TypeHandle {
         match name.as_ref() {
             "Throw" if args.len() == 2 => self.arena.make_throw(args[0], args[1]),
             "Channel" if args.len() == 1 => self.arena.make_channel(args[0]),
@@ -103,8 +110,12 @@ impl<'a> InferContext<'a> {
     /// because their type may result from bare-literal promotion internally.
     pub(super) fn expr_is_explicitly_typed_numeric(ast: &AstArena<'_>, expr: ExprId) -> bool {
         match ast.expr(expr).node {
-            Expr::IntLit { suffix: Some(_), .. }
-            | Expr::FloatLit { suffix: Some(_), .. } => true,
+            Expr::IntLit {
+                suffix: Some(_), ..
+            }
+            | Expr::FloatLit {
+                suffix: Some(_), ..
+            } => true,
             Expr::Ident(_) => true,
             _ => false,
         }
@@ -209,10 +220,9 @@ impl<'a> InferContext<'a> {
                     // Map iterators return Entry<K,V>.
                     "MapIter" | "MapKeys" | "MapValues" if args.len() == 1 => Some(args[0]),
                     "Map" if args.len() == 2 => {
-                        let entry_ty = self.arena.make_generic(
-                            "Entry".into(),
-                            args.to_vec().into_boxed_slice(),
-                        );
+                        let entry_ty = self
+                            .arena
+                            .make_generic("Entry".into(), args.to_vec().into_boxed_slice());
                         Some(entry_ty)
                     }
                     _ => None,
@@ -347,7 +357,6 @@ impl<'a> InferContext<'a> {
         }
         format!("{}", self.arena.display(annot_ty))
     }
-
 }
 
 /// Range-check an integer literal's raw text against the target scalar type's range.
@@ -356,7 +365,8 @@ impl<'a> InferContext<'a> {
 pub(super) fn check_int_literal_range(raw: &str, tag: crate::types::ValueTag) -> Option<String> {
     let cleaned: String = raw.chars().filter(|c| *c != '_').collect();
     let (digits, radix) = cleaned
-        .strip_prefix("0x").map(|s| (s, 16u32))
+        .strip_prefix("0x")
+        .map(|s| (s, 16u32))
         .or_else(|| cleaned.strip_prefix("0o").map(|s| (s, 8)))
         .or_else(|| cleaned.strip_prefix("0b").map(|s| (s, 2)))
         .unwrap_or((cleaned.as_str(), 10));
@@ -377,16 +387,16 @@ pub(super) fn check_int_literal_range(raw: &str, tag: crate::types::ValueTag) ->
         _ => {}
     }
     let (min, max, name): (i128, i128, &str) = match tag {
-        crate::types::ValueTag::I8    => (i8::MIN    as i128, i8::MAX    as i128, "i8"),
-        crate::types::ValueTag::I16   => (i16::MIN   as i128, i16::MAX   as i128, "i16"),
-        crate::types::ValueTag::I32   => (i32::MIN   as i128, i32::MAX   as i128, "i32"),
-        crate::types::ValueTag::I64   => (i64::MIN   as i128, i64::MAX   as i128, "i64"),
-        crate::types::ValueTag::U8    => (0,                   u8::MAX    as i128, "u8"),
-        crate::types::ValueTag::U16   => (0,                   u16::MAX   as i128, "u16"),
-        crate::types::ValueTag::U32   => (0,                   u32::MAX   as i128, "u32"),
-        crate::types::ValueTag::U64   => (0,                   u64::MAX   as i128, "u64"),
+        crate::types::ValueTag::I8 => (i8::MIN as i128, i8::MAX as i128, "i8"),
+        crate::types::ValueTag::I16 => (i16::MIN as i128, i16::MAX as i128, "i16"),
+        crate::types::ValueTag::I32 => (i32::MIN as i128, i32::MAX as i128, "i32"),
+        crate::types::ValueTag::I64 => (i64::MIN as i128, i64::MAX as i128, "i64"),
+        crate::types::ValueTag::U8 => (0, u8::MAX as i128, "u8"),
+        crate::types::ValueTag::U16 => (0, u16::MAX as i128, "u16"),
+        crate::types::ValueTag::U32 => (0, u32::MAX as i128, "u32"),
+        crate::types::ValueTag::U64 => (0, u64::MAX as i128, "u64"),
         crate::types::ValueTag::Isize => (isize::MIN as i128, isize::MAX as i128, "isize"),
-        crate::types::ValueTag::Usize => (0,                   usize::MAX as i128, "usize"),
+        crate::types::ValueTag::Usize => (0, usize::MAX as i128, "usize"),
         _ => return None,
     };
     match i128::from_str_radix(digits, radix) {
@@ -440,7 +450,7 @@ pub(super) fn name_to_concrete(name: &str) -> Option<Type> {
         ValueTag::F128 => Type::F128,
         ValueTag::Bool => Type::Bool,
         ValueTag::Char => Type::Char,
-        ValueTag::Ref => Type::Str,   // str's value_tag is Ref.
+        ValueTag::Ref => Type::Str, // str's value_tag is Ref.
         ValueTag::Null => Type::Null,
         ValueTag::Void => Type::Void,
     };
@@ -454,8 +464,9 @@ pub(super) fn name_to_concrete(name: &str) -> Option<Type> {
 /// Includes all scalars (including bool/char, consistent with the original table); excludes
 /// str/null/void.
 pub(super) fn numeric_builtin_names() -> Vec<(&'static str, Type)> {
-    use crate::types::{BUILTIN_TABLE, ValueTag};
-    BUILTIN_TABLE.iter()
+    use crate::types::{ValueTag, BUILTIN_TABLE};
+    BUILTIN_TABLE
+        .iter()
         .filter(|s| !matches!(s.value_tag, ValueTag::Ref | ValueTag::Null | ValueTag::Void))
         .filter_map(|s| {
             let ct = name_to_concrete(s.name)?;
@@ -463,7 +474,6 @@ pub(super) fn numeric_builtin_names() -> Vec<(&'static str, Type)> {
         })
         .collect()
 }
-
 
 // ── Missing return value check (Bug: non-void function with no tail expression) ──
 
@@ -774,12 +784,17 @@ impl<'a> InferContext<'a> {
     /// a registered TypeDefInfo (builtin scalars/arrays) stay open.
     pub(super) fn field_privacy_error(&self, type_name: &str, field: &str) -> Option<String> {
         let def = self.sema_result.get_type_def(type_name)?;
-        let ctor = def.constructors.iter()
+        let ctor = def
+            .constructors
+            .iter()
             .find(|c| c.field_names.iter().any(|f| f.as_deref() == Some(field)))?;
         if ctor.def_module.as_ref() == self.current_module_name.as_str() {
             return None;
         }
-        let idx = ctor.field_names.iter().position(|f| f.as_deref() == Some(field))?;
+        let idx = ctor
+            .field_names
+            .iter()
+            .position(|f| f.as_deref() == Some(field))?;
         let is_pub = ctor.field_is_pub.get(idx).copied().unwrap_or(true);
         if is_pub {
             None
@@ -797,17 +812,31 @@ impl<'a> InferContext<'a> {
     /// the newtype single field already uses), so `IpAddr.V4(x)` keeps working
     /// cross-module while `File(fd, ...)` stays constructible only in-module.
     pub(super) fn ctor_privacy_error(&self, type_name: &str, ctor_name: &str) -> Option<String> {
-        let def = self.sema_result.get_type_def(type_name)?;
-        let ctor = def.constructors.iter().find(|c| c.name.as_ref() == ctor_name)?;
+        // The owner has already been resolved. Looking up its bare name in the
+        // caller again could substitute a local namesake for an imported type.
+        let idx = self.sema_result.type_def_idx(type_name)?;
+        let def = self.sema_result.type_defs.get(&idx)?;
+        let ctor = def
+            .constructors
+            .iter()
+            .find(|c| c.name.as_ref() == ctor_name)?;
         if ctor.def_module.as_ref() == self.current_module_name.as_str() {
             return None;
         }
-        let any_private = ctor.field_names.iter().enumerate()
+        let any_private = ctor
+            .field_names
+            .iter()
+            .enumerate()
             .any(|(i, f)| f.is_some() && !ctor.field_is_pub.get(i).copied().unwrap_or(true));
         if any_private {
+            let label = if type_name.rsplit('.').next() == Some(ctor_name) {
+                type_name.to_owned()
+            } else {
+                format!("{type_name}.{ctor_name}")
+            };
             Some(format!(
-                "constructor '{}.{}' has private fields: cannot be constructed outside module '{}'",
-                type_name, ctor_name, ctor.def_module
+                "constructor '{label}' has private fields: cannot be constructed outside module '{}'",
+                ctor.def_module
             ))
         } else {
             None
@@ -817,17 +846,26 @@ impl<'a> InferContext<'a> {
     /// Privacy gate for TYPE METHODS: private (module-scoped) unless `pub`.
     pub(super) fn method_privacy_error(&self, type_name: &str, method: &str) -> Option<String> {
         let def = self.sema_result.get_type_def(type_name)?;
-        let def_module = def.constructors.first()
+        let def_module = def
+            .constructors
+            .first()
             .map(|c| c.def_module.clone())
             .unwrap_or_default();
         if def_module.as_ref() == self.current_module_name.as_str() {
             return None;
         }
-        let candidates: Vec<_> = def.methods.iter().filter(|m| m.name.as_ref() == method).collect();
+        let candidates: Vec<_> = def
+            .methods
+            .iter()
+            .filter(|m| m.name.as_ref() == method)
+            .collect();
         let m = if candidates.len() <= 1 {
             candidates.first().copied()?
         } else {
-            candidates.iter().copied().find(|m| m.is_async == self.prefer_async_method)?
+            candidates
+                .iter()
+                .copied()
+                .find(|m| m.is_async == self.prefer_async_method)?
         };
         if m.is_pub {
             None

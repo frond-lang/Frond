@@ -19,7 +19,7 @@
 //!
 //! ## File organization
 //!
-//! - [`StdlibEmbed`]: stdlib source embed table (BUILTIN_FILES / STD_FILES) and lookups
+//! - [`StdlibEmbed`]: compiler and stdlib source embed tables and lookups
 //! - [`LoadError`]: the module cache entry `LoadedModule` and the load error types
 //! - [`Loader`]: the `ModuleLoader` itself (cache, search paths, transitive dependency loading)
 
@@ -28,4 +28,4 @@ pub mod Loader;
 pub mod StdlibEmbed;
 
 pub use Loader::{collect_imports, ModuleLoader};
-pub use StdlibEmbed::{find, BUILTIN_FILES, STD_FILES, StdlibFile};
+pub use StdlibEmbed::{find, StdlibFile, BUILTIN_FILES, STD_FILES};

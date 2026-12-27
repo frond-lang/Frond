@@ -1,14 +1,18 @@
 import std.collections.Map
 import std.core.types.Str
+import types.Arena
 import types.Arena.{TypeArena, adt_parts, array_parts, async_value, atomic_elem, channel_elem, fresh_type_var, generic_parts, lazy_value, make, make_fn, make_receiver, make_sender, module_ref_parts, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_object_parts, trait_parts, tvar_is_rigid}
-import types.Ty.{ty_source_name}
+import types.Ty.{ty_source_name, TMS, TUnknown}
+import types.Ty as Module
 import sema.Data
+import sema.Data.{TDef, WEnt, TR, TAlias}
 import sema.Envs.{lookup_local}
-import sema.Semares.{SemaRes, dynamic_type_id, get_trait_def, get_type_def, lookup_field_id, trait_effective_methods, type_def_idx}
+import sema.Semares
+import sema.Semares.{SemaRes, dynamic_type_id, get_trait_def, get_type_def, lookup_field_id, trait_effective_methods, type_def_idx, ET}
 import sema.Ictx.{ICtx, insert_top, pop_frame, pop_this_type, push_frame, push_this_type}
 import sema.Relate
 import sema.inference.Diagnostics.{add_error_at}
-import sema.inference.Privacy.{field_privacy_error, method_privacy_error, private_std_function}
+import sema.inference.Privacy.{field_privacy_error, method_privacy_error, module_value_privacy_error, private_std_function}
 import sema.inference.Signatures.{ctor_field_type_sub, type_repr_to_handle_ctx}
 
 fun no_other_method_mode(methods: Data.MSig[], index: usize, method: str): bool {
@@ -63,13 +67,13 @@ pub fun lookup_method_type_mode(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u3
     line: i64, column: i64, prefer_async: bool): u32? {
     val resolved = resolve(a, recv_ty)
     match Arena.get(a, resolved) {
-        TNullable(_) => {
+        Module.TNullable(_) => {
             if method != "is_null" {
                 return lookup_method_type_mode(ctx, a, s, nullable_inner(a, resolved), method,
                     line, column, prefer_async)
             }
         },
-        TRef(_) => {
+        Module.TRef(_) => {
             return lookup_method_type_mode(ctx, a, s, ref_parts(a, resolved).a, method,
                 line, column, prefer_async)
         },
@@ -127,16 +131,16 @@ fun lookup_method_type_impl(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32, 
     var bind_name = ""
     var bind_args: u32[] = []
     match Arena.get(a, resolved) {
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val p = adt_parts(a, resolved)
             bind_name = p.a
             bind_args = p.b
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             bind_name = "array"
             bind_args = [array_parts(a, resolved).a]
         },
-        TNullable(_) => {
+        Module.TNullable(_) => {
             bind_name = "nullable"
             bind_args = [nullable_inner(a, resolved)]
         },
@@ -169,7 +173,7 @@ fun lookup_method_type_impl(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32, 
             bind_name = "Receiver"
             bind_args = [receiver_elem(a, resolved)]
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             val p = generic_parts(a, resolved)
             bind_name = p.a
             bind_args = p.b
@@ -299,9 +303,9 @@ fun lookup_method_type_inner(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
     // Map built-in type names such as Array, Str, Nullable, and Throw to their synthesized names.
     var type_name: str? = null
     match Arena.get(a, resolved) {
-        TArray(_) => { type_name = if true { "array" } else { null } }
+        Module.TArray(_) => { type_name = if true { "array" } else { null } }
         TStr => { type_name = if true { "str" } else { null } }
-        TNullable(_) => { type_name = if true { "nullable" } else { null } }
+        Module.TNullable(_) => { type_name = if true { "nullable" } else { null } }
         TThrow(_) => { type_name = if true { "Throw" } else { null } }
         _ => { type_name = Relate.type_name(a, resolved) }
     }
@@ -396,7 +400,7 @@ pub fun try_implicit_this_field(ctx: ICtx, a: TypeArena, s: SemaRes, this_ty: u3
     val resolved = resolve(a, this_ty)
     var inner = resolved
     match Arena.get(a, resolved) {
-        TRef(_) => { inner = ref_parts(a, resolved).a }
+        Module.TRef(_) => { inner = ref_parts(a, resolved).a }
         _ => {},
     }
     // Inside a trait default method, replace rigid Self with a permissive fresh type variable.
@@ -461,8 +465,8 @@ pub fun receiver_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, resolved: u32,
     params: str[], field: TR): u32 {
     if params.len() == 0 { return type_repr_to_handle_ctx(ctx, a, s, field) }
     val args = match Arena.get(a, resolved) {
-        TAdt(_) => adt_parts(a, resolved).b,
-        TGeneric(_) => generic_parts(a, resolved).b,
+        Module.TAdt(_) => adt_parts(a, resolved).b,
+        Module.TGeneric(_) => generic_parts(a, resolved).b,
         _ => [],
     }
     if args.len() != params.len() { return type_repr_to_handle_ctx(ctx, a, s, field) }
@@ -485,7 +489,7 @@ pub fun lookup_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fie
     line: i64, column: i64): u32 {
     val resolved = resolve(a, recv_ty)
     match Arena.get(a, resolved) {
-        TRef(_) => {
+        Module.TRef(_) => {
             return lookup_field_type(ctx, a, s, ref_parts(a, resolved).a, field, line, column)
         },
         TModuleRef(_) => {
@@ -493,6 +497,13 @@ pub fun lookup_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fie
             if private_std_function(ctx, s, p.a, field) {
                 add_error_at(s, "'{field}' is @internal (a stdlib implementation primitive)", line, column)
                 return make(a, TUnknown)
+            }
+            match module_value_privacy_error(ctx, s, p.a, field) {
+                null => {}
+                msg => {
+                    add_error_at(s, msg ?? "", line, column)
+                    return make(a, TUnknown)
+                }
             }
             match lookup_local(s.env, p.b, field) {
                 null => {}
@@ -558,7 +569,7 @@ pub fun lookup_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fie
     // Resolve a structural record field.
     val ct = Arena.get(a, resolved)
     match ct {
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fs = record_fields(a, resolved)
             var i: usize = 0
             while i < fs.len() {
@@ -586,11 +597,11 @@ pub fun lookup_field_type(ctx: ICtx, a: TypeArena, s: SemaRes, recv_ty: u32, fie
     }
     // On a miss, report a missing field for records and registered ADTs. Stay silent while the receiver is pending.
     match ct {
-        TRecord(_) => {
+        Module.TRecord(_) => {
             add_error_at(s, "no such field '{field}' on this type", line, column)
             fresh_type_var(a)
         },
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val name = adt_parts(a, resolved).a
             if get_type_def(s, name) != null {
                 add_error_at(s, "no such field '{field}' on type '{name}'", line, column)

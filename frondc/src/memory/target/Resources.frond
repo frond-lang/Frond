@@ -1,8 +1,8 @@
-import builtin.address.Raw.{raw_load, raw_os_free, raw_store, raw_trap}
-import builtin.handles.Raw.{raw_dispose}
+import runtime.abi.target.Core.Raw.{raw_load, raw_os_free, raw_store, raw_trap}
+import runtime.abi.target.Platform.Raw.{raw_dispose}
 import memory.target.concurrent.Threads.{drop_join}
 import memory.target.concurrent.Shared.{drop_shared}
-import memory.target.heap.Immix.{mature, owner, rt_frond_gc_bytes}
+import memory.target.heap.Immix.{mature, owner, rt_frond_gc_alloc, rt_frond_gc_bytes}
 import std.core.mem.internal.Storage.{reserve, zeroed}
 
 // The native handle lives in a separate control block shared by all Lib and
@@ -66,10 +66,11 @@ fun rt_frond_gc_library(handle: u64, close: u64, argument: u64): u64 {
     cell
 }
 
-fun rt_frond_gc_symbol(symbol: u64, cell: u64): u64 {
-    val fn_cell = rt_frond_gc_bytes(16)
+fun rt_frond_gc_symbol(symbol: u64, cell: u64, signature: u64, layout: u64): u64 {
+    val fn_cell = rt_frond_gc_alloc(24, layout)
     raw_store(fn_cell, symbol)
     raw_store(fn_cell + 8, raw_load(cell))
+    raw_store(fn_cell + 16, signature)
     retain(fn_cell, raw_load(cell))
     fn_cell
 }

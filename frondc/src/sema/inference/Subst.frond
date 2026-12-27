@@ -1,10 +1,13 @@
 import std.collections.List
-import syntax.Ast
+import syntax.Ast.{AstArena}
+import types.Ty as Module
+import types.Arena
 import types.Arena.{TypeArena, adt_parts, array_is_fixed, array_parts, async_value, atomic_elem, channel_elem, detail_of, fn_parts, foreign_fn_ret, fresh_type_var, generic_parts, lazy_value, make_adt, make_array, make_fixed_array, make_async, make_atomic, make_channel, make_fn, make_foreign_fn, make_generic, make_lazy, make_nullable, make_receiver, make_record, make_ref, make_sender, make_throw, make_trait, make_trait_object, nullable_inner, receiver_elem, record_fields, ref_parts, resolve, sender_elem, thr_parts, trait_object_parts, trait_parts, tvar_is_rigid}
 import sema.Semares.{SemaRes}
 import sema.Ictx.{ICtx}
 import sema.Typeast.{type_from_ast}
 import sema.Relate.{children}
+import types.Ty.{FT}
 
 // ── Type-variable substitution and instantiation ─────────────────────────────
 
@@ -111,7 +114,7 @@ fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
             }
             make_fn(a, ps, substitute_type(a, f.ret, subst))
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fs = record_fields(a, resolved)
             var nfs: FT[] = []
             var i: usize = 0
@@ -121,7 +124,7 @@ fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
             }
             make_record(a, nfs, record_name_local(a, resolved))
         },
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val p = adt_parts(a, resolved)
             var args: u32[] = []
             var i: usize = 0
@@ -131,10 +134,10 @@ fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
             }
             make_adt(a, p.a, args)
         },
-        TNullable(_) => {
+        Module.TNullable(_) => {
             make_nullable(a, substitute_type(a, nullable_inner(a, resolved), subst))
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             val p = generic_parts(a, resolved)
             var args: u32[] = []
             var i: usize = 0
@@ -144,7 +147,7 @@ fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
             }
             make_generic(a, p.a, args)
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             val p = array_parts(a, resolved)
             if array_is_fixed(a, resolved) {
                 make_fixed_array(a, substitute_type(a, p.a, subst), p.b)
@@ -170,7 +173,7 @@ fun substitute_type(a: TypeArena, ty: u32, subst: List<TypeSubstitution>): u32 {
             val p = trait_object_parts(a, resolved)
             make_trait_object(a, p.a, p.b)
         },
-        TRef(_) => {
+        Module.TRef(_) => {
             val p = ref_parts(a, resolved)
             make_ref(a, substitute_type(a, p.a, subst), p.b)
         },
@@ -217,16 +220,16 @@ fun detail_id_of_ty_local(a: TypeArena, h: u32): u32 {
         TSender(id) => id
         TReceiver(id) => id
         TForeignFn(id) => id
-        TArray(id) => id
-        TRef(id) => id
+        Module.TArray(id) => id
+        Module.TRef(id) => id
         TFn(id) => id
-        TNullable(id) => id
-        TAdt(id) => id
-        TRecord(id) => id
+        Module.TNullable(id) => id
+        Module.TAdt(id) => id
+        Module.TRecord(id) => id
         TTrait(id) => id
         TTraitObject(id) => id
         TModuleRef(id) => id
-        TGeneric(id) => id
+        Module.TGeneric(id) => id
         _ => 0
     }
 }

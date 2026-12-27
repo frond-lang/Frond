@@ -1,8 +1,9 @@
 // Only the owning thread touches these requests. A waiter stays linked
 // until its caller resumes, even if another task closes the descriptor.
 // Layout: next, previous, fd, writing, completion (0 pending, 1 ready, -1 failed).
-import builtin.address.Raw.{raw_load, raw_os_free, raw_os___instant_now_ns, raw_store}
-import builtin.thread.Raw.{raw_task_wait_io}
+import runtime.abi.target.Core.Raw.{raw_load, raw_os_free, raw_store}
+import runtime.abi.target.Platform.Raw.{raw_os___instant_now_ns}
+import runtime.abi.target.Platform.Raw.{raw_task_wait_io}
 import std.core.mem.internal.Storage.{reserve, zeroed}
 import std.net.internal.Platform.{interrupted, net_error, poll_descriptor, poll_native, poll_ready, poll_stride}
 

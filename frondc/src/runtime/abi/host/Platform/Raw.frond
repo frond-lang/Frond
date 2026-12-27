@@ -1,0 +1,561 @@
+// Stable ABI facade: runtime/abi/host/Platform/Raw.frond
+//
+// This file is generated from the former domain files during the ABI
+// consolidation. Keep declarations statically typed and preserve symbol names.
+
+// ===== legacy domain: io =====
+// runtime/abi/host/Platform/Raw.frond — IO primitives @extern("C") declarations
+//
+// Low-level POSIX/Windows IO capabilities, host implementations live in core/src/ffi/host/io.inc.
+// Called by wrappers in std/io/Console.frond and std/io/*.frond.
+
+@internal
+@extern("C")
+@export
+fun __file_open_raw(path: str, flags: i32, mode: i32): i64
+
+@internal
+@extern("C")
+@export
+fun __file_close_raw(fd: i64): i32
+
+@internal
+@extern("C")
+@export
+fun __file_read_into(fd: i64, buf: u8[], len: usize): i64
+
+@internal
+@extern("C")
+@export
+fun __file_write(fd: i64, buf: u8[], len: usize): i64
+
+@internal
+@extern("C")
+@export
+fun __file_seek_raw(fd: i64, offset: i64, whence: i32): i64
+
+@internal
+@extern("C")
+@export
+fun __file_remove_raw(path: str): i32
+
+@internal
+@extern("C")
+@export
+fun __file_rename_raw(old: str, new: str): i32
+
+@internal
+@extern("C")
+@export
+fun __stdout_write_raw(s: str): i32
+
+@internal
+@extern("C")
+@export
+fun __stderr_write_raw(s: str): i32
+
+// Reads one line into buffer, returns number of bytes read (>=0 success, 1 EOF, -1 error)
+// buf_data/buf_len are automatically provided by u8[] marshal
+@internal
+@extern("C")
+@export
+fun __stdin_readln_into(buf: u8[]): i64
+
+@internal
+@extern("C")
+@export
+fun __dir_create_raw(path: str, recursive: bool): i32
+
+@internal
+@extern("C")
+@export
+fun __dir_remove_raw(path: str, recursive: bool): i32
+
+// ─── chmod ───────────────────────────────────────────────────────
+
+@internal
+@extern("C")
+@export
+fun __file_chmod_raw(path: str, mode: i32): i32
+
+// ─── stat/fstat: returns structured data via u8[] out-buffer ───────────────
+//
+// buf layout (28 bytes, native endian):
+//   [0..8)   size     u64
+//   [8..16)  mtime_ns i64 (POSIX seconds → nanoseconds conversion)
+//   [16..24) ctime_ns i64
+//   [24..28) kind     i32 (0=file, 1=dir, 2=symlink, 3=other)
+//
+// Returns 0=success, -1=failure
+
+@internal
+@extern("C")
+@export
+fun __file_stat_into(path: str, buf: u8[]): i32
+
+@internal
+@extern("C")
+@export
+fun __file_fstat_into(fd: i64, buf: u8[]): i32
+
+// ─── Directory listing (out-buffer mode)──────────────────────────────────
+//
+// Low-level scalar capability sink: the C layer traverses the directory and fills entry names and kind into three out-buffers.
+// The upper-layer runtime builtin (__dir_list) calls this primitive, then assembles the DirEntry[] heap object from the buffers.
+//
+// Three out-buffers working together:
+//   names_buf     continuously stores all entry name bytes (no separator, delimited by name_offsets)
+//   name_offsets  4 bytes u32 LE per entry, offset relative to the start of names_buf
+//   kinds_buf     1 byte kind per entry (0=file, 1=dir, 2=symlink, 3=other)
+//
+// Return value:
+//   >=0  actual number of entries ("." and ".." already skipped)
+//   -1   error (path does not exist / no permission)
+//   -2   some buffer capacity insufficient
+//   -3   max_count insufficient (number of entries exceeds upper limit)
+@internal
+@extern("C")
+@export
+fun __dir_list_into(path: str, names_buf: u8[], name_offsets: u8[], kinds_buf: u8[], max_count: usize): i64
+
+// ─── Existence / copy ──────────────────────────────────────────────────────
+
+// Whether the path exists (file, directory, or otherwise). 1=yes, 0=no.
+@internal
+@extern("C")
+@export
+fun __file_exists_raw(path: str): i32
+
+// Copy a file (overwrites dst). Windows: CopyFileW; POSIX: read/write loop.
+@internal
+@extern("C")
+@export
+fun __file_copy_raw(src: str, dst: str): i32
+
+// ─── Realpath ──────────────────────────────────────────────────────────────
+
+// Resolve a path to its absolute, separator-normalized, symlink- and
+// ../-resolved form. Windows opens the file or directory and resolves its
+// final handle path, including symlinks and junctions. POSIX uses realpath.
+// Both platforms require the input path to exist and resolve relative input
+// against the current working directory.
+// Returns the byte length written; -1 = failure (missing path component),
+// -2 = buffer too small.
+@internal
+@extern("C")
+@export
+fun __fs_realpath_into(path: str, buf: u8[]): i64
+
+// ===== legacy domain: net =====
+// runtime/abi/host/Platform/Raw.frond — Net primitives @extern("C") declarations
+//
+// Low-level network declarations shared by the Rust host and native compiler.
+// Host C adapters provide the POSIX and Winsock implementations. Native builds
+// bind these declarations to the target network runtime.
+//
+// Design notes:
+// - IpAddr/Ipv6Addr and other record types are decomposed into scalars by the Frond-side wrapper before calling this layer.
+// - For example, __net_tcp_connect_v4 receives u32 ip_bits; the connect wrapper in std/net/TcpStream.frond
+//   extracts bits from IpAddr.V4(Ipv4Addr(bits)) and passes it in.
+// - The host connect calls initiate a nonblocking connection. The Frond wrapper
+//   checks readiness and applies timeout_ns while yielding between checks.
+//   Native builds use the same timeout argument in their scheduler-aware wait.
+// - Winsock startup is managed by the host and native platform adapters.
+//
+// POSIX headers: the #else branches below call socket()/connect()/bind()/getaddrinfo etc.
+// On Windows winsock2.h + ws2tcpip.h declare everything, but POSIX needs the headers below
+// (socket/bind/listen/accept + socklen_t, sockaddr_in/in6 + htons/htonl, getaddrinfo).
+// They are in Gen.rs POSIX_ONLY_HEADERS, so the generated C only pulls them in off-Windows.
+
+// ─── TCP IPv4 ──────────────────────────────────────────────────────────
+//
+// Winsock requires WSAStartup before any socket call. Each socket-creating
+// entry point lazily initializes it via an inlined refcount guard (a separate
+// @extern("C") helper cannot be used because Gen.rs prefixes every exported
+// symbol with `frond_extern_`, which would break the cross-function call name).
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_connect_v4(ip_bits: u32, port: u16, timeout_ns: i64): i64
+
+// Returns 1 when connected, 0 while the nonblocking connection is pending,
+// and -1 when the connection failed.
+@internal
+@extern("C")
+@export
+fun __net_tcp_connect_status(fd: i64): i32
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_listen_v4(ip_bits: u32, port: u16, reuse_addr: bool): i64
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_accept(fd: i64, peer_addr: u8[]): i64
+
+// Endpoint buffers contain a 17-byte DNS record and a network-order port.
+@internal
+@extern("C")
+@export
+fun __net_local_addr(fd: i64, endpoint: u8[]): i64
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_read(fd: i64, buf: u8[], len: usize): i64
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_write(fd: i64, buf: u8[], len: usize): i64
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_close_raw(fd: i64): i32
+
+// ─── UDP IPv4 ──────────────────────────────────────────────────────────
+
+@internal
+@extern("C")
+@export
+fun __net_udp_bind_v4(ip_bits: u32, port: u16, reuse_addr: bool): i64
+
+@internal
+@extern("C")
+@export
+fun __net_udp_send_to_v4(fd: i64, ip_bits: u32, port: u16, buf: u8[], len: usize): i64
+
+@internal
+@extern("C")
+@export
+fun __net_udp_recv_from(fd: i64, buf: u8[], src_addr: u8[]): i64
+
+// ─── DNS resolution (out-buffer mode) ──────────────────────────────────
+//
+// Low-level scalar capability: getaddrinfo fills numeric addresses in out_buf.
+// std.net.Dns calls it on an OS worker, then builds an IpAddr[] from the buffer.
+//
+// out_buf layout: each entry is 17 bytes
+//   [0..16)  address (first 4 bytes valid when family=4, all 16 bytes valid when family=6)
+//   [16]     family (4=IPv4, 6=IPv6)
+//
+// Return value:
+//   >=0  number of addresses actually resolved
+//   -1   resolution failed (domain does not exist / network error)
+//   -2   out_buf capacity insufficient (needs max_count*17 bytes)
+@internal
+@extern("C")
+@export
+fun __net_resolve_into(host: str, out_buf: u8[], max_count: usize): i64
+
+// ─── IPv6 TCP/UDP primitives ───────────────────────────────────────────
+//
+// Ipv6Addr is stored big-endian as (hi: u64, lo: u64) on the Frond side.
+// The C-side struct in6_addr is a 16-byte array; this layer assembles hi/lo → in6_addr:
+//   bytes[0..8)  = hi big-endian
+//   bytes[8..16) = lo big-endian
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_connect_v6(ip_hi: u64, ip_lo: u64, port: u16, timeout_ns: i64): i64
+
+@internal
+@extern("C")
+@export
+fun __net_tcp_listen_v6(ip_hi: u64, ip_lo: u64, port: u16, reuse_addr: bool): i64
+
+// __net_tcp_accept is generic (shared by v4/v6), read/write/close are also generic, no v6 version needed
+
+@internal
+@extern("C")
+@export
+fun __net_udp_bind_v6(ip_hi: u64, ip_lo: u64, port: u16, reuse_addr: bool): i64
+
+@internal
+@extern("C")
+@export
+fun __net_udp_send_to_v6(fd: i64, ip_hi: u64, ip_lo: u64, port: u16, buf: u8[], len: usize): i64
+
+// ===== legacy domain: time =====
+// runtime/abi/host/Platform/Raw.frond — Time primitives @extern("C") declarations
+//
+// Low-level POSIX/Windows time capabilities, compiled from emit-c generated .c by the cc crate.
+// Called by wrappers in std/time/*.frond.
+
+@internal
+@extern("C")
+@export
+fun __instant_now_ns(): i64
+
+@internal
+@extern("C")
+@export
+fun __systemtime_now_ns(): i64
+
+@internal
+@extern("C")
+fun __sleep_ns(ns: i64): void
+
+@internal
+@extern("C")
+@export
+fun __localtime_offset_minutes(): i32
+
+// ===== legacy domain: os =====
+// runtime/abi/host/Platform/Raw.frond — OS process-environment primitives @extern("C") declarations
+//
+// Covers the process-environment domain (everything that is NOT file-system
+// related — that lives in runtime/abi/io): environment variables, tty detection,
+// process id/exit, working directory, host identification.
+// Called by wrappers in std/os/*.
+//
+// Out-buffer convention (shared with the io Raw primitives):
+//   __*_into functions fill `buf` and return the byte length written;
+//   -1 = not found / failure, -2 = buffer too small.
+
+@internal
+@extern("C")
+@export
+fun __os_env_get_into(key: str, buf: u8[]): i64
+
+@internal
+@extern("C")
+@export
+fun __os_env_set(key: str, value: str): i32
+
+@internal
+@extern("C")
+@export
+fun __os_env_remove(key: str): i32
+
+@internal
+@extern("C")
+@export
+fun __os_is_tty(fd: i32): i32
+
+@internal
+@extern("C")
+@export
+fun __os_getpid(): i64
+
+// Hard termination of the current process. Note: Frond `defer` blocks do NOT
+// run and buffered output is NOT flushed on this path (same semantics as the
+// C exit()). For graceful shutdown, return from main instead.
+@internal
+@extern("C")
+@export
+fun __os_exit(code: i32): void
+
+@internal
+@extern("C")
+@export
+fun __os_cwd_into(buf: u8[]): i64
+
+@internal
+@extern("C")
+@export
+fun __os_set_cwd(path: str): i32
+
+@internal
+@extern("C")
+@export
+fun __os_hostname_into(buf: u8[]): i64
+
+@internal
+@extern("C")
+@export
+fun __os_platform_into(buf: u8[]): i64
+
+@internal
+@extern("C")
+@export
+fun __os_arch_into(buf: u8[]): i64
+
+// Run a shell command through the system shell, blocking until completion.
+// Returns the exit code; -1 = the shell could not be launched.
+// (POSIX: normalizes the wait status via WEXITSTATUS.)
+@internal
+@extern("C")
+@export
+fun __os_system(cmd: str): i32
+
+// ─── Program arguments (engine-registered argv; see engine mod.rs ProgramArgs) ───
+
+// Argument count visible to the program (0 when the cli passed no `--` arguments).
+// Reads the Rust-side runtime slot via direct symbol reference (same binary).
+@internal
+@extern("C")
+@export
+fun __os_arg_count(): i32
+
+// Copy the UTF-8 bytes of argument i and return their count. The buffer
+// must have one spare byte, which remains untouched. Return -1 for an
+// invalid index or -2 for insufficient capacity without modifying buf.
+@internal
+@extern("C")
+@export
+fun __os_arg_get_into(i: i32, buf: u8[]): i64
+
+// ─── Environment enumeration ───
+
+// Number of "KEY=VALUE" environment entries.
+@internal
+@extern("C")
+@export
+fun __os_env_vars_count(): i64
+
+// The i-th "KEY=VALUE" entry copied into buf. -1 = out of range, -2 = buffer too small.
+@internal
+@extern("C")
+@export
+fun __os_env_var_get_into(i: i64, buf: u8[]): i64
+
+// ─── Common directories / user identification ───
+
+// Temporary directory. Windows GetTempPathW (+ UTF-8 bridge); POSIX TMPDIR with "/tmp" fallback.
+@internal
+@extern("C")
+@export
+fun __os_tmp_dir_into(buf: u8[]): i64
+
+// User home directory (USERPROFILE on Windows, HOME elsewhere). -1 = not set.
+@internal
+@extern("C")
+@export
+fun __os_home_dir_into(buf: u8[]): i64
+
+// Current user name (USERNAME on Windows, USER/LOGNAME elsewhere). -1 = not set.
+@internal
+@extern("C")
+@export
+fun __os_user_name_into(buf: u8[]): i64
+
+// ─── Child processes (spawn / wait / close) ───
+//
+// Handle convention: 0 = failure; Windows = HANDLE, POSIX = the child pid.
+// args_blob = NUL-separated argument strings, each followed by a NUL byte;
+// argv[0] is the program itself (passed separately as `program`).
+
+// Launch a child process inheriting stdio, without a shell. Returns the handle, 0 on failure.
+// cwd: "" = inherit the caller's working directory; otherwise the child's initial directory.
+// env_blob: empty = inherit the caller's environment; otherwise NUL-separated "KEY=VALUE"
+// entries REPLACING the environment entirely (Go semantics).
+@internal
+@extern("C")
+@export
+fun __os_spawn(program: str, args_blob: u8[], cwd: str, env_blob: u8[]): u64
+
+// The child's process id (display purposes).
+@internal
+@extern("C")
+@export
+fun __os_process_pid(handle: u64): i64
+
+// Block until the child exits; returns its exit code (signaled: 128+signal), -1 = wait failed.
+@internal
+@extern("C")
+@export
+fun __os_process_wait(handle: u64): i32
+
+// Release the handle (Windows CloseHandle; POSIX pid needs no handle).
+@internal
+@extern("C")
+@export
+fun __os_process_close(handle: u64): i32
+
+// ─── Captured child processes (stdout+stderr merged through one pipe) ───
+//
+// Handle convention: 0 = failure. The handle is a malloc'd two-slot block —
+// slot 0 = process handle (HANDLE / pid), slot 1 = read end of the output
+// pipe — released by __os_capture_finish (which also waits and closes).
+
+@internal
+@extern("C")
+@export
+fun __os_capture_spawn(program: str, args_blob: u8[], cwd: str, env_blob: u8[]): u64
+
+// Read one chunk of merged child output into buf. Returns the byte count
+// (0 never happens on anonymous pipes); -1 = EOF or failure.
+@internal
+@extern("C")
+@export
+fun __os_capture_read_into(handle: u64, buf: u8[]): i64
+
+// Wait for the captured child, then release pipe + process handles and the
+// slot block. Returns the exit code (signaled: 128+signal), -1 = wait failed.
+@internal
+@extern("C")
+@export
+fun __os_capture_finish(handle: u64): i32
+
+// ─── Self executable path ───
+//
+// Windows: GetModuleFileNameW (+ UTF-8 bridge). Linux: readlink("/proc/self/exe").
+// macOS: no /proc — _NSGetExecutablePath (dyld API), canonicalized via realpath.
+
+@internal
+@extern("C")
+@export
+fun __os_executable_into(buf: u8[]): i64
+
+// Wait with a timeout. Returns the exit code, -1 = wait failed, -2 = timeout
+// expired (the child keeps running; the handle stays valid for wait/kill).
+// POSIX has no native timed waitpid: this polls with WNOHANG in 10ms steps.
+@internal
+@extern("C")
+@export
+fun __os_process_wait_timeout(handle: u64, timeout_ms: i64): i32
+
+// Terminate the child unconditionally (Windows: TerminateProcess with exit
+// code 1; POSIX: SIGKILL). Returns 0 on success.
+@internal
+@extern("C")
+@export
+fun __os_process_kill(handle: u64): i32
+
+// ─── Host resources ───────────────────────────────────────────────────
+
+// Number of logical processors available to the process. 0 = unknown.
+@internal
+@extern("C")
+@export
+fun __os_cpu_count(): i64
+
+// Free/total space of the filesystem containing `path` (any path on the
+// volume works, existing or not). Fills buf with 16 bytes (LE):
+//   [0..8)  free   u64 (space available to the calling user, quota-aware)
+//   [8..16) total  u64
+// Returns 0 on success, -1 on failure.
+@internal
+@extern("C")
+@export
+fun __os_disk_space_into(path: str, buf: u8[]): i32
+
+// -- target platform integer limits -----------------------------------------
+//
+// The pointer-width boundary constants behind std.core.types.Usize/Isize
+// MAX/MIN. They come from the C toolchain's <stdint.h> (UINTPTR_MAX,
+// INTPTR_MAX/MIN), so they follow the *target* pointer width instead of a
+// hardcoded 64-bit decimal -- a future 32-bit target stays correct.
+// The generated signatures use size_t / int64_t (see the Gen.rs type
+// table), hence the explicit casts widening from the toolchain's range.
+
+@internal
+@extern("C")
+@export
+fun __os_usize_max(): usize
+
+@internal
+@extern("C")
+@export
+fun __os_isize_max(): isize
+
+@internal
+@extern("C")
+@export
+fun __os_isize_min(): isize

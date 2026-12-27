@@ -116,7 +116,6 @@ impl<'a> Default for AstArena<'a> {
 
 // Operator enums, Kind type system, and AST helper types
 
-
 // =========================================================================
 // Operator enums
 // =========================================================================
@@ -344,7 +343,6 @@ pub struct AssociatedType<'a> {
 
 // AST node definitions: expressions, statements, declarations, type nodes, patterns, type definitions, and modules
 
-
 // =========================================================================
 // Reference type aliases
 //
@@ -413,10 +411,7 @@ pub enum Pattern<'a> {
     /// Record pattern `(x: p, y: q)` or positional pattern `(p, q)`.
     Record { fields: Vec<PatternRecordField<'a>> },
     /// Or-pattern `p1 | p2`.
-    OrPattern {
-        left: PatternRef,
-        right: PatternRef,
-    },
+    OrPattern { left: PatternRef, right: PatternRef },
     /// Guard pattern `p if cond`.
     Guard {
         pattern: PatternRef,
@@ -432,9 +427,15 @@ pub enum Pattern<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<'a> {
     /// Integer literal; `raw` keeps the source text, `suffix` is an optional type suffix (e.g. `42i32`).
-    IntLit { raw: &'a str, suffix: Option<&'a str> },
+    IntLit {
+        raw: &'a str,
+        suffix: Option<&'a str>,
+    },
     /// Float literal.
-    FloatLit { raw: &'a str, suffix: Option<&'a str> },
+    FloatLit {
+        raw: &'a str,
+        suffix: Option<&'a str>,
+    },
     /// Boolean literal.
     BoolLit(bool),
     /// Character literal (Unicode scalar value).
@@ -780,10 +781,7 @@ pub enum Stmt<'a> {
         visibility: Visibility,
     },
     /// Assignment statement `target = value`.
-    Assignment {
-        target: ExprRef,
-        value: ExprRef,
-    },
+    Assignment { target: ExprRef, value: ExprRef },
     /// Field assignment `object.field = value`.
     FieldAssignment {
         object: ExprRef,
@@ -815,16 +813,11 @@ pub enum Stmt<'a> {
         body: ExprRef,
     },
     /// While loop `while condition { body }`.
-    While {
-        condition: ExprRef,
-        body: ExprRef,
-    },
+    While { condition: ExprRef, body: ExprRef },
     /// Loop `loop { body }`.
     Loop { body: ExprRef },
     /// Local declaration (nested fun/type/trait, etc.).
-    LocalDecl {
-        decl: Box<Decl<'a>>,
-    },
+    LocalDecl { decl: Box<Decl<'a>> },
 }
 
 // =========================================================================
@@ -885,6 +878,7 @@ pub enum Decl<'a> {
     ImportDecl {
         module_path: Vec<&'a str>,
         items: Option<Vec<ImportItem<'a>>>,
+        alias: Option<&'a str>,
         visibility: Visibility,
     },
     /// Pack declaration `pack name`.
@@ -907,7 +901,9 @@ pub enum Decl<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeDef<'a> {
     /// Algebraic data type, for example `| None | Some(T)`.
-    Adt { constructors: Vec<ConstructorDef<'a>> },
+    Adt {
+        constructors: Vec<ConstructorDef<'a>>,
+    },
     /// Anonymous record type, for example `(x: T1, y: T2)`.
     Record { fields: Vec<RecordFieldType<'a>> },
     /// Type alias body. The declaration supplies `type Name = ...`.
@@ -968,7 +964,11 @@ pub fn walk_module<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, m:
     }
 }
 
-pub fn walk_decl<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, decl: &'a Spanned<Decl<'a>>) {
+pub fn walk_decl<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    decl: &'a Spanned<Decl<'a>>,
+) {
     v.visit_decl(decl);
     match &decl.node {
         Decl::FunDecl {
@@ -1041,7 +1041,11 @@ pub fn walk_decl<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, decl
     }
 }
 
-pub fn walk_type_def<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, def: &'a TypeDef<'a>) {
+pub fn walk_type_def<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    def: &'a TypeDef<'a>,
+) {
     v.visit_type_def(def);
     match def {
         TypeDef::Adt { constructors } => {
@@ -1091,15 +1095,11 @@ pub fn walk_stmt<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, id: 
             walk_expr(v, arena, *target);
             walk_expr(v, arena, *value);
         }
-        Stmt::FieldAssignment {
-            object, value, ..
-        } => {
+        Stmt::FieldAssignment { object, value, .. } => {
             walk_expr(v, arena, *object);
             walk_expr(v, arena, *value);
         }
-        Stmt::CompoundAssignment {
-            target, value, ..
-        } => {
+        Stmt::CompoundAssignment { target, value, .. } => {
             walk_expr(v, arena, *target);
             walk_expr(v, arena, *value);
         }
@@ -1118,9 +1118,7 @@ pub fn walk_stmt<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, id: 
             walk_expr(v, arena, *expr);
         }
         Stmt::Break | Stmt::Continue => {}
-        Stmt::For {
-            iterable, body, ..
-        } => {
+        Stmt::For { iterable, body, .. } => {
             walk_expr(v, arena, *iterable);
             walk_expr(v, arena, *body);
         }
@@ -1132,7 +1130,12 @@ pub fn walk_stmt<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, id: 
             walk_expr(v, arena, *body);
         }
         Stmt::LocalDecl { decl } => match decl.as_ref() {
-            Decl::FunDecl { params, return_type, body, .. } => {
+            Decl::FunDecl {
+                params,
+                return_type,
+                body,
+                ..
+            } => {
                 for p in params {
                     walk_param(v, arena, p);
                 }
@@ -1192,8 +1195,12 @@ pub fn walk_expr<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, id: 
             walk_expr(v, arena, *expr);
             walk_type(v, arena, *target);
         }
-        Expr::RefOf(inner) | Expr::Deref(inner) | Expr::Propagate(inner)
-        | Expr::NonNullAssert(inner) | Expr::Atomic(inner) | Expr::Lazy(inner) => {
+        Expr::RefOf(inner)
+        | Expr::Deref(inner)
+        | Expr::Propagate(inner)
+        | Expr::NonNullAssert(inner)
+        | Expr::Atomic(inner)
+        | Expr::Lazy(inner) => {
             walk_expr(v, arena, *inner);
         }
         Expr::Call {
@@ -1343,9 +1350,7 @@ pub fn walk_type<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, id: 
                 walk_type(v, arena, *a);
             }
         }
-        TypeNode::Nullable { inner }
-        | TypeNode::RefType { inner }
-        | TypeNode::RawPtr { inner } => {
+        TypeNode::Nullable { inner } | TypeNode::RefType { inner } | TypeNode::RawPtr { inner } => {
             walk_type(v, arena, *inner);
         }
         TypeNode::Function {
@@ -1411,7 +1416,11 @@ pub fn walk_kind<'a, V: AstVisitor<'a>>(v: &mut V, kind: &'a Kind) {
 
 // --- walk functions for helper structs ---
 
-fn walk_type_param<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, tp: &'a TypeParam<'a>) {
+fn walk_type_param<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    tp: &'a TypeParam<'a>,
+) {
     if let Some(k) = &tp.kind {
         walk_kind(v, k);
     }
@@ -1420,7 +1429,11 @@ fn walk_type_param<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, tp
     }
 }
 
-fn walk_trait_bound<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, b: &'a TraitBound<'a>) {
+fn walk_trait_bound<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    b: &'a TraitBound<'a>,
+) {
     for t in &b.type_args {
         walk_type(v, arena, *t);
     }
@@ -1438,7 +1451,11 @@ fn walk_associated_type<'a, V: AstVisitor<'a>>(v: &mut V, at: &'a AssociatedType
     }
 }
 
-fn walk_method_decl<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, m: &'a MethodDecl<'a>) {
+fn walk_method_decl<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    m: &'a MethodDecl<'a>,
+) {
     for tp in &m.type_params {
         walk_type_param(v, arena, tp);
     }
@@ -1453,7 +1470,11 @@ fn walk_method_decl<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, m
     }
 }
 
-fn walk_constructor_def<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, ctor: &'a ConstructorDef<'a>) {
+fn walk_constructor_def<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    ctor: &'a ConstructorDef<'a>,
+) {
     for f in &ctor.fields {
         walk_constructor_field(v, arena, f);
     }
@@ -1462,19 +1483,35 @@ fn walk_constructor_def<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a
     }
 }
 
-fn walk_constructor_field<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, f: &'a ConstructorField<'a>) {
+fn walk_constructor_field<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    f: &'a ConstructorField<'a>,
+) {
     walk_type(v, arena, f.ty);
 }
 
-fn walk_record_field_type<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, f: &'a RecordFieldType<'a>) {
+fn walk_record_field_type<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    f: &'a RecordFieldType<'a>,
+) {
     walk_type(v, arena, f.ty);
 }
 
-fn walk_record_field_expr<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, f: &'a RecordFieldExpr<'a>) {
+fn walk_record_field_expr<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    f: &'a RecordFieldExpr<'a>,
+) {
     walk_expr(v, arena, f.value);
 }
 
-fn walk_interpolation_part<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, part: &'a InterpolationPart<'a>) {
+fn walk_interpolation_part<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    part: &'a InterpolationPart<'a>,
+) {
     if let InterpolationPart::Expression(e) = part {
         walk_expr(v, arena, *e);
     }
@@ -1496,7 +1533,11 @@ fn walk_match_arm<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, arm
     walk_expr(v, arena, arm.body);
 }
 
-fn walk_select_arm<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, arm: &'a SelectArm<'a>) {
+fn walk_select_arm<'a, V: AstVisitor<'a>>(
+    v: &mut V,
+    arena: &'a AstArena<'a>,
+    arm: &'a SelectArm<'a>,
+) {
     match arm {
         SelectArm::Receive {
             channel_expr, body, ..
@@ -1510,7 +1551,6 @@ fn walk_select_arm<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, ar
         }
     }
 }
-
 
 // =========================================================================
 // AST printer (the Printer implementation below is based on the AstVisitor trait)
@@ -1528,7 +1568,6 @@ fn walk_select_arm<'a, V: AstVisitor<'a>>(v: &mut V, arena: &'a AstArena<'a>, ar
 // - String literals wrapped in double quotes, with `"` `\` `\n` escaped inside
 // - Empty lists print `()`; missing optional values print `(none)`
 // - Identifiers/names printed bare (unquoted) to distinguish them from string literals
-
 
 /// AST printer: accumulates output text and indentation level.
 pub struct Printer<'a> {
@@ -1654,8 +1693,16 @@ impl<'a> AstVisitor<'a> for Printer<'a> {
                     if attr.args.is_empty() {
                         self.write_line(&format!("(attribute \"{}\")", attr.name));
                     } else {
-                        let args_str = attr.args.iter().map(|a| format!("\"{}\"", a)).collect::<Vec<_>>().join(" ");
-                        self.write_line(&format!("(attribute \"{}\" (args {}))", attr.name, args_str));
+                        let args_str = attr
+                            .args
+                            .iter()
+                            .map(|a| format!("\"{}\"", a))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.write_line(&format!(
+                            "(attribute \"{}\" (args {}))",
+                            attr.name, args_str
+                        ));
                     }
                 }
                 self.print_visibility(*visibility);
@@ -1727,10 +1774,14 @@ impl<'a> AstVisitor<'a> for Printer<'a> {
             Decl::ImportDecl {
                 module_path,
                 items,
+                alias,
                 visibility,
             } => {
                 let path_str = module_path.join(".");
-                self.write_line(&format!("(import_decl \"{}\"", path_str));
+                let alias_text = alias
+                    .map(|a| format!(" (alias \"{}\")", a))
+                    .unwrap_or_default();
+                self.write_line(&format!("(import_decl \"{}\"{}", path_str, alias_text));
                 self.indent();
                 self.print_visibility(*visibility);
                 match items {
@@ -1946,10 +1997,7 @@ impl<'a> AstVisitor<'a> for Printer<'a> {
                 self.dedent();
                 self.write_line(")");
             }
-            TypeNode::Array {
-                element_type,
-                size,
-            } => {
+            TypeNode::Array { element_type, size } => {
                 self.write_line("(type_array");
                 self.indent();
                 self.write_line("(element_type");
@@ -2878,7 +2926,10 @@ impl<'a> Printer<'a> {
         self.write_line(&format!("(method \"{}\"", m.name));
         self.indent();
         self.print_visibility(m.visibility);
-        self.write_line(&format!("(is_async {})(is_override {})", m.is_async, m.is_override));
+        self.write_line(&format!(
+            "(is_async {})(is_override {})",
+            m.is_async, m.is_override
+        ));
         self.print_type_params(&m.type_params);
         self.print_params(&m.params);
         self.print_return_type(&m.return_type);
@@ -3041,7 +3092,11 @@ impl<'a> Printer<'a> {
 
     impl_print_op!(print_binary_op, BinaryOp, binary_op_str);
     impl_print_op!(print_unary_op, UnaryOp, unary_op_str);
-    impl_print_op!(print_compound_assign_op, CompoundAssignOp, compound_assign_op_str);
+    impl_print_op!(
+        print_compound_assign_op,
+        CompoundAssignOp,
+        compound_assign_op_str
+    );
 
     // --- List/option helpers ---
 

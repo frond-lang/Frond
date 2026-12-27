@@ -161,11 +161,17 @@ pub enum ReachableReason {
 impl ReachableReason {
     /// Definite entry: never eliminated by reachability analysis.
     pub fn is_definite(&self) -> bool {
-        matches!(self, Self::Entry | Self::GlobalInitializer | Self::ExternC | Self::ExternAttr)
+        matches!(
+            self,
+            Self::Entry | Self::GlobalInitializer | Self::ExternC | Self::ExternAttr
+        )
     }
     /// Conservative entry: not eliminated during single-module analysis; may be downgraded by cross-module analysis.
     pub fn is_conservative(&self) -> bool {
-        matches!(self, Self::TraitMethod | Self::TypeMethod | Self::Public | Self::FunctionValue)
+        matches!(
+            self,
+            Self::TraitMethod | Self::TypeMethod | Self::Public | Self::FunctionValue
+        )
     }
 }
 
@@ -241,7 +247,13 @@ impl CallGraph {
             // FunDecl
             let decl = module.declarations.get(func.0 as usize)?;
             if let crate::ast::Ast::Decl::FunDecl {
-                name, params, body, is_async, visibility, is_entry, ..
+                name,
+                params,
+                body,
+                is_async,
+                visibility,
+                is_entry,
+                ..
             } = &decl.node
             {
                 Some(FuncMetaRef {
@@ -262,10 +274,13 @@ impl CallGraph {
 
     /// Iterates over all functions (FunDecl + Method), returning (FuncId, FuncMetaRef).
     /// All passes use this method for unified traversal without separately handling FunDecl and TypeDecl.methods.
-    pub fn iter_funcs<'a>(&'a self, module: &'a Module) -> impl Iterator<Item = (FuncId, FuncMetaRef<'a>)> + 'a {
-        self.nodes.iter().filter_map(move |&fid| {
-            self.get_func_meta(fid, module).map(|meta| (fid, meta))
-        })
+    pub fn iter_funcs<'a>(
+        &'a self,
+        module: &'a Module,
+    ) -> impl Iterator<Item = (FuncId, FuncMetaRef<'a>)> + 'a {
+        self.nodes
+            .iter()
+            .filter_map(move |&fid| self.get_func_meta(fid, module).map(|meta| (fid, meta)))
     }
 }
 
@@ -383,7 +398,12 @@ pub enum SideEffect {
 /// Resolves the receiver type of a method call via sema.expr_types and constructs the mangled name `TypeName.method`.
 ///
 /// Used for call graph edge construction and side-effect classification. Returns None if the receiver type cannot be resolved.
-fn resolve_method_mangled(recv: ExprId, method: &str, module_name: &str, sema: &SemaResult) -> Option<String> {
+fn resolve_method_mangled(
+    recv: ExprId,
+    method: &str,
+    module_name: &str,
+    sema: &SemaResult,
+) -> Option<String> {
     let key = module_expr_key(module_name, recv.0 as u64);
     let info = sema.expr_types.get(&key)?;
     let type_name = info.type_name.as_deref()?;
@@ -418,30 +438,97 @@ pub fn classify_side_effect(
 
         // -- Pure unary operations (recursively classify operand) --
         Expr::Unary { operand, .. } => classify_side_effect(
-            *operand, arena, module_name, sema, purity, escape, func_name_to_id,
+            *operand,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
         ),
         // -- Type cast `expr as T`: pure (recursively classify operand) --
         Expr::As { expr, .. } => classify_side_effect(
-            *expr, arena, module_name, sema, purity, escape, func_name_to_id,
+            *expr,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
         ),
-        Expr::RefOf(inner) | Expr::Deref(inner) | Expr::NonNullAssert(inner) => classify_side_effect(
-            *inner, arena, module_name, sema, purity, escape, func_name_to_id,
-        ),
+        Expr::RefOf(inner) | Expr::Deref(inner) | Expr::NonNullAssert(inner) => {
+            classify_side_effect(
+                *inner,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+            )
+        }
 
         // -- Binary operations (recursively classify both sides) --
         Expr::Binary { lhs, rhs, .. } => {
-            let l = classify_side_effect(*lhs, arena, module_name, sema, purity, escape, func_name_to_id);
-            let r = classify_side_effect(*rhs, arena, module_name, sema, purity, escape, func_name_to_id);
+            let l = classify_side_effect(
+                *lhs,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+            );
+            let r = classify_side_effect(
+                *rhs,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+            );
             combine(l, r)
         }
 
         // -- if expression: pure only if condition + branches are all pure --
-        Expr::If { cond, then_branch, else_branch } => {
-            let c = classify_side_effect(*cond, arena, module_name, sema, purity, escape, func_name_to_id);
-            let t = classify_side_effect(*then_branch, arena, module_name, sema, purity, escape, func_name_to_id);
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let c = classify_side_effect(
+                *cond,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+            );
+            let t = classify_side_effect(
+                *then_branch,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+            );
             let mut acc = combine(c, t);
             if let Some(e) = else_branch {
-                acc = combine(acc, classify_side_effect(*e, arena, module_name, sema, purity, escape, func_name_to_id));
+                acc = combine(
+                    acc,
+                    classify_side_effect(
+                        *e,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
             }
             acc
         }
@@ -450,20 +537,48 @@ pub fn classify_side_effect(
         Expr::Block { stmts, trailing } => {
             let mut acc = SideEffect::Pure;
             for s in stmts {
-                acc = combine(acc, classify_stmt_side_effect(*s, arena, module_name, sema, purity, escape, func_name_to_id));
+                acc = combine(
+                    acc,
+                    classify_stmt_side_effect(
+                        *s,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
                 if acc == SideEffect::Impure {
                     return SideEffect::Impure;
                 }
             }
             if let Some(t) = trailing {
-                acc = combine(acc, classify_side_effect(*t, arena, module_name, sema, purity, escape, func_name_to_id));
+                acc = combine(
+                    acc,
+                    classify_side_effect(
+                        *t,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
             }
             acc
         }
 
         // -- Field access: pure if receiver is pure --
         Expr::FieldAccess { recv, .. } | Expr::SafeAccess { recv, .. } => classify_side_effect(
-            *recv, arena, module_name, sema, purity, escape, func_name_to_id,
+            *recv,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
         ),
 
         // -- Function call: consult PurityTable (includes sema is_async/is_throwing checks) --
@@ -471,10 +586,16 @@ pub fn classify_side_effect(
             let callee_purity = if let Expr::Ident(name) = &arena.expr(*callee).node {
                 // sema FuncSigInfo lookup: async/throwing functions are always impure.
                 // All-owners check: same-named functions across modules each count.
-                if sema.func_sigs_named(*name).iter().any(|sig| sig.is_async || sig.is_throwing) {
+                if sema
+                    .func_sigs_named(*name)
+                    .iter()
+                    .any(|sig| sig.is_async || sig.is_throwing)
+                {
                     return SideEffect::Impure;
                 }
-                func_name_to_id.get(*name).and_then(|fid| purity.lookup(*fid))
+                func_name_to_id
+                    .get(*name)
+                    .and_then(|fid| purity.lookup(*fid))
             } else {
                 None
             };
@@ -482,7 +603,18 @@ pub fn classify_side_effect(
                 Some(Purity::Pure) => {
                     let mut acc = SideEffect::Pure;
                     for a in args {
-                        acc = combine(acc, classify_side_effect(*a, arena, module_name, sema, purity, escape, func_name_to_id));
+                        acc = combine(
+                            acc,
+                            classify_side_effect(
+                                *a,
+                                arena,
+                                module_name,
+                                sema,
+                                purity,
+                                escape,
+                                func_name_to_id,
+                            ),
+                        );
                     }
                     acc
                 }
@@ -491,16 +623,28 @@ pub fn classify_side_effect(
         }
 
         // -- Method call: resolve implementation function via sema and check its purity --
-        Expr::MethodCall { recv, method, args, .. } | Expr::SafeMethodCall { recv, method, args, .. } => {
+        Expr::MethodCall {
+            recv, method, args, ..
+        }
+        | Expr::SafeMethodCall {
+            recv, method, args, ..
+        } => {
             // Resolve receiver type via sema -> mangled name TypeName.method -> check purity
             let mangled = resolve_method_mangled(*recv, *method, module_name, sema);
             let callee_purity = mangled.as_deref().and_then(|name| {
                 // sema MethodSigInfo lookup: async/throwing methods are always impure
                 if let Some(dot) = name.rfind('.') {
                     let type_name = &name[..dot];
-                    let call_key = crate::sema::Sema::module_expr_key(module_name, expr_id.0 as u64);
-                    let is_async = sema.method_async_calls.get(&call_key).copied().unwrap_or(false);
-                    if let Some(method_idx) = sema.lookup_method_idx_mode(type_name, method, is_async) {
+                    let call_key =
+                        crate::sema::Sema::module_expr_key(module_name, expr_id.0 as u64);
+                    let is_async = sema
+                        .method_async_calls
+                        .get(&call_key)
+                        .copied()
+                        .unwrap_or(false);
+                    if let Some(method_idx) =
+                        sema.lookup_method_idx_mode(type_name, method, is_async)
+                    {
                         let type_idx = sema.type_def_idx(type_name)?;
                         let type_def = &sema.type_defs[&type_idx];
                         let method_sig = type_def.methods.get(method_idx as usize)?;
@@ -509,13 +653,34 @@ pub fn classify_side_effect(
                         }
                     }
                 }
-                func_name_to_id.get(name).and_then(|fid| purity.lookup(*fid))
+                func_name_to_id
+                    .get(name)
+                    .and_then(|fid| purity.lookup(*fid))
             });
             match callee_purity {
                 Some(Purity::Pure) => {
-                    let mut acc = classify_side_effect(*recv, arena, module_name, sema, purity, escape, func_name_to_id);
+                    let mut acc = classify_side_effect(
+                        *recv,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    );
                     for a in args {
-                        acc = combine(acc, classify_side_effect(*a, arena, module_name, sema, purity, escape, func_name_to_id));
+                        acc = combine(
+                            acc,
+                            classify_side_effect(
+                                *a,
+                                arena,
+                                module_name,
+                                sema,
+                                purity,
+                                escape,
+                                func_name_to_id,
+                            ),
+                        );
                     }
                     acc
                 }
@@ -531,14 +696,47 @@ pub fn classify_side_effect(
                 return SideEffect::Impure;
             };
             for e in elements {
-                acc = combine(acc, classify_side_effect(*e, arena, module_name, sema, purity, escape, func_name_to_id));
+                acc = combine(
+                    acc,
+                    classify_side_effect(
+                        *e,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
                 if acc == SideEffect::Impure {
                     return SideEffect::Impure;
                 }
             }
             if let Some((val, count)) = fill {
-                acc = combine(acc, classify_side_effect(*val, arena, module_name, sema, purity, escape, func_name_to_id));
-                acc = combine(acc, classify_side_effect(*count, arena, module_name, sema, purity, escape, func_name_to_id));
+                acc = combine(
+                    acc,
+                    classify_side_effect(
+                        *val,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
+                acc = combine(
+                    acc,
+                    classify_side_effect(
+                        *count,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
             }
             acc
         }
@@ -549,7 +747,18 @@ pub fn classify_side_effect(
                 return SideEffect::Impure;
             };
             for f in fields {
-                acc = combine(acc, classify_side_effect(f.value, arena, module_name, sema, purity, escape, func_name_to_id));
+                acc = combine(
+                    acc,
+                    classify_side_effect(
+                        f.value,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
                 if acc == SideEffect::Impure {
                     return SideEffect::Impure;
                 }
@@ -562,9 +771,31 @@ pub fn classify_side_effect(
             } else {
                 return SideEffect::Impure;
             };
-            acc = combine(acc, classify_side_effect(*base, arena, module_name, sema, purity, escape, func_name_to_id));
+            acc = combine(
+                acc,
+                classify_side_effect(
+                    *base,
+                    arena,
+                    module_name,
+                    sema,
+                    purity,
+                    escape,
+                    func_name_to_id,
+                ),
+            );
             for u in updates {
-                acc = combine(acc, classify_side_effect(u.value, arena, module_name, sema, purity, escape, func_name_to_id));
+                acc = combine(
+                    acc,
+                    classify_side_effect(
+                        u.value,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    ),
+                );
                 if acc == SideEffect::Impure {
                     return SideEffect::Impure;
                 }
@@ -574,8 +805,24 @@ pub fn classify_side_effect(
 
         // -- Elvis: pure only if both sides are pure --
         Expr::Elvis { lhs, rhs } => {
-            let l = classify_side_effect(*lhs, arena, module_name, sema, purity, escape, func_name_to_id);
-            let r = classify_side_effect(*rhs, arena, module_name, sema, purity, escape, func_name_to_id);
+            let l = classify_side_effect(
+                *lhs,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+            );
+            let r = classify_side_effect(
+                *rhs,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+            );
             combine(l, r)
         }
 
@@ -607,10 +854,24 @@ fn classify_stmt_side_effect(
 ) -> SideEffect {
     let stmt = &arena.stmt(stmt_id).node;
     match stmt {
-        Stmt::Expression { expr } => classify_side_effect(*expr, arena, module_name, sema, purity, escape, func_name_to_id),
-        Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => {
-            classify_side_effect(*value, arena, module_name, sema, purity, escape, func_name_to_id)
-        }
+        Stmt::Expression { expr } => classify_side_effect(
+            *expr,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+        ),
+        Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => classify_side_effect(
+            *value,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+        ),
         _ => SideEffect::Impure,
     }
 }
@@ -619,7 +880,9 @@ fn classify_stmt_side_effect(
 fn combine(a: SideEffect, b: SideEffect) -> SideEffect {
     match (a, b) {
         (SideEffect::Impure, _) | (_, SideEffect::Impure) => SideEffect::Impure,
-        (SideEffect::AllocNoEscape, _) | (_, SideEffect::AllocNoEscape) => SideEffect::AllocNoEscape,
+        (SideEffect::AllocNoEscape, _) | (_, SideEffect::AllocNoEscape) => {
+            SideEffect::AllocNoEscape
+        }
         (SideEffect::Pure, SideEffect::Pure) => SideEffect::Pure,
     }
 }
@@ -640,7 +903,11 @@ pub fn build_def_use(module: &Module, arena: &AstArena) -> DefUseGraph {
     let mut graph = DefUseGraph::new();
     // Collect global variable names (VarDecl/ValDecl nested in top-level ExprDecl)
     for decl in &module.declarations {
-        if let Decl::ExprDecl { stmt: Some(stmt_id), .. } = &decl.node {
+        if let Decl::ExprDecl {
+            stmt: Some(stmt_id),
+            ..
+        } = &decl.node
+        {
             let stmt = &arena.stmt(*stmt_id).node;
             if let Stmt::VarDecl { name, .. } | Stmt::ValDecl { name, .. } = stmt {
                 graph.global_vars.insert(name.to_string());
@@ -681,7 +948,11 @@ fn collect_def_use_expr(expr_id: ExprId, arena: &AstArena, func: FuncId, graph: 
                 collect_def_use_expr(*t, arena, func, graph);
             }
         }
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             collect_def_use_expr(*cond, arena, func, graph);
             collect_def_use_expr(*then_branch, arena, func, graph);
             if let Some(e) = else_branch {
@@ -737,7 +1008,9 @@ fn collect_def_use_expr(expr_id: ExprId, arena: &AstArena, func: FuncId, graph: 
             collect_def_use_expr(*recv, arena, func, graph);
             collect_def_use_expr(*index, arena, func, graph);
         }
-        Expr::Slice { recv, start, end, .. } => {
+        Expr::Slice {
+            recv, start, end, ..
+        } => {
             collect_def_use_expr(*recv, arena, func, graph);
             collect_def_use_expr(*start, arena, func, graph);
             collect_def_use_expr(*end, arena, func, graph);
@@ -795,7 +1068,9 @@ fn collect_def_use_expr(expr_id: ExprId, arena: &AstArena, func: FuncId, graph: 
         Expr::Select(arms) => {
             for arm in arms {
                 match arm {
-                    SelectArm::Receive { channel_expr, body, .. } => {
+                    SelectArm::Receive {
+                        channel_expr, body, ..
+                    } => {
                         collect_def_use_expr(*channel_expr, arena, func, graph);
                         collect_def_use_expr(*body, arena, func, graph);
                     }
@@ -873,7 +1148,11 @@ fn collect_def_use_stmt(stmt_id: StmtId, arena: &AstArena, func: FuncId, graph: 
         Stmt::Defer { expr } | Stmt::Throw { expr } => {
             collect_def_use_expr(*expr, arena, func, graph);
         }
-        Stmt::For { name, iterable, body } => {
+        Stmt::For {
+            name,
+            iterable,
+            body,
+        } => {
             collect_def_use_expr(*iterable, arena, func, graph);
             graph.add_def(name, stmt_id, func, true);
             collect_def_use_expr(*body, arena, func, graph);
@@ -901,7 +1180,12 @@ fn collect_def_use_stmt(stmt_id: StmtId, arena: &AstArena, func: FuncId, graph: 
 
 /// Recursively collects variable bindings in a pattern and registers them as definition sites.
 /// Uses StmtId(u32::MAX) as placeholder (same as parameters); DeadVarPass skips these based on that.
-fn collect_pattern_binds(pattern_id: PatternId, arena: &AstArena, func: FuncId, graph: &mut DefUseGraph) {
+fn collect_pattern_binds(
+    pattern_id: PatternId,
+    arena: &AstArena,
+    func: FuncId,
+    graph: &mut DefUseGraph,
+) {
     let pat = &arena.pattern(pattern_id).node;
     match pat {
         Pattern::Variable { name } => {
@@ -977,7 +1261,12 @@ pub fn build_call_graph(module: &Module, arena: &AstArena, sema: &SemaResult) ->
     let fun_decl_count = module.declarations.len();
     let mut method_global_idx = 0usize;
     for (decl_idx, decl) in module.declarations.iter().enumerate() {
-        if let crate::ast::Ast::Decl::TypeDecl { name: type_name, methods, .. } = &decl.node {
+        if let crate::ast::Ast::Decl::TypeDecl {
+            name: type_name,
+            methods,
+            ..
+        } = &decl.node
+        {
             for (method_idx, method) in methods.iter().enumerate() {
                 if method.body.is_some() {
                     let fid = FuncId((fun_decl_count + method_global_idx) as u32);
@@ -993,33 +1282,82 @@ pub fn build_call_graph(module: &Module, arena: &AstArena, sema: &SemaResult) ->
         }
     }
     // Second pass: collect call edges + mark entries (clone nodes to avoid borrow conflicts)
-    let method_locs: Vec<(FuncId, usize, usize)> = cg.func_to_method_loc.iter()
+    let method_locs: Vec<(FuncId, usize, usize)> = cg
+        .func_to_method_loc
+        .iter()
         .map(|(&fid, &(d, m))| (fid, d, m))
         .collect();
     let nodes = cg.nodes.clone();
     for &fid in &nodes {
         // Determine whether it is a method and extract metadata: unified return (&str, &[Param], Option<ExprRef>, bool, Visibility, bool, &[Attribute], bool)
-        let meta_opt: Option<(&str, &[crate::ast::Ast::Param], Option<crate::ast::Ast::ExprRef>, bool, crate::ast::Ast::Visibility, bool, &[crate::ast::Ast::Attribute], bool)> =
-            method_locs.iter().find(|(f, _, _)| *f == fid).and_then(|&(_, decl_idx, method_idx)| {
+        let meta_opt: Option<(
+            &str,
+            &[crate::ast::Ast::Param],
+            Option<crate::ast::Ast::ExprRef>,
+            bool,
+            crate::ast::Ast::Visibility,
+            bool,
+            &[crate::ast::Ast::Attribute],
+            bool,
+        )> = method_locs
+            .iter()
+            .find(|(f, _, _)| *f == fid)
+            .and_then(|&(_, decl_idx, method_idx)| {
                 let decl = &module.declarations[decl_idx];
                 if let crate::ast::Ast::Decl::TypeDecl { methods, .. } = &decl.node {
-                    methods.get(method_idx).map(|m| (m.name, &m.params[..], m.body, m.is_async, m.visibility, false, &[][..], false))
+                    methods.get(method_idx).map(|m| {
+                        (
+                            m.name,
+                            &m.params[..],
+                            m.body,
+                            m.is_async,
+                            m.visibility,
+                            false,
+                            &[][..],
+                            false,
+                        )
+                    })
                 } else {
                     None
                 }
-            }).or_else(|| {
+            })
+            .or_else(|| {
                 module.declarations.get(fid.0 as usize).and_then(|d| {
-                    if let Decl::FunDecl { name, params, body, is_async, visibility, is_entry, attributes, extern_c_body, .. } = &d.node {
-                        Some((*name, &params[..], Some(*body), *is_async, *visibility, *is_entry, attributes.as_slice(), extern_c_body.is_some()))
+                    if let Decl::FunDecl {
+                        name,
+                        params,
+                        body,
+                        is_async,
+                        visibility,
+                        is_entry,
+                        attributes,
+                        extern_c_body,
+                        ..
+                    } = &d.node
+                    {
+                        Some((
+                            *name,
+                            &params[..],
+                            Some(*body),
+                            *is_async,
+                            *visibility,
+                            *is_entry,
+                            attributes.as_slice(),
+                            extern_c_body.is_some(),
+                        ))
                     } else {
                         None
                     }
                 })
             });
-        if let Some((name, _params, body_opt, _is_async, visibility, is_entry, attrs, ext_c)) = meta_opt {
+        if let Some((name, _params, body_opt, _is_async, visibility, is_entry, attrs, ext_c)) =
+            meta_opt
+        {
             mark_entry_reason(&mut cg, fid, is_entry, visibility, ext_c, attrs, name, sema);
             if cg.is_method(fid) {
-                cg.entry_reasons.entry(fid).or_insert(ReachableReason::TypeMethod);
+                cg.entry_reasons
+                    .entry(fid)
+                    .or_insert(ReachableReason::TypeMethod);
             }
             if let Some(body) = body_opt {
                 collect_call_edges(body, arena, fid, name, module_name, sema, &mut cg);
@@ -1035,7 +1373,13 @@ pub fn build_call_graph(module: &Module, arena: &AstArena, sema: &SemaResult) ->
     // but the placeholder must still contain the function's IR when awaited.
     let initializer_caller = FuncId(u32::MAX);
     for decl in &module.declarations {
-        let Decl::ExprDecl { stmt: Some(stmt_id), .. } = &decl.node else { continue };
+        let Decl::ExprDecl {
+            stmt: Some(stmt_id),
+            ..
+        } = &decl.node
+        else {
+            continue;
+        };
         let value = match &arena.stmt(*stmt_id).node {
             Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => *value,
             _ => continue,
@@ -1094,8 +1438,12 @@ fn mark_entry_reason(
             let type_id = dynamic_type_id(type_idx);
             for entry in sema.witness_table.entries() {
                 if entry.type_id == type_id
-                    && (entry.method_slots.contains_key(format!("{method_name}\0sync").as_str())
-                        || entry.method_slots.contains_key(format!("{method_name}\0async").as_str()))
+                    && (entry
+                        .method_slots
+                        .contains_key(format!("{method_name}\0sync").as_str())
+                        || entry
+                            .method_slots
+                            .contains_key(format!("{method_name}\0async").as_str()))
                 {
                     cg.entry_reasons.insert(func, ReachableReason::TraitMethod);
                     return;
@@ -1148,9 +1496,21 @@ fn collect_call_edges(
                 collect_call_edges(*t, arena, caller, caller_name, module_name, sema, cg);
             }
         }
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             collect_call_edges(*cond, arena, caller, caller_name, module_name, sema, cg);
-            collect_call_edges(*then_branch, arena, caller, caller_name, module_name, sema, cg);
+            collect_call_edges(
+                *then_branch,
+                arena,
+                caller,
+                caller_name,
+                module_name,
+                sema,
+                cg,
+            );
             if let Some(e) = else_branch {
                 collect_call_edges(*e, arena, caller, caller_name, module_name, sema, cg);
             }
@@ -1173,7 +1533,12 @@ fn collect_call_edges(
             collect_call_edges(*target, arena, caller, caller_name, module_name, sema, cg);
             collect_call_edges(*value, arena, caller, caller_name, module_name, sema, cg);
         }
-        Expr::MethodCall { recv, method, args, .. } | Expr::SafeMethodCall { recv, method, args, .. } => {
+        Expr::MethodCall {
+            recv, method, args, ..
+        }
+        | Expr::SafeMethodCall {
+            recv, method, args, ..
+        } => {
             // Resolve method mangled name via sema -> look up name_to_func -> add call edge
             if let Some(mangled) = resolve_method_mangled(*recv, method, module_name, sema) {
                 if mangled == caller_name {
@@ -1194,7 +1559,9 @@ fn collect_call_edges(
             collect_call_edges(*recv, arena, caller, caller_name, module_name, sema, cg);
             collect_call_edges(*index, arena, caller, caller_name, module_name, sema, cg);
         }
-        Expr::Slice { recv, start, end, .. } => {
+        Expr::Slice {
+            recv, start, end, ..
+        } => {
             collect_call_edges(*recv, arena, caller, caller_name, module_name, sema, cg);
             collect_call_edges(*start, arena, caller, caller_name, module_name, sema, cg);
             collect_call_edges(*end, arena, caller, caller_name, module_name, sema, cg);
@@ -1224,7 +1591,15 @@ fn collect_call_edges(
             }
         }
         Expr::Match { scrutinee, arms } => {
-            collect_call_edges(*scrutinee, arena, caller, caller_name, module_name, sema, cg);
+            collect_call_edges(
+                *scrutinee,
+                arena,
+                caller,
+                caller_name,
+                module_name,
+                sema,
+                cg,
+            );
             for arm in arms {
                 if let Some(g) = arm.guard {
                     collect_call_edges(g, arena, caller, caller_name, module_name, sema, cg);
@@ -1242,13 +1617,47 @@ fn collect_call_edges(
         Expr::Select(arms) => {
             for arm in arms {
                 match arm {
-                    SelectArm::Receive { channel_expr, body, .. } => {
-                        collect_call_edges(*channel_expr, arena, caller, caller_name, module_name, sema, cg);
-                        collect_call_edges(*body, arena, caller, caller_name, module_name, sema, cg);
+                    SelectArm::Receive {
+                        channel_expr, body, ..
+                    } => {
+                        collect_call_edges(
+                            *channel_expr,
+                            arena,
+                            caller,
+                            caller_name,
+                            module_name,
+                            sema,
+                            cg,
+                        );
+                        collect_call_edges(
+                            *body,
+                            arena,
+                            caller,
+                            caller_name,
+                            module_name,
+                            sema,
+                            cg,
+                        );
                     }
                     SelectArm::Timeout { duration, body } => {
-                        collect_call_edges(*duration, arena, caller, caller_name, module_name, sema, cg);
-                        collect_call_edges(*body, arena, caller, caller_name, module_name, sema, cg);
+                        collect_call_edges(
+                            *duration,
+                            arena,
+                            caller,
+                            caller_name,
+                            module_name,
+                            sema,
+                            cg,
+                        );
+                        collect_call_edges(
+                            *body,
+                            arena,
+                            caller,
+                            caller_name,
+                            module_name,
+                            sema,
+                            cg,
+                        );
                     }
                 }
             }
@@ -1266,7 +1675,9 @@ fn collect_call_edges(
             // A value use has no direct call site. Keep its body and its
             // dependencies without introducing a spurious recursion edge.
             if let Some(&fid) = cg.name_to_func.get(*name) {
-                cg.entry_reasons.entry(fid).or_insert(ReachableReason::FunctionValue);
+                cg.entry_reasons
+                    .entry(fid)
+                    .or_insert(ReachableReason::FunctionValue);
             }
         }
         Expr::IntLit { .. }
@@ -1318,7 +1729,15 @@ fn collect_call_edges_stmt(
             collect_call_edges(*body, arena, caller, caller_name, module_name, sema, cg);
         }
         Stmt::While { condition, body } => {
-            collect_call_edges(*condition, arena, caller, caller_name, module_name, sema, cg);
+            collect_call_edges(
+                *condition,
+                arena,
+                caller,
+                caller_name,
+                module_name,
+                sema,
+                cg,
+            );
             collect_call_edges(*body, arena, caller, caller_name, module_name, sema, cg);
         }
         Stmt::Loop { body } => {
@@ -1377,7 +1796,16 @@ fn tarjan_scc(cg: &CallGraph) -> Vec<FxHashSet<FuncId>> {
         if let Some(callees) = cg.edges.get(&v) {
             for &w in callees {
                 if !indices.contains_key(&w) {
-                    strongconnect(w, cg, index_counter, stack, on_stack, indices, lowlinks, sccs);
+                    strongconnect(
+                        w,
+                        cg,
+                        index_counter,
+                        stack,
+                        on_stack,
+                        indices,
+                        lowlinks,
+                        sccs,
+                    );
                     let lw = *lowlinks.get(&w).unwrap();
                     let lv = *lowlinks.get(&v).unwrap();
                     lowlinks.insert(v, lv.min(lw));
@@ -1405,7 +1833,16 @@ fn tarjan_scc(cg: &CallGraph) -> Vec<FxHashSet<FuncId>> {
 
     for &v in &cg.nodes {
         if !indices.contains_key(&v) {
-            strongconnect(v, cg, &mut index_counter, &mut stack, &mut on_stack, &mut indices, &mut lowlinks, &mut sccs);
+            strongconnect(
+                v,
+                cg,
+                &mut index_counter,
+                &mut stack,
+                &mut on_stack,
+                &mut indices,
+                &mut lowlinks,
+                &mut sccs,
+            );
         }
     }
     sccs
@@ -1423,7 +1860,12 @@ pub fn is_impure_builtin(name: &str) -> bool {
 /// Purity analysis. Initially assumes all functions are pure, traverses function bodies (unified FunDecl + Method)
 /// to find directly impure functions (calls to impure built-ins, method calls, select, async/throwing, etc.),
 /// then propagates Impure along the reverse call graph.
-pub fn analyze_purity(module: &Module, arena: &AstArena, cg: &CallGraph, sema: &SemaResult) -> PurityTable {
+pub fn analyze_purity(
+    module: &Module,
+    arena: &AstArena,
+    cg: &CallGraph,
+    sema: &SemaResult,
+) -> PurityTable {
     let mut table = PurityTable::new();
     for &fid in &cg.nodes {
         table.put(fid, Purity::Pure);
@@ -1435,17 +1877,16 @@ pub fn analyze_purity(module: &Module, arena: &AstArena, cg: &CallGraph, sema: &
         .declarations
         .iter()
         .filter_map(|d| match &d.node {
-            crate::ast::Ast::Decl::ExprDecl { stmt: Some(s), .. } => {
-                match &arena.stmt(*s).node {
-                    Stmt::VarDecl { name, .. } | Stmt::ValDecl { name, .. } => Some(*name),
-                    _ => None,
-                }
-            }
+            crate::ast::Ast::Decl::ExprDecl { stmt: Some(s), .. } => match &arena.stmt(*s).node {
+                Stmt::VarDecl { name, .. } | Stmt::ValDecl { name, .. } => Some(*name),
+                _ => None,
+            },
             _ => None,
         })
         .collect();
     // Unified traversal of FunDecl + Method (via cg.iter_funcs)
-    let func_metas: Vec<(FuncId, &str, crate::ast::Ast::ExprId, bool)> = cg.iter_funcs(module)
+    let func_metas: Vec<(FuncId, &str, crate::ast::Ast::ExprId, bool)> = cg
+        .iter_funcs(module)
         .map(|(fid, meta)| (fid, meta.name, meta.body, meta.is_async))
         .collect();
     for (caller, name, body, is_async) in func_metas {
@@ -1484,7 +1925,14 @@ pub fn analyze_purity(module: &Module, arena: &AstArena, cg: &CallGraph, sema: &
 
 /// Determines whether a function body is directly impure (contains impure built-in calls, method calls, select, spawn, etc.).
 /// Uses sema FuncSigInfo: async/throwing external functions (e.g., println) are also classified as impure.
-fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name: &str, sema: &SemaResult, top_level_vars: &FxHashSet<&str>) -> bool {
+fn is_direct_impure(
+    body: ExprId,
+    arena: &AstArena,
+    self_name: &str,
+    module_name: &str,
+    sema: &SemaResult,
+    top_level_vars: &FxHashSet<&str>,
+) -> bool {
     // Stateful functions are impure: a body that WRITES a module-level
     // variable (directly or through an element/field of one) must never be
     // inlined or memoized — the expanded body's stores bypass the global
@@ -1513,7 +1961,11 @@ fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name
                     }
                     // sema FuncSigInfo lookup: async/throwing functions (including stdlib external functions) are always impure.
                     // All-owners check: same-named functions across modules each count.
-                    if sema.func_sigs_named(name).iter().any(|sig| sig.is_async || sig.is_throwing) {
+                    if sema
+                        .func_sigs_named(name)
+                        .iter()
+                        .any(|sig| sig.is_async || sig.is_throwing)
+                    {
                         return true;
                     }
                 } else {
@@ -1529,7 +1981,10 @@ fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name
                 }
                 false
             }
-            Expr::MethodCall { .. } | Expr::SafeMethodCall { .. } | Expr::Select(_) | Expr::InlineTrait(_) => true,
+            Expr::MethodCall { .. }
+            | Expr::SafeMethodCall { .. }
+            | Expr::Select(_)
+            | Expr::InlineTrait(_) => true,
             Expr::Block { stmts, trailing } => {
                 for s in stmts {
                     if check_stmt(*s, arena, self_name, sema) {
@@ -1541,12 +1996,18 @@ fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name
                 }
                 false
             }
-            Expr::If { cond, then_branch, else_branch } => {
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
                 check(*cond, arena, self_name, sema)
                     || check(*then_branch, arena, self_name, sema)
                     || else_branch.map_or(false, |e| check(e, arena, self_name, sema))
             }
-            Expr::Binary { lhs, rhs, .. } => check(*lhs, arena, self_name, sema) || check(*rhs, arena, self_name, sema),
+            Expr::Binary { lhs, rhs, .. } => {
+                check(*lhs, arena, self_name, sema) || check(*rhs, arena, self_name, sema)
+            }
             Expr::Unary { operand, .. }
             | Expr::RefOf(operand)
             | Expr::Deref(operand)
@@ -1557,24 +2018,42 @@ fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name
             Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
                 check(*target, arena, self_name, sema) || check(*value, arena, self_name, sema)
             }
-            Expr::FieldAccess { recv, .. } | Expr::SafeAccess { recv, .. } => check(*recv, arena, self_name, sema),
-            Expr::Index { recv, index } => check(*recv, arena, self_name, sema) || check(*index, arena, self_name, sema),
-            Expr::Slice { recv, start, end, .. } => {
-                check(*recv, arena, self_name, sema) || check(*start, arena, self_name, sema) || check(*end, arena, self_name, sema)
+            Expr::FieldAccess { recv, .. } | Expr::SafeAccess { recv, .. } => {
+                check(*recv, arena, self_name, sema)
             }
-            Expr::Elvis { lhs, rhs } => check(*lhs, arena, self_name, sema) || check(*rhs, arena, self_name, sema),
+            Expr::Index { recv, index } => {
+                check(*recv, arena, self_name, sema) || check(*index, arena, self_name, sema)
+            }
+            Expr::Slice {
+                recv, start, end, ..
+            } => {
+                check(*recv, arena, self_name, sema)
+                    || check(*start, arena, self_name, sema)
+                    || check(*end, arena, self_name, sema)
+            }
+            Expr::Elvis { lhs, rhs } => {
+                check(*lhs, arena, self_name, sema) || check(*rhs, arena, self_name, sema)
+            }
             Expr::ArrayLit { elements, fill } => {
                 elements.iter().any(|e| check(*e, arena, self_name, sema))
-                    || fill.map_or(false, |(v, c)| check(v, arena, self_name, sema) || check(c, arena, self_name, sema))
+                    || fill.map_or(false, |(v, c)| {
+                        check(v, arena, self_name, sema) || check(c, arena, self_name, sema)
+                    })
             }
-            Expr::RecordLit(fields) => fields.iter().any(|f| check(f.value, arena, self_name, sema)),
+            Expr::RecordLit(fields) => fields
+                .iter()
+                .any(|f| check(f.value, arena, self_name, sema)),
             Expr::RecordExtend { base, updates } => {
-                check(*base, arena, self_name, sema) || updates.iter().any(|u| check(u.value, arena, self_name, sema))
+                check(*base, arena, self_name, sema)
+                    || updates
+                        .iter()
+                        .any(|u| check(u.value, arena, self_name, sema))
             }
             Expr::Match { scrutinee, arms } => {
                 check(*scrutinee, arena, self_name, sema)
                     || arms.iter().any(|a| {
-                        a.guard.map_or(false, |g| check(g, arena, self_name, sema)) || check(a.body, arena, self_name, sema)
+                        a.guard.map_or(false, |g| check(g, arena, self_name, sema))
+                            || check(a.body, arena, self_name, sema)
                     })
             }
             Expr::StrInterp(parts) => parts.iter().any(|p| {
@@ -1591,7 +2070,9 @@ fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name
     fn check_stmt(stmt_id: StmtId, arena: &AstArena, self_name: &str, sema: &SemaResult) -> bool {
         let stmt = &arena.stmt(stmt_id).node;
         match stmt {
-            Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => check(*value, arena, self_name, sema),
+            Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => {
+                check(*value, arena, self_name, sema)
+            }
             Stmt::Assignment { target, value } | Stmt::CompoundAssignment { target, value, .. } => {
                 check(*target, arena, self_name, sema) || check(*value, arena, self_name, sema)
             }
@@ -1601,8 +2082,12 @@ fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name
             Stmt::Expression { expr } => check(*expr, arena, self_name, sema),
             Stmt::Return { value } => value.map_or(false, |v| check(v, arena, self_name, sema)),
             Stmt::Defer { expr } | Stmt::Throw { expr } => check(*expr, arena, self_name, sema),
-            Stmt::For { iterable, body, .. } => check(*iterable, arena, self_name, sema) || check(*body, arena, self_name, sema),
-            Stmt::While { condition, body } => check(*condition, arena, self_name, sema) || check(*body, arena, self_name, sema),
+            Stmt::For { iterable, body, .. } => {
+                check(*iterable, arena, self_name, sema) || check(*body, arena, self_name, sema)
+            }
+            Stmt::While { condition, body } => {
+                check(*condition, arena, self_name, sema) || check(*body, arena, self_name, sema)
+            }
             Stmt::Loop { body } => check(*body, arena, self_name, sema),
             _ => false,
         }
@@ -1611,7 +2096,10 @@ fn is_direct_impure(body: ExprId, arena: &AstArena, self_name: &str, module_name
 }
 
 /// Root identifier of an assignment target: `x` → `x`; `arr[i].f` → `arr`.
-fn assign_target_root_ident<'a>(target: crate::ast::Ast::ExprId, arena: &AstArena<'a>) -> Option<&'a str> {
+fn assign_target_root_ident<'a>(
+    target: crate::ast::Ast::ExprId,
+    arena: &AstArena<'a>,
+) -> Option<&'a str> {
     let mut root = target;
     loop {
         match &arena.expr(root).node {
@@ -1632,7 +2120,12 @@ fn assign_target_root_ident<'a>(target: crate::ast::Ast::ExprId, arena: &AstAren
 /// inside methods), array element writes (`arr[i] = v`) and deref writes
 /// (`*r = v`). Plain local-variable assignments are NOT reference writes —
 /// they are function-internal and invisible to callers.
-fn writes_through_reference(expr_id: ExprId, arena: &AstArena, module_name: &str, sema: &SemaResult) -> bool {
+fn writes_through_reference(
+    expr_id: ExprId,
+    arena: &AstArena,
+    module_name: &str,
+    sema: &SemaResult,
+) -> bool {
     match &arena.expr(expr_id).node {
         Expr::Assign { target, .. } | Expr::CompoundAssign { target, .. } => {
             if assign_target_writes_reference(*target, arena, module_name, sema) {
@@ -1657,7 +2150,12 @@ fn writes_through_reference(expr_id: ExprId, arena: &AstArena, module_name: &str
     found
 }
 
-fn writes_through_reference_stmt(stmt_id: StmtId, arena: &AstArena, module_name: &str, sema: &SemaResult) -> bool {
+fn writes_through_reference_stmt(
+    stmt_id: StmtId,
+    arena: &AstArena,
+    module_name: &str,
+    sema: &SemaResult,
+) -> bool {
     match &arena.stmt(stmt_id).node {
         Stmt::Assignment { target, .. } | Stmt::CompoundAssignment { target, .. } => {
             assign_target_writes_reference(*target, arena, module_name, sema)
@@ -1678,14 +2176,25 @@ fn writes_through_reference_stmt(stmt_id: StmtId, arena: &AstArena, module_name:
 }
 
 /// One assignment target: is it a write through a reference?
-fn assign_target_writes_reference(target: ExprId, arena: &AstArena, module_name: &str, sema: &SemaResult) -> bool {
+fn assign_target_writes_reference(
+    target: ExprId,
+    arena: &AstArena,
+    module_name: &str,
+    sema: &SemaResult,
+) -> bool {
     match &arena.expr(target).node {
         // obj.f = v / arr[i] = v / *r = v
-        Expr::FieldAccess { .. } | Expr::SafeAccess { .. } | Expr::Index { .. } | Expr::Deref(_) => true,
+        Expr::FieldAccess { .. }
+        | Expr::SafeAccess { .. }
+        | Expr::Index { .. }
+        | Expr::Deref(_) => true,
         // `f = v` inside a method body resolving to `this.f = v`
         Expr::Ident(_) => {
             let key = module_expr_key(module_name, target.0 as u64);
-            sema.expr_types.get(&key).and_then(|info| info.implicit_this.as_ref()).is_some()
+            sema.expr_types
+                .get(&key)
+                .and_then(|info| info.implicit_this.as_ref())
+                .is_some()
         }
         _ => false,
     }
@@ -1694,9 +2203,7 @@ fn assign_target_writes_reference(target: ExprId, arena: &AstArena, module_name:
 fn writes_top_level_var(expr_id: ExprId, arena: &AstArena, top: &FxHashSet<&str>) -> bool {
     match &arena.expr(expr_id).node {
         Expr::Assign { target, .. } | Expr::CompoundAssign { target, .. } => {
-            if assign_target_root_ident(*target, arena)
-                .map_or(false, |n| top.contains(n))
-            {
+            if assign_target_root_ident(*target, arena).map_or(false, |n| top.contains(n)) {
                 return true;
             }
         }
@@ -1754,7 +2261,8 @@ pub fn analyze_escape(
 ) -> EscapeTable {
     let mut table = EscapeTable::new();
     // Unified traversal of FunDecl + Method
-    let func_metas: Vec<(FuncId, &str, crate::ast::Ast::ExprId)> = cg.iter_funcs(module)
+    let func_metas: Vec<(FuncId, &str, crate::ast::Ast::ExprId)> = cg
+        .iter_funcs(module)
         .map(|(fid, meta)| (fid, meta.name, meta.body))
         .collect();
     for (func, name, body) in func_metas {
@@ -1775,7 +2283,10 @@ pub fn analyze_escape(
 /// Marks all allocation sites as NoEscape (initial value).
 fn mark_allocations(expr_id: ExprId, arena: &AstArena, table: &mut EscapeTable) {
     let expr = &arena.expr(expr_id).node;
-    if matches!(expr, Expr::ArrayLit { .. } | Expr::RecordLit(_) | Expr::RecordExtend { .. }) {
+    if matches!(
+        expr,
+        Expr::ArrayLit { .. } | Expr::RecordLit(_) | Expr::RecordExtend { .. }
+    ) {
         table.put(expr_id, EscapeInfo::NoEscape);
     }
     walk_children_expr(expr_id, arena, |c| mark_allocations(c, arena, table));
@@ -1801,7 +2312,10 @@ fn scan_escapes(
     match expr {
         Expr::Call { callee, args, .. } => {
             let callee_impure = if let Expr::Ident(name) = &arena.expr(*callee).node {
-                cg.name_to_func.get(*name).and_then(|fid| purity.lookup(*fid)) == Some(Purity::Impure)
+                cg.name_to_func
+                    .get(*name)
+                    .and_then(|fid| purity.lookup(*fid))
+                    == Some(Purity::Impure)
             } else {
                 true
             };
@@ -1816,8 +2330,12 @@ fn scan_escapes(
         }
         _ => {}
     }
-    walk_children_expr(expr_id, arena, |c| scan_escapes(c, arena, func, func_name, cg, purity, escaping));
-    walk_children_stmts_of_expr(expr_id, arena, |s| scan_escapes_stmt(s, arena, func, func_name, cg, purity, escaping));
+    walk_children_expr(expr_id, arena, |c| {
+        scan_escapes(c, arena, func, func_name, cg, purity, escaping)
+    });
+    walk_children_stmts_of_expr(expr_id, arena, |s| {
+        scan_escapes_stmt(s, arena, func, func_name, cg, purity, escaping)
+    });
 }
 
 /// Scans for escape sites in a statement.
@@ -1845,17 +2363,24 @@ fn scan_escapes_stmt(
         }
         _ => {}
     }
-    walk_children_stmt(stmt_id, arena, |e| scan_escapes(e, arena, func, func_name, cg, purity, escaping));
+    walk_children_stmt(stmt_id, arena, |e| {
+        scan_escapes(e, arena, func, func_name, cg, purity, escaping)
+    });
 }
 
 /// Collects all allocation sites in an expression and its sub-expressions.
 fn collect_all_allocs(expr_id: ExprId, arena: &AstArena, escaping: &mut FxHashSet<ExprId>) {
     let expr = &arena.expr(expr_id).node;
-    if matches!(expr, Expr::ArrayLit { .. } | Expr::RecordLit(_) | Expr::RecordExtend { .. }) {
+    if matches!(
+        expr,
+        Expr::ArrayLit { .. } | Expr::RecordLit(_) | Expr::RecordExtend { .. }
+    ) {
         escaping.insert(expr_id);
     }
     walk_children_expr(expr_id, arena, |c| collect_all_allocs(c, arena, escaping));
-    walk_children_stmts_of_expr(expr_id, arena, |s| collect_all_allocs_stmt(s, arena, escaping));
+    walk_children_stmts_of_expr(expr_id, arena, |s| {
+        collect_all_allocs_stmt(s, arena, escaping)
+    });
 }
 
 /// Traverses allocation sites in a statement.
@@ -1874,7 +2399,9 @@ fn walk_children_expr<F: FnMut(ExprId)>(expr_id: ExprId, arena: &AstArena, mut f
 /// Walks statements embedded in an expression (only Block).
 fn walk_children_stmts_of_expr<F: FnMut(StmtId)>(expr_id: ExprId, arena: &AstArena, mut f: F) {
     if let Expr::Block { stmts, .. } = &arena.expr(expr_id).node {
-        for s in stmts { f(*s); }
+        for s in stmts {
+            f(*s);
+        }
     }
 }
 
@@ -1897,11 +2424,7 @@ fn walk_children_stmt<F: FnMut(ExprId)>(stmt_id: StmtId, arena: &AstArena, mut f
 ///    `EscapeInfo::Escapes(EscapeKind::Lambda { loop_body_capture: false })`
 /// 2. Loop body capture escape: scans for Lambdas in the body, checks whether they capture
 ///    loop body local variables, marks as `EscapeInfo::Escapes(EscapeKind::Lambda { loop_body_capture: true })`
-fn analyze_lambda_escape(
-    module: &Module,
-    arena: &AstArena,
-    table: &mut EscapeTable,
-) {
+fn analyze_lambda_escape(module: &Module, arena: &AstArena, table: &mut EscapeTable) {
     for decl in &module.declarations {
         if let Decl::FunDecl { body, .. } = &decl.node {
             // Recursively analyze function body and all nested lambda bodies for escape
@@ -1914,17 +2437,15 @@ fn analyze_lambda_escape(
 ///
 /// The IR's escape_context_stack is stack-based: when compiling each lambda, it scans the body
 /// to find escaping nested lambdas. The analyzer must recursively perform the same analysis for each lambda body.
-fn analyze_lambda_escape_recursive(
-    expr_id: ExprId,
-    arena: &AstArena,
-    table: &mut EscapeTable,
-) {
+fn analyze_lambda_escape_recursive(expr_id: ExprId, arena: &AstArena, table: &mut EscapeTable) {
     // Pass 1: tail position escape (tail-position lambdas in the current body)
     let tail_escaping = find_escaping_lambdas(expr_id, arena);
     for lambda_id in tail_escaping {
         table.put(
             lambda_id,
-            EscapeInfo::Escapes(EscapeKind::Lambda { loop_body_capture: false }),
+            EscapeInfo::Escapes(EscapeKind::Lambda {
+                loop_body_capture: false,
+            }),
         );
     }
     // Recurse into all nested Lambda bodies to perform the same tail position escape analysis
@@ -1937,11 +2458,7 @@ fn analyze_lambda_escape_recursive(
 }
 
 /// Walks all Lambdas in an expression, calling the callback on each Lambda's body.
-fn walk_lambdas_in_expr(
-    expr_id: ExprId,
-    arena: &AstArena,
-    f: &mut impl FnMut(ExprId),
-) {
+fn walk_lambdas_in_expr(expr_id: ExprId, arena: &AstArena, f: &mut impl FnMut(ExprId)) {
     use crate::ast::Ast::LambdaBody;
     let node = &arena.expr(expr_id).node;
     match node {
@@ -1961,7 +2478,11 @@ fn walk_lambdas_in_expr(
                 walk_lambdas_in_expr(*t, arena, f);
             }
         }
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             walk_lambdas_in_expr(*cond, arena, f);
             walk_lambdas_in_expr(*then_branch, arena, f);
             if let Some(e) = else_branch {
@@ -2020,11 +2541,7 @@ fn walk_lambdas_in_expr(
 }
 
 /// Statement version of walk_lambdas_in_expr.
-fn walk_lambdas_in_stmt(
-    stmt_id: StmtId,
-    arena: &AstArena,
-    f: &mut impl FnMut(ExprId),
-) {
+fn walk_lambdas_in_stmt(stmt_id: StmtId, arena: &AstArena, f: &mut impl FnMut(ExprId)) {
     match &arena.stmt(stmt_id).node {
         Stmt::ValDecl { value, .. } | Stmt::VarDecl { value, .. } => {
             walk_lambdas_in_expr(*value, arena, f);
@@ -2075,11 +2592,7 @@ fn walk_lambdas_in_stmt(
 }
 
 /// Collects variable names holding Lambdas in ValDecl/VarDecl -> ExprId.
-fn collect_lambda_vars(
-    expr_id: ExprId,
-    arena: &AstArena,
-    out: &mut FxHashMap<String, ExprId>,
-) {
+fn collect_lambda_vars(expr_id: ExprId, arena: &AstArena, out: &mut FxHashMap<String, ExprId>) {
     let node = &arena.expr(expr_id).node;
     match node {
         Expr::Lambda { body, .. } => {
@@ -2096,7 +2609,11 @@ fn collect_lambda_vars(
                 collect_lambda_vars(*t, arena, out);
             }
         }
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             collect_lambda_vars(*cond, arena, out);
             collect_lambda_vars(*then_branch, arena, out);
             if let Some(e) = else_branch {
@@ -2244,7 +2761,10 @@ fn collect_tail_lambdas(
         Expr::Block { stmts, trailing } => {
             // Return statement value is in tail position
             for &stmt_id in stmts {
-                if let Stmt::Return { value: Some(ret_expr) } = &arena.stmt(stmt_id).node {
+                if let Stmt::Return {
+                    value: Some(ret_expr),
+                } = &arena.stmt(stmt_id).node
+                {
                     collect_tail_lambdas(*ret_expr, arena, lambda_vars, out);
                 }
             }
@@ -2253,7 +2773,11 @@ fn collect_tail_lambdas(
                 collect_tail_lambdas(*t, arena, lambda_vars, out);
             }
         }
-        Expr::If { then_branch, else_branch, .. } => {
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
             collect_tail_lambdas(*then_branch, arena, lambda_vars, out);
             if let Some(e) = else_branch {
                 collect_tail_lambdas(*e, arena, lambda_vars, out);
@@ -2337,7 +2861,11 @@ fn collect_free_idents_expr(expr_id: ExprId, arena: &AstArena, names: &mut Vec<S
                 collect_free_idents_expr(f.value, arena, names);
             }
         }
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             collect_free_idents_expr(*cond, arena, names);
             collect_free_idents_expr(*then_branch, arena, names);
             if let Some(e) = else_branch {
@@ -2380,7 +2908,9 @@ fn collect_free_idents_expr(expr_id: ExprId, arena: &AstArena, names: &mut Vec<S
             collect_free_idents_expr(*lhs, arena, names);
             collect_free_idents_expr(*rhs, arena, names);
         }
-        Expr::Slice { recv, start, end, .. } => {
+        Expr::Slice {
+            recv, start, end, ..
+        } => {
             collect_free_idents_expr(*recv, arena, names);
             collect_free_idents_expr(*start, arena, names);
             collect_free_idents_expr(*end, arena, names);
@@ -2416,7 +2946,9 @@ fn collect_free_idents_expr(expr_id: ExprId, arena: &AstArena, names: &mut Vec<S
         Expr::Select(arms) => {
             for arm in arms {
                 match arm {
-                    SelectArm::Receive { channel_expr, body, .. } => {
+                    SelectArm::Receive {
+                        channel_expr, body, ..
+                    } => {
                         collect_free_idents_expr(*channel_expr, arena, names);
                         collect_free_idents_expr(*body, arena, names);
                     }
@@ -2519,7 +3051,8 @@ fn scan_lambda_escapes_in_expr(
     match expr {
         Expr::Lambda { params, body, .. } => {
             // a. Collect lambda parameter names (excluding its own parameters)
-            let param_names: FxHashSet<String> = params.iter().map(|p| p.name.to_string()).collect();
+            let param_names: FxHashSet<String> =
+                params.iter().map(|p| p.name.to_string()).collect();
             // b. Collect all identifiers in the lambda body
             let body_expr = match body {
                 LambdaBody::Block(e) | LambdaBody::Expression(e) => *e,
@@ -2529,12 +3062,15 @@ fn scan_lambda_escapes_in_expr(
             // c. Exclude lambda's own parameter names -> free variables
             // d. Check whether free variables are in the loop body local variable stack
             let captures_loop_var = idents.iter().any(|n| {
-                !param_names.contains(n) && loop_body_vars_stack.iter().any(|layer| layer.contains(n))
+                !param_names.contains(n)
+                    && loop_body_vars_stack.iter().any(|layer| layer.contains(n))
             });
             if captures_loop_var {
                 table.put(
                     expr_id,
-                    EscapeInfo::Escapes(EscapeKind::Lambda { loop_body_capture: true }),
+                    EscapeInfo::Escapes(EscapeKind::Lambda {
+                        loop_body_capture: true,
+                    }),
                 );
             }
             // Continue recursively scanning the lambda body for nested lambdas / loops
@@ -2618,8 +3154,12 @@ fn collect_loop_body_vars_expr(expr_id: ExprId, arena: &AstArena, vars: &mut FxH
         // Do not enter nested lambda internal scopes (lambdas have their own parameters and local variables)
         Expr::Lambda { .. } => {}
         _ => {
-            walk_children_expr(expr_id, arena, |c| collect_loop_body_vars_expr(c, arena, vars));
-            walk_children_stmts_of_expr(expr_id, arena, |s| collect_loop_body_vars_stmt(s, arena, vars));
+            walk_children_expr(expr_id, arena, |c| {
+                collect_loop_body_vars_expr(c, arena, vars)
+            });
+            walk_children_stmts_of_expr(expr_id, arena, |s| {
+                collect_loop_body_vars_stmt(s, arena, vars)
+            });
         }
     }
 }
@@ -2635,7 +3175,9 @@ fn collect_loop_body_vars_stmt(stmt_id: StmtId, arena: &AstArena, vars: &mut FxH
         // Do not enter nested function internal scopes
         Stmt::LocalDecl { .. } => {}
         _ => {
-            walk_children_stmt(stmt_id, arena, |e| collect_loop_body_vars_expr(e, arena, vars));
+            walk_children_stmt(stmt_id, arena, |e| {
+                collect_loop_body_vars_expr(e, arena, vars)
+            });
         }
     }
 }
@@ -2708,7 +3250,10 @@ pub enum MemoStrategy {
     /// Non-tail recursion to iteration (work stack simulation), no caching.
     NonTailRecToLoop { info: NonTailRecInfo },
     /// Memoization cache.
-    Memoize { cache_key: CacheKeySpec, capacity: MemoCapacity },
+    Memoize {
+        cache_key: CacheKeySpec,
+        capacity: MemoCapacity,
+    },
     /// Loop invariant hoisting.
     LoopInvariantHoist { invariants: Vec<ExprId> },
 }
@@ -2794,7 +3339,12 @@ fn mark_all_dead_stmt(stmt_id: StmtId, arena: &AstArena, report: &mut DeadCodeRe
 }
 
 /// Evaluates a compile-time constant boolean condition. Prefers sema ExprInfo.const_val, falls back to BoolLit.
-fn eval_const_bool(expr_id: ExprId, arena: &AstArena, module_name: &str, sema: &SemaResult) -> Option<bool> {
+fn eval_const_bool(
+    expr_id: ExprId,
+    arena: &AstArena,
+    module_name: &str,
+    sema: &SemaResult,
+) -> Option<bool> {
     if let Expr::BoolLit(b) = &arena.expr(expr_id).node {
         return Some(*b);
     }
@@ -2841,14 +3391,26 @@ pub fn dead_code_pass(
     let mut report = DeadCodeReport::new();
     let func_name_to_id = &cg.name_to_func;
     // Unified traversal of FunDecl + Method
-    let func_metas: Vec<(FuncId, crate::ast::Ast::ExprId)> = cg.iter_funcs(module)
+    let func_metas: Vec<(FuncId, crate::ast::Ast::ExprId)> = cg
+        .iter_funcs(module)
         .map(|(fid, meta)| (fid, meta.body))
         .collect();
     for (func, body) in func_metas {
         // Preprocessing: unreachable code (after return/break/continue/throw)
         mark_unreachable(body, arena, &mut report);
         // Fixpoint iteration: dead declarations + constant-condition dead branches + dead stores
-        analyze_function_dce(body, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, &mut report);
+        analyze_function_dce(
+            body,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+            func,
+            def_use,
+            &mut report,
+        );
     }
     report
 }
@@ -2872,7 +3434,19 @@ fn analyze_function_dce(
         let mut reads: FxHashSet<String> = FxHashSet::default();
         collect_reads_expr(body, arena, report, &mut reads);
         let before = report.dead_stmts.len();
-        mark_dead_decls_expr(body, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, &reads, report);
+        mark_dead_decls_expr(
+            body,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+            func,
+            def_use,
+            &reads,
+            report,
+        );
         if report.dead_stmts.len() > before {
             changed = true;
         }
@@ -2880,7 +3454,12 @@ fn analyze_function_dce(
 }
 
 /// Recursively collects valid reads in an expression (skipping inits of already-dead declarations).
-fn collect_reads_expr(expr_id: ExprId, arena: &AstArena, report: &DeadCodeReport, reads: &mut FxHashSet<String>) {
+fn collect_reads_expr(
+    expr_id: ExprId,
+    arena: &AstArena,
+    report: &DeadCodeReport,
+    reads: &mut FxHashSet<String>,
+) {
     let expr = &arena.expr(expr_id).node;
     match expr {
         Expr::Ident(name) => {
@@ -2910,12 +3489,19 @@ fn collect_reads_expr(expr_id: ExprId, arena: &AstArena, report: &DeadCodeReport
             };
             collect_reads_expr(body_expr, arena, report, reads);
         }
-        _ => walk_children_expr(expr_id, arena, |c| collect_reads_expr(c, arena, report, reads)),
+        _ => walk_children_expr(expr_id, arena, |c| {
+            collect_reads_expr(c, arena, report, reads)
+        }),
     }
 }
 
 /// Recursively collects valid reads in a statement.
-fn collect_reads_stmt(stmt_id: StmtId, arena: &AstArena, report: &DeadCodeReport, reads: &mut FxHashSet<String>) {
+fn collect_reads_stmt(
+    stmt_id: StmtId,
+    arena: &AstArena,
+    report: &DeadCodeReport,
+    reads: &mut FxHashSet<String>,
+) {
     if report.is_dead(stmt_id) {
         return;
     }
@@ -2939,7 +3525,9 @@ fn collect_reads_stmt(stmt_id: StmtId, arena: &AstArena, report: &DeadCodeReport
             }
             _ => {}
         },
-        _ => walk_children_stmt(stmt_id, arena, |e| collect_reads_expr(e, arena, report, reads)),
+        _ => walk_children_stmt(stmt_id, arena, |e| {
+            collect_reads_expr(e, arena, report, reads)
+        }),
     }
 }
 
@@ -2961,14 +3549,42 @@ fn mark_dead_decls_expr(
     match expr {
         Expr::Block { stmts, trailing } => {
             for s in stmts {
-                mark_dead_decls_stmt(*s, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+                mark_dead_decls_stmt(
+                    *s,
+                    arena,
+                    module_name,
+                    sema,
+                    purity,
+                    escape,
+                    func_name_to_id,
+                    func,
+                    def_use,
+                    reads,
+                    report,
+                );
             }
             if let Some(t) = trailing {
-                mark_dead_decls_expr(*t, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+                mark_dead_decls_expr(
+                    *t,
+                    arena,
+                    module_name,
+                    sema,
+                    purity,
+                    escape,
+                    func_name_to_id,
+                    func,
+                    def_use,
+                    reads,
+                    report,
+                );
             }
         }
         // -- Constant-condition dead branches: if true -> else is dead, if false -> then is dead --
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             if let Some(val) = eval_const_bool(*cond, arena, module_name, sema) {
                 if !val {
                     mark_all_dead(*then_branch, arena, report);
@@ -2976,14 +3592,62 @@ fn mark_dead_decls_expr(
                     mark_all_dead(*e, arena, report);
                 }
             }
-            mark_dead_decls_expr(*cond, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
-            mark_dead_decls_expr(*then_branch, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+            mark_dead_decls_expr(
+                *cond,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                func,
+                def_use,
+                reads,
+                report,
+            );
+            mark_dead_decls_expr(
+                *then_branch,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                func,
+                def_use,
+                reads,
+                report,
+            );
             if let Some(e) = else_branch {
-                mark_dead_decls_expr(*e, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+                mark_dead_decls_expr(
+                    *e,
+                    arena,
+                    module_name,
+                    sema,
+                    purity,
+                    escape,
+                    func_name_to_id,
+                    func,
+                    def_use,
+                    reads,
+                    report,
+                );
             }
         }
         _ => walk_children_expr(expr_id, arena, |c| {
-            mark_dead_decls_expr(c, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report)
+            mark_dead_decls_expr(
+                c,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                func,
+                def_use,
+                reads,
+                report,
+            )
         }),
     }
 }
@@ -3006,12 +3670,32 @@ fn mark_dead_decls_stmt(
     match stmt {
         Stmt::ValDecl { name, value, .. } | Stmt::VarDecl { name, value, .. } => {
             if !reads.contains(*name) {
-                let se = classify_side_effect(*value, arena, module_name, sema, purity, escape, func_name_to_id);
+                let se = classify_side_effect(
+                    *value,
+                    arena,
+                    module_name,
+                    sema,
+                    purity,
+                    escape,
+                    func_name_to_id,
+                );
                 if is_side_effect_free(se) {
                     report.dead_stmts.insert(stmt_id);
                 }
             }
-            mark_dead_decls_expr(*value, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+            mark_dead_decls_expr(
+                *value,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                func,
+                def_use,
+                reads,
+                report,
+            );
         }
         // -- Dead store: assignment target is never read within the function and the assignment expression has no side effects --
         // Note: uses reads (not never_read) for determination, because mutable variables may be indirectly read by closures;
@@ -3024,18 +3708,40 @@ fn mark_dead_decls_stmt(
         Stmt::Assignment { target, value } => {
             if let Expr::Ident(name) = &arena.expr(*target).node {
                 let key = module_expr_key(module_name, target.0 as u64);
-                let is_implicit_this = sema.expr_types.get(&key)
+                let is_implicit_this = sema
+                    .expr_types
+                    .get(&key)
                     .and_then(|info| info.implicit_this.as_ref())
                     .is_some();
                 let is_global = def_use.global_vars.contains(*name);
                 if !is_implicit_this && !is_global && !reads.contains(*name) {
-                    let se = classify_side_effect(*value, arena, module_name, sema, purity, escape, func_name_to_id);
+                    let se = classify_side_effect(
+                        *value,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    );
                     if is_side_effect_free(se) {
                         report.dead_stmts.insert(stmt_id);
                     }
                 }
             }
-            mark_dead_decls_expr(*value, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+            mark_dead_decls_expr(
+                *value,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                func,
+                def_use,
+                reads,
+                report,
+            );
         }
         Stmt::CompoundAssignment { target, value, .. } => {
             // Compound assignment x += v: if x is never read within the function and v has no side effects, the whole statement is a dead store
@@ -3044,28 +3750,74 @@ fn mark_dead_decls_stmt(
             // observable by other functions/callers; see `Stmt::Assignment` above).
             if let Expr::Ident(name) = &arena.expr(*target).node {
                 let key = module_expr_key(module_name, target.0 as u64);
-                let is_implicit_this = sema.expr_types.get(&key)
+                let is_implicit_this = sema
+                    .expr_types
+                    .get(&key)
                     .and_then(|info| info.implicit_this.as_ref())
                     .is_some();
                 let is_global = def_use.global_vars.contains(*name);
                 if !is_implicit_this && !is_global && !reads.contains(*name) {
-                    let se = classify_side_effect(*value, arena, module_name, sema, purity, escape, func_name_to_id);
+                    let se = classify_side_effect(
+                        *value,
+                        arena,
+                        module_name,
+                        sema,
+                        purity,
+                        escape,
+                        func_name_to_id,
+                    );
                     if is_side_effect_free(se) {
                         report.dead_stmts.insert(stmt_id);
                     }
                 }
             }
-            mark_dead_decls_expr(*value, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+            mark_dead_decls_expr(
+                *value,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                func,
+                def_use,
+                reads,
+                report,
+            );
         }
         // Recurse into nested function bodies so dead code inside them is also detected.
         Stmt::LocalDecl { decl } => match decl.as_ref() {
             crate::ast::Ast::Decl::FunDecl { body, .. } => {
-                mark_dead_decls_expr(*body, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report);
+                mark_dead_decls_expr(
+                    *body,
+                    arena,
+                    module_name,
+                    sema,
+                    purity,
+                    escape,
+                    func_name_to_id,
+                    func,
+                    def_use,
+                    reads,
+                    report,
+                );
             }
             _ => {}
         },
         _ => walk_children_stmt(stmt_id, arena, |e| {
-            mark_dead_decls_expr(e, arena, module_name, sema, purity, escape, func_name_to_id, func, def_use, reads, report)
+            mark_dead_decls_expr(
+                e,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                func,
+                def_use,
+                reads,
+                report,
+            )
         }),
     }
 }
@@ -3153,12 +3905,16 @@ pub fn dead_func_pass(cg: &CallGraph, memo: &MemoPlan) -> DeadFuncReport {
     }
     // Memoization candidates and the pure functions they call are also retained
     for cand in &memo.candidates {
-        report.reachable_reasons.insert(cand.func, ReachableReason::MemoDependency);
+        report
+            .reachable_reasons
+            .insert(cand.func, ReachableReason::MemoDependency);
         reachable.insert(cand.func);
         if let Some(callees) = cg.edges.get(&cand.func) {
             for &callee in callees {
                 reachable.insert(callee);
-                report.reachable_reasons.insert(callee, ReachableReason::MemoDependency);
+                report
+                    .reachable_reasons
+                    .insert(callee, ReachableReason::MemoDependency);
             }
         }
     }
@@ -3169,7 +3925,9 @@ pub fn dead_func_pass(cg: &CallGraph, memo: &MemoPlan) -> DeadFuncReport {
             for &callee in callees {
                 if !reachable.contains(&callee) {
                     reachable.insert(callee);
-                    report.reachable_reasons.insert(callee, ReachableReason::CalledBy(f));
+                    report
+                        .reachable_reasons
+                        .insert(callee, ReachableReason::CalledBy(f));
                     worklist.push(callee);
                 }
             }
@@ -3206,10 +3964,15 @@ pub fn memo_pass(
     let func_name_to_id = &cg.name_to_func;
     let mut plan = MemoPlan::default();
     // Unified traversal of FunDecl + Method (via cg.iter_funcs)
-    let func_metas: Vec<(FuncId, &str, &[crate::ast::Ast::Param], crate::ast::Ast::ExprId)> =
-        cg.iter_funcs(module)
-            .map(|(fid, meta)| (fid, meta.name, meta.params, meta.body))
-            .collect();
+    let func_metas: Vec<(
+        FuncId,
+        &str,
+        &[crate::ast::Ast::Param],
+        crate::ast::Ast::ExprId,
+    )> = cg
+        .iter_funcs(module)
+        .map(|(fid, meta)| (fid, meta.name, meta.params, meta.body))
+        .collect();
     for (func, name, params, body_expr) in func_metas {
         if !purity.is_pure(func) {
             continue;
@@ -3258,7 +4021,15 @@ pub fn memo_pass(
             continue;
         }
         // Contains loops: collect invariants
-        let invariants = collect_loop_invariants(body_expr, arena, module_name, sema, purity, escape, func_name_to_id);
+        let invariants = collect_loop_invariants(
+            body_expr,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+        );
         if !invariants.is_empty() {
             plan.candidates.push(MemoCandidate {
                 func,
@@ -3300,14 +4071,21 @@ fn has_tail_call(expr_id: ExprId, arena: &AstArena, self_name: &str) -> bool {
                 false
             }
         }
-        Expr::Block { trailing: Some(t), .. } => has_tail_call(*t, arena, self_name),
-        Expr::If { then_branch, else_branch, .. } => {
+        Expr::Block {
+            trailing: Some(t), ..
+        } => has_tail_call(*t, arena, self_name),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
             has_tail_call(*then_branch, arena, self_name)
                 || else_branch.map_or(false, |e| has_tail_call(e, arena, self_name))
         }
         Expr::Match { arms, .. } => {
             // Each arm's body is in tail position
-            arms.iter().any(|arm| has_tail_call(arm.body, arena, self_name))
+            arms.iter()
+                .any(|arm| has_tail_call(arm.body, arena, self_name))
         }
         _ => false,
     }
@@ -3355,34 +4133,43 @@ fn has_non_tail_self_call(body: ExprId, arena: &AstArena, self_name: &str) -> bo
                 }
                 trailing.map_or(false, |t| check(t, arena, self_name, in_tail))
             }
-            Expr::If { cond, then_branch, else_branch, .. } => {
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
                 check(*cond, arena, self_name, false)
                     || check(*then_branch, arena, self_name, in_tail)
                     || else_branch.map_or(false, |e| check(e, arena, self_name, in_tail))
             }
-            Expr::Match { scrutinee, arms, .. } => {
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
                 // Match itself does not block, but non-tail self-calls in arm bodies are detected
                 check(*scrutinee, arena, self_name, false)
-                    || arms.iter().any(|arm| check(arm.body, arena, self_name, in_tail))
+                    || arms
+                        .iter()
+                        .any(|arm| check(arm.body, arena, self_name, in_tail))
             }
             Expr::Binary { lhs, rhs, .. } => {
-                check(*lhs, arena, self_name, false)
-                    || check(*rhs, arena, self_name, false)
+                check(*lhs, arena, self_name, false) || check(*rhs, arena, self_name, false)
             }
             Expr::Unary { operand, .. } => check(*operand, arena, self_name, false),
             Expr::ArrayLit { elements, fill } => {
                 elements.iter().any(|&e| check(e, arena, self_name, false))
                     || fill.map_or(false, |(v, c)| {
-                        check(v, arena, self_name, false)
-                            || check(c, arena, self_name, false)
+                        check(v, arena, self_name, false) || check(c, arena, self_name, false)
                     })
             }
-            Expr::RecordLit(fields) => {
-                fields.iter().any(|f| check(f.value, arena, self_name, false))
-            }
+            Expr::RecordLit(fields) => fields
+                .iter()
+                .any(|f| check(f.value, arena, self_name, false)),
             Expr::RecordExtend { base, updates } => {
                 check(*base, arena, self_name, false)
-                    || updates.iter().any(|f| check(f.value, arena, self_name, false))
+                    || updates
+                        .iter()
+                        .any(|f| check(f.value, arena, self_name, false))
             }
             Expr::MethodCall { recv, args, .. } => {
                 check(*recv, arena, self_name, false)
@@ -3390,23 +4177,23 @@ fn has_non_tail_self_call(body: ExprId, arena: &AstArena, self_name: &str) -> bo
             }
             Expr::FieldAccess { recv, .. } => check(*recv, arena, self_name, false),
             Expr::Index { recv, index } => {
-                check(*recv, arena, self_name, false)
-                    || check(*index, arena, self_name, false)
+                check(*recv, arena, self_name, false) || check(*index, arena, self_name, false)
             }
             Expr::Assign { target, value } => {
-                check(*target, arena, self_name, false)
-                    || check(*value, arena, self_name, false)
+                check(*target, arena, self_name, false) || check(*value, arena, self_name, false)
             }
             Expr::CompoundAssign { target, value, .. } => {
-                check(*target, arena, self_name, false)
-                    || check(*value, arena, self_name, false)
+                check(*target, arena, self_name, false) || check(*value, arena, self_name, false)
             }
             Expr::Elvis { lhs, rhs } => {
-                check(*lhs, arena, self_name, false)
-                    || check(*rhs, arena, self_name, false)
+                check(*lhs, arena, self_name, false) || check(*rhs, arena, self_name, false)
             }
-            Expr::RefOf(e) | Expr::Deref(e) | Expr::Propagate(e) | Expr::NonNullAssert(e)
-            | Expr::Atomic(e) | Expr::Lazy(e) => check(*e, arena, self_name, false),
+            Expr::RefOf(e)
+            | Expr::Deref(e)
+            | Expr::Propagate(e)
+            | Expr::NonNullAssert(e)
+            | Expr::Atomic(e)
+            | Expr::Lazy(e) => check(*e, arena, self_name, false),
             _ => false,
         }
     }
@@ -3439,11 +4226,7 @@ fn stmt_tail_expr(stmt_id: crate::ast::Ast::StmtId, arena: &AstArena) -> Option<
 ///
 /// Each base case records (condition, return value); each rec branch records (condition, argument list).
 /// A `None` condition denotes an else/match-wildcard fallback branch.
-fn extract_tail_rec_info(
-    body: ExprId,
-    arena: &AstArena,
-    self_name: &str,
-) -> TailRecInfo {
+fn extract_tail_rec_info(body: ExprId, arena: &AstArena, self_name: &str) -> TailRecInfo {
     let mut info = TailRecInfo::default();
     collect_tail_branches(body, arena, self_name, None, &mut info);
     info
@@ -3475,7 +4258,12 @@ fn collect_tail_branches(
             }
         }
         // if: then branch uses Some(cond), else branch uses None (fallback)
-        Expr::If { cond: if_cond, then_branch, else_branch, .. } => {
+        Expr::If {
+            cond: if_cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
             collect_tail_branches(*then_branch, arena, self_name, Some(*if_cond), info);
             if let Some(eb) = else_branch {
                 collect_tail_branches(*eb, arena, self_name, None, info);
@@ -3523,7 +4311,14 @@ fn extract_non_tail_rec_info(
     let mut call_sites = Vec::new();
     let mut base_cases = Vec::new();
 
-    collect_non_tail_calls(body, arena, self_name, true, &mut call_sites, &mut base_cases);
+    collect_non_tail_calls(
+        body,
+        arena,
+        self_name,
+        true,
+        &mut call_sites,
+        &mut base_cases,
+    );
 
     NonTailRecInfo {
         call_sites,
@@ -3577,9 +4372,21 @@ fn collect_non_tail_calls(
                 }
             }
         }
-        Expr::If { cond, then_branch, else_branch, .. } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
             collect_non_tail_calls(*cond, arena, self_name, false, call_sites, base_cases);
-            collect_non_tail_calls(*then_branch, arena, self_name, in_tail, call_sites, base_cases);
+            collect_non_tail_calls(
+                *then_branch,
+                arena,
+                self_name,
+                in_tail,
+                call_sites,
+                base_cases,
+            );
             if let Some(eb) = else_branch {
                 collect_non_tail_calls(*eb, arena, self_name, in_tail, call_sites, base_cases);
             }
@@ -3601,7 +4408,9 @@ fn collect_non_tail_calls(
         Expr::Unary { operand, .. } => {
             collect_non_tail_calls(*operand, arena, self_name, false, call_sites, base_cases);
         }
-        Expr::Match { scrutinee, arms, .. } => {
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
             collect_non_tail_calls(*scrutinee, arena, self_name, false, call_sites, base_cases);
             for arm in arms {
                 collect_non_tail_calls(arm.body, arena, self_name, in_tail, call_sites, base_cases);
@@ -3652,8 +4461,12 @@ fn collect_non_tail_calls(
             collect_non_tail_calls(*target, arena, self_name, false, call_sites, base_cases);
             collect_non_tail_calls(*value, arena, self_name, false, call_sites, base_cases);
         }
-        Expr::RefOf(e) | Expr::Deref(e) | Expr::Propagate(e) | Expr::NonNullAssert(e)
-        | Expr::Atomic(e) | Expr::Lazy(e) => {
+        Expr::RefOf(e)
+        | Expr::Deref(e)
+        | Expr::Propagate(e)
+        | Expr::NonNullAssert(e)
+        | Expr::Atomic(e)
+        | Expr::Lazy(e) => {
             collect_non_tail_calls(*e, arena, self_name, false, call_sites, base_cases);
         }
         _ => {
@@ -3668,9 +4481,14 @@ fn collect_non_tail_calls(
 fn is_leaf(expr_id: ExprId, arena: &AstArena) -> bool {
     matches!(
         &arena.expr(expr_id).node,
-        Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::BoolLit(_)
-        | Expr::CharLit(_) | Expr::StrLit(_) | Expr::NullLit | Expr::VoidLit
-        | Expr::Ident(_)
+        Expr::IntLit { .. }
+            | Expr::FloatLit { .. }
+            | Expr::BoolLit(_)
+            | Expr::CharLit(_)
+            | Expr::StrLit(_)
+            | Expr::NullLit
+            | Expr::VoidLit
+            | Expr::Ident(_)
     )
 }
 
@@ -3688,7 +4506,16 @@ fn collect_loop_invariants(
     func_name_to_id: &FxHashMap<String, FuncId>,
 ) -> Vec<ExprId> {
     let mut invariants = Vec::new();
-    collect_loop_invariants_expr(body, arena, module_name, sema, purity, escape, func_name_to_id, &mut invariants);
+    collect_loop_invariants_expr(
+        body,
+        arena,
+        module_name,
+        sema,
+        purity,
+        escape,
+        func_name_to_id,
+        &mut invariants,
+    );
     invariants
 }
 
@@ -3705,11 +4532,29 @@ fn collect_loop_invariants_expr(
 ) {
     // Traverse statements in Block to find loops
     walk_children_stmts_of_expr(expr_id, arena, |s| {
-        collect_loop_invariants_stmt(s, arena, module_name, sema, purity, escape, func_name_to_id, invariants);
+        collect_loop_invariants_stmt(
+            s,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+            invariants,
+        );
     });
     // Traverse sub-expressions to find nested Blocks
     walk_children_expr(expr_id, arena, |c| {
-        collect_loop_invariants_expr(c, arena, module_name, sema, purity, escape, func_name_to_id, invariants)
+        collect_loop_invariants_expr(
+            c,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+            invariants,
+        )
     });
 }
 
@@ -3728,24 +4573,114 @@ fn collect_loop_invariants_stmt(
     match stmt {
         Stmt::While { condition, body } => {
             let modified = collect_modified_vars(*body, arena);
-            try_add_invariant(*condition, arena, module_name, sema, purity, escape, func_name_to_id, &modified, invariants);
-            collect_invariant_candidates(*body, arena, module_name, sema, purity, escape, func_name_to_id, &modified, invariants);
-            collect_loop_invariants_expr(*body, arena, module_name, sema, purity, escape, func_name_to_id, invariants);
+            try_add_invariant(
+                *condition,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                &modified,
+                invariants,
+            );
+            collect_invariant_candidates(
+                *body,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                &modified,
+                invariants,
+            );
+            collect_loop_invariants_expr(
+                *body,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                invariants,
+            );
         }
         Stmt::Loop { body } => {
             let modified = collect_modified_vars(*body, arena);
-            collect_invariant_candidates(*body, arena, module_name, sema, purity, escape, func_name_to_id, &modified, invariants);
-            collect_loop_invariants_expr(*body, arena, module_name, sema, purity, escape, func_name_to_id, invariants);
+            collect_invariant_candidates(
+                *body,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                &modified,
+                invariants,
+            );
+            collect_loop_invariants_expr(
+                *body,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                invariants,
+            );
         }
-        Stmt::For { name, iterable, body } => {
+        Stmt::For {
+            name,
+            iterable,
+            body,
+        } => {
             let mut modified = collect_modified_vars(*body, arena);
             modified.insert(name.to_string());
-            try_add_invariant(*iterable, arena, module_name, sema, purity, escape, func_name_to_id, &modified, invariants);
-            collect_invariant_candidates(*body, arena, module_name, sema, purity, escape, func_name_to_id, &modified, invariants);
-            collect_loop_invariants_expr(*body, arena, module_name, sema, purity, escape, func_name_to_id, invariants);
+            try_add_invariant(
+                *iterable,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                &modified,
+                invariants,
+            );
+            collect_invariant_candidates(
+                *body,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                &modified,
+                invariants,
+            );
+            collect_loop_invariants_expr(
+                *body,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                invariants,
+            );
         }
         _ => walk_children_stmt(stmt_id, arena, |e| {
-            collect_loop_invariants_expr(e, arena, module_name, sema, purity, escape, func_name_to_id, invariants)
+            collect_loop_invariants_expr(
+                e,
+                arena,
+                module_name,
+                sema,
+                purity,
+                escape,
+                func_name_to_id,
+                invariants,
+            )
         }),
     }
 }
@@ -3757,7 +4692,11 @@ fn collect_modified_vars(expr_id: ExprId, arena: &AstArena) -> FxHashSet<String>
     modified
 }
 
-fn collect_modified_vars_inner(expr_id: ExprId, arena: &AstArena, modified: &mut FxHashSet<String>) {
+fn collect_modified_vars_inner(
+    expr_id: ExprId,
+    arena: &AstArena,
+    modified: &mut FxHashSet<String>,
+) {
     let expr = &arena.expr(expr_id).node;
     match expr {
         Expr::Assign { target, value } => {
@@ -3772,9 +4711,13 @@ fn collect_modified_vars_inner(expr_id: ExprId, arena: &AstArena, modified: &mut
             }
             collect_modified_vars_inner(*value, arena, modified);
         }
-        _ => walk_children_expr(expr_id, arena, |c| collect_modified_vars_inner(c, arena, modified)),
+        _ => walk_children_expr(expr_id, arena, |c| {
+            collect_modified_vars_inner(c, arena, modified)
+        }),
     }
-    walk_children_stmts_of_expr(expr_id, arena, |s| collect_modified_vars_stmt(s, arena, modified));
+    walk_children_stmts_of_expr(expr_id, arena, |s| {
+        collect_modified_vars_stmt(s, arena, modified)
+    });
 }
 
 fn collect_modified_vars_stmt(stmt_id: StmtId, arena: &AstArena, modified: &mut FxHashSet<String>) {
@@ -3802,7 +4745,9 @@ fn collect_modified_vars_stmt(stmt_id: StmtId, arena: &AstArena, modified: &mut 
             modified.insert(name.to_string());
             collect_modified_vars_inner(*value, arena, modified);
         }
-        _ => walk_children_stmt(stmt_id, arena, |e| collect_modified_vars_inner(e, arena, modified)),
+        _ => walk_children_stmt(stmt_id, arena, |e| {
+            collect_modified_vars_inner(e, arena, modified)
+        }),
     }
 }
 
@@ -3818,12 +4763,42 @@ fn collect_invariant_candidates(
     modified: &FxHashSet<String>,
     invariants: &mut Vec<ExprId>,
 ) {
-    try_add_invariant(expr_id, arena, module_name, sema, purity, escape, func_name_to_id, modified, invariants);
+    try_add_invariant(
+        expr_id,
+        arena,
+        module_name,
+        sema,
+        purity,
+        escape,
+        func_name_to_id,
+        modified,
+        invariants,
+    );
     walk_children_expr(expr_id, arena, |c| {
-        collect_invariant_candidates(c, arena, module_name, sema, purity, escape, func_name_to_id, modified, invariants)
+        collect_invariant_candidates(
+            c,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+            modified,
+            invariants,
+        )
     });
     walk_children_stmts_of_expr(expr_id, arena, |s| {
-        collect_invariant_candidates_stmt(s, arena, module_name, sema, purity, escape, func_name_to_id, modified, invariants)
+        collect_invariant_candidates_stmt(
+            s,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+            modified,
+            invariants,
+        )
     });
 }
 
@@ -3839,7 +4814,17 @@ fn collect_invariant_candidates_stmt(
     invariants: &mut Vec<ExprId>,
 ) {
     walk_children_stmt(stmt_id, arena, |e| {
-        collect_invariant_candidates(e, arena, module_name, sema, purity, escape, func_name_to_id, modified, invariants)
+        collect_invariant_candidates(
+            e,
+            arena,
+            module_name,
+            sema,
+            purity,
+            escape,
+            func_name_to_id,
+            modified,
+            invariants,
+        )
     });
 }
 
@@ -3859,7 +4844,15 @@ fn try_add_invariant(
     if is_leaf(expr_id, arena) {
         return;
     }
-    let se = classify_side_effect(expr_id, arena, module_name, sema, purity, escape, func_name_to_id);
+    let se = classify_side_effect(
+        expr_id,
+        arena,
+        module_name,
+        sema,
+        purity,
+        escape,
+        func_name_to_id,
+    );
     if !is_side_effect_free(se) {
         return;
     }
@@ -3942,7 +4935,8 @@ pub fn inline_pass(
     let mut report = InlineReport::default();
     // Pass 1: collect the set of inlineable functions (unified traversal of FunDecl + Method)
     let mut inlineable: FxHashSet<FuncId> = FxHashSet::default();
-    let func_metas: Vec<(FuncId, &str, crate::ast::Ast::ExprId, bool)> = cg.iter_funcs(module)
+    let func_metas: Vec<(FuncId, &str, crate::ast::Ast::ExprId, bool)> = cg
+        .iter_funcs(module)
         .map(|(fid, meta)| (fid, meta.name, meta.body, meta.is_async))
         .collect();
     for (func, name, body, is_async) in func_metas {
@@ -3959,7 +4953,11 @@ pub fn inline_pass(
             continue;
         }
         // All-owners check: same-named functions across modules each count.
-        if sema.func_sigs_named(name).iter().any(|sig| sig.is_async || sig.is_throwing) {
+        if sema
+            .func_sigs_named(name)
+            .iter()
+            .any(|sig| sig.is_async || sig.is_throwing)
+        {
             continue;
         }
         // Entry functions (Entry/ExternC/ExternAttr) are not inlined
@@ -4006,21 +5004,30 @@ impl BodyQuery {
     fn found_in(self, expr: ExprId, arena: &AstArena) -> bool {
         use std::ops::ControlFlow;
         let node = &arena.expr(expr).node;
-        if matches!((self, node),
+        if matches!(
+            (self, node),
             (Self::NestedFunction, Expr::Lambda { .. }) | (Self::EarlyReturn, Expr::Propagate(_))
         ) {
             return true;
         }
 
         let visit = |child| {
-            if self.found_in(child, arena) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            if self.found_in(child, arena) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         };
         if let Expr::Block { stmts, .. } = node {
             for &stmt in stmts {
                 let stmt = &arena.stmt(stmt).node;
                 match stmt {
-                    Stmt::LocalDecl { decl } if self == Self::NestedFunction
-                        && matches!(decl.as_ref(), Decl::FunDecl { .. }) => return true,
+                    Stmt::LocalDecl { decl }
+                        if self == Self::NestedFunction
+                            && matches!(decl.as_ref(), Decl::FunDecl { .. }) =>
+                    {
+                        return true
+                    }
                     Stmt::Defer { .. } if self == Self::Defer => return true,
                     // Deferred returns and propagation belong to the deferred body.
                     Stmt::Defer { .. } if self == Self::EarlyReturn => continue,
@@ -4101,7 +5108,12 @@ pub struct MatchReport {
 /// - Non-exhaustive detection: if a match on an ADT type does not cover all constructors and
 ///   has no Wildcard, report the missing constructors
 /// - Unreachable arm detection: arms after a Wildcard are unreachable
-pub fn match_pass(module: &Module, arena: &AstArena, sema: &SemaResult, cg: &CallGraph) -> MatchReport {
+pub fn match_pass(
+    module: &Module,
+    arena: &AstArena,
+    sema: &SemaResult,
+    cg: &CallGraph,
+) -> MatchReport {
     let mut report = MatchReport::default();
     // Unified traversal of FunDecl + Method
     for (_fid, meta) in cg.iter_funcs(module) {
@@ -4110,7 +5122,13 @@ pub fn match_pass(module: &Module, arena: &AstArena, sema: &SemaResult, cg: &Cal
     report
 }
 
-fn analyze_match_expr(expr_id: ExprId, arena: &AstArena, module_name: &str, sema: &SemaResult, report: &mut MatchReport) {
+fn analyze_match_expr(
+    expr_id: ExprId,
+    arena: &AstArena,
+    module_name: &str,
+    sema: &SemaResult,
+    report: &mut MatchReport,
+) {
     let expr = &arena.expr(expr_id).node;
     if let Expr::Match { scrutinee, arms } = expr {
         analyze_single_match(expr_id, *scrutinee, arms, arena, module_name, sema, report);
@@ -4125,7 +5143,13 @@ fn analyze_match_expr(expr_id: ExprId, arena: &AstArena, module_name: &str, sema
     });
 }
 
-fn analyze_match_stmt(stmt_id: StmtId, arena: &AstArena, module_name: &str, sema: &SemaResult, report: &mut MatchReport) {
+fn analyze_match_stmt(
+    stmt_id: StmtId,
+    arena: &AstArena,
+    module_name: &str,
+    sema: &SemaResult,
+    report: &mut MatchReport,
+) {
     walk_children_stmt(stmt_id, arena, |e| {
         analyze_match_expr(e, arena, module_name, sema, report);
     });
@@ -4156,15 +5180,25 @@ fn analyze_single_match(
 
     // 2. Non-exhaustive detection: when the scrutinee type is an ADT, collect all constructor names covered by arms
     let key = module_expr_key(module_name, scrutinee.0 as u64);
-    let Some(info) = sema.expr_types.get(&key) else { return };
-    let Some(type_name) = info.type_name.as_deref() else { return };
-    let Some(type_idx) = sema.type_def_idx(type_name) else { return };
+    let Some(info) = sema.expr_types.get(&key) else {
+        return;
+    };
+    let Some(type_name) = info.type_name.as_deref() else {
+        return;
+    };
+    let Some(type_idx) = sema.type_def_idx(type_name) else {
+        return;
+    };
     let type_def = &sema.type_defs[&type_idx];
     // Only ADT types with multiple constructors require exhaustiveness checking
     if type_def.kind != crate::sema::Sema::TypeDefKind::Adt {
         return;
     }
-    let all_ctors: Vec<&str> = type_def.constructors.iter().map(|c| c.name.as_ref()).collect();
+    let all_ctors: Vec<&str> = type_def
+        .constructors
+        .iter()
+        .map(|c| c.name.as_ref())
+        .collect();
     if all_ctors.is_empty() {
         return;
     }
@@ -4189,7 +5223,9 @@ fn analyze_single_match(
         .map(|c| c.to_string())
         .collect();
     if !missing.is_empty() {
-        report.non_exhaustive.push((match_expr, type_name.to_string(), missing));
+        report
+            .non_exhaustive
+            .push((match_expr, type_name.to_string(), missing));
     }
 }
 
@@ -4300,7 +5336,18 @@ pub fn analyze(module: &Module, arena: &AstArena, sema: &SemaResult) -> Analysis
 
     // Layer 3: DeadCodePass and MemoPass have no mutual dependency, can run in parallel
     let (dead_code, memo) = rayon::join(
-        || dead_code_pass(module, arena, module_name, sema, &purity, &escape, &call_graph, &def_use),
+        || {
+            dead_code_pass(
+                module,
+                arena,
+                module_name,
+                sema,
+                &purity,
+                &escape,
+                &call_graph,
+                &def_use,
+            )
+        },
         || memo_pass(module, arena, &call_graph, &purity, &escape, sema),
     );
     let dead_var = dead_var_pass(module, arena, &def_use, &dead_code);
@@ -4308,14 +5355,18 @@ pub fn analyze(module: &Module, arena: &AstArena, sema: &SemaResult) -> Analysis
 
     // Layer 4: four new passes run in parallel (depend on Layer 1-2 output)
     let ((dead_param, inline), (stack_alloc, match_report)) = rayon::join(
-        || rayon::join(
-            || dead_param_pass(module, &def_use, &call_graph),
-            || inline_pass(module, arena, &call_graph, &purity, sema),
-        ),
-        || rayon::join(
-            || stack_alloc_pass(&escape),
-            || match_pass(module, arena, sema, &call_graph),
-        ),
+        || {
+            rayon::join(
+                || dead_param_pass(module, &def_use, &call_graph),
+                || inline_pass(module, arena, &call_graph, &purity, sema),
+            )
+        },
+        || {
+            rayon::join(
+                || stack_alloc_pass(&escape),
+                || match_pass(module, arena, sema, &call_graph),
+            )
+        },
     );
 
     AnalysisReport {
@@ -4344,8 +5395,8 @@ pub fn analyze(module: &Module, arena: &AstArena, sema: &SemaResult) -> Analysis
 // =========================================================================
 
 use crate::ir::Ir::{
-    ComputeFnId, ConstValue, DataFlowGraph, LoopKind, NodeId, SubGraphId,
-    CF_CALL_LAUNCH, CF_RANGE, CF_RANGE_INCLUSIVE,
+    ComputeFnId, ConstValue, DataFlowGraph, LoopKind, NodeId, SubGraphId, CF_CALL_LAUNCH, CF_RANGE,
+    CF_RANGE_INCLUSIVE,
 };
 
 /// Maximum number of body nodes to unroll
@@ -4416,9 +5467,8 @@ fn find_invariants(
         loop_deps.insert(n);
     }
 
-    let is_func_level = |nid: NodeId| -> bool {
-        !loop_ranges.iter().any(|&(s, e)| nid.0 >= s && nid.0 < e)
-    };
+    let is_func_level =
+        |nid: NodeId| -> bool { !loop_ranges.iter().any(|&(s, e)| nid.0 >= s && nid.0 < e) };
 
     // Iteratively identify invariants (multiple scan rounds until fixpoint)
     let mut invariants: Vec<NodeId> = Vec::new();
@@ -4480,13 +5530,13 @@ fn analyze_unroll(
     let body_sg = &graph.subgraphs[body_sg_id.0 as usize];
 
     // Body node count limit
-    let body_size = (body_sg.node_range.1.0 - body_sg.node_range.0.0) as usize;
+    let body_size = (body_sg.node_range.1 .0 - body_sg.node_range.0 .0) as usize;
     if body_size > MAX_UNROLL_BODY_NODES {
         return None;
     }
 
     // Body must not contain break/continue/return/throw
-    for idx in (body_sg.node_range.0.0 as usize)..(body_sg.node_range.1.0 as usize) {
+    for idx in (body_sg.node_range.0 .0 as usize)..(body_sg.node_range.1 .0 as usize) {
         if crate::ir::Ir::is_control_flow_compute_fn(graph.nodes[idx].compute_fn) {
             return None;
         }
@@ -4559,7 +5609,7 @@ fn analyze_unroll(
 
     // body_sg structure: param_0 = iterator, param_1 = current value (loop variable)
     // loop_var_node = the second parameter node of body_sg (param_1 = current value)
-    let loop_var_node = NodeId(body_sg.node_range.0.0 + 1);
+    let loop_var_node = NodeId(body_sg.node_range.0 .0 + 1);
 
     Some(UnrollInfo {
         trip_count,

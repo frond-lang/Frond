@@ -114,9 +114,10 @@ impl<'a> InferContext<'a> {
                     if expected_fields.len() != actual_fields.len() {
                         return None;
                     }
-                    expected_fields.iter().zip(actual_fields.iter()).find_map(|(e, a)| {
-                        inspect(ctx, e.ty, a.ty, depth + 1, seen)
-                    })
+                    expected_fields
+                        .iter()
+                        .zip(actual_fields.iter())
+                        .find_map(|(e, a)| inspect(ctx, e.ty, a.ty, depth + 1, seen))
                 }
                 (Type::Adt(_), Type::Adt(_)) => {
                     let (expected_name, expected_args) = ctx.arena.adt_parts(expected);
@@ -124,9 +125,10 @@ impl<'a> InferContext<'a> {
                     if expected_name != actual_name || expected_args.len() != actual_args.len() {
                         return None;
                     }
-                    expected_args.iter().zip(actual_args.iter()).find_map(|(&e, &a)| {
-                        inspect(ctx, e, a, depth + 1, seen)
-                    })
+                    expected_args
+                        .iter()
+                        .zip(actual_args.iter())
+                        .find_map(|(&e, &a)| inspect(ctx, e, a, depth + 1, seen))
                 }
                 (Type::Generic(_), Type::Generic(_)) => {
                     let (expected_name, expected_args) = ctx.arena.generic_parts(expected);
@@ -134,9 +136,10 @@ impl<'a> InferContext<'a> {
                     if expected_name != actual_name || expected_args.len() != actual_args.len() {
                         return None;
                     }
-                    expected_args.iter().zip(actual_args.iter()).find_map(|(&e, &a)| {
-                        inspect(ctx, e, a, depth + 1, seen)
-                    })
+                    expected_args
+                        .iter()
+                        .zip(actual_args.iter())
+                        .find_map(|(&e, &a)| inspect(ctx, e, a, depth + 1, seen))
                 }
                 (Type::Fn(_), Type::Fn(_)) => {
                     let (expected_params, expected_ret) = ctx.arena.fn_parts(expected);
@@ -190,11 +193,7 @@ impl<'a> InferContext<'a> {
             // itself Async, compare that nested handle without stripping it.
             if matches!(self.arena.get(self.arena.resolve(da)), Type::Async(_)) {
                 if let Some(mismatch) = self.fixed_array_length_mismatch(da, r_inferred) {
-                    self.add_error_at(
-                        &format!("return type mismatch: {}", mismatch),
-                        line,
-                        column,
-                    );
+                    self.add_error_at(&format!("return type mismatch: {}", mismatch), line, column);
                 }
                 return self.arena.unify(da, r_inferred);
             }
@@ -202,11 +201,7 @@ impl<'a> InferContext<'a> {
         }
 
         if let Some(mismatch) = self.fixed_array_length_mismatch(r_declared, r_inferred) {
-            self.add_error_at(
-                &format!("return type mismatch: {}", mismatch),
-                line,
-                column,
-            );
+            self.add_error_at(&format!("return type mismatch: {}", mismatch), line, column);
         }
 
         match declared_ty {
@@ -222,12 +217,10 @@ impl<'a> InferContext<'a> {
                 }
             },
             Type::Throw(_) => match inferred_ty {
-                Type::Throw(_) => {
-                    match self.try_widen_unify(declared, inferred) {
-                        Ok(_) => Ok(()),
-                        Err(_) => self.arena.unify(declared, inferred),
-                    }
-                }
+                Type::Throw(_) => match self.try_widen_unify(declared, inferred) {
+                    Ok(_) => Ok(()),
+                    Err(_) => self.arena.unify(declared, inferred),
+                },
                 Type::Void => Ok(()), // The body produced no value; compatible with throw.
                 _ => {
                     let (vt, _) = self.arena.throw_parts(r_declared);
@@ -461,8 +454,8 @@ impl<'a> InferContext<'a> {
             let rp = arena.resolve(param);
             let ra = arena.resolve(arg);
             use super::CallInfer::type_contains_typevar;
-            let concrete_pair = !type_contains_typevar(arena, rp)
-                && !type_contains_typevar(arena, ra);
+            let concrete_pair =
+                !type_contains_typevar(arena, rp) && !type_contains_typevar(arena, ra);
             let hard_fail = arena.unify(rp, ra).is_err();
             (concrete_pair, hard_fail)
         };
@@ -488,7 +481,10 @@ impl<'a> InferContext<'a> {
             // Null LITERALS are exempt: `pick(5, null)` participates in
             // generic null-join (Bug #159) — the Nullable<tv> shape comes
             // from the expected hint, not from a leaking value.
-            if let Some(kind) = self.unwrap_leak_kind(param, arg).filter(|_| !arg_is_null_lit) {
+            if let Some(kind) = self
+                .unwrap_leak_kind(param, arg)
+                .filter(|_| !arg_is_null_lit)
+            {
                 self.add_error_at(
                     &format!(
                         "argument type incompatible: cannot pass a {} value where '{}' is expected — unwrap explicitly ('?? default', '!', '?', or an '!= null' narrowed branch)",
@@ -527,9 +523,7 @@ impl<'a> InferContext<'a> {
                 // Trait-typed parameter — as Type::Trait or (the common
                 // annotation lowering) an Adt placeholder naming a trait.
                 let tname: Option<&str> = match self.arena.get(rp) {
-                    crate::types::Ty::Type::Trait(_) => {
-                        Some(self.arena.trait_parts(rp).0)
-                    }
+                    crate::types::Ty::Type::Trait(_) => Some(self.arena.trait_parts(rp).0),
                     crate::types::Ty::Type::Adt(_) => {
                         let (n, _) = self.arena.adt_parts(rp);
                         if self.sema_result.get_trait_def(n).is_some() {
@@ -543,15 +537,15 @@ impl<'a> InferContext<'a> {
                 if let Some(tname) = tname {
                     if let crate::types::Ty::Type::Adt(_) = self.arena.get(ra) {
                         let (aname, _) = self.arena.adt_parts(ra);
-                        let has_witness = self.sema_result.witness_table
-                            .entries()
-                            .any(|e| e.trait_name.as_ref() == tname && {
+                        let has_witness = self.sema_result.witness_table.entries().any(|e| {
+                            e.trait_name.as_ref() == tname && {
                                 self.sema_result
                                     .type_id_to_name
                                     .get(&e.type_id)
                                     .map(|n| n.as_ref() == aname)
                                     .unwrap_or(false)
-                            });
+                            }
+                        });
                         if has_witness {
                             return;
                         }
@@ -595,7 +589,9 @@ impl<'a> InferContext<'a> {
         }
 
         // First try a strict unify.
-        if self.arena.unify(r1, r2).is_ok() { return Ok(r1) }
+        if self.arena.unify(r1, r2).is_ok() {
+            return Ok(r1);
+        }
 
         let c1 = self.arena.get(r1);
         let c2 = self.arena.get(r2);
@@ -697,14 +693,22 @@ impl<'a> InferContext<'a> {
         match ct {
             Type::Nullable(_) => {
                 self.check_propagation_operand(
-                    resolved_inner, expected_return, self.in_defer, line, column,
+                    resolved_inner,
+                    expected_return,
+                    self.in_defer,
+                    line,
+                    column,
                 );
                 self.arena.nullable_inner(resolved_inner)
             }
             Type::Throw(_) => {
                 let value_type = self.arena.throw_parts(resolved_inner).0;
                 self.check_propagation_operand(
-                    resolved_inner, expected_return, self.in_defer, line, column,
+                    resolved_inner,
+                    expected_return,
+                    self.in_defer,
+                    line,
+                    column,
                 );
                 value_type
             }
@@ -941,7 +945,9 @@ impl<'a> InferContext<'a> {
         };
         if !strict_match
             && !target_is_error_interface
-            && self.inheritance_substitutable(target_error, source_error).is_none()
+            && self
+                .inheritance_substitutable(target_error, source_error)
+                .is_none()
         {
             self.add_error_at(message, line, column);
         }
@@ -966,5 +972,4 @@ impl<'a> InferContext<'a> {
     }
 
     // ── infer_expr / infer_stmt / infer_pattern placeholders (implemented below) ──
-
 }

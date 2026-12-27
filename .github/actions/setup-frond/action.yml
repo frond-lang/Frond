@@ -51,6 +51,7 @@ runs:
     - uses: dtolnay/rust-toolchain@stable
       if: inputs.build-rust-host == 'true'
       with:
+        components: rust-src
         targets: ${{ inputs.rust-target }}
 
     - uses: Swatinem/rust-cache@v2
@@ -150,6 +151,15 @@ runs:
           # Releases preceding the bundled libSystem.tbd use the runner's SDK.
           if [ ! -f "$dest/linkview/libSystem.tbd" ]; then
             echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
+          # During the ABI transition, build the target helper archive from
+          # the runner's Rust toolchain when the LLVM asset omits it.
+          if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
+            libdir="$(rustc --print target-libdir --target "$TRIPLE")"
+            builtins=("$libdir"/libcompiler_builtins-*.rlib)
+            test "${#builtins[@]}" -eq 1
+            test -s "${builtins[0]}"
+            cp "${builtins[0]}" "$dest/linkview/libcompiler_builtins.a"
           fi
         fi
         cp "$root/VERSION" "$dest/"

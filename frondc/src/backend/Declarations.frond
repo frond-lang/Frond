@@ -1,7 +1,8 @@
-import syntax.Ast
+import syntax.Ast.{Decl, ModuleAst, Prm}
 import std.collections.List
 import std.collections.Map
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Collect only functions that must be registered immediately. Register generic instances and methods after their signatures are known.
 pub type Declarations = Declarations(
@@ -57,7 +58,7 @@ pub fun collect_declarations(entry: ModuleAst, dep_mods: List<ModuleAst>, runtim
     if !runtime && main_body == null {
         throw FfiError(Other, "slice 1: entry module has no 'main' function")
     }
-    // Collect dependency user modules without duplicates. The caller filters std and builtin modules.
+    // Collect dependency user modules without duplicates. The caller filters library and compiler-owned modules.
     var di: usize = 0
     while di < dep_mods.len() {
         val dm = dep_mods.get(di) ?? entry

@@ -33,7 +33,6 @@ use super::Spec::*;
 // Category D (fixed-width composite) and E (variable-length fields) are structurally
 // heterogeneous and are not macro-generated.
 
-
 /// Category B serialization: `Vec<bool>` -> bitmap (one bit per boolean, 8x compression).
 macro_rules! ser_bool_table {
     ($sections:expr, $n:expr, $graph:expr, $field:ident, $kind:ident) => {{
@@ -46,8 +45,6 @@ macro_rules! ser_bool_table {
         $sections.push((SectionKind::$kind, buf));
     }};
 }
-
-
 
 // ==================== Serialization ====================
 
@@ -119,17 +116,23 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
             flags |= (loop_kind & 0b111) << 4;
             flags |= (sg.arithmetic_error_return as u8) << 7;
 
-            write_u32(&mut sg_buf, sg.node_range.0.0);
-            write_u32(&mut sg_buf, sg.node_range.1.0);
+            write_u32(&mut sg_buf, sg.node_range.0 .0);
+            write_u32(&mut sg_buf, sg.node_range.1 .0);
             write_u8(&mut sg_buf, sg.param_count);
             write_u32(&mut sg_buf, sg.entry_node.0);
             write_u32(&mut sg_buf, sg.return_node.0);
             write_u8(&mut sg_buf, flags);
             write_u8(&mut sg_buf, sg.upvalue_count);
-            write_u32(&mut sg_buf, sg.loop_parent_sg.map(|s| s.0).unwrap_or(u32::MAX));
+            write_u32(
+                &mut sg_buf,
+                sg.loop_parent_sg.map(|s| s.0).unwrap_or(u32::MAX),
+            );
             write_u32(&mut sg_buf, sg.cond_node.map(|s| s.0).unwrap_or(u32::MAX));
             write_u32(&mut sg_buf, sg.function_id);
-            write_u32(&mut sg_buf, sg.iter_next_node.map(|s| s.0).unwrap_or(u32::MAX));
+            write_u32(
+                &mut sg_buf,
+                sg.iter_next_node.map(|s| s.0).unwrap_or(u32::MAX),
+            );
             // Per-sg variable-region lengths (offsets implicit, append order).
             debug_assert!(sg.upvalue_outer_nodes.len() <= u16::MAX as usize);
             debug_assert!(sg.event_source_decls.len() <= u16::MAX as usize);
@@ -169,11 +172,17 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
             // reset_plan region slice [start .. next sg's start)
             if let Some(rp) = &sg.reset_plan {
                 write_u32(&mut reset_plan_buf, rp.reset_to_zero.len() as u32);
-                for nid in &rp.reset_to_zero { write_u32(&mut reset_plan_buf, nid.0); }
+                for nid in &rp.reset_to_zero {
+                    write_u32(&mut reset_plan_buf, nid.0);
+                }
                 write_u32(&mut reset_plan_buf, rp.reset_to_one.len() as u32);
-                for nid in &rp.reset_to_one { write_u32(&mut reset_plan_buf, nid.0); }
+                for nid in &rp.reset_to_one {
+                    write_u32(&mut reset_plan_buf, nid.0);
+                }
                 write_u32(&mut reset_plan_buf, rp.reset_condition_tree.len() as u32);
-                for nid in &rp.reset_condition_tree { write_u32(&mut reset_plan_buf, nid.0); }
+                for nid in &rp.reset_condition_tree {
+                    write_u32(&mut reset_plan_buf, nid.0);
+                }
                 write_u32(&mut reset_plan_buf, rp.carries_value.len() as u32);
                 for (p, v) in &rp.carries_value {
                     write_u32(&mut reset_plan_buf, p.0);
@@ -237,16 +246,72 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
             finish_sparse!($sections, SectionKind::$kind, index, blob, count);
         }};
     }
-    ser_sparse_opt!(sections, graph, call_targets, CallTargets, |b, v| write_u32(b, v.0));
-    ser_sparse_opt!(sections, graph, field_access_infos, FieldAccessInfos, |b, v| write_u16(b, *v));
-    ser_sparse_opt!(sections, graph, vtable_call_methods, VtableCallMethods, |b, v| write_u16(b, *v));
-    ser_sparse_opt!(sections, graph, await_event_sources, AwaitEventSources, |b, v| write_u32(b, v.0));
-    ser_sparse_opt!(sections, graph, global_load_slots, GlobalLoadSlots, |b, v| write_u32(b, *v));
-    ser_sparse_opt!(sections, graph, global_store_slots, GlobalStoreSlots, |b, v| write_u32(b, *v));
-    ser_sparse_opt!(sections, graph, pattern_field_indices, PatternFieldIndices, |b, v| write_u16(b, *v));
-    ser_sparse_opt!(sections, graph, closure_call_arg_counts, ClosureCallArgCounts, |b, v| write_u8(b, *v));
-    ser_sparse_opt!(sections, graph, lib_ret_kinds, LibRetKinds, |b, v| write_u8(b, *v));
-    ser_sparse_opt!(sections, graph, embed_infos, EmbedInfos, |b, v| write_u32(b, *v));
+    ser_sparse_opt!(
+        sections,
+        graph,
+        call_targets,
+        CallTargets,
+        |b, v| write_u32(b, v.0)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        field_access_infos,
+        FieldAccessInfos,
+        |b, v| write_u16(b, *v)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        vtable_call_methods,
+        VtableCallMethods,
+        |b, v| write_u16(b, *v)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        await_event_sources,
+        AwaitEventSources,
+        |b, v| write_u32(b, v.0)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        global_load_slots,
+        GlobalLoadSlots,
+        |b, v| write_u32(b, *v)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        global_store_slots,
+        GlobalStoreSlots,
+        |b, v| write_u32(b, *v)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        pattern_field_indices,
+        PatternFieldIndices,
+        |b, v| write_u16(b, *v)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        closure_call_arg_counts,
+        ClosureCallArgCounts,
+        |b, v| write_u8(b, *v)
+    );
+    ser_sparse_opt!(
+        sections,
+        graph,
+        lib_ret_kinds,
+        LibRetKinds,
+        |b, v| write_u8(b, *v)
+    );
+    ser_sparse_opt!(sections, graph, embed_infos, EmbedInfos, |b, v| write_u32(
+        b, *v
+    ));
 
     // Lib.embed resources (v4): self-contained section
     // `[count u32]{ name_len u32, name bytes, data_len u32, data bytes }`.
@@ -313,9 +378,27 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
     }
     ser_sparse_str!(sections, graph, ffi_call_names, FfiCallNames, string_pool);
     ser_sparse_str!(sections, graph, field_set_names, FieldSetNames, string_pool);
-    ser_sparse_str!(sections, graph, pattern_ctor_names, PatternCtorNames, string_pool);
-    ser_sparse_str!(sections, graph, pattern_type_names, PatternTypeNames, string_pool);
-    ser_sparse_str!(sections, graph, cast_target_types, CastTargetTypes, string_pool);
+    ser_sparse_str!(
+        sections,
+        graph,
+        pattern_ctor_names,
+        PatternCtorNames,
+        string_pool
+    );
+    ser_sparse_str!(
+        sections,
+        graph,
+        pattern_type_names,
+        PatternTypeNames,
+        string_pool
+    );
+    ser_sparse_str!(
+        sections,
+        graph,
+        cast_target_types,
+        CastTargetTypes,
+        string_pool
+    );
 
     // Category D: fixed-width composites.
     {
@@ -358,7 +441,13 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                 });
             }
         }
-        finish_sparse!(sections, SectionKind::LazyConstructInfos, index, blob, count);
+        finish_sparse!(
+            sections,
+            SectionKind::LazyConstructInfos,
+            index,
+            blob,
+            count
+        );
     }
     {
         let mut index: Vec<u8> = Vec::new();
@@ -399,8 +488,12 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                         ConstValue::U32(x) => payload[0..4].copy_from_slice(&x.to_le_bytes()),
                         ConstValue::U64(x) => payload[0..8].copy_from_slice(&x.to_le_bytes()),
                         ConstValue::U128(x) => payload.copy_from_slice(&x.to_le_bytes()),
-                        ConstValue::Isize(x) => payload[0..8].copy_from_slice(&(*x as i64).to_le_bytes()),
-                        ConstValue::Usize(x) => payload[0..8].copy_from_slice(&(*x as u64).to_le_bytes()),
+                        ConstValue::Isize(x) => {
+                            payload[0..8].copy_from_slice(&(*x as i64).to_le_bytes())
+                        }
+                        ConstValue::Usize(x) => {
+                            payload[0..8].copy_from_slice(&(*x as u64).to_le_bytes())
+                        }
                         ConstValue::F32(x) => payload[0..4].copy_from_slice(&x.to_le_bytes()),
                         ConstValue::F64(x) => payload[0..8].copy_from_slice(&x.to_le_bytes()),
                         ConstValue::F16(x) => payload[0..2].copy_from_slice(&x.to_le_bytes()),
@@ -444,7 +537,9 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                         write_u8(b, *cond as u8);
                         write_u32(b, sg.0);
                         write_u32(b, inputs.len() as u32);
-                        for nid in inputs { write_u32(b, nid.0); }
+                        for nid in inputs {
+                            write_u32(b, nid.0);
+                        }
                     }
                 });
             }
@@ -461,14 +556,17 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                 push_sparse_entry!(index, blob, count, i, |b: &mut Vec<u8>| {
                     write_u8(b, 1);
                     let (off, len) = string_pool.add(&ri.type_name);
-                    write_u32(b, off); write_u32(b, len);
+                    write_u32(b, off);
+                    write_u32(b, len);
                     write_u32(b, ri.field_names.len() as u32);
                     for fn_opt in &ri.field_names {
                         let (fo, fl) = string_pool.add_opt(fn_opt);
-                        write_u32(b, fo); write_u32(b, fl);
+                        write_u32(b, fo);
+                        write_u32(b, fl);
                     }
                     let (co, cl) = string_pool.add(&ri.constructor);
-                    write_u32(b, co); write_u32(b, cl);
+                    write_u32(b, co);
+                    write_u32(b, cl);
                     write_u8(b, record_lit_kind_to_u8(ri.kind));
                     write_u32(b, ri.field_tags.len() as u32);
                     b.extend_from_slice(&ri.field_tags);
@@ -507,11 +605,13 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                 push_sparse_entry!(index, blob, count, i, |b: &mut Vec<u8>| {
                     write_u8(b, 1);
                     let (off, len) = string_pool.add(&ti.trait_name);
-                    write_u32(b, off); write_u32(b, len);
+                    write_u32(b, off);
+                    write_u32(b, len);
                     write_u32(b, ti.method_names.len() as u32);
                     for mn in &ti.method_names {
                         let (mo, ml) = string_pool.add(mn);
-                        write_u32(b, mo); write_u32(b, ml);
+                        write_u32(b, mo);
+                        write_u32(b, ml);
                     }
                     write_u32(b, ti.methods.len() as u32);
                     for m in &ti.methods {
@@ -520,7 +620,13 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                 });
             }
         }
-        finish_sparse!(sections, SectionKind::TraitConstructInfos, index, blob, count);
+        finish_sparse!(
+            sections,
+            SectionKind::TraitConstructInfos,
+            index,
+            blob,
+            count
+        );
     }
     // RecordExtendInfos
     {
@@ -534,7 +640,8 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
                     write_u32(b, ri.update_names.len() as u32);
                     for un in &ri.update_names {
                         let (uo, ul) = string_pool.add(un);
-                        write_u32(b, uo); write_u32(b, ul);
+                        write_u32(b, uo);
+                        write_u32(b, ul);
                     }
                 });
             }
@@ -583,7 +690,10 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
 
     // ---- String Pool ----
     let string_pool_len = string_pool.len();
-    sections.push((SectionKind::StringPool, std::mem::take(&mut string_pool.data)));
+    sections.push((
+        SectionKind::StringPool,
+        std::mem::take(&mut string_pool.data),
+    ));
     drop(string_pool);
     // v2: no Downstreams section — derived at load (compute_downstream_csr).
 
@@ -618,7 +728,11 @@ pub fn serialize_solidify(graph: &DataFlowGraph) -> Vec<u8> {
     let mut header = SolidifyHeader {
         magic: SOLIDIFY_MAGIC,
         schema_version: SOLIDIFY_SCHEMA_VERSION,
-        flags: if inputs_contiguous { FLAG_NODE_INPUT_OFFSETS_ELIDED } else { 0 },
+        flags: if inputs_contiguous {
+            FLAG_NODE_INPUT_OFFSETS_ELIDED
+        } else {
+            0
+        },
         endianness: 1,
         pointer_width: 8,
         abi_version: SOLIDIFY_ABI_VERSION,
@@ -667,22 +781,62 @@ pub(crate) fn parse_const_value(tag: u8, payload: &[u8]) -> ConstValue {
     match tag {
         1 => ConstValue::I8(payload[0] as i8),
         2 => ConstValue::I16(i16::from_le_bytes([payload[0], payload[1]])),
-        3 => ConstValue::I32(i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])),
-        4 => ConstValue::I64(i64::from_le_bytes({ let mut b = [0u8; 8]; b.copy_from_slice(&payload[0..8]); b })),
-        5 => ConstValue::I128(i128::from_le_bytes({ let mut b = [0u8; 16]; b.copy_from_slice(payload); b })),
+        3 => ConstValue::I32(i32::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ])),
+        4 => ConstValue::I64(i64::from_le_bytes({
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&payload[0..8]);
+            b
+        })),
+        5 => ConstValue::I128(i128::from_le_bytes({
+            let mut b = [0u8; 16];
+            b.copy_from_slice(payload);
+            b
+        })),
         6 => ConstValue::U8(payload[0]),
         7 => ConstValue::U16(u16::from_le_bytes([payload[0], payload[1]])),
-        8 => ConstValue::U32(u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])),
-        9 => ConstValue::U64(u64::from_le_bytes({ let mut b = [0u8; 8]; b.copy_from_slice(&payload[0..8]); b })),
-        10 => ConstValue::U128(u128::from_le_bytes({ let mut b = [0u8; 16]; b.copy_from_slice(payload); b })),
-        11 => ConstValue::Isize(i64::from_le_bytes({ let mut b = [0u8; 8]; b.copy_from_slice(&payload[0..8]); b }) as isize),
-        12 => ConstValue::Usize(u64::from_le_bytes({ let mut b = [0u8; 8]; b.copy_from_slice(&payload[0..8]); b }) as usize),
-        13 => ConstValue::F32(f32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])),
-        14 => ConstValue::F64(f64::from_le_bytes({ let mut b = [0u8; 8]; b.copy_from_slice(&payload[0..8]); b })),
+        8 => ConstValue::U32(u32::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ])),
+        9 => ConstValue::U64(u64::from_le_bytes({
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&payload[0..8]);
+            b
+        })),
+        10 => ConstValue::U128(u128::from_le_bytes({
+            let mut b = [0u8; 16];
+            b.copy_from_slice(payload);
+            b
+        })),
+        11 => ConstValue::Isize(i64::from_le_bytes({
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&payload[0..8]);
+            b
+        }) as isize),
+        12 => ConstValue::Usize(u64::from_le_bytes({
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&payload[0..8]);
+            b
+        }) as usize),
+        13 => ConstValue::F32(f32::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ])),
+        14 => ConstValue::F64(f64::from_le_bytes({
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&payload[0..8]);
+            b
+        })),
         15 => ConstValue::F16(u16::from_le_bytes([payload[0], payload[1]])),
-        16 => ConstValue::F128({ let mut b = [0u8; 16]; b.copy_from_slice(payload); b }),
+        16 => ConstValue::F128({
+            let mut b = [0u8; 16];
+            b.copy_from_slice(payload);
+            b
+        }),
         17 => ConstValue::Bool(payload[0] != 0),
-        18 => ConstValue::Char(u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])),
+        18 => ConstValue::Char(u32::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ])),
         19 => {
             // (offset, len) references the string pool directly.
             let off = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -778,7 +932,9 @@ fn parse_inheritance_links_section(mem: &GraphMemory) -> Vec<(Box<str>, Box<str>
 }
 
 /// Parses the v8 VtableFallback section: (idx, type_name) -> SubGraphId.
-fn parse_vtable_fallback_section(mem: &GraphMemory) -> rustc_hash::FxHashMap<(u16, Box<str>), crate::ir::Ir::SubGraphId> {
+fn parse_vtable_fallback_section(
+    mem: &GraphMemory,
+) -> rustc_hash::FxHashMap<(u16, Box<str>), crate::ir::Ir::SubGraphId> {
     let mut out = rustc_hash::FxHashMap::default();
     if !mem.has_section(SectionKind::VtableFallback) {
         return out;
@@ -821,7 +977,12 @@ fn decode_nodes<T: From<PackedNode>>(mem: &GraphMemory) -> Vec<T> {
         } else {
             u32::from_le_bytes([nr[base + 4], nr[base + 5], nr[base + 6], nr[base + 7]])
         };
-        nodes.push(T::from(PackedNode { kind, input_count, inputs_offset, compute_fn }));
+        nodes.push(T::from(PackedNode {
+            kind,
+            input_count,
+            inputs_offset,
+            compute_fn,
+        }));
     }
     nodes
 }
@@ -875,10 +1036,31 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             let cancel_on_no_waiters = flags & 0b1000 != 0;
             let arithmetic_error_return = flags & 0b1000_0000 != 0;
             let upvalue_count = read_u8(&mut sr_r);
-            let loop_parent_sg = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(SubGraphId(v)) } };
-            let cond_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
+            let loop_parent_sg = {
+                let v = read_u32(&mut sr_r);
+                if v == u32::MAX {
+                    None
+                } else {
+                    Some(SubGraphId(v))
+                }
+            };
+            let cond_node = {
+                let v = read_u32(&mut sr_r);
+                if v == u32::MAX {
+                    None
+                } else {
+                    Some(NodeId(v))
+                }
+            };
             let function_id = read_u32(&mut sr_r);
-            let iter_next_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
+            let iter_next_node = {
+                let v = read_u32(&mut sr_r);
+                if v == u32::MAX {
+                    None
+                } else {
+                    Some(NodeId(v))
+                }
+            };
             let uv_len = read_u16(&mut sr_r) as usize;
             let ed_len = read_u16(&mut sr_r) as usize;
             let df_len = read_u16(&mut sr_r) as usize;
@@ -887,7 +1069,12 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             let upvalue_outer_nodes: Vec<NodeId> = (0..uv_len)
                 .map(|j| {
                     let base = (uv_cur + j) * 4;
-                    NodeId(u32::from_le_bytes([upv[base], upv[base+1], upv[base+2], upv[base+3]]))
+                    NodeId(u32::from_le_bytes([
+                        upv[base],
+                        upv[base + 1],
+                        upv[base + 2],
+                        upv[base + 3],
+                    ]))
                 })
                 .collect();
             uv_cur += uv_len;
@@ -896,8 +1083,13 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
                 .map(|j| {
                     let base = (ed_cur + j) * 8;
                     EventSourceDecl {
-                        node: NodeId(u32::from_le_bytes([ed[base], ed[base+1], ed[base+2], ed[base+3]])),
-                        kind: u8_to_event_kind(ed[base+4]),
+                        node: NodeId(u32::from_le_bytes([
+                            ed[base],
+                            ed[base + 1],
+                            ed[base + 2],
+                            ed[base + 3],
+                        ])),
+                        kind: u8_to_event_kind(ed[base + 4]),
                     }
                 })
                 .collect();
@@ -908,37 +1100,72 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             for _ in 0..df_len {
                 let base = df_cur * 10;
                 df_cur += 1;
-                let trigger_node = NodeId(u32::from_le_bytes([df[base], df[base+1], df[base+2], df[base+3]]));
-                let body_subgraph = SubGraphId(u32::from_le_bytes([df[base+4], df[base+5], df[base+6], df[base+7]]));
-                let ci_len = u16::from_le_bytes([df[base+8], df[base+9]]) as usize;
+                let trigger_node = NodeId(u32::from_le_bytes([
+                    df[base],
+                    df[base + 1],
+                    df[base + 2],
+                    df[base + 3],
+                ]));
+                let body_subgraph = SubGraphId(u32::from_le_bytes([
+                    df[base + 4],
+                    df[base + 5],
+                    df[base + 6],
+                    df[base + 7],
+                ]));
+                let ci_len = u16::from_le_bytes([df[base + 8], df[base + 9]]) as usize;
                 let captured_inputs: Vec<NodeId> = (0..ci_len)
                     .map(|j| {
                         let b2 = (dc_cur + j) * 4;
-                        NodeId(u32::from_le_bytes([dc[b2], dc[b2+1], dc[b2+2], dc[b2+3]]))
+                        NodeId(u32::from_le_bytes([
+                            dc[b2],
+                            dc[b2 + 1],
+                            dc[b2 + 2],
+                            dc[b2 + 3],
+                        ]))
                     })
                     .collect();
                 dc_cur += ci_len;
-                defer_table.push(DeferEntry { trigger_node, body_subgraph, captured_inputs, registered: false });
+                defer_table.push(DeferEntry {
+                    trigger_node,
+                    body_subgraph,
+                    captured_inputs,
+                    registered: false,
+                });
             }
 
             subgraphs.push(SubGraph {
                 converter_generated,
                 id: SubGraphId(i as u32),
-                node_range, param_count, entry_node, return_node, has_suspend, cancel_on_no_waiters,
+                node_range,
+                param_count,
+                entry_node,
+                return_node,
+                has_suspend,
+                cancel_on_no_waiters,
                 arithmetic_error_return,
-                event_source_decls, defer_table, loop_kind, loop_parent_sg, cond_node,
-                function_id, iter_next_node, upvalue_count, upvalue_outer_nodes,
+                event_source_decls,
+                defer_table,
+                loop_kind,
+                loop_parent_sg,
+                cond_node,
+                function_id,
+                iter_next_node,
+                upvalue_count,
+                upvalue_outer_nodes,
                 nested_ranges: Vec::new(), // derived post-assembly (v3)
-                reset_plan: None,           // filled below once slice ends are known
-                    });
+                reset_plan: None,          // filled below once slice ends are known
+            });
 
             // Reset plans parse in the pass below (a plan's slice ends where
             // the next sg's slice starts); park a marker on the struct now.
             if has_rp {
                 subgraphs[i].reset_plan = Some(ResetPlan {
-                    reset_to_zero: Vec::new(), reset_to_one: Vec::new(),
-                    reset_condition_tree: Vec::new(), condition_tree_plan: Vec::new(),
-                        carries_value: Vec::new(), carries_cell: Vec::new(),
+                    reset_to_zero: Vec::new(),
+                    reset_to_one: Vec::new(),
+                    reset_condition_tree: Vec::new(),
+                    condition_tree_plan: Vec::new(),
+                    carries_value: Vec::new(),
+                    carries_cell: Vec::new(),
                     fused_carries: Vec::new(),
                 });
             }
@@ -951,11 +1178,14 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
                 let e = rp_starts[i + 1] as usize;
                 let mut rp_r = &rp[s..e];
                 let rz_len = read_u32(&mut rp_r) as usize;
-                let reset_to_zero: Vec<NodeId> = (0..rz_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
+                let reset_to_zero: Vec<NodeId> =
+                    (0..rz_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
                 let ro_len = read_u32(&mut rp_r) as usize;
-                let reset_to_one: Vec<NodeId> = (0..ro_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
+                let reset_to_one: Vec<NodeId> =
+                    (0..ro_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
                 let rc_len = read_u32(&mut rp_r) as usize;
-                let reset_condition_tree: Vec<NodeId> = (0..rc_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
+                let reset_condition_tree: Vec<NodeId> =
+                    (0..rc_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
                 let cv_len = read_u32(&mut rp_r) as usize;
                 let carries_value: Vec<(NodeId, NodeId)> = (0..cv_len)
                     .map(|_| (NodeId(read_u32(&mut rp_r)), NodeId(read_u32(&mut rp_r))))
@@ -964,7 +1194,15 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
                 let carries_cell: Vec<(NodeId, NodeId)> = (0..cc_len)
                     .map(|_| (NodeId(read_u32(&mut rp_r)), NodeId(read_u32(&mut rp_r))))
                     .collect();
-                sg.reset_plan = Some(ResetPlan { reset_to_zero, reset_to_one, reset_condition_tree, condition_tree_plan: Vec::new(), carries_value, carries_cell, fused_carries: Vec::new() });
+                sg.reset_plan = Some(ResetPlan {
+                    reset_to_zero,
+                    reset_to_one,
+                    reset_condition_tree,
+                    condition_tree_plan: Vec::new(),
+                    carries_value,
+                    carries_cell,
+                    fused_carries: Vec::new(),
+                });
             }
         }
         subgraphs
@@ -979,8 +1217,8 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         let mut pairs = Vec::with_capacity(count);
         for i in 0..count {
             let base = 4 + i * 8;
-            let idx = u32::from_le_bytes([r[base], r[base+1], r[base+2], r[base+3]]);
-            let off = u32::from_le_bytes([r[base+4], r[base+5], r[base+6], r[base+7]]);
+            let idx = u32::from_le_bytes([r[base], r[base + 1], r[base + 2], r[base + 3]]);
+            let off = u32::from_le_bytes([r[base + 4], r[base + 5], r[base + 6], r[base + 7]]);
             pairs.push((idx, off));
         }
         let blob_start = 4 + count * 8;
@@ -993,7 +1231,12 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         let mut v: Vec<Option<u32>> = vec![None; n];
         for (idx, off) in pairs {
             let b = off as usize;
-            v[idx as usize] = Some(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]));
+            v[idx as usize] = Some(u32::from_le_bytes([
+                blob[b],
+                blob[b + 1],
+                blob[b + 2],
+                blob[b + 3],
+            ]));
         }
         v
     };
@@ -1002,14 +1245,18 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         let mut v: Vec<Option<u16>> = vec![None; n];
         for (idx, off) in pairs {
             let b = off as usize;
-            v[idx as usize] = Some(u16::from_le_bytes([blob[b], blob[b+1]]));
+            v[idx as usize] = Some(u16::from_le_bytes([blob[b], blob[b + 1]]));
         }
         v
     };
     let call_targets: Vec<Option<SubGraphId>> = scatter_a_u32(SectionKind::CallTargets)
-        .into_iter().map(|o| o.map(SubGraphId)).collect();
+        .into_iter()
+        .map(|o| o.map(SubGraphId))
+        .collect();
     let await_event_sources: Vec<Option<NodeId>> = scatter_a_u32(SectionKind::AwaitEventSources)
-        .into_iter().map(|o| o.map(NodeId)).collect();
+        .into_iter()
+        .map(|o| o.map(NodeId))
+        .collect();
     let global_load_slots: Vec<Option<u32>> = scatter_a_u32(SectionKind::GlobalLoadSlots);
     let global_store_slots: Vec<Option<u32>> = scatter_a_u32(SectionKind::GlobalStoreSlots);
     let field_access_infos: Vec<Option<u16>> = scatter_a_u16(SectionKind::FieldAccessInfos);
@@ -1018,13 +1265,17 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
     let closure_call_arg_counts: Vec<Option<u8>> = {
         let (pairs, blob) = split_sparse(SectionKind::ClosureCallArgCounts);
         let mut v: Vec<Option<u8>> = vec![None; n];
-        for (idx, off) in pairs { v[idx as usize] = Some(blob[off as usize]); }
+        for (idx, off) in pairs {
+            v[idx as usize] = Some(blob[off as usize]);
+        }
         v
     };
     let lib_ret_kinds: Vec<Option<u8>> = {
         let (pairs, blob) = split_sparse(SectionKind::LibRetKinds);
         let mut v: Vec<Option<u8>> = vec![None; n];
-        for (idx, off) in pairs { v[idx as usize] = Some(blob[off as usize]); }
+        for (idx, off) in pairs {
+            v[idx as usize] = Some(blob[off as usize]);
+        }
         v
     };
     let embed_infos: Vec<Option<u32>> = {
@@ -1032,7 +1283,12 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         let mut v: Vec<Option<u32>> = vec![None; n];
         for (idx, off) in pairs {
             let b = off as usize;
-            v[idx as usize] = Some(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]));
+            v[idx as usize] = Some(u32::from_le_bytes([
+                blob[b],
+                blob[b + 1],
+                blob[b + 2],
+                blob[b + 3],
+            ]));
         }
         v
     };
@@ -1057,8 +1313,8 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         let mut v: Vec<Option<String>> = vec![None; n];
         for (idx, off) in pairs {
             let b = off as usize;
-            let so = u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]);
-            let sl = u32::from_le_bytes([blob[b+4], blob[b+5], blob[b+6], blob[b+7]]);
+            let so = u32::from_le_bytes([blob[b], blob[b + 1], blob[b + 2], blob[b + 3]]);
+            let sl = u32::from_le_bytes([blob[b + 4], blob[b + 5], blob[b + 6], blob[b + 7]]);
             v[idx as usize] = Some(mem.read_str(so, sl));
         }
         v
@@ -1076,9 +1332,19 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(ClosureInfo {
-                subgraph_id: SubGraphId(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]])),
-                arity: blob[b+4],
-                self_upvalue_idx: i32::from_le_bytes([blob[b+5], blob[b+6], blob[b+7], blob[b+8]]),
+                subgraph_id: SubGraphId(u32::from_le_bytes([
+                    blob[b],
+                    blob[b + 1],
+                    blob[b + 2],
+                    blob[b + 3],
+                ])),
+                arity: blob[b + 4],
+                self_upvalue_idx: i32::from_le_bytes([
+                    blob[b + 5],
+                    blob[b + 6],
+                    blob[b + 7],
+                    blob[b + 8],
+                ]),
             });
         }
         v
@@ -1089,8 +1355,13 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(PartialInfo {
-                subgraph_id: SubGraphId(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]])),
-                bound_count: blob[b+4],
+                subgraph_id: SubGraphId(u32::from_le_bytes([
+                    blob[b],
+                    blob[b + 1],
+                    blob[b + 2],
+                    blob[b + 3],
+                ])),
+                bound_count: blob[b + 4],
             });
         }
         v
@@ -1101,7 +1372,12 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(LazyConstructInfo {
-                thunk_sg: SubGraphId(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]])),
+                thunk_sg: SubGraphId(u32::from_le_bytes([
+                    blob[b],
+                    blob[b + 1],
+                    blob[b + 2],
+                    blob[b + 3],
+                ])),
             });
         }
         v
@@ -1112,8 +1388,8 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(MemoInfo {
-                table_index: u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]),
-                param_count: blob[b+4],
+                table_index: u32::from_le_bytes([blob[b], blob[b + 1], blob[b + 2], blob[b + 3]]),
+                param_count: blob[b + 4],
             });
         }
         v
@@ -1153,7 +1429,11 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
                 }
                 branches.push((cond, sg, inputs));
             }
-            v[idx as usize] = Some(GateBranches { condition_input, branches, capture });
+            v[idx as usize] = Some(GateBranches {
+                condition_input,
+                branches,
+                capture,
+            });
         }
         v
     };
@@ -1163,18 +1443,37 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let mut r = &blob[off as usize..];
             let _valid = read_u8(&mut r);
-            let type_name = { let o = read_u32(&mut r); let l = read_u32(&mut r); mem.read_str(o, l) };
+            let type_name = {
+                let o = read_u32(&mut r);
+                let l = read_u32(&mut r);
+                mem.read_str(o, l)
+            };
             let fn_count = read_u32(&mut r) as usize;
             let mut field_names = Vec::with_capacity(fn_count);
             for _ in 0..fn_count {
-                let o = read_u32(&mut r); let l = read_u32(&mut r);
-                field_names.push(if o == u32::MAX { None } else { Some(mem.read_str(o, l)) });
+                let o = read_u32(&mut r);
+                let l = read_u32(&mut r);
+                field_names.push(if o == u32::MAX {
+                    None
+                } else {
+                    Some(mem.read_str(o, l))
+                });
             }
-            let constructor = { let o = read_u32(&mut r); let l = read_u32(&mut r); mem.read_str(o, l) };
+            let constructor = {
+                let o = read_u32(&mut r);
+                let l = read_u32(&mut r);
+                mem.read_str(o, l)
+            };
             let kind = u8_to_record_lit_kind(read_u8(&mut r));
             let tags_len = read_u32(&mut r) as usize;
             let field_tags = r[..tags_len].to_vec();
-            v[idx as usize] = Some(RecordLitInfo { type_name, field_names, constructor, kind, field_tags });
+            v[idx as usize] = Some(RecordLitInfo {
+                type_name,
+                field_names,
+                constructor,
+                kind,
+                field_tags,
+            });
         }
         v
     };
@@ -1190,7 +1489,11 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
                 let subgraph_id = SubGraphId(read_u32(&mut r));
                 let event_kind = u8_to_event_kind(read_u8(&mut r));
                 let event_source_node = NodeId(read_u32(&mut r));
-                branches.push(SelectBranch { subgraph_id, event_kind, event_source_node });
+                branches.push(SelectBranch {
+                    subgraph_id,
+                    event_kind,
+                    event_source_node,
+                });
             }
             v[idx as usize] = Some(SelectInfo { branches });
         }
@@ -1202,11 +1505,16 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let mut r = &blob[off as usize..];
             let _valid = read_u8(&mut r);
-            let trait_name = { let o = read_u32(&mut r); let l = read_u32(&mut r); mem.read_str(o, l) };
+            let trait_name = {
+                let o = read_u32(&mut r);
+                let l = read_u32(&mut r);
+                mem.read_str(o, l)
+            };
             let mn_count = read_u32(&mut r) as usize;
             let mut method_names = Vec::with_capacity(mn_count);
             for _ in 0..mn_count {
-                let o = read_u32(&mut r); let l = read_u32(&mut r);
+                let o = read_u32(&mut r);
+                let l = read_u32(&mut r);
                 method_names.push(mem.read_str(o, l));
             }
             let m_count = read_u32(&mut r) as usize;
@@ -1216,7 +1524,11 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
                 buf.copy_from_slice(read_bytes(&mut r, 8));
                 methods.push(bytes_to_trait_method_entry(&buf));
             }
-            v[idx as usize] = Some(TraitConstructInfo { trait_name, method_names, methods });
+            v[idx as usize] = Some(TraitConstructInfo {
+                trait_name,
+                method_names,
+                methods,
+            });
         }
         v
     };
@@ -1229,7 +1541,8 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
             let un_count = read_u32(&mut r) as usize;
             let mut update_names = Vec::with_capacity(un_count);
             for _ in 0..un_count {
-                let o = read_u32(&mut r); let l = read_u32(&mut r);
+                let o = read_u32(&mut r);
+                let l = read_u32(&mut r);
                 update_names.push(mem.read_str(o, l));
             }
             v[idx as usize] = Some(RecordExtendInfo { update_names });
@@ -1257,17 +1570,21 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
     };
 
     // ---- Rebuild runtime fields ----
-    let entry_subgraph = if mem.header().entry_subgraph == u32::MAX { None } else { Some(SubGraphId(mem.header().entry_subgraph)) };
+    let entry_subgraph = if mem.header().entry_subgraph == u32::MAX {
+        None
+    } else {
+        Some(SubGraphId(mem.header().entry_subgraph))
+    };
     let compute_fns = build_compute_fn_table();
     let global_var_storage = std::sync::Arc::new(
         (0..mem.header().global_var_count)
             .map(|_| std::sync::Mutex::new(None))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     );
     let memo_tables = std::sync::Arc::new(
         (0..mem.header().memo_table_count)
             .map(|_| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     );
     let string_pool: Arc<[u8]> = Arc::from(mem.string_pool().to_vec());
 
@@ -1280,11 +1597,11 @@ fn load_from_graph_memory(mem: &GraphMemory) -> io::Result<DataFlowGraph> {
         sg_initial_pending: Vec::new(),
         sg_initial_seed: Vec::new(),
         linear_plans: Vec::new(),
-            sg_callee_same_frame: Vec::new(),
-            branch_control_free: Vec::new(),
-            scalar_progs: Vec::new(),
-            cond_progs: Vec::new(),
-            simd_maps: Vec::new(),
+        sg_callee_same_frame: Vec::new(),
+        branch_control_free: Vec::new(),
+        scalar_progs: Vec::new(),
+        cond_progs: Vec::new(),
+        simd_maps: Vec::new(),
         converter_scope: false,
         nodes,
         packed_nodes: Vec::new(),
@@ -1405,10 +1722,31 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
             let cancel_on_no_waiters = flags & 0b1000 != 0;
             let arithmetic_error_return = flags & 0b1000_0000 != 0;
             let upvalue_count = read_u8(&mut sr_r);
-            let loop_parent_sg = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(SubGraphId(v)) } };
-            let cond_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
+            let loop_parent_sg = {
+                let v = read_u32(&mut sr_r);
+                if v == u32::MAX {
+                    None
+                } else {
+                    Some(SubGraphId(v))
+                }
+            };
+            let cond_node = {
+                let v = read_u32(&mut sr_r);
+                if v == u32::MAX {
+                    None
+                } else {
+                    Some(NodeId(v))
+                }
+            };
             let function_id = read_u32(&mut sr_r);
-            let iter_next_node = { let v = read_u32(&mut sr_r); if v == u32::MAX { None } else { Some(NodeId(v)) } };
+            let iter_next_node = {
+                let v = read_u32(&mut sr_r);
+                if v == u32::MAX {
+                    None
+                } else {
+                    Some(NodeId(v))
+                }
+            };
             let uv_len = read_u16(&mut sr_r) as usize;
             let ed_len = read_u16(&mut sr_r) as usize;
             let df_len = read_u16(&mut sr_r) as usize;
@@ -1423,8 +1761,13 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
                 .map(|j| {
                     let base = (ed_cur + j) * 8;
                     EventSourceDecl {
-                        node: NodeId(u32::from_le_bytes([ed[base], ed[base+1], ed[base+2], ed[base+3]])),
-                        kind: u8_to_event_kind(ed[base+4]),
+                        node: NodeId(u32::from_le_bytes([
+                            ed[base],
+                            ed[base + 1],
+                            ed[base + 2],
+                            ed[base + 3],
+                        ])),
+                        kind: u8_to_event_kind(ed[base + 4]),
                     }
                 })
                 .collect();
@@ -1434,35 +1777,70 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
             for _ in 0..df_len {
                 let base = df_cur * 10;
                 df_cur += 1;
-                let trigger_node = NodeId(u32::from_le_bytes([df[base], df[base+1], df[base+2], df[base+3]]));
-                let body_subgraph = SubGraphId(u32::from_le_bytes([df[base+4], df[base+5], df[base+6], df[base+7]]));
-                let ci_len = u16::from_le_bytes([df[base+8], df[base+9]]) as usize;
+                let trigger_node = NodeId(u32::from_le_bytes([
+                    df[base],
+                    df[base + 1],
+                    df[base + 2],
+                    df[base + 3],
+                ]));
+                let body_subgraph = SubGraphId(u32::from_le_bytes([
+                    df[base + 4],
+                    df[base + 5],
+                    df[base + 6],
+                    df[base + 7],
+                ]));
+                let ci_len = u16::from_le_bytes([df[base + 8], df[base + 9]]) as usize;
                 let captured_inputs: Vec<NodeId> = (0..ci_len)
                     .map(|j| {
                         let b2 = (dc_cur + j) * 4;
-                        NodeId(u32::from_le_bytes([dc[b2], dc[b2+1], dc[b2+2], dc[b2+3]]))
+                        NodeId(u32::from_le_bytes([
+                            dc[b2],
+                            dc[b2 + 1],
+                            dc[b2 + 2],
+                            dc[b2 + 3],
+                        ]))
                     })
                     .collect();
                 dc_cur += ci_len;
-                defer_table.push(DeferEntry { trigger_node, body_subgraph, captured_inputs, registered: false });
+                defer_table.push(DeferEntry {
+                    trigger_node,
+                    body_subgraph,
+                    captured_inputs,
+                    registered: false,
+                });
             }
 
             subgraphs.push(SubGraph {
                 converter_generated,
                 id: SubGraphId(i as u32),
-                node_range, param_count, entry_node, return_node, has_suspend, cancel_on_no_waiters,
+                node_range,
+                param_count,
+                entry_node,
+                return_node,
+                has_suspend,
+                cancel_on_no_waiters,
                 arithmetic_error_return,
-                event_source_decls, defer_table, loop_kind, loop_parent_sg, cond_node,
-                function_id, iter_next_node, upvalue_count, upvalue_outer_nodes,
+                event_source_decls,
+                defer_table,
+                loop_kind,
+                loop_parent_sg,
+                cond_node,
+                function_id,
+                iter_next_node,
+                upvalue_count,
+                upvalue_outer_nodes,
                 nested_ranges: Vec::new(), // derived post-assembly (v3)
                 reset_plan: None,
-                    });
+            });
 
             if has_rp {
                 subgraphs[i].reset_plan = Some(ResetPlan {
-                    reset_to_zero: Vec::new(), reset_to_one: Vec::new(),
-                    reset_condition_tree: Vec::new(), condition_tree_plan: Vec::new(),
-                        carries_value: Vec::new(), carries_cell: Vec::new(),
+                    reset_to_zero: Vec::new(),
+                    reset_to_one: Vec::new(),
+                    reset_condition_tree: Vec::new(),
+                    condition_tree_plan: Vec::new(),
+                    carries_value: Vec::new(),
+                    carries_cell: Vec::new(),
                     fused_carries: Vec::new(),
                 });
             }
@@ -1474,11 +1852,14 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
                 let e = rp_starts[i + 1] as usize;
                 let mut rp_r = &rp[s..e];
                 let rz_len = read_u32(&mut rp_r) as usize;
-                let reset_to_zero: Vec<NodeId> = (0..rz_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
+                let reset_to_zero: Vec<NodeId> =
+                    (0..rz_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
                 let ro_len = read_u32(&mut rp_r) as usize;
-                let reset_to_one: Vec<NodeId> = (0..ro_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
+                let reset_to_one: Vec<NodeId> =
+                    (0..ro_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
                 let rc_len = read_u32(&mut rp_r) as usize;
-                let reset_condition_tree: Vec<NodeId> = (0..rc_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
+                let reset_condition_tree: Vec<NodeId> =
+                    (0..rc_len).map(|_| NodeId(read_u32(&mut rp_r))).collect();
                 let cv_len = read_u32(&mut rp_r) as usize;
                 let carries_value: Vec<(NodeId, NodeId)> = (0..cv_len)
                     .map(|_| (NodeId(read_u32(&mut rp_r)), NodeId(read_u32(&mut rp_r))))
@@ -1487,7 +1868,15 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
                 let carries_cell: Vec<(NodeId, NodeId)> = (0..cc_len)
                     .map(|_| (NodeId(read_u32(&mut rp_r)), NodeId(read_u32(&mut rp_r))))
                     .collect();
-                sg.reset_plan = Some(ResetPlan { reset_to_zero, reset_to_one, reset_condition_tree, condition_tree_plan: Vec::new(), carries_value, carries_cell, fused_carries: Vec::new() });
+                sg.reset_plan = Some(ResetPlan {
+                    reset_to_zero,
+                    reset_to_one,
+                    reset_condition_tree,
+                    condition_tree_plan: Vec::new(),
+                    carries_value,
+                    carries_cell,
+                    fused_carries: Vec::new(),
+                });
             }
         }
         (subgraphs, sg_uv_offsets)
@@ -1500,8 +1889,8 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         let mut pairs = Vec::with_capacity(count);
         for i in 0..count {
             let base = 4 + i * 8;
-            let idx = u32::from_le_bytes([r[base], r[base+1], r[base+2], r[base+3]]);
-            let off = u32::from_le_bytes([r[base+4], r[base+5], r[base+6], r[base+7]]);
+            let idx = u32::from_le_bytes([r[base], r[base + 1], r[base + 2], r[base + 3]]);
+            let off = u32::from_le_bytes([r[base + 4], r[base + 5], r[base + 6], r[base + 7]]);
             pairs.push((idx, off));
         }
         let blob_start = (4 + count * 8) as u32;
@@ -1509,7 +1898,11 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
     };
     // Absent suffixes (including wholly empty sections) have no node slots.
     let table_len = |pairs: &[(u32, u32)]| {
-        let len = pairs.iter().map(|&(idx, _)| idx as usize + 1).max().unwrap_or(0);
+        let len = pairs
+            .iter()
+            .map(|&(idx, _)| idx as usize + 1)
+            .max()
+            .unwrap_or(0);
         assert!(len <= n, "metadata references an invalid node");
         len
     };
@@ -1532,7 +1925,12 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         let mut v: Vec<Option<u32>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
-            v[idx as usize] = Some(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]));
+            v[idx as usize] = Some(u32::from_le_bytes([
+                blob[b],
+                blob[b + 1],
+                blob[b + 2],
+                blob[b + 3],
+            ]));
         }
         v
     };
@@ -1541,14 +1939,18 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         let mut v: Vec<Option<u16>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
-            v[idx as usize] = Some(u16::from_le_bytes([blob[b], blob[b+1]]));
+            v[idx as usize] = Some(u16::from_le_bytes([blob[b], blob[b + 1]]));
         }
         v
     };
     let call_targets: Vec<Option<SubGraphId>> = scatter_a_u32(SectionKind::CallTargets)
-        .into_iter().map(|o| o.map(SubGraphId)).collect();
+        .into_iter()
+        .map(|o| o.map(SubGraphId))
+        .collect();
     let await_event_sources: Vec<Option<NodeId>> = scatter_a_u32(SectionKind::AwaitEventSources)
-        .into_iter().map(|o| o.map(NodeId)).collect();
+        .into_iter()
+        .map(|o| o.map(NodeId))
+        .collect();
     let global_load_slots: Vec<Option<u32>> = scatter_a_u32(SectionKind::GlobalLoadSlots);
     let global_store_slots: Vec<Option<u32>> = scatter_a_u32(SectionKind::GlobalStoreSlots);
     let field_access_infos: Vec<Option<u16>> = scatter_a_u16(SectionKind::FieldAccessInfos);
@@ -1557,13 +1959,17 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
     let closure_call_arg_counts: Vec<Option<u8>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::ClosureCallArgCounts);
         let mut v: Vec<Option<u8>> = vec![None; table_len(&pairs)];
-        for (idx, off) in pairs { v[idx as usize] = Some(blob[off as usize]); }
+        for (idx, off) in pairs {
+            v[idx as usize] = Some(blob[off as usize]);
+        }
         v
     };
     let lib_ret_kinds: Vec<Option<u8>> = {
         let (pairs, _, blob) = split_sparse(SectionKind::LibRetKinds);
         let mut v: Vec<Option<u8>> = vec![None; table_len(&pairs)];
-        for (idx, off) in pairs { v[idx as usize] = Some(blob[off as usize]); }
+        for (idx, off) in pairs {
+            v[idx as usize] = Some(blob[off as usize]);
+        }
         v
     };
     let embed_infos = scatter_a_u32(SectionKind::EmbedInfos);
@@ -1573,8 +1979,8 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         let mut v: Vec<Option<String>> = vec![None; table_len(&pairs)];
         for (idx, off) in pairs {
             let b = off as usize;
-            let so = u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]);
-            let sl = u32::from_le_bytes([blob[b+4], blob[b+5], blob[b+6], blob[b+7]]);
+            let so = u32::from_le_bytes([blob[b], blob[b + 1], blob[b + 2], blob[b + 3]]);
+            let sl = u32::from_le_bytes([blob[b + 4], blob[b + 5], blob[b + 6], blob[b + 7]]);
             v[idx as usize] = Some(mem.read_str(so, sl));
         }
         v
@@ -1590,9 +1996,19 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(ClosureInfo {
-                subgraph_id: SubGraphId(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]])),
-                arity: blob[b+4],
-                self_upvalue_idx: i32::from_le_bytes([blob[b+5], blob[b+6], blob[b+7], blob[b+8]]),
+                subgraph_id: SubGraphId(u32::from_le_bytes([
+                    blob[b],
+                    blob[b + 1],
+                    blob[b + 2],
+                    blob[b + 3],
+                ])),
+                arity: blob[b + 4],
+                self_upvalue_idx: i32::from_le_bytes([
+                    blob[b + 5],
+                    blob[b + 6],
+                    blob[b + 7],
+                    blob[b + 8],
+                ]),
             });
         }
         v
@@ -1603,8 +2019,13 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(PartialInfo {
-                subgraph_id: SubGraphId(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]])),
-                bound_count: blob[b+4],
+                subgraph_id: SubGraphId(u32::from_le_bytes([
+                    blob[b],
+                    blob[b + 1],
+                    blob[b + 2],
+                    blob[b + 3],
+                ])),
+                bound_count: blob[b + 4],
             });
         }
         v
@@ -1615,7 +2036,12 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(LazyConstructInfo {
-                thunk_sg: SubGraphId(u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]])),
+                thunk_sg: SubGraphId(u32::from_le_bytes([
+                    blob[b],
+                    blob[b + 1],
+                    blob[b + 2],
+                    blob[b + 3],
+                ])),
             });
         }
         v
@@ -1626,8 +2052,8 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         for (idx, off) in pairs {
             let b = off as usize;
             v[idx as usize] = Some(MemoInfo {
-                table_index: u32::from_le_bytes([blob[b], blob[b+1], blob[b+2], blob[b+3]]),
-                param_count: blob[b+4],
+                table_index: u32::from_le_bytes([blob[b], blob[b + 1], blob[b + 2], blob[b + 3]]),
+                param_count: blob[b + 4],
             });
         }
         v
@@ -1660,17 +2086,21 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
     let record_extend_info_offsets = build_offsets_table(SectionKind::RecordExtendInfos);
 
     // ---- Rebuild runtime fields ----
-    let entry_subgraph = if mem.header().entry_subgraph == u32::MAX { None } else { Some(SubGraphId(mem.header().entry_subgraph)) };
+    let entry_subgraph = if mem.header().entry_subgraph == u32::MAX {
+        None
+    } else {
+        Some(SubGraphId(mem.header().entry_subgraph))
+    };
     let compute_fns = build_compute_fn_table();
     let global_var_storage = std::sync::Arc::new(
         (0..mem.header().global_var_count)
             .map(|_| std::sync::Mutex::new(None))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     );
     let memo_tables = std::sync::Arc::new(
         (0..mem.header().memo_table_count)
             .map(|_| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     );
     // string_pool: the zerocopy path does not copy; reads via the string_pool_slice() accessor from the mmap.
     // The field stays an empty Arc (unused on the load path).
@@ -1685,11 +2115,11 @@ pub(crate) fn load_shared(mem: Arc<GraphMemory>) -> io::Result<DataFlowGraph> {
         sg_initial_pending: Vec::new(),
         sg_initial_seed: Vec::new(),
         linear_plans: Vec::new(),
-            sg_callee_same_frame: Vec::new(),
-            scalar_progs: Vec::new(),
-            branch_control_free: Vec::new(),
-            cond_progs: Vec::new(),
-            simd_maps: Vec::new(),
+        sg_callee_same_frame: Vec::new(),
+        scalar_progs: Vec::new(),
+        branch_control_free: Vec::new(),
+        cond_progs: Vec::new(),
+        simd_maps: Vec::new(),
         converter_scope: false,
         nodes: Vec::new(),
         packed_nodes: nodes,
@@ -1798,7 +2228,11 @@ fn inspect_info(h: &SolidifyHeader, index: &[u8], file_size: usize) -> SolidifyI
         abi_version: h.abi_version,
         node_count: h.node_count,
         subgraph_count: h.subgraph_count,
-        entry_subgraph: if h.entry_subgraph == u32::MAX { None } else { Some(h.entry_subgraph) },
+        entry_subgraph: if h.entry_subgraph == u32::MAX {
+            None
+        } else {
+            Some(h.entry_subgraph)
+        },
         input_count: h.input_count,
         string_pool_len: h.string_pool_len,
         global_var_count: h.global_var_count,
@@ -1816,7 +2250,10 @@ pub fn inspect_solidify_from_file(path: &str) -> io::Result<SolidifyInfo> {
     let mut file = std::fs::File::open(path)?;
     // Match the size limit of the mmap-backed graph loader on 32-bit hosts.
     let size = isize::try_from(file.metadata()?.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "memory map length overflows isize")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "memory map length overflows isize",
+        )
     })?;
     inspect_reader(&mut file, size as usize)
 }
@@ -1865,14 +2302,28 @@ mod tests {
         // Include a partial final read and more than one full buffer.
         data.extend((0..300_001).map(|i| (i ^ (i >> 8)) as u8));
         let header = SolidifyHeader {
-            magic: SOLIDIFY_MAGIC, schema_version: SOLIDIFY_SCHEMA_VERSION, flags: 0,
-            endianness: 1, pointer_width: 8, abi_version: SOLIDIFY_ABI_VERSION,
-            node_count: 0, subgraph_count: 0, entry_subgraph: u32::MAX, input_count: 0,
-            string_pool_len: 0, global_var_count: 0, memo_table_count: 0,
-            compute_fn_count: COMPUTE_FN_COUNT, crc32: crc32(&data[SolidifyHeader::SIZE..]),
-            section_count: 1, _reserved: [0; 2], _padding: [0; 12],
+            magic: SOLIDIFY_MAGIC,
+            schema_version: SOLIDIFY_SCHEMA_VERSION,
+            flags: 0,
+            endianness: 1,
+            pointer_width: 8,
+            abi_version: SOLIDIFY_ABI_VERSION,
+            node_count: 0,
+            subgraph_count: 0,
+            entry_subgraph: u32::MAX,
+            input_count: 0,
+            string_pool_len: 0,
+            global_var_count: 0,
+            memo_table_count: 0,
+            compute_fn_count: COMPUTE_FN_COUNT,
+            crc32: crc32(&data[SolidifyHeader::SIZE..]),
+            section_count: 1,
+            _reserved: [0; 2],
+            _padding: [0; 12],
         };
-        header.write_to(&mut &mut data[..SolidifyHeader::SIZE]).unwrap();
+        header
+            .write_to(&mut &mut data[..SolidifyHeader::SIZE])
+            .unwrap();
         let expected = GraphMemory::from_bytes(&data).unwrap();
         let info = inspect_reader(&mut &data[..], data.len()).unwrap();
         assert_eq!(info.sections, expected.sections_detail());
@@ -1882,7 +2333,9 @@ mod tests {
         *data.last_mut().unwrap() ^= 1;
         let err = inspect_reader(&mut &data[..], data.len()).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), inspect_solidify(&data).err().unwrap().to_string());
+        assert_eq!(
+            err.to_string(),
+            inspect_solidify(&data).err().unwrap().to_string()
+        );
     }
 }
-

@@ -3,23 +3,21 @@
 // monomorphized instances. Report only errors and warnings added by the current module.
 
 import std.collections.List
-import std.collections.Map
 import std.core.types.Str
-import syntax.Ast
+import syntax.Ast.{ModuleAst}
 import types.Arena.{TypeArena, bind_var, display, make, resolve, tvars_len}
-import types.Ty
-
-import sema.Data.{new_err}
-import sema.Envs
-import sema.Semares.{get_type_def, list_has_str, module_logical_path, put_type_def, type_def_has}
-import sema.Ictx.{reset_state}
+import types.Ty.{TVoid}
+import sema.Data.{new_err, CErr, DCall, IK, MSig, SErr, TDef, TR, IKAwait, IKBinOp, IKChannelAwait, IKTriOp, IKUnOp, TAlias, TRArray, TRGeneric, TRNamed, TRThis}
+import sema.Semares
+import sema.Semares.{get_type_def, list_has_str, module_logical_path, put_type_def, type_def_has, SemaRes}
+import sema.Ictx.{reset_state, ICtx}
 import sema.Populate.{populate_module}
 import sema.Modenv.{populate_witness_table, predeclare_declarations, process_import_decls}
 import sema.Relate.{check_type_node}
 import sema.Infer.{check_decl, infer_expr}
 import sema.inference.Solver.{solver_solve}
 import sema.inference.Unify.{resolve_concrete_return_requirements, validate_return_requirements}
-import sema.Mono.{collect_monomorph_instances, collect_trait_default_instances, validate_trait_inheritance, validate_trait_method_bindings}
+import sema.Mono.{collect_monomorph_instances, collect_trait_default_instances, validate_trait_inheritance, validate_trait_method_bindings, FTabs}
 
 fun bound_type_var_count(a: TypeArena): usize {
     var count: usize = 0
@@ -277,7 +275,7 @@ pub fun run_kind_checks(s: SemaRes, m: ModuleAst): void {
 // ── Module semantic-analysis entry point ────────────────────────────────────
 
 pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
-    m: ModuleAst, root_env: u32, all_modules: List<ModuleAst>, tables: Mono.FTabs): void {
+    m: ModuleAst, root_env: u32, all_modules: List<ModuleAst>, tables: FTabs): void {
     // Register the types and method metadata in the current module.
     populate_module(a, s, m, all_modules)
     // Check alias cycles and duplicate constructor fields.

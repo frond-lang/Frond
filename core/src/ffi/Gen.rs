@@ -77,66 +77,386 @@ pub enum CParamKind {
 /// strategy data (Rust wrapper type + C parameter passing mode).
 pub const TYPE_MAP: &[(&str, TypeMapping)] = &[
     // Scalar integers
-    ("i8",    TypeMapping { rust_wrapper: Some("i8"),    c_param_kind: CParamKind::Single("int8_t") }),
-    ("i16",   TypeMapping { rust_wrapper: Some("i16"),   c_param_kind: CParamKind::Single("int16_t") }),
-    ("i32",   TypeMapping { rust_wrapper: Some("i32"),   c_param_kind: CParamKind::Single("int32_t") }),
-    ("i64",   TypeMapping { rust_wrapper: Some("i64"),   c_param_kind: CParamKind::Single("int64_t") }),
-    ("i128",  TypeMapping { rust_wrapper: Some("i128"), c_param_kind: CParamKind::LoHi }),
-    ("u8",    TypeMapping { rust_wrapper: Some("u8"),    c_param_kind: CParamKind::Single("uint8_t") }),
-    ("u16",   TypeMapping { rust_wrapper: Some("u16"), c_param_kind: CParamKind::Single("uint16_t") }),
-    ("u32",   TypeMapping { rust_wrapper: Some("u32"), c_param_kind: CParamKind::Single("uint32_t") }),
-    ("u64",   TypeMapping { rust_wrapper: Some("u64"), c_param_kind: CParamKind::Single("uint64_t") }),
-    ("u128",  TypeMapping { rust_wrapper: Some("u128"), c_param_kind: CParamKind::LoHi }),
+    (
+        "i8",
+        TypeMapping {
+            rust_wrapper: Some("i8"),
+            c_param_kind: CParamKind::Single("int8_t"),
+        },
+    ),
+    (
+        "i16",
+        TypeMapping {
+            rust_wrapper: Some("i16"),
+            c_param_kind: CParamKind::Single("int16_t"),
+        },
+    ),
+    (
+        "i32",
+        TypeMapping {
+            rust_wrapper: Some("i32"),
+            c_param_kind: CParamKind::Single("int32_t"),
+        },
+    ),
+    (
+        "i64",
+        TypeMapping {
+            rust_wrapper: Some("i64"),
+            c_param_kind: CParamKind::Single("int64_t"),
+        },
+    ),
+    (
+        "i128",
+        TypeMapping {
+            rust_wrapper: Some("i128"),
+            c_param_kind: CParamKind::LoHi,
+        },
+    ),
+    (
+        "u8",
+        TypeMapping {
+            rust_wrapper: Some("u8"),
+            c_param_kind: CParamKind::Single("uint8_t"),
+        },
+    ),
+    (
+        "u16",
+        TypeMapping {
+            rust_wrapper: Some("u16"),
+            c_param_kind: CParamKind::Single("uint16_t"),
+        },
+    ),
+    (
+        "u32",
+        TypeMapping {
+            rust_wrapper: Some("u32"),
+            c_param_kind: CParamKind::Single("uint32_t"),
+        },
+    ),
+    (
+        "u64",
+        TypeMapping {
+            rust_wrapper: Some("u64"),
+            c_param_kind: CParamKind::Single("uint64_t"),
+        },
+    ),
+    (
+        "u128",
+        TypeMapping {
+            rust_wrapper: Some("u128"),
+            c_param_kind: CParamKind::LoHi,
+        },
+    ),
     // isize → int64_t (NOT ssize_t — MSVC has no ssize_t; same width/layout).
-    ("isize", TypeMapping { rust_wrapper: Some("isize"), c_param_kind: CParamKind::Single("int64_t") }),
-    ("usize", TypeMapping { rust_wrapper: Some("usize"), c_param_kind: CParamKind::Single("size_t") }),
+    (
+        "isize",
+        TypeMapping {
+            rust_wrapper: Some("isize"),
+            c_param_kind: CParamKind::Single("int64_t"),
+        },
+    ),
+    (
+        "usize",
+        TypeMapping {
+            rust_wrapper: Some("usize"),
+            c_param_kind: CParamKind::Single("size_t"),
+        },
+    ),
     // Scalar floating-point
-    ("f32",   TypeMapping { rust_wrapper: Some("f32"),   c_param_kind: CParamKind::Single("float") }),
-    ("f64",   TypeMapping { rust_wrapper: Some("f64"),   c_param_kind: CParamKind::Single("double") }),
-    ("f16",   TypeMapping { rust_wrapper: Some("u16"),  c_param_kind: CParamKind::Single("uint16_t") }),
-    ("f128",  TypeMapping { rust_wrapper: Some("u128"), c_param_kind: CParamKind::LoHi }),
+    (
+        "f32",
+        TypeMapping {
+            rust_wrapper: Some("f32"),
+            c_param_kind: CParamKind::Single("float"),
+        },
+    ),
+    (
+        "f64",
+        TypeMapping {
+            rust_wrapper: Some("f64"),
+            c_param_kind: CParamKind::Single("double"),
+        },
+    ),
+    (
+        "f16",
+        TypeMapping {
+            rust_wrapper: Some("u16"),
+            c_param_kind: CParamKind::Single("uint16_t"),
+        },
+    ),
+    (
+        "f128",
+        TypeMapping {
+            rust_wrapper: Some("u128"),
+            c_param_kind: CParamKind::LoHi,
+        },
+    ),
     // Non-arithmetic scalars
-    ("bool",  TypeMapping { rust_wrapper: Some("bool"),  c_param_kind: CParamKind::Single("int") }),
-    ("char",  TypeMapping { rust_wrapper: Some("char"), c_param_kind: CParamKind::Single("uint32_t") }),
+    (
+        "bool",
+        TypeMapping {
+            rust_wrapper: Some("bool"),
+            c_param_kind: CParamKind::Single("int"),
+        },
+    ),
+    (
+        "char",
+        TypeMapping {
+            rust_wrapper: Some("char"),
+            c_param_kind: CParamKind::Single("uint32_t"),
+        },
+    ),
     // Special types
-    ("str",   TypeMapping { rust_wrapper: Some("&str"),  c_param_kind: CParamKind::DataLen { c_data_type: "const char*" } }),
-    ("void",  TypeMapping { rust_wrapper: Some("()"),    c_param_kind: CParamKind::Single("void") }),
-    ("u8[]",  TypeMapping { rust_wrapper: Some("&[u8]"), c_param_kind: CParamKind::DataLen { c_data_type: "uint8_t*" } }),
+    (
+        "str",
+        TypeMapping {
+            rust_wrapper: Some("&str"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "const char*",
+            },
+        },
+    ),
+    (
+        "void",
+        TypeMapping {
+            rust_wrapper: Some("()"),
+            c_param_kind: CParamKind::Single("void"),
+        },
+    ),
+    (
+        "u8[]",
+        TypeMapping {
+            rust_wrapper: Some("&[u8]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint8_t*",
+            },
+        },
+    ),
     // Scalar arrays (mem scalar-intrinsic fast paths). `{p}_data` is a typed
     // pointer and `{p}_len` is the ELEMENT count (Marshal serializes the SoA
     // column / element vector to native bytes and pushes the element count).
     // isize maps to int64_t (not ssize_t — MSVC has no ssize_t); same layout.
-    ("i8[]",   TypeMapping { rust_wrapper: Some("&[i8]"),   c_param_kind: CParamKind::DataLen { c_data_type: "int8_t*" } }),
-    ("i16[]",  TypeMapping { rust_wrapper: Some("&[i16]"),  c_param_kind: CParamKind::DataLen { c_data_type: "int16_t*" } }),
-    ("i32[]",  TypeMapping { rust_wrapper: Some("&[i32]"),  c_param_kind: CParamKind::DataLen { c_data_type: "int32_t*" } }),
-    ("i64[]",  TypeMapping { rust_wrapper: Some("&[i64]"),  c_param_kind: CParamKind::DataLen { c_data_type: "int64_t*" } }),
-    ("u16[]",  TypeMapping { rust_wrapper: Some("&[u16]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint16_t*" } }),
-    ("u32[]",  TypeMapping { rust_wrapper: Some("&[u32]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint32_t*" } }),
-    ("u64[]",  TypeMapping { rust_wrapper: Some("&[u64]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint64_t*" } }),
-    ("isize[]", TypeMapping { rust_wrapper: Some("&[isize]"), c_param_kind: CParamKind::DataLen { c_data_type: "int64_t*" } }),
-    ("usize[]", TypeMapping { rust_wrapper: Some("&[usize]"), c_param_kind: CParamKind::DataLen { c_data_type: "size_t*" } }),
-    ("f32[]",  TypeMapping { rust_wrapper: Some("&[f32]"),   c_param_kind: CParamKind::DataLen { c_data_type: "float*" } }),
-    ("f64[]",  TypeMapping { rust_wrapper: Some("&[f64]"),   c_param_kind: CParamKind::DataLen { c_data_type: "double*" } }),
-    ("bool[]", TypeMapping { rust_wrapper: Some("&[bool]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint8_t*" } }),
-    ("char[]", TypeMapping { rust_wrapper: Some("&[char]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint32_t*" } }),
+    (
+        "i8[]",
+        TypeMapping {
+            rust_wrapper: Some("&[i8]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "int8_t*",
+            },
+        },
+    ),
+    (
+        "i16[]",
+        TypeMapping {
+            rust_wrapper: Some("&[i16]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "int16_t*",
+            },
+        },
+    ),
+    (
+        "i32[]",
+        TypeMapping {
+            rust_wrapper: Some("&[i32]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "int32_t*",
+            },
+        },
+    ),
+    (
+        "i64[]",
+        TypeMapping {
+            rust_wrapper: Some("&[i64]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "int64_t*",
+            },
+        },
+    ),
+    (
+        "u16[]",
+        TypeMapping {
+            rust_wrapper: Some("&[u16]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint16_t*",
+            },
+        },
+    ),
+    (
+        "u32[]",
+        TypeMapping {
+            rust_wrapper: Some("&[u32]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint32_t*",
+            },
+        },
+    ),
+    (
+        "u64[]",
+        TypeMapping {
+            rust_wrapper: Some("&[u64]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint64_t*",
+            },
+        },
+    ),
+    (
+        "isize[]",
+        TypeMapping {
+            rust_wrapper: Some("&[isize]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "int64_t*",
+            },
+        },
+    ),
+    (
+        "usize[]",
+        TypeMapping {
+            rust_wrapper: Some("&[usize]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "size_t*",
+            },
+        },
+    ),
+    (
+        "f32[]",
+        TypeMapping {
+            rust_wrapper: Some("&[f32]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "float*",
+            },
+        },
+    ),
+    (
+        "f64[]",
+        TypeMapping {
+            rust_wrapper: Some("&[f64]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "double*",
+            },
+        },
+    ),
+    (
+        "bool[]",
+        TypeMapping {
+            rust_wrapper: Some("&[bool]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint8_t*",
+            },
+        },
+    ),
+    (
+        "char[]",
+        TypeMapping {
+            rust_wrapper: Some("&[char]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint32_t*",
+            },
+        },
+    ),
     // 128-bit elements: no portable C 128-bit type (MSVC has no usable
     // __int128), so the C side views the native 16-byte blocks as uint64
     // pairs. Fill VALUES never cross as scalars — they travel inside a
     // single-element pattern ARRAY (see __mem_fill_i128 etc.).
-    ("i128[]",  TypeMapping { rust_wrapper: Some("&[i128]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint64_t*" } }),
-    ("u128[]",  TypeMapping { rust_wrapper: Some("&[u128]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint64_t*" } }),
-    ("f128[]",  TypeMapping { rust_wrapper: Some("&[f128]"),  c_param_kind: CParamKind::DataLen { c_data_type: "uint64_t*" } }),
-    ("f16[]",   TypeMapping { rust_wrapper: Some("&[f16]"),   c_param_kind: CParamKind::DataLen { c_data_type: "uint16_t*" } }),
+    (
+        "i128[]",
+        TypeMapping {
+            rust_wrapper: Some("&[i128]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint64_t*",
+            },
+        },
+    ),
+    (
+        "u128[]",
+        TypeMapping {
+            rust_wrapper: Some("&[u128]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint64_t*",
+            },
+        },
+    ),
+    (
+        "f128[]",
+        TypeMapping {
+            rust_wrapper: Some("&[f128]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint64_t*",
+            },
+        },
+    ),
+    (
+        "f16[]",
+        TypeMapping {
+            rust_wrapper: Some("&[f16]"),
+            c_param_kind: CParamKind::DataLen {
+                c_data_type: "uint16_t*",
+            },
+        },
+    ),
     // Pointer types
-    ("*u8",   TypeMapping { rust_wrapper: Some("*mut u8"),  c_param_kind: CParamKind::Single("uint8_t*") }),
-    ("*i8",   TypeMapping { rust_wrapper: Some("*mut i8"),  c_param_kind: CParamKind::Single("int8_t*") }),
-    ("*u16",  TypeMapping { rust_wrapper: Some("*mut u16"), c_param_kind: CParamKind::Single("uint16_t*") }),
-    ("*i16",  TypeMapping { rust_wrapper: Some("*mut i16"), c_param_kind: CParamKind::Single("int16_t*") }),
-    ("*u32",  TypeMapping { rust_wrapper: Some("*mut u32"), c_param_kind: CParamKind::Single("uint32_t*") }),
-    ("*i32",  TypeMapping { rust_wrapper: Some("*mut i32"), c_param_kind: CParamKind::Single("int32_t*") }),
-    ("*u64",  TypeMapping { rust_wrapper: Some("*mut u64"), c_param_kind: CParamKind::Single("uint64_t*") }),
-    ("*i64",  TypeMapping { rust_wrapper: Some("*mut i64"), c_param_kind: CParamKind::Single("int64_t*") }),
-    ("*void", TypeMapping { rust_wrapper: Some("*mut core::ffi::c_void"), c_param_kind: CParamKind::Single("void*") }),
+    (
+        "*u8",
+        TypeMapping {
+            rust_wrapper: Some("*mut u8"),
+            c_param_kind: CParamKind::Single("uint8_t*"),
+        },
+    ),
+    (
+        "*i8",
+        TypeMapping {
+            rust_wrapper: Some("*mut i8"),
+            c_param_kind: CParamKind::Single("int8_t*"),
+        },
+    ),
+    (
+        "*u16",
+        TypeMapping {
+            rust_wrapper: Some("*mut u16"),
+            c_param_kind: CParamKind::Single("uint16_t*"),
+        },
+    ),
+    (
+        "*i16",
+        TypeMapping {
+            rust_wrapper: Some("*mut i16"),
+            c_param_kind: CParamKind::Single("int16_t*"),
+        },
+    ),
+    (
+        "*u32",
+        TypeMapping {
+            rust_wrapper: Some("*mut u32"),
+            c_param_kind: CParamKind::Single("uint32_t*"),
+        },
+    ),
+    (
+        "*i32",
+        TypeMapping {
+            rust_wrapper: Some("*mut i32"),
+            c_param_kind: CParamKind::Single("int32_t*"),
+        },
+    ),
+    (
+        "*u64",
+        TypeMapping {
+            rust_wrapper: Some("*mut u64"),
+            c_param_kind: CParamKind::Single("uint64_t*"),
+        },
+    ),
+    (
+        "*i64",
+        TypeMapping {
+            rust_wrapper: Some("*mut i64"),
+            c_param_kind: CParamKind::Single("int64_t*"),
+        },
+    ),
+    (
+        "*void",
+        TypeMapping {
+            rust_wrapper: Some("*mut core::ffi::c_void"),
+            c_param_kind: CParamKind::Single("void*"),
+        },
+    ),
 ];
 
 // ============ Type lookup ============
@@ -165,14 +485,29 @@ pub fn type_to_c_return(name: &str) -> Option<&'static str> {
 pub fn type_to_c_params(name: &str, param_name: &str) -> Option<Vec<CParam>> {
     let m = lookup_type(name)?;
     Some(match m.c_param_kind {
-        CParamKind::Single(c_type) => vec![CParam { name: param_name.to_string(), c_type: c_type.to_string() }],
+        CParamKind::Single(c_type) => vec![CParam {
+            name: param_name.to_string(),
+            c_type: c_type.to_string(),
+        }],
         CParamKind::LoHi => vec![
-            CParam { name: format!("{}_lo", param_name), c_type: "uint64_t".to_string() },
-            CParam { name: format!("{}_hi", param_name), c_type: "uint64_t".to_string() },
+            CParam {
+                name: format!("{}_lo", param_name),
+                c_type: "uint64_t".to_string(),
+            },
+            CParam {
+                name: format!("{}_hi", param_name),
+                c_type: "uint64_t".to_string(),
+            },
         ],
         CParamKind::DataLen { c_data_type } => vec![
-            CParam { name: format!("{}_data", param_name), c_type: c_data_type.to_string() },
-            CParam { name: format!("{}_len", param_name), c_type: "size_t".to_string() },
+            CParam {
+                name: format!("{}_data", param_name),
+                c_type: c_data_type.to_string(),
+            },
+            CParam {
+                name: format!("{}_len", param_name),
+                c_type: "size_t".to_string(),
+            },
         ],
     })
 }
@@ -376,7 +711,10 @@ pub fn generate_c_source(funcs: &[ExternCFunc]) -> Result<String, String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        out.push_str(&format!("FROND_EXPORT {} {}({}) {{\n", func.c_return, func.c_name, params_str));
+        out.push_str(&format!(
+            "FROND_EXPORT {} {}({}) {{\n",
+            func.c_return, func.c_name, params_str
+        ));
 
         // For i128/u128/f128 parameters, automatically insert lo/hi reconstruction
         // variables so the C body can use the original parameter name.

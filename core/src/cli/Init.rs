@@ -3,14 +3,15 @@
 use std::fs;
 use std::process;
 
-use super::Manifest::{MANIFEST_NAME, DEFAULT_ENTRY, DEFAULT_OUTPUT_DIR};
+use super::Manifest::{DEFAULT_ENTRY, DEFAULT_OUTPUT_DIR, MANIFEST_NAME};
 
 pub fn cmd_init(name: Option<String>) {
     // target_dir is the full path; proj_name takes the basename as the project name
     let target_dir = name.as_deref().unwrap_or("");
     let proj_name = if target_dir.is_empty() {
         // No path specified: use the current directory name as the project name
-        std::env::current_dir().ok()
+        std::env::current_dir()
+            .ok()
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "app".to_string())
     } else {
@@ -27,7 +28,10 @@ pub fn cmd_init(name: Option<String>) {
             Ok(_) => {
                 let manifest_path = format!("{}/{}", target_dir, MANIFEST_NAME);
                 if fs::metadata(&manifest_path).is_ok() {
-                    eprintln!("error: already a Frond project ({} contains {})", target_dir, MANIFEST_NAME);
+                    eprintln!(
+                        "error: already a Frond project ({} contains {})",
+                        target_dir, MANIFEST_NAME
+                    );
                     process::exit(1);
                 }
                 if let Ok(entries) = fs::read_dir(target_dir) {

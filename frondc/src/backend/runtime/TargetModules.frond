@@ -4,15 +4,19 @@
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
-import syntax.Ast
-import types.Arena
+import syntax.Ast.{Ii, AstArena, Decl, ExprN, ItemsK, ModuleAst, StmtN, TypeN}
+import types.Arena.{TypeArena}
+import sema.Ictx.{ICtx}
 import sema.Envs
+import sema.Envs.{EnvA}
 import sema.Semares
+import sema.Semares.{SemaRes}
 import sema.Modenv.{predeclare_declarations}
 import sema.Populate.{populate_module}
 import sema.Typeast.{type_from_ast}
 import backend.Symbols.{env_of_module, fn_key}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 fun check_target(m: ModuleAst, s: SemaRes): Throw<void, FfiError> {
     var i: usize = 0
@@ -95,11 +99,12 @@ pub fun bind_modules(infer: ICtx, a: TypeArena, s: SemaRes, env: u32,
                     if name == "main" || params.len() != 0 || async_fn || external != null || attrs.len() != 0 {
                         throw FfiError(Other, "{m.name}: unsupported target declaration " + name)
                     }
-                    if Str.starts_with(name, "raw_") && !Str.starts_with(m.name, "builtin/") {
+                    if Str.starts_with(name, "raw_") && !Str.starts_with(m.name, "builtin/") &&
+                        !Str.starts_with(m.name, "runtime/abi/") {
                         throw FfiError(Other, "{m.name}: misplaced target primitive " + name)
                     }
                 },
-                ImportDeclD(_, _, _) => {}
+                ImportDeclD(_, _, _, _) => {}
                 _ => throw FfiError(Other, "unsupported target declaration in " + m.name)
             }
             j = j + 1
@@ -113,9 +118,12 @@ pub fun bind_modules(infer: ICtx, a: TypeArena, s: SemaRes, env: u32,
         var j: usize = 0
         while j < m.decls.len() {
             match m.decls[j].decl {
-                ImportDeclD(path, items, _) => {
+                ImportDeclD(path, items, _, _) => {
                     val owner = Str.join(path, "/") + ".frond"
-                    if !scopes.has(owner) || Str.starts_with(m.name, "builtin/") ||
+                    if !scopes.has(owner) {
+                        throw FfiError(Other, "{m.name}: missing target module scope for " + owner)
+                    }
+                    if Str.starts_with(m.name, "builtin/") || Str.starts_with(m.name, "runtime/abi/") ||
                         (Str.starts_with(m.name, "std/") && Str.starts_with(owner, "memory/")) ||
                         (Str.starts_with(m.name, "std/core/") && Str.starts_with(owner, "std/os/")) {
                         throw FfiError(Other, "{m.name}: invalid target dependency " + owner)

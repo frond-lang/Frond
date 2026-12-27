@@ -1,14 +1,18 @@
 import backend.Llvm
+import sema.Data.{TDef, Ctor}
 import sema.Semares
-import sema.Data
+import sema.Semares.{SemaRes}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{FT, Ty, TStr, TI64, TI8}
+import types.Ty as SemTy
 import std.collections.Map
 import std.collections.List
 import backend.instance.Generics.{subst_ty}
 import backend.layout.Scalar.{llty_for, tmp}
 import backend.layout.Types.{llty_for_h, record_name_of, sanitize_arg, ty_key}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Keep field indices and concrete types consistent across access, pattern
 // matching, extension, equality and formatting.
@@ -31,7 +35,7 @@ pub fun field_index(a: TypeArena, s: SemaRes, h: u32, name: str): i64 {
 pub fun record_fields_h(a: TypeArena, s: SemaRes, h: u32): FT[] {
     val rh = sanitize_arg(a, s, h)
     match Arena.get(a, rh) {
-        TRecord(_) => { return Arena.record_fields(a, rh) }
+        SemTy.TRecord(_) => { return Arena.record_fields(a, rh) }
         _ => {}
     }
     val def = Semares.declared_type(s, record_name_of(a, rh) ?? "")

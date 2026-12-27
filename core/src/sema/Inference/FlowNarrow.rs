@@ -69,10 +69,7 @@ impl FlowFactTable {
     /// Adds a flow fact.
     pub fn add(&mut self, fact: FlowFact) {
         let idx = self.facts.len() as u32;
-        self.by_path
-            .entry(fact.path.clone())
-            .or_default()
-            .push(idx);
+        self.by_path.entry(fact.path.clone()).or_default().push(idx);
         self.facts.push(fact);
     }
 
@@ -210,7 +207,11 @@ impl<'a> InferContext<'a> {
             if let Some(repr) = def
                 .constructors
                 .iter()
-                .find(|c| c.field_names.iter().any(|fname| fname.as_deref() == Some(field)))
+                .find(|c| {
+                    c.field_names
+                        .iter()
+                        .any(|fname| fname.as_deref() == Some(field))
+                })
                 .and_then(|ctor| ctor.field_type_reprs.get(idx).cloned())
             {
                 let params = def.type_params.clone();
@@ -277,7 +278,8 @@ impl<'a> InferContext<'a> {
                 self.apply_condition_facts(ast, *rhs, env, truth);
             }
             (BinaryOp::NotEq, true) | (BinaryOp::Eq, false) => {
-                if let Some(fact) = self.nonnull_fact(ast, env, *lhs, *rhs)
+                if let Some(fact) = self
+                    .nonnull_fact(ast, env, *lhs, *rhs)
                     .or_else(|| self.nonnull_fact(ast, env, *rhs, *lhs))
                 {
                     self.flow_ctx.add_fact(fact);
@@ -358,4 +360,3 @@ pub(super) fn collect_pattern_binds<'a>(
         _ => {}
     }
 }
-
