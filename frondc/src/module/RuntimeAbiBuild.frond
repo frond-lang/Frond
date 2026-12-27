@@ -127,8 +127,11 @@ async fun source_provider(source_root: str, all: AbiBuildSource[]): Async<str?> 
                 return null
             },
             Ok(text) => {
+                // Git checkouts use LF on Unix and CRLF on Windows. Keep the
+                // checked-in generated provider byte-identical on every host.
+                val source_text = Str.replace(Str.replace(text, "\r\n", "\n"), "\n", "\r\n")
                 out.append("    if key == " + quote_source(item.key) + " " + open_brace +
-                    " return " + quote_source(text) + " " + close_brace + "\n")
+                    " return " + quote_source(source_text) + " " + close_brace + "\n")
             },
         }
         i = i + 1

@@ -19,7 +19,11 @@ For the first compatible release, manually dispatch Release with `transition_hos
 | Six-platform CI and archive checks | See [the current PR checks](https://github.com/frond-lang/Frond/pull/15/checks) | Linux, macOS and Windows, x64 and arm64 |
 | Minimum-version OS verification | Not run | Hosted runners do not exercise every declared minimum OS |
 
-The Windows checks use the compiler sources at `c90006b` and the [companion test changes](https://github.com/frond-lang/tests/pull/2). The map stress gate keeps all 20,000 insert/get/remove cycles. Only this fixture's stress execution gets a longer time limit on Windows and macOS.
+The latest Windows checks use the compiler sources at `f402c9c` and the [companion test changes](https://github.com/frond-lang/tests/pull/2). A clean Windows checkout passed Rust release build and 56/56 tests, the three-generation native fixed point, ABI generation consistency, 87/87 negative cases and O0/O2 startup checks. Generation 2 and 3 objects both have SHA-256 `f4c386d8ccfed6be9aa2f1eedb759773a74cca48829a307f5d1b3afef6f6cd1d`. The full native gate passed 107/107 functional projects with no skips on the same compiler sources.
+
+The map stress gate keeps all 20,000 insert/get/remove cycles. Its O2 stress execution has a longer time limit on Windows and macOS. The 12,291-row `69_record_pages` O2 stress execution also gets a longer macOS limit after a hosted Intel run exceeded 300 seconds. All other fixture executions and compilation keep their original guards.
+
+The ABI generator normalizes embedded source line endings. Its regression gate regenerates the provider and bootstrap manifest from both LF and CRLF source trees and compares each output with the checked-in files. This covers the generation-one consistency failure reported by Linux CI for `f402c9c`.
 
 ## CI responsibilities
 

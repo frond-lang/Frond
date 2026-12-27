@@ -7,6 +7,8 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
 
 - Consolidate compiler-owned target primitives under the versioned `runtime/abi`
   source manifest and keep the ABI facade outside the public standard library.
+- Normalize embedded ABI source line endings so LF and CRLF checkouts generate
+  the same checked-in source provider and bootstrap manifest.
 - Fix native method lowering for explicit `this.field` access, signed integer
   literal range checks, nullable generic iterator elements, namespace-method
   arity diagnostics, and qualified type-name method-call diagnostics.
@@ -22,6 +24,9 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
 - Reuse stable LXR block lookups while scanning repeated references, and include
   runtime, relocation, memory-stress and multiheap contracts in the full native
   gate.
+- Allow the macOS O2 stress executions of `69_record_pages` and
+  `74_map_slots` up to 60 minutes after hosted Intel runs exceeded the default
+  execution guard. Keep both fixtures and their full workloads intact.
 - Verify native release archives and their external SHA-256 sidecars before
   upload or bootstrap. After the ABI transition release, ordinary CI and
   releases can consume an explicitly selected compatible native seed.
