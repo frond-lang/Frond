@@ -159,6 +159,7 @@ runs:
           # During the ABI transition, build the target helper archive from
           # the runner's Rust toolchain when the LLVM asset omits it.
           if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
+            rustup target add "$TRIPLE"
             libdir="$(rustc --print target-libdir --target "$TRIPLE")"
             builtins=("$libdir"/libcompiler_builtins-*.rlib)
             test "${#builtins[@]}" -eq 1
