@@ -16,10 +16,10 @@ For the first compatible release, manually dispatch Release with `transition_hos
 | Native three-generation self-host gate | Passed locally | Windows x64, matching generation 2 and 3 object files, zero self-check errors, Unicode startup arguments at O0 and O2 |
 | Native functional, negative, backend and memory/LXR gates | Passed locally | Windows x64, 107 projects, 87 negative cases, 8 backend suites, 8 LXR configurations, worker and fallback contracts, multiheap checks |
 | Native package extraction and link view | Passed locally | Windows x64, archive and per-file SHA-256, isolated compile, link and execution |
-| Six-platform CI and archive checks | See [the current PR checks](https://github.com/frond-lang/Frond/pull/15/checks) | Linux, macOS and Windows, x64 and arm64 |
+| Six-platform CI and archive checks | Passed in [Frond PR 15](https://github.com/frond-lang/Frond/pull/15/checks) at `2bffdaf` with tests `c094532` | Linux, macOS and Windows, x64 and arm64 |
 | Minimum-version OS verification | Not run | Hosted runners do not exercise every declared minimum OS |
 
-The latest Windows checks use the compiler sources at `f402c9c` and the [companion test changes](https://github.com/frond-lang/tests/pull/2). A clean Windows checkout passed Rust release build and 56/56 tests, the three-generation native fixed point, ABI generation consistency, 87/87 negative cases and O0/O2 startup checks. Generation 2 and 3 objects both have SHA-256 `f4c386d8ccfed6be9aa2f1eedb759773a74cca48829a307f5d1b3afef6f6cd1d`. The full native gate passed 107/107 functional projects with no skips on the same compiler sources.
+The current six-platform run passed at compiler commit `2bffdaf` with companion tests commit `c094532`. Every platform reached the three-generation native fixed point, source self-check, startup, negative, backend, memory/LXR and functional gates. Every platform built and verified its native archive, link view and clean-room compile/link/run. The full matrix passed 107/107 functional projects with no skips on each target. The Windows x64 clean checkout also passed Rust release tests 56/56, with generation 2 and 3 object SHA-256 `f4e46b2aaa4cd853623bec1a52ee10115f86486de1f4b5af799d1c2caee8d7e9`.
 
 The map stress gate keeps all 20,000 insert/get/remove cycles. Its O2 stress execution has a longer time limit on Windows and macOS. The 12,291-row `69_record_pages` O2 stress execution also gets a longer macOS limit after a hosted Intel run exceeded 300 seconds. All other fixture executions and compilation keep their original guards.
 
@@ -51,7 +51,7 @@ The cross-release compatibility window ended with publication of `v0.3.0-beta` o
 
 ## Exit criteria
 
-1. Run the current commit through all six native CI targets.
+1. Run the current commit through all six native CI targets. Passed in run `52184723095`.
 2. Extract each target archive, verify its checksum and `MANIFEST.sha256`, and compile, link and run a clean-room program with `FRONDC_*` lookup variables unset.
 3. Verify target-specific link-view assets, including Windows ARM64 startup/runtime archives and macOS compiler builtins.
 4. Record current commit IDs and results here. Earlier green runs do not satisfy this criterion.

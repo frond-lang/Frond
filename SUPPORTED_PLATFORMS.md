@@ -20,9 +20,10 @@ Each supported target must pass the full CI matrix, the matching package's
 checksum and extraction checks, a clean-room compile/link/run with `FRONDC_*`
 lookup variables unset, and the platform-specific link-view checks. A green run
 from an earlier commit does not establish support for a later source revision.
-The current ABI-migration source has not yet completed that six-platform remote
-matrix. Hosted runners also do not test every declared minimum OS version, so
-minimum-version support remains a release qualification item.
+The ABI-migration source passed the six-platform remote matrix in [Frond PR
+15](https://github.com/frond-lang/Frond/pull/15) at commit `2bffdaf`. Hosted
+runners do not test every declared minimum OS version, so minimum-version
+support remains a release qualification item.
 
 ## Native seed for releases
 
