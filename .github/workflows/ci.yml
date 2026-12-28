@@ -143,6 +143,7 @@ jobs:
           python tests/scripts/native_selfhost.py "${bootstrap[@]}" \
             --std "$GITHUB_WORKSPACE/Frond/std" \
             --native-seed-output "$RUNNER_TEMP/$SEED_NAME" \
+            --object-sha256-output "$RUNNER_TEMP/frond-object.sha256" \
             --full
 
       - name: Build standalone native distribution
@@ -154,6 +155,7 @@ jobs:
           set -euxo pipefail
           python Frond/.github/scripts/build-native-release.py \
             --seed-fronc "$RUNNER_TEMP/$SEED_NAME" \
+            --expected-object-sha256 "$(cat "$RUNNER_TEMP/frond-object.sha256")" \
             --toolchain "$FRONDC_TOOLCHAIN" \
             --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
             --target "$TARGET" \
@@ -180,6 +182,7 @@ jobs:
           suffix=''
           if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
           python tests/scripts/native_selfhost.py "$PACKAGE/bin/fronc$suffix" \
+            --expected-object-sha256 "$(cat "$RUNNER_TEMP/frond-object.sha256")" \
             --std "$PACKAGE/std" --native-only --negative
           echo "O2 functional suite using the extracted compiler and standard library"
           python tests/scripts/native_functional.py "$PACKAGE/bin/fronc$suffix" \

@@ -17,6 +17,8 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
   declarations, private standard-library members and unknown qualified types.
 - Bound type inference retries for nested method calls. A missing import in an
   awaited call now reports the failed lookup once without exhausting memory.
+- Preserve Unicode project paths and filenames when discovering `Root.toml`,
+  loading sibling modules, resolving types and naming native outputs.
 - Make the six-platform default CI run native functional, negative, backend,
   memory/LXR, fixed-point, and distribution gates on the current self-hosted
   compiler. A temporary Rust-host artifact supplies the first compiler during
@@ -33,6 +35,10 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
 - Verify native release archives and their external SHA-256 sidecars before
   upload or bootstrap. After the ABI transition release, ordinary CI and
   releases can consume an explicitly selected compatible native seed.
+- Require the source compiler, packaged compiler and extracted seed to
+  reproduce the same fixed-point object digest on each CI target. Bootstrap
+  with the public standard library and ship the matching link-view licenses
+  for LLVM-MinGW, Zig and compiler builtins where used.
 - Check the Linux symbol versions, macOS deployment targets and Windows PE
   architectures of the packaged compiler, LLVM, lld and linked smoke program.
   Exercise each Linux archive in a glibc 2.28 container without a host compiler.

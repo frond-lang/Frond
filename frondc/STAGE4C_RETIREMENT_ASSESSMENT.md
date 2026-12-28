@@ -8,20 +8,31 @@ The migration CI has an explicit transition bootstrap. The Rust host creates a t
 
 For the first compatible release, manually dispatch Release with `transition_host=true` at the reviewed commit. Once published, set `FROND_NATIVE_SEED_TAG` to that release tag. CI then skips the Rust bootstrap and uses the verified package to start generation one. Ordinary releases use the same setting or a manually selected `seed_tag`.
 
-## Evidence for this source change
+## Verification history
+
+Read the [current PR checks](https://github.com/frond-lang/Frond/pull/15/checks)
+and the verification table in [PR #15](https://github.com/frond-lang/Frond/pull/15)
+for the candidate compiler SHA, companion tests SHA and per-target job links.
+The following results apply only to the revisions named here.
 
 | Check | Status | Scope |
 | --- | --- | --- |
-| Rust host release tests | Passed locally, 56/56; two documentation tests ignored | `cargo test --release` after syncing the current `dev` base |
-| Native three-generation self-host gate | Passed locally | Windows x64, matching generation 2 and 3 object files, zero self-check errors, Unicode startup arguments at O0 and O2 |
-| Native functional, negative, backend and memory/LXR gates | Passed locally | Windows x64, 107 projects, 87 negative cases, 8 backend suites, 8 LXR configurations, worker and fallback contracts, multiheap checks |
-| Native package extraction and link view | Passed locally | Windows x64, archive and per-file SHA-256, isolated compile, link and execution |
+| Rust release tests at `8a21f01` | Passed locally, 57/57 with wide 1.7 and 1.8 | Windows x64, two documentation tests ignored |
+| Native self-hosting at `8a21f01` with tests `43201dd` | Passed locally | Windows x64, matching generation 2 and 3 object files, zero self-check errors, Unicode startup arguments at O0 and O2 |
+| Native suites at `8a21f01` with tests `43201dd` | Passed locally | Windows x64, 107 projects, 87 negative cases, 8 backend suites, 8 LXR configurations, worker and fallback contracts, multiheap checks |
+| Native package at `8a21f01` | Passed locally | Windows x64, archive and per-file SHA-256, isolated compile, link and execution, native bootstrap and all 107 projects from the extracted package |
 | Six-platform CI and archive checks | Passed in [run 52184723095](https://github.com/frond-lang/Frond/actions/runs/52184723095) at `2bffdaf` with tests `c094532` | Linux, macOS and Windows, x64 and arm64 |
-| Minimum-version OS verification | Not run | Hosted runners do not exercise every declared minimum OS |
+| Minimum-version OS verification | Incomplete | Hosted macOS and Windows runners do not exercise the declared minimum OS versions |
 
-The six-platform run at compiler commit `2bffdaf` and companion tests commit `c094532` passed the three-generation native fixed point, source self-check, startup, negative, backend, memory/LXR and functional gates. Every platform built and verified its native archive, link view and clean-room compile/link/run. Each target passed 107/107 functional projects with no skips. A clean Windows x64 checkout passed 56/56 Rust release tests. Generation 2 and 3 object files shared SHA-256 `f4e46b2aaa4cd853623bec1a52ee10115f86486de1f4b5af799d1c2caee8d7e9`.
+The Windows x64 source and package builds at `8a21f01` reached object SHA-256
+`d86b4f7772eb2e1b474c137d2411653b19610d0a2cd74d762eca804501c367e1`.
+The earlier six-platform run at `2bffdaf` predates the extracted-seed tests.
 
-The [latest PR checks](https://github.com/frond-lang/Frond/pull/15/checks) also test the extracted distribution as a native seed. Each runner starts a fresh three-generation bootstrap with the extracted compiler, standard library and toolchain. This gate runs without a Rust host argument and includes the negative and startup checks. The extracted compiler itself runs the complete functional suite using the package's own standard library. The published-seed rollout still requires a compatible release tag.
+## Candidate checks
+
+Each runner starts a fresh three-generation bootstrap with the extracted compiler, standard library and toolchain. CI requires the source build, package build and extracted seed to reach the same object SHA-256 on that target. The extracted-seed gate runs without a Rust host argument and includes the negative and startup checks. The extracted compiler runs the complete functional suite using the package's own standard library. On non-Windows hosts the `llvm_smoke` project reports its Windows COFF check as a platform exclusion. The published-seed rollout still requires a compatible release tag.
+
+Both self-host checks build an absolute Unicode entry path from outside its project, verify manifest and sibling-module lookup, check the qualified type name and run the correctly named program. The clean-room archive check also compiles an ASCII entry filename under a Unicode directory with spaces.
 
 The map stress gate keeps all 20,000 insert/get/remove cycles. Its O2 stress execution has a longer time limit on Windows and macOS. The 12,291-row `69_record_pages` O2 stress execution also gets a longer macOS limit after a hosted Intel run exceeded 300 seconds. All other fixture executions and compilation keep their original guards.
 
@@ -60,7 +71,7 @@ The cross-release compatibility window ended with publication of `v0.3.0-beta` o
 1. Run the candidate commit through all six native CI targets and check the archived compiler as a native seed.
 2. Extract each target archive, verify its checksum and `MANIFEST.sha256`, and compile, link and run a clean-room program with `FRONDC_*` lookup variables unset.
 3. Verify target-specific link-view assets, including Windows ARM64 startup/runtime archives and macOS compiler builtins.
-4. Record current commit IDs and results here. Earlier green runs do not satisfy this criterion.
+4. Record the compiler and tests commit IDs, job links and object hashes in the candidate PR. Recheck them after a change to either repository.
 5. After publishing the first compatible native transition release, set `FROND_NATIVE_SEED_TAG` and recheck all six platforms with the native-only bootstrap.
 6. Keep the Rust oracle and `.fndo` maintenance jobs available without making them substitutes for native release checks.
 

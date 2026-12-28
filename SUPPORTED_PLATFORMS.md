@@ -20,9 +20,11 @@ Each supported target must pass the full CI matrix, the matching package's
 checksum and extraction checks, a clean-room compile/link/run with `FRONDC_*`
 lookup variables unset, and the platform-specific link-view checks. A green run
 from an earlier commit does not establish support for a later source revision.
-CI checks the extracted compiler as the seed for a fresh native bootstrap.
+CI uses the extracted compiler as the seed for a fresh native bootstrap.
+For each target the source, package and extracted-seed builds must reach
+the same fixed-point object SHA-256.
 The archive verifier inspects the compiler, LLVM library, lld and the linked
-smoke program. On Linux it checks the required glibc and libstdc++ symbol
+smoke program. On Linux it checks the ELF architecture and the glibc and libstdc++ symbol
 versions with `readelf`. Both Linux jobs also run the extracted package in a
 pinned UBI 8.10 container with glibc 2.28. The compiler must compile, link and
 run a program there without Rust, a system C compiler or network access.

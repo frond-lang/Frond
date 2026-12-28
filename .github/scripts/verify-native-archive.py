@@ -102,6 +102,12 @@ def required_link_view(target: str) -> tuple[str, ...]:
 def check_image(path: Path, target: str) -> None:
     """Check the deployment metadata of the actual package and smoke binaries."""
     if target.endswith("-unknown-linux-gnu"):
+        with path.open("rb") as image:
+            header = image.read(20)
+        machine = int.from_bytes(header[18:20], "little")
+        expected = 183 if target.startswith("aarch64-") else 62
+        if header[:6] != b"\x7fELF\x02\x01" or machine != expected:
+            raise SystemExit(f"wrong Linux ELF architecture for {path.name}: {machine}")
         info = subprocess.check_output(
             ["readelf", "--version-info", "--wide", path],
             env={**os.environ, "LC_ALL": "C"}, text=True,
@@ -115,7 +121,8 @@ def check_image(path: Path, target: str) -> None:
             required[name] = max(parts, required.get(name, ()))
         if "GLIBC" not in required:
             raise SystemExit(f"missing glibc version information in {path.name}")
-        summary = ", ".join(f"{name}_{'.'.join(map(str, v))}" for name, v in sorted(required.items()))
+        versions = ", ".join(f"{name}_{'.'.join(map(str, v))}" for name, v in sorted(required.items()))
+        summary = f"ELF machine {machine}, {versions}"
     elif target.endswith("-apple-darwin"):
         info = subprocess.check_output(["otool", "-l", path], text=True)
         versions = re.findall(r"^\s*minos\s+([0-9.]+)\s*$", info, re.MULTILINE)
@@ -162,10 +169,13 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
         asset = view / name
         if not asset.is_file() or asset.stat().st_size == 0:
             raise SystemExit(f"package link view is missing {asset.relative_to(package)}")
-    for asset, original, published in (
+    licenses = [
         ("libSystem.tbd", "ZIG-MIT-LICENSE.txt", "ZIG-MIT-LICENSE.txt"),
         ("libcompiler_builtins.a", "COMPILER-BUILTINS-LICENSE.txt", "RUST-COMPILER-BUILTINS-LICENSE.txt"),
-    ):
+    ]
+    if target == "aarch64-w64-windows-gnu":
+        licenses.append(("crt2.o", "LLVM-MINGW-LICENSE.txt", "LLVM-MINGW-LICENSE.txt"))
+    for asset, original, published in licenses:
         if (view / asset).is_file():
             license_file = package / "licenses" / published
             if not (view / original).is_file() or not license_file.is_file() or (
@@ -226,7 +236,8 @@ def main() -> None:
             package.mkdir()
         extract_archive(archive, package)
         verify_manifest(package)
-        verify_package(package, args.target, source_root=temporary / "work")
+        # An ASCII filename under a multibyte path must still produce Main.
+        verify_package(package, args.target, source_root=temporary / "工作区 🌱")
     print(f"native archive, checksum manifest, link view and clean-room smoke passed for {args.target}",
           flush=True)
 

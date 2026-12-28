@@ -198,7 +198,10 @@ runs:
             test "${#builtins[@]}" -eq 1
             test -s "${builtins[0]}"
             cp "${builtins[0]}" "$dest/linkview/libcompiler_builtins.a"
+            cp "$(rustc --print sysroot)/lib/rustlib/src/rust/library/compiler-builtins/LICENSE.txt" \
+              "$dest/linkview/COMPILER-BUILTINS-LICENSE.txt"
           fi
+          test -s "$dest/linkview/COMPILER-BUILTINS-LICENSE.txt"
         fi
         cp "$root/VERSION" "$dest/"
 
