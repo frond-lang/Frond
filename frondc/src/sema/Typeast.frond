@@ -3,6 +3,7 @@
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{suffix_from_byte}
 import syntax.Ast
 import syntax.Ast.{AstArena}
 import types.Arena.{make, make_adt, make_fixed_array, make_fn, make_generic, make_nullable, make_record, make_ref, make_trait, TypeArena}
@@ -109,7 +110,7 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
                     if dot < 0 {
                         true
                     } else {
-                        val tail = Str.substring(name, (dot + 1) as usize, name.len())
+                        val tail = suffix_from_byte(name, (dot + 1) as usize)
                         get_type_def(s, resolve_type_key(s, name)) != null ||
                             is_trait_annotation(s, name) || is_builtin_generic_type(tail) ||
                             from_type_name_full(tail) != null

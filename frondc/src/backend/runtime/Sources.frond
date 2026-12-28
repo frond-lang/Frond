@@ -106,7 +106,7 @@ async fun read_parts(src: str, std_root: str, files: str[], windows: bool): Asyn
                 else { override_dir + "/" + rel }
             }
             else if Str.starts_with(rel, "runtime/abi/") { std_root + "/../frondc/src/" + rel }
-            else if Str.starts_with(rel, "std/") { std_root + Str.substring(rel, 3, rel.len()) }
+            else if Str.starts_with(rel, "std/") { std_root + rel[3..rel.len()] }
             else { src + "/" + files[i] + ".frond" }
         val embedded = if override_dir == "" && Str.starts_with(rel, "runtime/abi/") { source(rel) } else { null }
         match embedded {

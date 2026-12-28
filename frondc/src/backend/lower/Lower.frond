@@ -2282,7 +2282,7 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
     val cname = if spelling == tail { Semares.selected_member_name(s, mname, spelling) } else { tail }
     if spelling != tail && (k == 7 || k == 8) {
         val tn = record_name_of(a, sh) ?? ""
-        val qual = Str.substring(spelling, 0, spelling.len() - cname.len() - 1)
+        val qual = spelling[0..spelling.len() - cname.len() - 1]
         val def = Semares.get_type_def(s, tn)
         if def != null && def.constructors.len() > 0 && qual != tn && qual != Semares.cached_tail_seg(s, tn) {
             val tables = inference_tables()

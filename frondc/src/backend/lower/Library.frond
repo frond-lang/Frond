@@ -95,7 +95,7 @@ pub fun set_library_sources(key: str, file: str, std_root: str): void {
 
 fun library_source(owner: str): str {
     if owner == entry_key { return entry_file }
-    if Str.starts_with(owner, "std/") { return join_path(std_dir, Str.substring(owner, 4, owner.len())) }
+    if Str.starts_with(owner, "std/") { return join_path(std_dir, owner[4..owner.len()]) }
     join_path(parent_dir_of(entry_file), owner)
 }
 

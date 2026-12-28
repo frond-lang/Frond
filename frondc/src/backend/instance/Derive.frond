@@ -11,6 +11,7 @@ import types.Ty as SemTy
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{suffix_from_byte}
 import backend.instance.Generics.{args_resolvable, inst_param_ty, match_param_arg, match_rt_pattern, subst_ty}
 import backend.instance.Registry.{BaseDecl, base_declaration, MFound, instance_row, attach_instance_body, find_method_decl, find_method_decl_mode, register_instance_fn, register_pending_instances, registered_modules, row_instance, row_method_key, row_receiver}
 import backend.layout.Types.{sanitize_arg}
@@ -728,11 +729,11 @@ pub fun replay_row(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes, ca
                 val mk = mk0 ?? ""
                 val mode_pos = Semares.find_last_sub(mk, "\u{0}")
                 if mode_pos >= 0 {
-                    val mode = Str.substring(mk, (mode_pos + 1) as usize, mk.len())
+                    val mode = suffix_from_byte(mk, (mode_pos + 1) as usize)
                     val prefix = Str.substring(mk, 0, mode_pos as usize)
                     val method_pos = Semares.find_last_sub(prefix, "\u{0}")
                     val mcanon = Str.substring(prefix, 0, method_pos as usize)
-                    val mname2 = Str.substring(prefix, (method_pos + 1) as usize, prefix.len())
+                    val mname2 = suffix_from_byte(prefix, (method_pos + 1) as usize)
                     val mrecv = row_receiver(r)
                     val margs = Arena.adt_parts(a, Arena.resolve(a, mrecv)).b
                     match find_method_decl_mode(s, mcanon, mname2, mode == "async") {

@@ -1,5 +1,17 @@
 import std.core.types.Str
 
+// String indexing and len() count code points. Str.substring and search
+// helpers such as Str.index_of instead use UTF-8 byte offsets.
+pub fun strip_frond(path: str): str {
+    if Str.ends_with(path, ".frond") { path[0..path.len() - 6] } else { path }
+}
+
+pub fun suffix_from_byte(text: str, start: usize): str {
+    val bytes = text.bytes()
+    if start >= bytes.len() { return "" }
+    (bytes[start..bytes.len()]) as str
+}
+
 // Stable bytewise merge sort. Each pass writes into the other buffer.
 pub fun sort_strings(items: str[]): void {
     val count = items.len()

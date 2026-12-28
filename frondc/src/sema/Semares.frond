@@ -6,6 +6,7 @@ import module.StdPaths.{is_prelude_module}
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{strip_frond, suffix_from_byte}
 import syntax.Ast
 import syntax.Ast.{AstArena, Md, ModuleAst}
 import types.Ty.{TMS}
@@ -223,7 +224,7 @@ pub fun set_pending_own_names(s: SemaRes, types: List<str>, traits: List<str>): 
     }
 }
 
-// Return the last occurrence of a substring, or -1 when absent.
+// Return the byte offset of the last occurrence, or -1 when absent.
 pub fun find_last_sub(s: str, sub: str): i64 {
     val sb = s.bytes()
     val ub = sub.bytes()
@@ -265,11 +266,8 @@ fun csv_push_owner(s: SemaRes, key: str, item: str): void {
 
 // Preserve the full loader key. A user directory named stdlib is an ordinary package.
 pub fun module_logical_path(name: str): str? {
-    if !Str.ends_with(name, ".frond") {
-        return null
-    }
-    val p = Str.substring(name, 0, name.len() - 6)
-    if p.len() == 0 {
+    val p = strip_frond(name)
+    if p == name || p == "" {
         return null
     }
     Str.replace(Str.replace(p, "\\", "."), "/", ".")
@@ -997,11 +995,11 @@ pub fun index_module_declarations(s: SemaRes, m: ModuleAst): void {
     if s.module_public_members.has(logical) { return }
     s.module_public_members.set(logical, true)
     val is_pack = Str.ends_with(logical, ".pack")
-    val base = if is_pack { Str.substring(logical, 0, logical.len() - 5) } else { logical }
+    val base = if is_pack { logical[0..logical.len() - 5] } else { logical }
     // Only a loaded top-level source can establish a public root. A nested
     // pack never authorizes its own incoming edge.
     if !Str.contains(base, ".") || (is_pack && Str.starts_with(base, "std.") &&
-        !Str.contains(Str.substring(base, 4, base.len()), ".")) {
+        !Str.contains(base[4..base.len()], ".")) {
         mark_public_module(s, base)
     }
     var i: usize = 0
@@ -1158,7 +1156,7 @@ pub fun source_type_is_visible(s: SemaRes, caller: str, spelling: str): bool {
     val parts = Str.split(spelling, ".")
     val first = module_alias_path(s, caller, parts[0])
     if first == null { return false }
-    val expanded = (first ?? "") + Str.substring(spelling, parts[0].len(), spelling.len())
+    val expanded = (first ?? "") + spelling[parts[0].len()..spelling.len()]
     expanded == target || (expanded == path && cached_tail_seg(s, path) == name)
 }
 
@@ -1376,7 +1374,7 @@ pub fun ctor_defs_of(s: SemaRes, name: str): List<Ctor> {
     var owner = ""
     var type_key = ""
     if path != bare {
-        val qual = Str.substring(path, 0, path.len() - bare.len() - 1)
+        val qual = path[0..path.len() - bare.len() - 1]
         if selected != null {
             owner = qual
         } else {
@@ -1387,7 +1385,7 @@ pub fun ctor_defs_of(s: SemaRes, name: str): List<Ctor> {
                     type_key = resolve_type_key_in(s, caller, qual)
                 }
                 first => {
-                    owner = (first ?? "") + Str.substring(qual, parts[0].len(), qual.len())
+                    owner = (first ?? "") + qual[parts[0].len()..qual.len()]
                     if !s.module_envs.has(owner) && source_type_is_visible(s, caller, qual) {
                         type_key = resolve_type_key_in(s, caller, qual)
                         owner = ""
@@ -1529,7 +1527,7 @@ fun type_module_path(lp: str): str {
     if !Str.starts_with(lp, ".") && (lp.len() < 2 || lp.bytes()[1] != 58) { return lp }
     val pos = find_last_sub(lp, ".src.")
     if pos >= 0 {
-        return Str.substring(lp, (pos + 1) as usize, lp.len())
+        return suffix_from_byte(lp, (pos + 1) as usize)
     }
     lp
 }
@@ -1541,7 +1539,7 @@ pub fun map_qualified_key_in(s: SemaRes, module_name: str, dotted: str): str? {
         return null
     }
     val qual = Str.substring(dotted, 0, pos as usize)
-    val tail = Str.substring(dotted, (pos + 1) as usize, dotted.len())
+    val tail = suffix_from_byte(dotted, (pos + 1) as usize)
     match resolve_module_qualifier(s, module_name, qual) {
         null => { null }
         QRes(_, true) => { tail }

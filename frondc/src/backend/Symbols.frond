@@ -1,4 +1,5 @@
 import sema.Semares
+import module.Strings.{strip_frond}
 import sema.Semares.{SemaRes}
 import sema.Data.{FSig}
 import std.core.types.Str
@@ -31,10 +32,7 @@ pub fun mangled_mod_fn(entry_name: str, mod_name: str, fname: str): str {
     if mod_name == entry_name {
         return mangle(fname)
     }
-    var mp = mod_name
-    if Str.ends_with(mp, ".frond") {
-        mp = Str.substring(mp, 0, mp.len() - (6 as usize))
-    }
+    var mp = strip_frond(mod_name)
     mp = Str.replace(mp, "/", "_")
     mp = Str.replace(mp, ".", "_")
     "frond_u_" + mp + "_" + fname

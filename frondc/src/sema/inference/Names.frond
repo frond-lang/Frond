@@ -1,4 +1,5 @@
 import std.core.types.Str
+import module.Strings.{strip_frond}
 import syntax.Ast.{AstArena}
 import types.Arena
 import types.Arena.{TypeArena, fresh_type_var, resolve}
@@ -190,10 +191,7 @@ pub fun infer_ident_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: As
                             var mods: str[] = []
                             var mi: usize = 0
                             while mi < parts.len() {
-                                var m = parts[mi]
-                                if Str.ends_with(m, ".frond") {
-                                    m = Str.substring(m, 0, m.len() - 6)
-                                }
+                                val m = strip_frond(parts[mi])
                                 mods = mods ++ [Str.replace(m, "/", ".")]
                                 mi = mi + 1
                             }

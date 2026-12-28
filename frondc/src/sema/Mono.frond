@@ -5,6 +5,7 @@
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{strip_frond}
 import syntax.Ast
 import syntax.Ast.{Md, Sd, Span, Tp, FunDeclD, Priv, AstArena, LBody, ModuleAst, Prm}
 import types.Arena
@@ -188,10 +189,7 @@ fun ftabs_default_key(module: str, name: str): str {
 pub fun ftabs_register(t: FTabs, m: ModuleAst): void {
     val row = t.modules.len() as i64
     t.modules.push(m.name)
-    var base = m.name
-    if Str.ends_with(base, ".frond") {
-        base = Str.substring(base, 0, base.len() - 6)
-    }
+    val base = strip_frond(m.name)
     val segments = Str.split(base, "/")
     var suffix = ""
     var n = segments.len()

@@ -3,6 +3,7 @@
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{suffix_from_byte}
 import types.Arena.{display, TypeArena}
 import sema.Data.{ik_debug, tdk_debug, FSig, InhI, SErr, TDef, TDefI, TTDef, WEnt, Mono, TR, TAlias}
 import sema.Semares
@@ -236,7 +237,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
         var fname = key
         if nul >= 0 {
             module = Str.substring(key, 0, nul as usize)
-            fname = Str.substring(key, (nul + 1) as usize, key.len())
+            fname = suffix_from_byte(key, (nul + 1) as usize)
             // Execution mode is an index detail, not part of the public
             // semantic signature. Rust's dump reports sync/async separately.
             val mode_sep = Str.index_of(fname, "\u{0}")
@@ -321,7 +322,7 @@ pub fun render(ar: TypeArena, s: SemaRes): str {
             var mode_prefix = ""
             val mode_sep = Str.index_of(k2, "\u{0}")
             if mode_sep >= 0 {
-                val mode = Str.substring(k2, (mode_sep + 1) as usize, k2.len())
+                val mode = suffix_from_byte(k2, (mode_sep + 1) as usize)
                 slot_name = Str.substring(k2, 0, mode_sep as usize)
                 if mode == "async" {
                     mode_prefix = "async "

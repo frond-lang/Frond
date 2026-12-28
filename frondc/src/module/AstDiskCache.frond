@@ -41,7 +41,7 @@ fun disk_path(std_root: str, key: str): str {
     if Str.starts_with(key, "runtime/abi/") {
         std_root + "/../frondc/src/" + key
     } else {
-        std_root + "/" + Str.substring(key, 4 as usize, key.len())
+        std_root + "/" + key[4..key.len()]
     }
 }
 

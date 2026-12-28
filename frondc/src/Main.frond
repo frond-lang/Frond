@@ -18,6 +18,7 @@ import syntax.Dump.{dump_ast, dump_tokens}
 import syntax.AstCodec.{decode_module, encode_module}
 import module.Loader.{force_load_std, load_transitive_imports, new_loader, preload_defaults, read_text, render_graph, render_errors, Loader}
 import module.Manifest.{norm_path, parent_dir_of, render_manifest, resolve_std_root}
+import module.Strings.{strip_frond, suffix_from_byte}
 import module.RuntimeAbiBuild.{generate as generate_runtime_abi}
 import module.Toml
 import module.StdPaths
@@ -126,11 +127,7 @@ async fun cmd_load(cmd: str, args: str[]): Async<void> {
 
 // Convert a loader key such as std/io/Fs.frond to the logical path std.io.Fs.
 fun key_to_logical(key: str): str {
-    var p = key
-    if Str.ends_with(p, ".frond") {
-        p = Str.substring(p, 0, p.len() - (6 as usize))
-    }
-    Str.replace(p, "/", ".")
+    Str.replace(strip_frond(key), "/", ".")
 }
 
 fun loader_module(loader: Loader, key: str): ModuleAst? {
@@ -450,14 +447,8 @@ fun out_base(entry: str): str {
     // Windows. Normalize before taking the last component so the separator
     // never leaks into the output path.
     val normalized = norm_path(entry)
-    var seg = normalized
     val pos = find_last_sub(normalized, "/")
-    if pos >= 0 {
-        seg = Str.substring(entry, (pos + 1) as usize, entry.len())
-    }
-    if Str.ends_with(seg, ".frond") {
-        seg = Str.substring(seg, 0, seg.len() - 6)
-    }
+    val seg = strip_frond(suffix_from_byte(normalized, (pos + 1) as usize))
     if seg.len() == 0 {
         return "frondc_out"
     }

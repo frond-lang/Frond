@@ -18,7 +18,8 @@ pub fun parent_dir_of(p: str): str {
     if idx <= 0 {
         ""
     } else {
-        Str.substring(p, 0 as usize, idx as usize)
+        // Path.last_index_of returns a code-point index.
+        p[0..idx as usize]
     }
 }
 

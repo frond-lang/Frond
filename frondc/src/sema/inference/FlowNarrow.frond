@@ -1,6 +1,7 @@
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{suffix_from_byte}
 import syntax.Ast
 import syntax.Ast.{And, Neq, Or, AstArena}
 import types.Ty as Module
@@ -115,7 +116,7 @@ fun resolve_field_path(ctx: ICtx, a: TypeArena, s: SemaRes, env: u32, path: str)
         return null
     }
     val root = Str.substring(path, 0, pos as usize)
-    val rest = Str.substring(path, (pos + 1) as usize, path.len())
+    val rest = suffix_from_byte(path, (pos + 1) as usize)
     var ty = lookup(s.env, env, root)
     if ty == null {
         return null

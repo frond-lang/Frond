@@ -41,7 +41,7 @@ pub fun check_alias_cycles(s: SemaRes): void {
     while i < s.errors.len() {
         val e = s.errors.get(i) ?? SErr("", 0, 0, "")
         if Str.starts_with(e.message, "cyclic type alias: ") {
-            reported.push(Str.substring(e.message, 19, e.message.len()))
+            reported.push(e.message[19..e.message.len()])
         }
         i = i + 1
     }
