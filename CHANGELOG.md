@@ -15,6 +15,8 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
   arity diagnostics, and qualified type-name method-call diagnostics.
 - Align native negative diagnostics for conflicting imports, ABI-only
   declarations, private standard-library members and unknown qualified types.
+- Bound type inference retries for nested method calls. A missing import in an
+  awaited call now reports the failed lookup once without exhausting memory.
 - Make the six-platform default CI run native functional, negative, backend,
   memory/LXR, fixed-point, and distribution gates on the current self-hosted
   compiler. A temporary Rust-host artifact supplies the first compiler during

@@ -245,7 +245,14 @@ impl<'a> InferContext<'a> {
 
             // ── Method calls ──
             Expr::MethodCall { .. } | Expr::SafeMethodCall { .. } => {
-                self.infer_method_call_expr(expr, ast, env, expected)
+                let errors_before = self.sema_result.errors.len();
+                let mut pending = false;
+                let ty = self.infer_method_call_expr(expr, ast, env, expected, &mut pending);
+                // Replaying an invalid receiver or argument would only repeat its errors.
+                if pending && self.sema_result.errors.len() == errors_before {
+                    self.deferred_method_calls.push((expr, env));
+                }
+                ty
             }
 
             // ── Field access ──

@@ -47,6 +47,8 @@ pub type ICtx = ICtx(
     pub current_type_decl_traits: List<str>?,
     // Method calls with unresolved receiver types, retried after constraint solving.
     pub deferred_calls: List<DCall>,
+    // An outer call can revisit an inner call during the same retry pass.
+    pub deferred_call_keys: Map<str, bool>,
     // A var keeps its declaration id so a closure can mark the exact slot.
     // Immutable bindings use -1. Keys include the defining lexical scope.
     pub local_bindings: Map<str, i64>,
@@ -62,7 +64,7 @@ pub type ICtx = ICtx(
 
 pub fun new_ictx(): ICtx {
     ICtx(List.empty<Map<str, u32>>(), List.empty<u32>(), null, Map.empty<str, u32>(), null, null, "",
-        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, i64>(),
+        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, bool>(), Map.empty<str, i64>(),
         List.empty<ReturnReq>(), List.empty<PropOperand>(), false, Map.empty<i64, bool>())
 }
 

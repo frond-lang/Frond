@@ -895,6 +895,7 @@ impl<'a> InferContext<'a> {
         ast: &AstArena<'_>,
         env: EnvId,
         expected: Option<TypeHandle>,
+        pending: &mut bool,
     ) -> TypeHandle {
         match &ast.expr(expr).node {
             Expr::MethodCall {
@@ -1029,6 +1030,7 @@ impl<'a> InferContext<'a> {
                 if *method == "await" && args.is_empty() {
                     self.async_call_target = Some(*recv);
                 }
+                let errors_before = self.sema_result.errors.len();
                 let recv_ty = self.infer_expr(*recv, ast, env, None);
                 self.async_call_target = saved_async_target;
                 self.in_recv_position = saved_recv_pos;
@@ -1045,9 +1047,7 @@ impl<'a> InferContext<'a> {
                         self.arena.get(self.arena.resolve(recv_ty)),
                         Type::TypeVar(_) | Type::Unknown
                     );
-                if bare_var_recv {
-                    self.deferred_method_calls.push((expr, env));
-                }
+                *pending = bare_var_recv;
 
                 // Path 0a: ModuleRef recv → module-path function call.
                 // When recv is a ModuleRef (e.g. std.net.UdpSocket), method is a top-level function in that module;
@@ -1312,6 +1312,9 @@ impl<'a> InferContext<'a> {
                             Type::Async(_) | Type::Channel(_) | Type::Receiver(_) | Type::Timer(_)
                         );
                     if !awaitable {
+                        if bare_var_recv && self.sema_result.errors.len() != errors_before {
+                            return self.arena.fresh_type_var();
+                        }
                         let span = ast.expr(expr).span;
                         self.add_error_at(
                             "await() requires an Async<T>, Timer, Channel<T>, or Receiver<T> value",

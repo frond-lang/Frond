@@ -19,10 +19,10 @@ import sema.inference.Solver.{solver_solve}
 import sema.inference.Unify.{resolve_concrete_return_requirements, validate_return_requirements}
 import sema.Mono.{collect_monomorph_instances, collect_trait_default_instances, validate_trait_inheritance, validate_trait_method_bindings, FTabs}
 
-fun bound_type_var_count(a: TypeArena): usize {
+fun bound_type_var_count(a: TypeArena, limit: usize): usize {
     var count: usize = 0
     var i: usize = 0
-    while i < a.tvars.len() {
+    while i < limit {
         match a.tvars.get(i) {
             null => {}
             tv => { if tv.bound != null { count = count + 1 } }
@@ -337,8 +337,12 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
             } else {
                 rounds = rounds + 1
                 val deferred = ctx.deferred_calls
-                val bound_before = bound_type_var_count(a)
+                // Fresh variables created and bound during replay do not
+                // constitute progress on previously unresolved receivers.
+                val existing = tvars_len(a)
+                val bound_before = bound_type_var_count(a, existing)
                 ctx.deferred_calls = List.empty<DCall>()
+                ctx.deferred_call_keys.clear()
                 var i: usize = 0
                 while i < deferred.len() {
                     val d = deferred.get(i) ?? DCall(0, 0)
@@ -355,12 +359,15 @@ pub fun check_module_with_env(ctx: ICtx, a: TypeArena, s: SemaRes,
                     }
                     i = i + 1
                 }
-                if same_queue && bound_type_var_count(a) == bound_before {
+                if same_queue && bound_type_var_count(a, existing) == bound_before {
                     go = false
                 }
             }
         }
-        ctx.deferred_calls = List.empty<DCall>()
+        if ctx.deferred_calls.len() > 0 {
+            ctx.deferred_calls = List.empty<DCall>()
+            ctx.deferred_call_keys.clear()
+        }
     }
     // First constrain error types from resolved return types so defaulting cannot bind E to void prematurely.
     resolve_concrete_return_requirements(ctx, a, s)

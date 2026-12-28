@@ -548,8 +548,12 @@ impl<'a> InferContext<'a> {
                 }
                 rounds += 1;
                 let deferred = std::mem::take(&mut self.deferred_method_calls);
+                // Retrying an outer call also revisits the inner receiver chain.
+                let mut seen = FxHashSet::default();
                 for (dexpr, denv) in deferred {
-                    let _ = self.infer_expr(dexpr, &module.arena, denv, None);
+                    if seen.insert((dexpr, denv)) {
+                        let _ = self.infer_expr(dexpr, &module.arena, denv, None);
+                    }
                 }
             }
             self.deferred_method_calls.clear();
@@ -651,5 +655,36 @@ impl<'a> InferContext<'a> {
     pub fn reset_per_module_state(&mut self) {
         self.local_mutability.clear();
         self.instantiation_ctx = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Parser::{ErrorCollector, Lexer, Parser, TokenCollector};
+
+    #[test]
+    fn failed_method_chains_report_each_error_once() {
+        let source = "fun check(x): void {
+            missing.path.remove(arg).await()
+            x.first(other).next()
+            x.await()
+        }";
+        let bump = bumpalo::Bump::new();
+        let mut tokens = TokenCollector::new();
+        Lexer::new(source).tokenize_into(&mut tokens);
+        let mut parser = Parser::new(tokens.into_tokens(), &bump, ErrorCollector::new());
+        let module = parser.parse_module("Main.frond").unwrap();
+        let mut arena = TypeArena::new();
+        let mut sema = SemaResult::new();
+        assert!(!InferContext::new(&mut arena, &mut sema).check_module(&module));
+        let errors = &sema.errors;
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        for (error, text) in errors
+            .iter()
+            .zip(["missing", "arg", "other", "await() requires"])
+        {
+            assert!(error.message.contains(text), "{error:?}");
+        }
     }
 }

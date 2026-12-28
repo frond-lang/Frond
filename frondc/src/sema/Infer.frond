@@ -2816,6 +2816,18 @@ fun infer_method_call_expr(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: 
     result
 }
 
+// A call with a failed receiver or argument cannot be repaired by solving
+// constraints. Retrying it would repeat its diagnostics. Nested receiver
+// chains may rediscover a pending call, so enqueue each site once per pass.
+fun queue_pending_method(ctx: ICtx, s: SemaRes, expr: i64, env: u32,
+    pending: bool, errors_before: usize): void {
+    if !pending || s.errors.len() != errors_before { return }
+    val key = "{expr}:{env}"
+    if ctx.deferred_call_keys.has(key) { return }
+    ctx.deferred_call_keys.set(key, true)
+    ctx.deferred_calls.push(DCall(expr, env))
+}
+
 // Inference body for MethodCall and SafeMethodCall. The outer layer handles SafeMethodCall wrapping.
 fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstArena,
     env: u32, expected: u32?): u32 {
@@ -2930,6 +2942,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
         },
         _ => {},
     }
+    val errors_before = s.errors.len()
     val receiver = infer_expr(ctx, a, s, recv, ast, env, null)
     val recv_ty = match e.node {
         SafeMethodCallE(_, _, _, _) => match Arena.get(a, resolve(a, receiver)) {
@@ -2951,9 +2964,7 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
             _ => {},
         }
     }
-    if bare_var_recv {
-        ctx.deferred_calls.push(DCall(expr, env))
-    }
+    defer queue_pending_method(ctx, s, expr, env, bare_var_recv, errors_before)
     // A namespace receiver addresses only bindings declared in that module.
     match Arena.get(a, recv_resolved_0a) {
         TModuleRef(_) => {
@@ -3099,6 +3110,8 @@ fun infer_method_call_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64,
             _ => false
         }
         if !awaitable {
+            // The failed receiver already explains why its type is unknown.
+            if bare_var_recv && s.errors.len() != errors_before { return fresh_type_var(a) }
             add_error_at(s,
                 "await() requires an Async<T>, Timer, Channel<T>, or Receiver<T> value",
                 e.span.line, e.span.column)
