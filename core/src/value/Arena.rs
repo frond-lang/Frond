@@ -1354,8 +1354,8 @@ fn simd_eq_i32_chunk(a: &[i32], b: &[i32]) -> bool {
         .chunks_exact(SIMD_LANES)
         .zip(b[..simd_len].chunks_exact(SIMD_LANES))
     {
-        let va = i32x4::new(ca.try_into().unwrap());
-        let vb = i32x4::new(cb.try_into().unwrap());
+        let va = i32x4::from(ca);
+        let vb = i32x4::from(cb);
         let mask = va.simd_eq(vb);
         let arr = mask.to_array();
         if arr.contains(&0) {
@@ -1395,8 +1395,8 @@ fn simd_eq_i64_chunk(a: &[i64], b: &[i64]) -> bool {
         .chunks_exact(SIMD_LANES)
         .zip(b[..simd_len].chunks_exact(SIMD_LANES))
     {
-        let va = i64x4::new(ca.try_into().unwrap());
-        let vb = i64x4::new(cb.try_into().unwrap());
+        let va = i64x4::from(ca);
+        let vb = i64x4::from(cb);
         let mask = va.simd_eq(vb);
         let arr = mask.to_array();
         if arr.contains(&0) {
@@ -1441,7 +1441,7 @@ fn simd_hash_i32<H: Hasher>(v: &[i32], state: &mut H) {
     let simd_len = (n / SIMD_LANES) * SIMD_LANES;
     let mut acc = i32x4::splat(0);
     for chunk in v[..simd_len].chunks_exact(SIMD_LANES) {
-        let c = i32x4::new(chunk.try_into().unwrap());
+        let c = i32x4::from(chunk);
         acc = (acc << 1) ^ c;
     }
     for x in acc.to_array() {
@@ -1457,7 +1457,7 @@ fn simd_hash_i64<H: Hasher>(v: &[i64], state: &mut H) {
     let simd_len = (n / SIMD_LANES) * SIMD_LANES;
     let mut acc = i64x4::splat(0);
     for chunk in v[..simd_len].chunks_exact(SIMD_LANES) {
-        let c = i64x4::new(chunk.try_into().unwrap());
+        let c = i64x4::from(chunk);
         acc = (acc << 1) ^ c;
     }
     for x in acc.to_array() {
@@ -1473,7 +1473,7 @@ fn simd_hash_f32<H: Hasher>(v: &[f32], state: &mut H) {
     let simd_len = (n / SIMD_LANES) * SIMD_LANES;
     let mut acc = i32x4::splat(0);
     for chunk in v[..simd_len].chunks_exact(SIMD_LANES) {
-        let c = i32x4::new([
+        let c = i32x4::from([
             chunk[0].to_bits() as i32,
             chunk[1].to_bits() as i32,
             chunk[2].to_bits() as i32,
@@ -1494,7 +1494,7 @@ fn simd_hash_f64<H: Hasher>(v: &[f64], state: &mut H) {
     let simd_len = (n / SIMD_LANES) * SIMD_LANES;
     let mut acc = i64x4::splat(0);
     for chunk in v[..simd_len].chunks_exact(SIMD_LANES) {
-        let c = i64x4::new([
+        let c = i64x4::from([
             chunk[0].to_bits() as i64,
             chunk[1].to_bits() as i64,
             chunk[2].to_bits() as i64,

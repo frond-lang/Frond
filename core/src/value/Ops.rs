@@ -503,8 +503,8 @@ macro_rules! impl_simd_float_binop {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let r = match op {
                             BinOp::Add => va + vb,
                             BinOp::Sub => va - vb,
@@ -565,8 +565,8 @@ macro_rules! impl_simd_float_cmp {
                 let blocks = n / $lanes;
                 for blk in 0..blocks {
                     let i = blk * $lanes;
-                    let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                    let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                    let va = <$vec>::from(&a[i..i + $lanes]);
+                    let vb = <$vec>::from(&b[i..i + $lanes]);
                     // wide float comparison returns a mask: true is all-1 bits (f32 appears as NaN),
                     // false is 0.0. Use to_bits() != 0 to test.
                     let m = match op {
@@ -671,8 +671,8 @@ macro_rules! impl_simd_int_binop {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let r = match op {
                             BinOp::Add => va + vb,
                             BinOp::Sub => va - vb,
@@ -771,8 +771,8 @@ macro_rules! impl_simd_int_binop_no_mul {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let r = match op {
                             BinOp::Add => va + vb,
                             BinOp::Sub => va - vb,
@@ -838,8 +838,8 @@ macro_rules! impl_simd_signed_cmp {
                 let blocks = n / $lanes;
                 for blk in 0..blocks {
                     let i = blk * $lanes;
-                    let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                    let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                    let va = <$vec>::from(&a[i..i + $lanes]);
+                    let vb = <$vec>::from(&b[i..i + $lanes]);
                     // wide signed integer comparison returns a same-type mask (all 1/0); convert to bool
                     let arr = match op {
                         CmpOp::Eq => va.simd_eq(vb).to_array(),
@@ -907,8 +907,8 @@ macro_rules! impl_simd_unsigned_cmp {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let arr = match op {
                             CmpOp::Eq => va.simd_eq(vb).to_array(),
                             CmpOp::Ne => {

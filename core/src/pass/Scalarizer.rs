@@ -616,7 +616,7 @@ pub(crate) fn run_simd_reduction(
             let b = bufs[k2];
             lane.insert(
                 f,
-                wide::i32x8::new([
+                wide::i32x8::from([
                     b[base],
                     b[base + 1],
                     b[base + 2],
@@ -1002,7 +1002,7 @@ pub(crate) fn run_simd_map(
                     let b = bufs[k];
                     lane.insert(
                         f,
-                        wide::i32x8::new([
+                        wide::i32x8::from([
                             b[base],
                             b[base + 1],
                             b[base + 2],
@@ -1100,7 +1100,7 @@ pub(crate) fn run_simd_map(
                     let b = bufs[k];
                     lane.insert(
                         f,
-                        wide::f64x4::new([b[base], b[base + 1], b[base + 2], b[base + 3]]),
+                        wide::f64x4::from([b[base], b[base + 1], b[base + 2], b[base + 3]]),
                     );
                 }
                 let getlane = |r: &OpRef,
