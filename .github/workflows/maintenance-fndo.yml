@@ -24,3 +24,6 @@ jobs:
 
       - name: Check current and rejected .fndo artifacts
         run: python tests/scripts/fndo_compatibility.py "${{ steps.setup.outputs.frond-bin }}"
+
+      - name: Check source and current .fndo arithmetic at O0 and O2
+        run: python tests/scripts/native_arithmetic.py --host-only --host-frond "${{ steps.setup.outputs.frond-bin }}"

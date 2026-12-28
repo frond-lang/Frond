@@ -7,6 +7,10 @@ inputs:
   archive:
     description: Archive extension, tar.gz or zip
     required: true
+  extract-to:
+    description: Optional new directory in which to keep the verified package for seed checks
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -32,6 +36,7 @@ runs:
       env:
         TARGET: ${{ inputs.target }}
         ARCHIVE: fronc-${{ inputs.target }}.${{ inputs.archive }}
+        EXTRACT_TO: ${{ inputs.extract-to }}
       run: |
         set -euo pipefail
         if [ "$RUNNER_OS" = macOS ]; then
@@ -39,5 +44,8 @@ runs:
         else
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
         fi
-        python Frond/.github/scripts/verify-native-archive.py "$ARCHIVE" \
-          --target "$TARGET" --checksum "$ARCHIVE.sha256"
+        options=(--target "$TARGET" --checksum "$ARCHIVE.sha256")
+        if [[ -n "$EXTRACT_TO" ]]; then
+          options+=(--extract-to "$EXTRACT_TO")
+        fi
+        python Frond/.github/scripts/verify-native-archive.py "$ARCHIVE" "${options[@]}"

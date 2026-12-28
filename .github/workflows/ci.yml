@@ -166,3 +166,18 @@ jobs:
         with:
           target: ${{ matrix.native-target }}
           archive: ${{ matrix.native-archive }}
+          extract-to: ${{ runner.temp }}/frond-verified-package
+
+      # Exercise the next release's bootstrap path before publishing this seed.
+      # Use the extracted toolchain and std, without the transitional host.
+      - name: Bootstrap from the verified archive with the native compiler alone
+        shell: bash
+        env:
+          PACKAGE: ${{ runner.temp }}/frond-verified-package
+          FRONDC_TOOLCHAIN: ${{ runner.temp }}/frond-verified-package/assets/toolchain
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
+          python tests/scripts/native_selfhost.py "$PACKAGE/bin/fronc$suffix" \
+            --std "$PACKAGE/std" --native-only --negative

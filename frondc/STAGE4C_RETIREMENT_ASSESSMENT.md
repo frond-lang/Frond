@@ -16,10 +16,12 @@ For the first compatible release, manually dispatch Release with `transition_hos
 | Native three-generation self-host gate | Passed locally | Windows x64, matching generation 2 and 3 object files, zero self-check errors, Unicode startup arguments at O0 and O2 |
 | Native functional, negative, backend and memory/LXR gates | Passed locally | Windows x64, 107 projects, 87 negative cases, 8 backend suites, 8 LXR configurations, worker and fallback contracts, multiheap checks |
 | Native package extraction and link view | Passed locally | Windows x64, archive and per-file SHA-256, isolated compile, link and execution |
-| Six-platform CI and archive checks | Passed in [Frond PR 15](https://github.com/frond-lang/Frond/pull/15/checks) at `2bffdaf` with tests `c094532` | Linux, macOS and Windows, x64 and arm64 |
+| Six-platform CI and archive checks | Passed in [run 52184723095](https://github.com/frond-lang/Frond/actions/runs/52184723095) at `2bffdaf` with tests `c094532` | Linux, macOS and Windows, x64 and arm64 |
 | Minimum-version OS verification | Not run | Hosted runners do not exercise every declared minimum OS |
 
-The current six-platform run passed at compiler commit `2bffdaf` with companion tests commit `c094532`. Every platform reached the three-generation native fixed point, source self-check, startup, negative, backend, memory/LXR and functional gates. Every platform built and verified its native archive, link view and clean-room compile/link/run. The full matrix passed 107/107 functional projects with no skips on each target. The Windows x64 clean checkout also passed Rust release tests 56/56, with generation 2 and 3 object SHA-256 `f4e46b2aaa4cd853623bec1a52ee10115f86486de1f4b5af799d1c2caee8d7e9`.
+The six-platform run at compiler commit `2bffdaf` and companion tests commit `c094532` passed the three-generation native fixed point, source self-check, startup, negative, backend, memory/LXR and functional gates. Every platform built and verified its native archive, link view and clean-room compile/link/run. Each target passed 107/107 functional projects with no skips. A clean Windows x64 checkout passed 56/56 Rust release tests. Generation 2 and 3 object files shared SHA-256 `f4e46b2aaa4cd853623bec1a52ee10115f86486de1f4b5af799d1c2caee8d7e9`.
+
+The [latest PR checks](https://github.com/frond-lang/Frond/pull/15/checks) also test the extracted distribution as a native seed. Each runner starts a fresh three-generation bootstrap with the extracted compiler, standard library and toolchain. This gate runs without a Rust host argument and includes the negative and startup checks. The published-seed rollout still requires a compatible release tag.
 
 The map stress gate keeps all 20,000 insert/get/remove cycles. Its O2 stress execution has a longer time limit on Windows and macOS. The 12,291-row `69_record_pages` O2 stress execution also gets a longer macOS limit after a hosted Intel run exceeded 300 seconds. All other fixture executions and compilation keep their original guards.
 
@@ -32,7 +34,7 @@ The ABI generator normalizes embedded source line endings. Its regression gate r
 | Native fixed point, source self-check, startup, functional, negative, backend and memory/LXR gates | `.github/workflows/ci.yml`, six-platform matrix |
 | Current native distribution, archive extraction and clean-room check on all six targets | Each platform job in `.github/workflows/ci.yml` |
 | Rust unit tests and differential oracle | `.github/workflows/rust-maintenance.yml`, scheduled and manual |
-| Current `.fndo` schema/ABI checks | `.github/workflows/maintenance-fndo.yml`, manual |
+| Current `.fndo` schema/ABI checks and Rust source/artifact arithmetic at O0 and O2 | `.github/workflows/maintenance-fndo.yml`, manual |
 | Linux musl Rust-host coverage | `.github/workflows/maintenance-musl.yml`, manual |
 | Published native releases | `.github/workflows/release.yml`; native seed by default, explicit host-transition input for the ABI migration release |
 
@@ -51,7 +53,7 @@ The cross-release compatibility window ended with publication of `v0.3.0-beta` o
 
 ## Exit criteria
 
-1. Run the current commit through all six native CI targets. Passed in run `52184723095`.
+1. Run the candidate commit through all six native CI targets and check the archived compiler as a native seed.
 2. Extract each target archive, verify its checksum and `MANIFEST.sha256`, and compile, link and run a clean-room program with `FRONDC_*` lookup variables unset.
 3. Verify target-specific link-view assets, including Windows ARM64 startup/runtime archives and macOS compiler builtins.
 4. Record current commit IDs and results here. Earlier green runs do not satisfy this criterion.
