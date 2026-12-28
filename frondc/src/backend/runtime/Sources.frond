@@ -154,8 +154,11 @@ pub async fun package_runtime(entry_path: str, std_root: str, triple: str, windo
     records.push(version(triple))
     var i: usize = 0
     while i < parts.len() {
-        records.push(fingerprint(files[i], parts[i]))
-        records.push(parts[i])
+        // Git may check out the runtime and std sources with CRLF. Hash the
+        // same canonical bytes we embed so a target has one compiler object.
+        val body = Str.replace(parts[i], "\r\n", "\n")
+        records.push(fingerprint(files[i], body))
+        records.push(body)
         i = i + 1
     }
     build_sources = Str.join(records.as_array(), "\u{1f}")
