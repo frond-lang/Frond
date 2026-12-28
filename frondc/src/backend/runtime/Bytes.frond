@@ -1,6 +1,7 @@
 import backend.Llvm
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{from_type_name, Ty, TI32, TI64, TI8}
 import std.collections.Map
 import backend.layout.Scalar.{llty_for, opaque_ptr, ty_kind}
 import backend.runtime.Alloc.{check_range}
@@ -314,7 +315,7 @@ pub fun emit_rt_str_bytes_cmp(lib: Lib, ctx: u64, module: u64, cache: Map<str, u
     Ok(void)
 }
 
-// Byte search used by std.core.types.Str and builtin.str.Raw.
+// Byte search used by std.core.types.Str and runtime.abi.host.Kernel.Raw.
 // C ABI arrays carry their data pointer and logical element count separately.
 pub fun emit_rt_find_bytes(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena): Throw<void, FfiError> {

@@ -37,12 +37,8 @@ pub struct InferContext<'a> {
     /// True while inferring a defer body. Propagation failure exits the cleanup body
     /// without replacing the enclosing function's already computed return value.
     pub in_defer: bool,
-    pub(super) pending_return_requirements: Vec<(
-        TypeHandle,
-        PropagationReturnRequirement,
-        u32,
-        u32,
-    )>,
+    pub(super) pending_return_requirements:
+        Vec<(TypeHandle, PropagationReturnRequirement, u32, u32)>,
     pub(super) pending_propagation_operands: Vec<DeferredPropagation>,
     /// sema v2: constraint solver (lazy solving + snapshot/rollback).
     pub solver: ConstraintSolver,
@@ -257,12 +253,14 @@ impl<'a> InferContext<'a> {
 
     /// Adds an error with location info (for call sites that have AST span context).
     pub fn add_error_at(&mut self, message: &str, line: u32, column: u32) {
-        self.sema_result.add_error(SemaError::new(message, line, column));
+        self.sema_result
+            .add_error(SemaError::new(message, line, column));
     }
 
     /// Adds a warning with location info (does not set has_error; does not stop compilation).
     pub fn add_warning_at(&mut self, message: &str, line: u32, column: u32) {
-        self.sema_result.add_warning(SemaError::new(message, line, column));
+        self.sema_result
+            .add_warning(SemaError::new(message, line, column));
     }
 
     // ── self parameter resolution (phase3b) ──
@@ -271,7 +269,11 @@ impl<'a> InferContext<'a> {
     ///
     /// The parser auto-fills a ThisType annotation for `self`/`&self` parameters of methods inside type/trait blocks;
     /// Sema uses this type node to detect a self parameter, rather than relying on the parameter name.
-    pub(super) fn is_this_param(&self, type_annotation: Option<AstTypeRef>, ast: &AstArena<'_>) -> bool {
+    pub(super) fn is_this_param(
+        &self,
+        type_annotation: Option<AstTypeRef>,
+        ast: &AstArena<'_>,
+    ) -> bool {
         match type_annotation {
             Some(ta) => match &ast.ty(ta).node {
                 crate::ast::Ast::TypeNode::ThisType => true,
@@ -337,7 +339,6 @@ impl<'a> InferContext<'a> {
                     // `&self` (parser auto-fills RefType<ThisType>) → return Ref<scope type>.
                     TypeNode::RefType { inner } => {
                         if matches!(ast.ty(*inner).node, TypeNode::ThisType) {
-
                             self.arena.make_ref(self_ty, false)
                         } else {
                             // `&self: &Foo` with an explicit reference annotation written by the user → error.
@@ -469,47 +470,61 @@ impl<'a> InferContext<'a> {
         self.run_kind_checks(module);
 
         // 8. Collect monomorphization instances (generic function instances; does not depend on witness_table).
-        crate::sema::Monomorph::collect_monomorph_instances(module, all_modules, self.sema_result, self.arena);
+        crate::sema::Monomorph::collect_monomorph_instances(
+            module,
+            all_modules,
+            self.sema_result,
+            self.arena,
+        );
 
         // 9. Solve deferred constraints (with witness table support for trait bound solving).
         // Split borrows of self's different fields: arena as mutable borrow, witness_table as shared borrow.
         // Scoped so the borrows end before the 9.2 retry pass, which needs the
         // whole InferContext (re-inference).
         {
-        let InferContext { arena, solver, sema_result, .. } = self;
-        solver.solve_with_witness(arena, Some(&sema_result.witness_table));
+            let InferContext {
+                arena,
+                solver,
+                sema_result,
+                ..
+            } = self;
+            solver.solve_with_witness(arena, Some(&sema_result.witness_table));
 
-        // 9.1 Report solver ambiguity errors (Bug #83: generic parameter type
-        // unification failures were silently dropped — solver.errors() was never
-        // consulted, so e.g. `pair(1i32, 2i64)` silently bound T to i32 and accepted
-        // the i64 argument).
-        // Only report ambiguity errors (from finalize_solution: a TypeVar was required
-        // to bind to multiple distinct concrete types). "type mismatch" errors from
-        // the fixpoint loop are NOT reported — they are often false positives because
-        // `unify_or_constrain` does strict unify only, while other paths use
-        // `try_widen_unify` (widening/nullable conversions) which accepts those
-        // same type pairs.
-        {
-            let solver_errors: Vec<ConstraintError> = solver.errors().to_vec();
-            for ce in solver_errors {
-                if !ce.reason.as_ref().contains("ambiguous") {
-                    continue;
+            // 9.1 Report solver ambiguity errors (Bug #83: generic parameter type
+            // unification failures were silently dropped — solver.errors() was never
+            // consulted, so e.g. `pair(1i32, 2i64)` silently bound T to i32 and accepted
+            // the i64 argument).
+            // Only report ambiguity errors (from finalize_solution: a TypeVar was required
+            // to bind to multiple distinct concrete types). "type mismatch" errors from
+            // the fixpoint loop are NOT reported — they are often false positives because
+            // `unify_or_constrain` does strict unify only, while other paths use
+            // `try_widen_unify` (widening/nullable conversions) which accepts those
+            // same type pairs.
+            {
+                let solver_errors: Vec<ConstraintError> = solver.errors().to_vec();
+                for ce in solver_errors {
+                    if !ce.reason.as_ref().contains("ambiguous") {
+                        continue;
+                    }
+                    let (t1, t2) = match &ce.constraint {
+                        Constraint::Equality(t1, t2) => (*t1, *t2),
+                        _ => continue,
+                    };
+                    let r1 = arena.resolve(t1);
+                    let r2 = arena.resolve(t2);
+                    let s1 = arena.display(r1);
+                    let s2 = arena.display(r2);
+                    self.sema_result
+                        .add_error(crate::sema::Sema::SemaError::new(
+                            &format!(
+                                "type mismatch: {} does not unify with {} ({})",
+                                s1, s2, ce.reason
+                            ),
+                            ce.line,
+                            ce.column,
+                        ));
                 }
-                let (t1, t2) = match &ce.constraint {
-                    Constraint::Equality(t1, t2) => (*t1, *t2),
-                    _ => continue,
-                };
-                let r1 = arena.resolve(t1);
-                let r2 = arena.resolve(t2);
-                let s1 = arena.display(r1);
-                let s2 = arena.display(r2);
-                self.sema_result.add_error(crate::sema::Sema::SemaError::new(
-                    &format!("type mismatch: {} does not unify with {} ({})", s1, s2, ce.reason),
-                    ce.line, ce.column,
-                ));
             }
-        }
-
         }
 
         // 9.2 Deferred method dispatch retry (case #1 root cure): method
@@ -533,8 +548,12 @@ impl<'a> InferContext<'a> {
                 }
                 rounds += 1;
                 let deferred = std::mem::take(&mut self.deferred_method_calls);
+                // Retrying an outer call also revisits the inner receiver chain.
+                let mut seen = FxHashSet::default();
                 for (dexpr, denv) in deferred {
-                    let _ = self.infer_expr(dexpr, &module.arena, denv, None);
+                    if seen.insert((dexpr, denv)) {
+                        let _ = self.infer_expr(dexpr, &module.arena, denv, None);
+                    }
                 }
             }
             self.deferred_method_calls.clear();
@@ -581,7 +600,10 @@ impl<'a> InferContext<'a> {
         // type inference failure.
         // Only count TypeVars newly added by this module (arena is shared across modules; entries
         // before baseline belong to prior modules).
-        let unresolved: Vec<u32> = arena.type_vars.iter().enumerate()
+        let unresolved: Vec<u32> = arena
+            .type_vars
+            .iter()
+            .enumerate()
             .skip(type_vars_baseline)
             .filter(|(_, tv)| !tv.is_rigid && tv.bound.is_none())
             .map(|(i, _)| i as u32)
@@ -603,8 +625,12 @@ impl<'a> InferContext<'a> {
         // 11. Report global residual TypeVar diagnostics.
         if !unresolved.is_empty() {
             self.add_error_at(
-                &format!("{} unresolved type variable(s) after constraint solving", unresolved.len()),
-                0, 0,
+                &format!(
+                    "{} unresolved type variable(s) after constraint solving",
+                    unresolved.len()
+                ),
+                0,
+                0,
             );
         }
 
@@ -630,5 +656,35 @@ impl<'a> InferContext<'a> {
         self.local_mutability.clear();
         self.instantiation_ctx = None;
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Parser::{ErrorCollector, Lexer, Parser, TokenCollector};
+
+    #[test]
+    fn failed_method_chains_report_each_error_once() {
+        let source = "fun check(x): void {
+            missing.path.remove(arg).await()
+            x.first(other).next()
+            x.await()
+        }";
+        let bump = bumpalo::Bump::new();
+        let mut tokens = TokenCollector::new();
+        Lexer::new(source).tokenize_into(&mut tokens);
+        let mut parser = Parser::new(tokens.into_tokens(), &bump, ErrorCollector::new());
+        let module = parser.parse_module("Main.frond").unwrap();
+        let mut arena = TypeArena::new();
+        let mut sema = SemaResult::new();
+        assert!(!InferContext::new(&mut arena, &mut sema).check_module(&module));
+        let errors = &sema.errors;
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        for (error, text) in errors
+            .iter()
+            .zip(["missing", "arg", "other", "await() requires"])
+        {
+            assert!(error.message.contains(text), "{error:?}");
+        }
+    }
 }

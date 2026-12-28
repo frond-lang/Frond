@@ -1,6 +1,6 @@
 // RFC 7748 Montgomery ladder. Field elements occupy 16 little-endian
 // radix-2^16 limbs, with a 15-bit top limb. Scratch storage is per call.
-import builtin.address.Raw.{raw_copy, raw_fill, raw_load, raw_load8, raw_os_free, raw_store, raw_store8}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_fill, raw_load, raw_load8, raw_os_free, raw_store, raw_store8}
 import std.core.mem.internal.Storage.{zeroed}
 
 fun carry(a: u64): void {

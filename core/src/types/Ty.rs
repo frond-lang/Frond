@@ -3,7 +3,7 @@
 // =========================================================================
 
 use super::Tag::*;
-use crate::value::{builtin_info_by_name, builtin_info_by_tag, ValueTag, TypeFamily};
+use crate::value::{builtin_info_by_name, builtin_info_by_tag, TypeFamily, ValueTag};
 use std::fmt;
 
 // ─── Builtin type name constants ───
@@ -36,7 +36,15 @@ pub const BUILTIN_GENERIC_TABLE: &[(&str, TypeKind)] = &[
 /// The kind of a builtin generic type (used for name→variant mapping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
-    Throw, Channel, Async, Lazy, Atomic, Sender, Receiver, Timer, ForeignFn,
+    Throw,
+    Channel,
+    Async,
+    Lazy,
+    Atomic,
+    Sender,
+    Receiver,
+    Timer,
+    ForeignFn,
 }
 
 impl TypeKind {
@@ -75,16 +83,29 @@ impl TypeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     // -- Basic: 18 scalars (no payload) --
-    Bool, Char,
-    I8, I16, I32, I64, I128,
-    U8, U16, U32, U64, U128,
-    Isize, Usize,
-    F16, F32, F64, F128,
+    Bool,
+    Char,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Isize,
+    Usize,
+    F16,
+    F32,
+    F64,
+    F128,
 
     // -- Basic: 4 non-scalar builtins (no payload) --
-    Str,    // fat pointer
-    Null,   // no value
-    Void,   // no type
+    Str,  // fat pointer
+    Null, // no value
+    Void, // no type
     /// `Lib` — opaque builtin handle over a dynamically loaded native library.
     /// Unit variant: all identity lives in the runtime HeapObj; `==` suffices.
     Lib,
@@ -199,37 +220,59 @@ impl Type {
 
     #[inline]
     pub fn is_signed_int(&self) -> bool {
-        matches!(self.family(),
-            TypeFamily::SignedInt32 | TypeFamily::SignedInt64 | TypeFamily::SignedInt128)
+        matches!(
+            self.family(),
+            TypeFamily::SignedInt32 | TypeFamily::SignedInt64 | TypeFamily::SignedInt128
+        )
     }
     #[inline]
     pub fn is_unsigned_int(&self) -> bool {
-        matches!(self.family(),
-            TypeFamily::UnsignedInt32 | TypeFamily::UnsignedInt64 | TypeFamily::UnsignedInt128)
+        matches!(
+            self.family(),
+            TypeFamily::UnsignedInt32 | TypeFamily::UnsignedInt64 | TypeFamily::UnsignedInt128
+        )
     }
     #[inline]
-    pub fn is_int(&self) -> bool { self.is_signed_int() || self.is_unsigned_int() }
+    pub fn is_int(&self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
     #[inline]
-    pub fn is_float(&self) -> bool { matches!(self.family(), TypeFamily::Float) }
+    pub fn is_float(&self) -> bool {
+        matches!(self.family(), TypeFamily::Float)
+    }
     #[inline]
-    pub fn is_numeric(&self) -> bool { self.is_int() || self.is_float() }
+    pub fn is_numeric(&self) -> bool {
+        self.is_int() || self.is_float()
+    }
     #[inline]
     pub fn is_scalar(&self) -> bool {
         self.is_numeric() || matches!(self.family(), TypeFamily::Bool | TypeFamily::Char)
     }
     #[inline]
-    pub fn is_signed(&self) -> bool { self.is_signed_int() }
+    pub fn is_signed(&self) -> bool {
+        self.is_signed_int()
+    }
     #[inline]
     pub fn is_builtin_generic(&self) -> bool {
-        matches!(self.family(),
-            TypeFamily::Throw | TypeFamily::Channel | TypeFamily::Async
-            | TypeFamily::Lazy | TypeFamily::Atomic | TypeFamily::Sender | TypeFamily::Receiver
-            | TypeFamily::ForeignFn)
+        matches!(
+            self.family(),
+            TypeFamily::Throw
+                | TypeFamily::Channel
+                | TypeFamily::Async
+                | TypeFamily::Lazy
+                | TypeFamily::Atomic
+                | TypeFamily::Sender
+                | TypeFamily::Receiver
+                | TypeFamily::ForeignFn
+        )
     }
     #[inline]
     pub fn is_builtin(&self) -> bool {
-        self.is_scalar() || matches!(self.family(),
-            TypeFamily::Str | TypeFamily::Null | TypeFamily::Void | TypeFamily::Lib)
+        self.is_scalar()
+            || matches!(
+                self.family(),
+                TypeFamily::Str | TypeFamily::Null | TypeFamily::Void | TypeFamily::Lib
+            )
             || self.is_builtin_generic()
     }
 
@@ -240,14 +283,32 @@ impl Type {
     /// the structural data behind the `DetailId` must be compared via the arena.
     #[inline]
     pub fn is_atomic_unit(&self) -> bool {
-        matches!(self,
-            Type::Bool | Type::Char
-            | Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128
-            | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128
-            | Type::Isize | Type::Usize
-            | Type::F16 | Type::F32 | Type::F64 | Type::F128
-            | Type::Str | Type::Null | Type::Void | Type::Lib
-            | Type::Never | Type::Unknown
+        matches!(
+            self,
+            Type::Bool
+                | Type::Char
+                | Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::I128
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::U128
+                | Type::Isize
+                | Type::Usize
+                | Type::F16
+                | Type::F32
+                | Type::F64
+                | Type::F128
+                | Type::Str
+                | Type::Null
+                | Type::Void
+                | Type::Lib
+                | Type::Never
+                | Type::Unknown
         )
     }
 
@@ -270,13 +331,21 @@ impl Type {
     /// Integer bit width (only available for integers).
     #[inline]
     pub fn int_bit_width(&self) -> Option<u16> {
-        if self.is_int() { self.bit_width() } else { None }
+        if self.is_int() {
+            self.bit_width()
+        } else {
+            None
+        }
     }
 
     /// Float bit width (only available for floats).
     #[inline]
     pub fn float_bit_width(&self) -> Option<u16> {
-        if self.is_float() { self.bit_width() } else { None }
+        if self.is_float() {
+            self.bit_width()
+        } else {
+            None
+        }
     }
 
     /// Integer widening-comparison rank (same width and signedness share a rank); `None` for non-integers.
@@ -311,14 +380,27 @@ impl Type {
     /// both. Payload names (Adt/Trait/Generic) must be looked up in the arena.
     pub fn name(&self) -> &'static str {
         match self {
-            Type::I8 => "i8", Type::I16 => "i16", Type::I32 => "i32",
-            Type::I64 => "i64", Type::I128 => "i128",
-            Type::U8 => "u8", Type::U16 => "u16", Type::U32 => "u32",
-            Type::U64 => "u64", Type::U128 => "u128",
-            Type::Isize => "isize", Type::Usize => "usize",
-            Type::F16 => "f16", Type::F32 => "f32", Type::F64 => "f64", Type::F128 => "f128",
-            Type::Bool => "bool", Type::Char => "char",
-            Type::Str => "str", Type::Null => "null", Type::Void => "void",
+            Type::I8 => "i8",
+            Type::I16 => "i16",
+            Type::I32 => "i32",
+            Type::I64 => "i64",
+            Type::I128 => "i128",
+            Type::U8 => "u8",
+            Type::U16 => "u16",
+            Type::U32 => "u32",
+            Type::U64 => "u64",
+            Type::U128 => "u128",
+            Type::Isize => "isize",
+            Type::Usize => "usize",
+            Type::F16 => "f16",
+            Type::F32 => "f32",
+            Type::F64 => "f64",
+            Type::F128 => "f128",
+            Type::Bool => "bool",
+            Type::Char => "char",
+            Type::Str => "str",
+            Type::Null => "null",
+            Type::Void => "void",
             Type::Lib => "lib",
             Type::Throw(_) => "throw",
             Type::Channel(_) => "channel",
@@ -373,13 +455,22 @@ impl Type {
         match self {
             Type::Bool => ValueTag::Bool,
             Type::Char => ValueTag::Char,
-            Type::I8 => ValueTag::I8, Type::I16 => ValueTag::I16,
-            Type::I32 => ValueTag::I32, Type::I64 => ValueTag::I64, Type::I128 => ValueTag::I128,
-            Type::U8 => ValueTag::U8, Type::U16 => ValueTag::U16,
-            Type::U32 => ValueTag::U32, Type::U64 => ValueTag::U64, Type::U128 => ValueTag::U128,
-            Type::Isize => ValueTag::Isize, Type::Usize => ValueTag::Usize,
-            Type::F16 => ValueTag::F16, Type::F32 => ValueTag::F32,
-            Type::F64 => ValueTag::F64, Type::F128 => ValueTag::F128,
+            Type::I8 => ValueTag::I8,
+            Type::I16 => ValueTag::I16,
+            Type::I32 => ValueTag::I32,
+            Type::I64 => ValueTag::I64,
+            Type::I128 => ValueTag::I128,
+            Type::U8 => ValueTag::U8,
+            Type::U16 => ValueTag::U16,
+            Type::U32 => ValueTag::U32,
+            Type::U64 => ValueTag::U64,
+            Type::U128 => ValueTag::U128,
+            Type::Isize => ValueTag::Isize,
+            Type::Usize => ValueTag::Usize,
+            Type::F16 => ValueTag::F16,
+            Type::F32 => ValueTag::F32,
+            Type::F64 => ValueTag::F64,
+            Type::F128 => ValueTag::F128,
             Type::Str => ValueTag::Ref,
             Type::Null => ValueTag::Null,
             Type::Void => ValueTag::Void,
@@ -390,13 +481,28 @@ impl Type {
     /// Whether this variant carries a `DetailId` (i.e., requires an arena lookup for structural data).
     #[inline]
     pub fn has_detail(&self) -> bool {
-        matches!(self,
-            Type::Throw(_) | Type::Channel(_) | Type::Async(_) | Type::Lazy(_)
-            | Type::Atomic(_) | Type::Sender(_) | Type::Receiver(_) | Type::Timer(_)
-            | Type::ForeignFn(_)
-            | Type::Array(_) | Type::Ref(_) | Type::Fn(_) | Type::Nullable(_)
-            | Type::Adt(_) | Type::Record(_) | Type::Trait(_)
-            | Type::TraitObject(_) | Type::ModuleRef(_) | Type::Generic(_))
+        matches!(
+            self,
+            Type::Throw(_)
+                | Type::Channel(_)
+                | Type::Async(_)
+                | Type::Lazy(_)
+                | Type::Atomic(_)
+                | Type::Sender(_)
+                | Type::Receiver(_)
+                | Type::Timer(_)
+                | Type::ForeignFn(_)
+                | Type::Array(_)
+                | Type::Ref(_)
+                | Type::Fn(_)
+                | Type::Nullable(_)
+                | Type::Adt(_)
+                | Type::Record(_)
+                | Type::Trait(_)
+                | Type::TraitObject(_)
+                | Type::ModuleRef(_)
+                | Type::Generic(_)
+        )
     }
 
     /// Construct a parameterless builtin type from a type name (scalars + str/null/void +
@@ -463,13 +569,22 @@ impl From<ValueTag> for Type {
         match tag {
             ValueTag::Bool => Type::Bool,
             ValueTag::Char => Type::Char,
-            ValueTag::I8 => Type::I8, ValueTag::I16 => Type::I16,
-            ValueTag::I32 => Type::I32, ValueTag::I64 => Type::I64, ValueTag::I128 => Type::I128,
-            ValueTag::U8 => Type::U8, ValueTag::U16 => Type::U16,
-            ValueTag::U32 => Type::U32, ValueTag::U64 => Type::U64, ValueTag::U128 => Type::U128,
-            ValueTag::Isize => Type::Isize, ValueTag::Usize => Type::Usize,
-            ValueTag::F16 => Type::F16, ValueTag::F32 => Type::F32,
-            ValueTag::F64 => Type::F64, ValueTag::F128 => Type::F128,
+            ValueTag::I8 => Type::I8,
+            ValueTag::I16 => Type::I16,
+            ValueTag::I32 => Type::I32,
+            ValueTag::I64 => Type::I64,
+            ValueTag::I128 => Type::I128,
+            ValueTag::U8 => Type::U8,
+            ValueTag::U16 => Type::U16,
+            ValueTag::U32 => Type::U32,
+            ValueTag::U64 => Type::U64,
+            ValueTag::U128 => Type::U128,
+            ValueTag::Isize => Type::Isize,
+            ValueTag::Usize => Type::Usize,
+            ValueTag::F16 => Type::F16,
+            ValueTag::F32 => Type::F32,
+            ValueTag::F64 => Type::F64,
+            ValueTag::F128 => Type::F128,
             ValueTag::Ref => Type::Str,
             ValueTag::Null => Type::Null,
             ValueTag::Void => Type::Void,
@@ -489,7 +604,10 @@ impl From<ValueTag> for Type {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeDetail {
     /// `Type::Throw`: `Throw<V, E>`.
-    Throw { value_type: TypeHandle, error_type: TypeHandle },
+    Throw {
+        value_type: TypeHandle,
+        error_type: TypeHandle,
+    },
     /// `Type::Channel`: `Channel<T>`.
     Channel { elem: TypeHandle },
     /// `Type::Async`: `Async<T>`.
@@ -514,21 +632,39 @@ pub enum TypeDetail {
     /// `Type::Ref`: `&T` / `*T`.
     Ref { inner: TypeHandle, is_raw: bool },
     /// `Type::Fn`: `(P1, P2) -> R`.
-    Fn { params: Box<[TypeHandle]>, return_type: TypeHandle },
+    Fn {
+        params: Box<[TypeHandle]>,
+        return_type: TypeHandle,
+    },
     /// `Type::Nullable`: `T?`.
     Nullable { inner: TypeHandle },
     /// `Type::Adt`: algebraic data type, e.g. `Option<T>`.
-    Adt { name: Box<str>, type_args: Box<[TypeHandle]> },
+    Adt {
+        name: Box<str>,
+        type_args: Box<[TypeHandle]>,
+    },
     /// `Type::Record`: `(x: i32, y: i32)`.
-    Record { fields: Box<[FieldType]>, name: Option<Box<str>> },
+    Record {
+        fields: Box<[FieldType]>,
+        name: Option<Box<str>>,
+    },
     /// `Type::Trait`: trait type `Ord<T>`.
-    Trait { name: Box<str>, type_args: Box<[TypeHandle]> },
+    Trait {
+        name: Box<str>,
+        type_args: Box<[TypeHandle]>,
+    },
     /// `Type::TraitObject`: existential type of a `trait { ... }` value.
-    TraitObject { trait_name: Box<str>, method_sigs: Box<[TraitMethodSig]> },
+    TraitObject {
+        trait_name: Box<str>,
+        method_sigs: Box<[TraitMethodSig]>,
+    },
     /// `Type::ModuleRef`: module reference (path + env).
     ModuleRef { path: Box<str>, env: EnvId },
     /// `Type::Generic`: user generic application `List<i32>`.
-    Generic { name: Box<str>, args: Box<[TypeHandle]> },
+    Generic {
+        name: Box<str>,
+        args: Box<[TypeHandle]>,
+    },
 }
 
 // =========================================================================
@@ -541,7 +677,10 @@ pub enum SemKind {
     /// Ordinary value type.
     Star,
     /// Type constructor: `param -> result`.
-    Arrow { param: Box<SemKind>, result: Box<SemKind> },
+    Arrow {
+        param: Box<SemKind>,
+        result: Box<SemKind>,
+    },
     /// Kind variable: used during kind inference; payload is an index into `TypeArena::kind_vars`.
     Var(u32),
 }

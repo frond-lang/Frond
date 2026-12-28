@@ -6,9 +6,10 @@
 // inherit everything and only override `hash_of` — the same template-method
 // seam as Map. add() reports whether the element was newly inserted.
 
-import std.core.hash
-import std.core.mem
+import std.core.hash.Hash
+import std.core.mem.Mem
 import std.collections.HashIterator
+import std.collections.HashIterator.{hash_iter}
 
 // Row append: scalar element rows (IntSet's i64 rows, any scalar K) grow
 // through the C path — fill + Mem.copy (memcpy), the same seam as List.push;

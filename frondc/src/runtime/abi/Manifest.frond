@@ -1,0 +1,88 @@
+// The runtime ABI source registry. Keep ABI records in ABI_ROWS so the
+// self-hosted generator can read this Frond file directly without a host-side
+// manifest parser.
+
+import std.core.types.Str
+import std.collections.List
+
+pub type AbiManifestSource = AbiManifestSource(
+    pub key: str,
+    pub source: str,
+    pub roles: str[],
+    pub adapter: str?
+)
+
+pub val ABI_ROWS: str[] = [
+    "runtime/abi/Manifest.frond|Manifest.frond|compiler|-",
+    "runtime/abi/host/Platform/Raw.frond|host/Platform/Raw.frond|compiler,host|platform",
+    "runtime/abi/host/Kernel/Raw.frond|host/Kernel/Raw.frond|compiler,host|kernel",
+    "runtime/abi/target/Core/Raw.frond|target/Core/Raw.frond|target|-",
+    "runtime/abi/target/Platform/Raw.frond|target/Platform/Raw.frond|target|-",
+]
+
+pub fun entries(): AbiManifestSource[] {
+    var out: AbiManifestSource[] = []
+    val rows = List.from(ABI_ROWS)
+    var i: usize = 0
+    while i < rows.len() {
+        val fields = List.from(Str.split(rows.get(i)! , "|"))
+        if fields.len() == 4 {
+            val adapter = if fields.get(3)! == "-" { null } else { fields.get(3)! }
+            out = out ++ [AbiManifestSource(fields.get(0)!, fields.get(1)!,
+                Str.split(fields.get(2)!, ","), adapter)]
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fun find(key: str): AbiManifestSource? {
+    val all = List.from(entries())
+    var i: usize = 0
+    while i < all.len() {
+        val item = all.get(i)!
+        if item.key == key {
+            return item
+        }
+        i = i + 1
+    }
+    null
+}
+
+pub fun paths(): str[] {
+    val all = List.from(entries())
+    var out: str[] = []
+    var i: usize = 0
+    while i < all.len() {
+        out = out ++ [all.get(i)!.key]
+        i = i + 1
+    }
+    out
+}
+
+pub fun compiler_paths(): str[] {
+    val all = List.from(entries())
+    var out: str[] = []
+    var i: usize = 0
+    while i < all.len() {
+        val entry = all.get(i)!
+        val roles = List.from(entry.roles)
+        var compiler = false
+        var j: usize = 0
+        while j < roles.len() {
+            if roles.get(j)! == "compiler" || roles.get(j)! == "runtime" {
+                compiler = true
+            }
+            j = j + 1
+        }
+        if compiler {
+            out = out ++ [entry.key]
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fun is_host(entry: AbiManifestSource): bool {
+    entry.adapter != null
+}

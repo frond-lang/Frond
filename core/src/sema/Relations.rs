@@ -4,8 +4,8 @@
 //! Responsibilities: type equality, subtype relations, numeric promotion,
 //! peer-type resolution, module structural matching.
 
-use crate::sema::Sema::*;
 use crate::ast::Ast::{AstArena, MethodDecl, TypeNode, TypeRef as AstTypeRef};
+use crate::sema::Sema::*;
 
 // =========================================================================
 // phase5: subtype_check — subtype relation judgment
@@ -29,7 +29,10 @@ fn named_args_equal(
 ) -> bool {
     na == nb
         && ta.len() == tb.len()
-        && ta.iter().zip(tb.iter()).all(|(&x, &y)| types_equal(arena, x, y))
+        && ta
+            .iter()
+            .zip(tb.iter())
+            .all(|(&x, &y)| types_equal(arena, x, y))
 }
 
 /// Recursively determine whether two types are structurally equal (compares
@@ -55,7 +58,10 @@ pub fn types_equal(arena: &TypeArena, a: TypeHandle, b: TypeHandle) -> bool {
             let (pa, rpa) = arena.fn_parts(ra);
             let (pb, rpb) = arena.fn_parts(rb);
             pa.len() == pb.len()
-                && pa.iter().zip(pb.iter()).all(|(&x, &y)| types_equal(arena, x, y))
+                && pa
+                    .iter()
+                    .zip(pb.iter())
+                    .all(|(&x, &y)| types_equal(arena, x, y))
                 && types_equal(arena, rpa, rpb)
         }
         (Type::Record(_), Type::Record(_)) => {
@@ -128,9 +134,10 @@ pub fn types_equal(arena: &TypeArena, a: TypeHandle, b: TypeHandle) -> bool {
             let (nb, mb) = arena.trait_object_parts(rb);
             na == nb
                 && ma.len() == mb.len()
-                && ma.iter().zip(mb.iter()).all(|(a, b)| {
-                    a.name == b.name && a.param_count == b.param_count
-                })
+                && ma
+                    .iter()
+                    .zip(mb.iter())
+                    .all(|(a, b)| a.name == b.name && a.param_count == b.param_count)
         }
         (Type::Nullable(_), Type::Nullable(_)) => {
             let ia = arena.nullable_inner(ra);
@@ -396,7 +403,9 @@ pub fn record_arg_satisfies(arena: &TypeArena, param: TypeHandle, arg: TypeHandl
             let pf = arena.record_fields(rp);
             let af = arena.record_fields(ra);
             // pf requires, af provides; verify recursively.
-            match_record_fields(arena, pf, af, |a, prov, req| record_arg_satisfies(a, req, prov))
+            match_record_fields(arena, pf, af, |a, prov, req| {
+                record_arg_satisfies(a, req, prov)
+            })
         }
         _ => true,
     }
@@ -553,7 +562,10 @@ pub fn check_type_node(
         TypeNode::RawPtr { inner } => {
             check_type_node(sema_result, ast, *inner, type_param_names, errors);
         }
-        TypeNode::Function { params, return_type } => {
+        TypeNode::Function {
+            params,
+            return_type,
+        } => {
             for &p in params.iter() {
                 check_type_node(sema_result, ast, p, type_param_names, errors);
             }
@@ -577,7 +589,11 @@ pub fn check_type_node(
 /// arguments are needed before it becomes a concrete type.
 /// Bare type names return their arity; partially applied higher-kinded types
 /// return (arity - number of supplied arguments).
-pub fn kind_arity_of_type_node(sema_result: &SemaResult, ast: &AstArena<'_>, node: AstTypeRef) -> usize {
+pub fn kind_arity_of_type_node(
+    sema_result: &SemaResult,
+    ast: &AstArena<'_>,
+    node: AstTypeRef,
+) -> usize {
     let tn = &ast.ty(node).node;
     match tn {
         TypeNode::Named { name } => arity_of_type_name(sema_result, name),
@@ -662,7 +678,9 @@ impl ModuleChecker {
         required: &[MethodSig],
     ) -> MatchResult {
         for req in required.iter() {
-            let found = provided.iter().find(|p| p.name.as_ref() == req.name.as_ref());
+            let found = provided
+                .iter()
+                .find(|p| p.name.as_ref() == req.name.as_ref());
             match found {
                 Some(prov) => {
                     if prov.arity != req.arity {
@@ -705,7 +723,6 @@ impl ModuleChecker {
         list
     }
 }
-
 
 // =========================================================================
 // sema v2: Peer Type Resolution — unified type unification entry point
@@ -758,12 +775,7 @@ pub fn peer_type(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
     // Void: no meaningful value (e.g. if-then without else and `then` is a statement)
     let non_trivial: Vec<TypeHandle> = types
         .iter()
-        .filter(|&&t| {
-            !matches!(
-                arena.get(arena.resolve(t)),
-                Type::Never | Type::Void
-            )
-        })
+        .filter(|&&t| !matches!(arena.get(arena.resolve(t)), Type::Never | Type::Void))
         .copied()
         .collect();
     if non_trivial.is_empty() {
@@ -787,7 +799,10 @@ pub fn peer_type(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
 
     // All identical (structurally equal) → return the first
     let first = non_trivial[0];
-    if non_trivial[1..].iter().all(|&t| types_equal(arena, first, t)) {
+    if non_trivial[1..]
+        .iter()
+        .all(|&t| types_equal(arena, first, t))
+    {
         return first;
     }
 
@@ -801,9 +816,9 @@ pub fn peer_type(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
     }
 
     // All nullable → Nullable<peer(inners)>
-    let all_nullable = non_trivial.iter().all(|&t| {
-        matches!(arena.get(arena.resolve(t)), Type::Nullable(_))
-    });
+    let all_nullable = non_trivial
+        .iter()
+        .all(|&t| matches!(arena.get(arena.resolve(t)), Type::Nullable(_)));
     if all_nullable {
         let inners: Vec<TypeHandle> = non_trivial
             .iter()
@@ -820,9 +835,9 @@ pub fn peer_type(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
     }
 
     // Contains nullable + non-nullable → Nullable<peer(all inners)>
-    let has_nullable = non_trivial.iter().any(|&t| {
-        matches!(arena.get(arena.resolve(t)), Type::Nullable(_))
-    });
+    let has_nullable = non_trivial
+        .iter()
+        .any(|&t| matches!(arena.get(arena.resolve(t)), Type::Nullable(_)));
     if has_nullable {
         let inners: Vec<TypeHandle> = non_trivial
             .iter()
@@ -845,9 +860,9 @@ pub fn peer_type(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
     }
 
     // All throw → Throw<peer(values), peer(errors)>
-    let all_throw = non_trivial.iter().all(|&t| {
-        matches!(arena.get(arena.resolve(t)), Type::Throw(_))
-    });
+    let all_throw = non_trivial
+        .iter()
+        .all(|&t| matches!(arena.get(arena.resolve(t)), Type::Throw(_)));
     if all_throw {
         let (values, errors): (Vec<TypeHandle>, Vec<TypeHandle>) = non_trivial
             .iter()
@@ -870,9 +885,9 @@ pub fn peer_type(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
     // had no type name, and method calls on it (e.g. `bs.len()`) compiled to
     // target-less Call nodes that panicked the engine at runtime. Joining by
     // element keeps the match result a real array.
-    let all_array = non_trivial.iter().all(|&t| {
-        matches!(arena.get(arena.resolve(t)), Type::Array(_))
-    });
+    let all_array = non_trivial
+        .iter()
+        .all(|&t| matches!(arena.get(arena.resolve(t)), Type::Array(_)));
     if all_array {
         let elems: Vec<TypeHandle> = non_trivial
             .iter()
@@ -887,8 +902,7 @@ pub fn peer_type(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
                 Type::TypeVar(_) | Type::Unknown
             )
         });
-        let elem = first_concrete
-            .unwrap_or_else(|| peer_type(arena, &elems));
+        let elem = first_concrete.unwrap_or_else(|| peer_type(arena, &elems));
         return arena.make_array(elem, None);
     }
 
@@ -935,10 +949,7 @@ pub fn peer_type_binary(
 /// 2. All int → take the widest int (same sign: largest bit width; mixed sign:
 ///    take the unsigned type with the largest bit width)
 fn peer_numeric(arena: &mut TypeArena, types: &[TypeHandle]) -> TypeHandle {
-    let resolved: Vec<Type> = types
-        .iter()
-        .map(|&t| arena.get(arena.resolve(t)))
-        .collect();
+    let resolved: Vec<Type> = types.iter().map(|&t| arena.get(arena.resolve(t))).collect();
 
     // Contains float → take the widest float
     let has_float = resolved.iter().any(|ct| ct.is_float());

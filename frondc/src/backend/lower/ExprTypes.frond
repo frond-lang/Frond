@@ -1,14 +1,19 @@
 import syntax.Ast
+import syntax.Ast.{AstArena, Decl, ExprN, Marm, PatN, Plit}
 import sema.Semares
-import sema.Data
-import sema.Mono
+import sema.Semares.{SemaRes}
+import sema.Data.{Mono}
+import sema.Mono as MonoFns
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty}
+import types.Ty as SemTy
 import std.collections.Map
 import std.core.types.Str
 import backend.instance.Generics.{inst_param_ty}
 import backend.layout.Types.{sanitize_arg, ty_generic_poisoned}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // The upper 32 bits identify the instance-emission batch; the lower 32 bits store a type handle. Batches start at 1, so zero always means a miss.
 var type_overlays: Map<str, u64[]> = Map.empty<str, u64[]>()
@@ -19,7 +24,7 @@ var cur_this_h: u32 = 0
 
 // Keep function declarations needed to resolve nested calls during generic-instance replay.
 // lower_entry initializes this table, and type queries use it to read concrete instance types.
-var cur_ftab: Mono.FTabs? = null
+var cur_ftab: MonoFns.FTabs? = null
 
 pub fun reset_type_overlays(): void {
     type_overlays = Map.empty<str, u64[]>()
@@ -68,7 +73,7 @@ pub fun set_type_overlay(name: str, ast: AstArena, eid: i64, ty: u32): void {
 // Materialize a generic call site’s return type. When call_instantiations routes it to
 // a generic instance, rebuild the type from the declaration return AST and instance type_args through inst_param_ty.
 // Return null for non-generic or unrouted calls so callers can use the recorded type.
-fun instance_call_ret(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
+fun instance_call_ret(a: TypeArena, s: SemaRes, ftab: MonoFns.FTabs,
     mname: str, eid: i64): u32? {
     match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
         null => null
@@ -77,18 +82,18 @@ fun instance_call_ret(a: TypeArena, s: SemaRes, ftab: Mono.FTabs,
             if iid < 0 || iid >= s.monomorph_instances.len() as i64 {
                 return null
             }
-            val inst = s.monomorph_instances.get(iid as usize) ?? Data.Mono(0, "", "", [], 0, false, 0)
+            val inst = s.monomorph_instances.get(iid as usize) ?? Mono(0, "", "", [], 0, false, 0)
             if inst.type_args.len() == 0 {
                 return null
             }
-            match Mono.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
+            match MonoFns.ftabs_decl_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
                 null => null
                 sd0 => {
-                    match Mono.ftabs_arena_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
+                    match MonoFns.ftabs_arena_mode(ftab, inst.module_name, inst.func_name, inst.is_async) {
                         null => null
                         ast0 => {
                             val astv = ast0 ?? Arena.new_arena()
-                            match (sd0 ?? Mono.m_decls_dummy()).decl {
+                            match (sd0 ?? MonoFns.m_decls_dummy()).decl {
                                 FunDeclD(_, _, tps, _, rt, _, _, _, _, _) => {
                                     var itps: str[] = []
                                     var k: usize = 0
@@ -140,7 +145,7 @@ fun expr_ty_raw(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiE
             var open_ty = false
             match Arena.get(a, rh) {
                 TTypeVar(_) | TUnknown => { open_ty = true }
-                TArray(_) => {
+                SemTy.TArray(_) => {
                     val eh = Arena.resolve(a, (Arena.array_parts(a, rh)).a)
                     match Arena.get(a, eh) {
                         TTypeVar(_) | TUnknown => { open_ty = true }
@@ -152,7 +157,7 @@ fun expr_ty_raw(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiE
             // In a method body, sema records the this expression with the placeholder Adt("This");
             // during emission, replace it with the row’s this type in cur_this_h.
             match Arena.get(a, rh) {
-                TAdt(_) => {
+                SemTy.TAdt(_) => {
                     if Arena.adt_parts(a, rh).a == "This" && cur_this_h != 0 {
                         return Ok(cur_this_h)
                     }
@@ -163,7 +168,7 @@ fun expr_ty_raw(a: TypeArena, s: SemaRes, mname: str, eid: i64): Throw<u32, FfiE
                 match cur_ftab {
                     null => {}
                     ftab0 => {
-                        match instance_call_ret(a, s, ftab0 ?? Mono.ftabs_new(), mname, eid) {
+                        match instance_call_ret(a, s, ftab0 ?? MonoFns.ftabs_new(), mname, eid) {
                             null => {}
                             mat => { return Ok(mat ?? 0) }
                         }
@@ -234,10 +239,10 @@ pub fun expr_ty_sl(a: TypeArena, s: SemaRes, mname: str, eid: i64, ast: AstArena
 pub fun source_type_name(a: TypeArena, h: u32): str {
     val ty = Arena.resolve(a, h)
     match Arena.get(a, ty) {
-        TAdt(_) => Semares.tail_seg(Arena.adt_parts(a, ty).a)
-        TGeneric(_) => Semares.tail_seg(Arena.generic_parts(a, ty).a)
-        TArray(_) => source_type_name(a, Arena.array_parts(a, ty).a) + "[]"
-        TNullable(_) => source_type_name(a, Arena.nullable_inner(a, ty)) + "?"
+        SemTy.TAdt(_) => Semares.tail_seg(Arena.adt_parts(a, ty).a)
+        SemTy.TGeneric(_) => Semares.tail_seg(Arena.generic_parts(a, ty).a)
+        SemTy.TArray(_) => source_type_name(a, Arena.array_parts(a, ty).a) + "[]"
+        SemTy.TNullable(_) => source_type_name(a, Arena.nullable_inner(a, ty)) + "?"
         _ => Arena.display(a, ty)
     }
 }
@@ -328,10 +333,10 @@ pub fun static_type_arm(ast: AstArena, arms: Marm[], name: str): i64 {
     -1
 }
 
-pub fun set_inference_tables(tables: Mono.FTabs): void {
+pub fun set_inference_tables(tables: MonoFns.FTabs): void {
     cur_ftab = if true { tables } else { null }
 }
 
-pub fun inference_tables(): Mono.FTabs? { cur_ftab }
+pub fun inference_tables(): MonoFns.FTabs? { cur_ftab }
 pub fun set_receiver_type(h: u32): void { cur_this_h = h }
 pub fun receiver_type(): u32 { cur_this_h }

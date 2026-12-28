@@ -2,9 +2,9 @@
 //! pointers.
 
 use super::*;
-use crate::ir::Ir::*;
 use crate::ir::Ir::Frame;
-use crate::value::{Value, HeapObj, ArrayValue};
+use crate::ir::Ir::*;
+use crate::value::{ArrayValue, HeapObj, Value};
 
 /// Copies ready values from the `src` frame to the `dst` frame, skipping nodes in the
 /// `[branch_start, branch_end)` range.
@@ -14,9 +14,18 @@ use crate::value::{Value, HeapObj, ArrayValue};
 /// function, the node offset equals the parent function's node_offset, and only ready values
 /// outside the branch range are copied (nodes inside the branch range are recomputed by the
 /// branch frame itself).
-pub(super) fn copy_outer_ready_values(dst: &mut Frame, src: &Frame, count: usize, branch_start: u32, branch_end: u32) {
+pub(super) fn copy_outer_ready_values(
+    dst: &mut Frame,
+    src: &Frame,
+    count: usize,
+    branch_start: u32,
+    branch_end: u32,
+) {
     let offset = src.node_offset;
-    for (byte, &ready) in src.value_table.ready[..count.div_ceil(8)].iter().enumerate() {
+    for (byte, &ready) in src.value_table.ready[..count.div_ceil(8)]
+        .iter()
+        .enumerate()
+    {
         let mut bits = ready;
         while bits != 0 {
             let slot = byte * 8 + bits.trailing_zeros() as usize;
@@ -38,7 +47,9 @@ pub(super) fn prepare_fresh_branch(frame: &mut Frame, graph: &DataFlowGraph) {
     let (start, end) = graph.subgraphs[sg].node_range;
     let table_len = frame.value_table.len();
     if let Some(template) = graph.sg_initial_pending.get(sg) {
-        if start.0 >= frame.node_offset && end.0.wrapping_sub(frame.node_offset) as usize <= table_len {
+        if start.0 >= frame.node_offset
+            && end.0.wrapping_sub(frame.node_offset) as usize <= table_len
+        {
             let base = (start.0 - frame.node_offset) as usize;
             let limit = base + template.len();
             let pending = &mut frame.pending_inputs[..table_len];
@@ -105,13 +116,11 @@ pub fn prepare_same_function_frame_sync(frame: &mut Frame, graph: &DataFlowGraph
         let gid = (parent_start as usize + i) as u32;
         let in_branch = gid >= branch_start && gid < branch_end;
         if !in_branch || is_nested(gid) {
-
             frame.pending_inputs[i] = PENDING_EXTERNAL;
             continue;
         }
         let node = graph.node(gid as usize);
         if node.kind == NodeKind::EventSource {
-
             frame.pending_inputs[i] = PENDING_EXTERNAL;
         } else {
             let inputs = graph.inputs(node.inputs_offset, node.input_count);
@@ -179,7 +188,13 @@ pub fn prepare_defer_frame_sync(
     frame.node_offset = parent_start;
 
     // Copy the parent frame's ready values (skipping nodes inside the defer body range).
-    copy_outer_ready_values(&mut frame, parent_frame, parent_node_count, branch_start.0, branch_end.0);
+    copy_outer_ready_values(
+        &mut frame,
+        parent_frame,
+        parent_node_count,
+        branch_start.0,
+        branch_end.0,
+    );
 
     // Set pending_inputs + prefill Const + enqueue 0-input nodes.
     prepare_fresh_branch(&mut frame, graph);
@@ -206,7 +221,10 @@ impl<S: LockStrategy> Engine<S> {
     pub(super) fn alloc_frame_id(&self) -> FrameId {
         let mut next = self.next_frame_id.lock();
         let id = *next;
-        assert!(next.0 < u32::MAX, "FrameId overflow: too many frames allocated");
+        assert!(
+            next.0 < u32::MAX,
+            "FrameId overflow: too many frames allocated"
+        );
         next.0 += 1;
         id
     }
@@ -269,7 +287,10 @@ impl<S: LockStrategy> Engine<S> {
         frame_box.prepare_for_pool();
         let mut pool = self.frame_pool.lock();
         let frame_bytes = frame_box.retained_capacity_bytes();
-        let retained_bytes: usize = pool.iter().map(|frame| frame.retained_capacity_bytes()).sum();
+        let retained_bytes: usize = pool
+            .iter()
+            .map(|frame| frame.retained_capacity_bytes())
+            .sum();
         if pool.len() < Self::FRAME_POOL_MAX
             && frame_bytes <= Self::FRAME_POOL_MAX_BYTES.saturating_sub(retained_bytes)
         {
@@ -288,7 +309,11 @@ impl<S: LockStrategy> Engine<S> {
     ///
     /// In main, inject a default value (empty array) into each Param slot so that
     /// `main(args: str[])` receives a valid empty array when no CLI args are provided.
-    pub(super) fn init_entry_frame(&self, subgraph_id: SubGraphId, args: Option<Vec<Value>>) -> FrameId {
+    pub(super) fn init_entry_frame(
+        &self,
+        subgraph_id: SubGraphId,
+        args: Option<Vec<Value>>,
+    ) -> FrameId {
         let (node_start, node_end) = self.graph.subgraphs[subgraph_id.0 as usize].node_range;
         let node_count = (node_end.0 - node_start.0) as usize;
         let fid = self.alloc_frame_id();
@@ -328,11 +353,7 @@ impl<S: LockStrategy> Engine<S> {
     /// size, copies the parent frame's ready values, then uses `prepare_same_function_frame` to set
     /// up pending_inputs, so the defer body can correctly read and write the parent function's
     /// local variables.
-    pub(super) fn init_defer_frame(
-        &self,
-        entry: RuntimeDefer,
-        parent_frame: &Frame,
-    ) -> Box<Frame> {
+    pub(super) fn init_defer_frame(&self, entry: RuntimeDefer, parent_frame: &Frame) -> Box<Frame> {
         let body_subgraph = entry.body_subgraph;
         let parent_start = parent_frame.node_offset;
         let parent_node_count = parent_frame.value_table.len();
@@ -344,7 +365,13 @@ impl<S: LockStrategy> Engine<S> {
         frame.node_offset = parent_start;
 
         // Copy the parent frame's ready values (skipping nodes inside the defer body range).
-        copy_outer_ready_values(&mut frame, parent_frame, parent_node_count, branch_start.0, branch_end.0);
+        copy_outer_ready_values(
+            &mut frame,
+            parent_frame,
+            parent_node_count,
+            branch_start.0,
+            branch_end.0,
+        );
 
         // Loop defers capture each iteration's values when registered.
         for (node, value) in entry.captured_nodes.iter().zip(entry.captured_values) {
@@ -407,8 +434,12 @@ impl<S: LockStrategy> Engine<S> {
         // Borrow the plan from the graph instead of cloning: reset_plan stays immutable for the
         // whole run, and both this borrow and reset_condition_tree(&self) are shared borrows.
         let sg = &self.graph.subgraphs[loop_sg_id.0 as usize];
-        let (loop_kind, cond_node, return_node, iter_next_node) =
-            (sg.loop_kind, sg.cond_node, sg.return_node, sg.iter_next_node);
+        let (loop_kind, cond_node, return_node, iter_next_node) = (
+            sg.loop_kind,
+            sg.cond_node,
+            sg.return_node,
+            sg.iter_next_node,
+        );
         let reset_plan = sg.reset_plan.as_ref();
         // Use loop_frame.node_offset rather than subgraph.node_range.0 (same-function branch frame
         // correction).
@@ -526,7 +557,9 @@ impl<S: LockStrategy> Engine<S> {
             let clear_start = body_branch_start.0.wrapping_sub(body_offset) as usize;
             let clear_end = body_branch_end.0.wrapping_sub(body_offset) as usize;
             let clear_end = clear_end.min(body_len);
-            body_frame.value_table.reset_ready_range(clear_start, clear_end);
+            body_frame
+                .value_table
+                .reset_ready_range(clear_start, clear_end);
         } else {
             body_frame.value_table.reset_all();
         }
@@ -549,9 +582,8 @@ impl<S: LockStrategy> Engine<S> {
             // downstream-slice lookup, no consumer-count recompute. Falls
             // back to the generic path when the plan is missing (fresh
             // build before precompute, exotic frames).
-            let fused = reset_plan.and_then(|p| {
-                (!p.fused_carries.is_empty()).then(|| &p.fused_carries)
-            });
+            let fused =
+                reset_plan.and_then(|p| (!p.fused_carries.is_empty()).then(|| &p.fused_carries));
             match fused {
                 Some(fused) => {
                     // The stashed values were read BEFORE the body frame's
@@ -576,9 +608,7 @@ impl<S: LockStrategy> Engine<S> {
                                     if p > 0 && p != PENDING_EXTERNAL {
                                         let np = p - 1;
                                         loop_frame.pending_inputs[d] = np;
-                                        if np == 0
-                                            && !loop_frame.value_table.is_ready(d)
-                                        {
+                                        if np == 0 && !loop_frame.value_table.is_ready(d) {
                                             loop_frame.push_ready(NodeId(ds));
                                         }
                                     }
@@ -593,7 +623,13 @@ impl<S: LockStrategy> Engine<S> {
                         let param_local = NodeId(param_gid.0.wrapping_sub(loop_offset));
                         let consumers = graph.downstream_count(param_gid.0 as usize);
                         loop_frame.set_value(param_local, v.clone(), consumers);
-                        notify_downstream(loop_frame, graph, param_local, param_gid, NodeId(loop_offset));
+                        notify_downstream(
+                            loop_frame,
+                            graph,
+                            param_local,
+                            param_gid,
+                            NodeId(loop_offset),
+                        );
                     }
                 }
             }
@@ -622,15 +658,26 @@ impl<S: LockStrategy> Engine<S> {
                     continue;
                 }
                 if loop_frame.value_table.is_ready(i) {
-                    body_frame.value_table.copy_slot_from(i, &loop_frame.value_table);
+                    body_frame
+                        .value_table
+                        .copy_slot_from(i, &loop_frame.value_table);
                 } else {
                     body_frame.value_table.reset_slot(i);
                 }
             }
             loop_frame.value_table.end_dirty_generation();
         } else {
-            let copy_count = loop_frame.value_table.len().min(body_frame.value_table.len());
-            copy_outer_ready_values(body_frame, loop_frame, copy_count, body_branch_start.0, body_branch_end.0);
+            let copy_count = loop_frame
+                .value_table
+                .len()
+                .min(body_frame.value_table.len());
+            copy_outer_ready_values(
+                body_frame,
+                loop_frame,
+                copy_count,
+                body_branch_start.0,
+                body_branch_end.0,
+            );
             if delta_eligible {
                 // The full reset + full copy above synchronized the frames; start tracking
                 // so the NEXT boundary can take the delta path. Only the loop frame needs
@@ -643,15 +690,18 @@ impl<S: LockStrategy> Engine<S> {
         // E5: when the body has a linearized plan, skip the readiness derivation entirely —
         // the linear runner needs neither pending_inputs nor seeds, and a mid-body launch node
         // rebuilds them on demand (rebuild_linear_bailout).
-        if self.graph.linear_plan(body_frame.subgraph_id.0 as usize).is_some() {
+        if self
+            .graph
+            .linear_plan(body_frame.subgraph_id.0 as usize)
+            .is_some()
+        {
             body_frame.linear_fresh = true;
         } else {
             prepare_fresh_branch(body_frame, &self.graph);
         }
 
         // Rebind the body_sg frame's caller.
-        body_frame.caller =
-            Some((loop_fid, NodeId(return_node.0.wrapping_sub(loop_offset))));
+        body_frame.caller = Some((loop_fid, NodeId(return_node.0.wrapping_sub(loop_offset))));
         // Bug #100: keep the frame chain connected across iterations. The loop frame is
         // in hand here and Box addresses are stable (process_frame reuses the Box), so
         // pointing the body at it is safe; nulling the pointers orphaned the body's
@@ -663,7 +713,6 @@ impl<S: LockStrategy> Engine<S> {
         } else {
             loop_ptr
         };
-
 
         // 5. Reset the loop frame state.
         loop_frame.branch_relays.clear();
@@ -710,8 +759,7 @@ impl<S: LockStrategy> Engine<S> {
         // (call args / phi carries), never re-computed — re-firing their
         // CF_NOOP would overwrite the injected value with VOID.
         let param_end = sg_start.0 + sg.param_count as u32;
-        let is_in_sg =
-            |gid: u32| gid >= param_end && gid < sg_end.0 && !is_nested(gid);
+        let is_in_sg = |gid: u32| gid >= param_end && gid < sg_end.0 && !is_nested(gid);
 
         // DFS-collect all nodes in the cond_node dependency tree that lie inside the loop subgraph.
         //
@@ -731,9 +779,7 @@ impl<S: LockStrategy> Engine<S> {
             }
             cond_nodes.push(gid);
             let node = self.graph.node(gid.0 as usize);
-            let inputs = self
-                .graph
-                .inputs(node.inputs_offset, node.input_count);
+            let inputs = self.graph.inputs(node.inputs_offset, node.input_count);
             for &inp in inputs {
                 stack.push(inp);
             }
@@ -743,9 +789,7 @@ impl<S: LockStrategy> Engine<S> {
         for &gid in &cond_nodes {
             let local = NodeId(gid.0.wrapping_sub(loop_offset));
             let node = self.graph.node(gid.0 as usize);
-            let inputs = self
-                .graph
-                .inputs(node.inputs_offset, node.input_count);
+            let inputs = self.graph.inputs(node.inputs_offset, node.input_count);
 
             // pending = number of inputs within the dependency tree (re-evaluated
             // this iteration) PLUS param-prefix inputs (their completion signal
@@ -830,8 +874,7 @@ impl<S: LockStrategy> Engine<S> {
         };
 
         let frame_fn_id = self.graph.subgraphs[frame.subgraph_id.0 as usize].function_id;
-        let caller_fn_id =
-            self.graph.subgraphs[caller_box.subgraph_id.0 as usize].function_id;
+        let caller_fn_id = self.graph.subgraphs[caller_box.subgraph_id.0 as usize].function_id;
 
         // Cross-function call: do not set frame-chain pointers.
         if caller_fn_id != frame_fn_id {
@@ -846,8 +889,12 @@ impl<S: LockStrategy> Engine<S> {
         // top — O(depth) per frame, O(depth²) for a deep async chain, and
         // wiring parent/root pointers across independent call frames. Only
         // branch-subgraph frames (sg != the function body) get chain pointers.
-        if frame.subgraph_id.0 == frame_fn_id || frame.closure_val.as_ref()
-            .and_then(Value::heap_obj).is_some_and(crate::value::HeapObj::is_detached_closure)
+        if frame.subgraph_id.0 == frame_fn_id
+            || frame
+                .closure_val
+                .as_ref()
+                .and_then(Value::heap_obj)
+                .is_some_and(crate::value::HeapObj::is_detached_closure)
         {
             return;
         }
@@ -859,7 +906,10 @@ impl<S: LockStrategy> Engine<S> {
         let mut root_ptr = caller_ptr;
         let mut current_box = caller_box;
         loop {
-            if current_box.closure_val.as_ref().and_then(Value::heap_obj)
+            if current_box
+                .closure_val
+                .as_ref()
+                .and_then(Value::heap_obj)
                 .is_some_and(crate::value::HeapObj::is_detached_closure)
             {
                 break;

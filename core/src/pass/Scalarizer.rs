@@ -92,15 +92,30 @@ pub enum Sop {
     DerefReadCell { dst: u32, cell: u32 },
     /// Scalar arithmetic/comparison/bitwise/shift op over full-width inputs
     /// (extra effect-chain inputs tolerated). Unary ops ignore `b`.
-    Scalar { dst: u32, a: u32, b: u32, ty: STy, op: SOp, unary: bool },
-    Convert { dst: u32, src: u32, conversion: ScalarConversion },
+    Scalar {
+        dst: u32,
+        a: u32,
+        b: u32,
+        ty: STy,
+        op: SOp,
+        unary: bool,
+    },
+    Convert {
+        dst: u32,
+        src: u32,
+        conversion: ScalarConversion,
+    },
     /// cf=47: slots[dst] = last input's value (VOID when inputless).
     Seq { dst: u32, src: Option<u32> },
     /// cf=29/288: record/Adt/Newtype construction — fields from slots in
     /// input order (mirrors compute_record_construct: all inputs are fields,
     /// shape from the per-node materialized RecordShape). Allocation +
     /// registry registration are real side effects: NEVER dead-code-eliminated.
-    RecordConstruct { dst: u32, shape: std::sync::Arc<crate::value::RecordShape>, srcs: Vec<u32> },
+    RecordConstruct {
+        dst: u32,
+        shape: std::sync::Arc<crate::value::RecordShape>,
+        srcs: Vec<u32>,
+    },
     /// cf=30: by-name field read (mirrors compute_record_field_get exactly:
     /// record_field_get first, heap_obj fallback, FieldError throw).
     FieldGet { dst: u32, src: u32, name: String },
@@ -115,7 +130,12 @@ pub enum Sop {
     ArrayIndex { dst: u32, arr: u32, idx: u32 },
     /// cf=299: in-place array element store (effect; mirrors
     /// compute_array_store via array_store_inplace). Result is VOID.
-    ArrayStore { dst: u32, arr: u32, idx: u32, val: u32 },
+    ArrayStore {
+        dst: u32,
+        arr: u32,
+        idx: u32,
+        val: u32,
+    },
 }
 
 /// An operand reference in the def-use program.
@@ -142,8 +162,17 @@ pub enum OpRef {
 /// resolved away at compile time — an op exists only when it computes or has
 /// an effect, and operands point at their ultimate definitions.
 pub enum DSop {
-    Scalar { a: OpRef, b: OpRef, ty: STy, op: SOp, unary: bool },
-    Convert { src: OpRef, conversion: ScalarConversion },
+    Scalar {
+        a: OpRef,
+        b: OpRef,
+        ty: STy,
+        op: SOp,
+        unary: bool,
+    },
+    Convert {
+        src: OpRef,
+        conversion: ScalarConversion,
+    },
     /// Real (escaping) Cell allocation.
     CellAlloc { src: OpRef },
     /// Real Cell write: cell.set(val); the op's result IS the value.
@@ -151,7 +180,10 @@ pub enum DSop {
     /// Real Cell read: result = cell.get().
     DerefRead { cell: OpRef },
     /// Record construction (allocation + registration are real effects).
-    RecordConstruct { fields: Vec<OpRef>, shape: std::sync::Arc<crate::value::RecordShape> },
+    RecordConstruct {
+        fields: Vec<OpRef>,
+        shape: std::sync::Arc<crate::value::RecordShape>,
+    },
     /// By-name field read (record_field_get semantics).
     FieldGet { src: OpRef, name: String },
     /// Pure value selection (cond ? a : b).
@@ -192,7 +224,6 @@ impl ScalarProg {
         self.ops.len()
     }
 }
-
 
 // =========================================================================
 // SIMD map: `while i < n { out[i] = expr(a[i], b[i], consts...) ; i = i + 1 }`
@@ -244,13 +275,25 @@ pub(crate) fn analyze_simd_map(
     // the devirtualized single-op [Lt{a: Param(cell)}] (the cell is
     // read-only inside the condition program → forwarded to the outer slot).
     let (cond_i_cell, n_ref) = match cond.ops.as_slice() {
-        [DSop::DerefRead { cell }, DSop::Scalar { a, b, ty: STy::I32, op: SOp::Lt, unary: false }] => {
+        [DSop::DerefRead { cell }, DSop::Scalar {
+            a,
+            b,
+            ty: STy::I32,
+            op: SOp::Lt,
+            unary: false,
+        }] => {
             if !matches!(a, OpRef::Op(k) if *k == 0) {
                 return None;
             }
             (*cell, *b)
         }
-        [DSop::Scalar { a, b, ty: STy::I32, op: SOp::Lt, unary: false }] => match a {
+        [DSop::Scalar {
+            a,
+            b,
+            ty: STy::I32,
+            op: SOp::Lt,
+            unary: false,
+        }] => match a {
             OpRef::Param(p) if (*p as usize) >= cond.param_count => (*a, *b),
             _ => return None,
         },
@@ -264,7 +307,10 @@ pub(crate) fn analyze_simd_map(
     // Pre-scan: the increment DerefWrite's value op (index arithmetic).
     let mut increment_val_op: Option<u32> = None;
     for op in body.ops.iter() {
-        if let DSop::DerefWrite { val: OpRef::Op(v), .. } = op {
+        if let DSop::DerefWrite {
+            val: OpRef::Op(v), ..
+        } = op
+        {
             increment_val_op = Some(*v);
         }
     }
@@ -341,7 +387,11 @@ pub(crate) fn analyze_simd_map(
                 }
                 feeds.push(k as u32);
             }
-            DSop::ArrayStore { arr: _, idx, val: _ } => {
+            DSop::ArrayStore {
+                arr: _,
+                idx,
+                val: _,
+            } => {
                 if Some(*idx) != i_ref {
                     return None;
                 }
@@ -350,7 +400,13 @@ pub(crate) fn analyze_simd_map(
                 }
                 store = Some(k as u32);
             }
-            DSop::Scalar { a, b, ty, op, unary } => {
+            DSop::Scalar {
+                a,
+                b,
+                ty,
+                op,
+                unary,
+            } => {
                 // The increment's operand op (index arithmetic, always I32)
                 // is machinery — not part of the VALUE family.
                 if increment_val_op == Some(k as u32) {
@@ -366,8 +422,7 @@ pub(crate) fn analyze_simd_map(
                         }
                         matches!(
                             op,
-                            SOp::Add | SOp::Sub | SOp::Mul
-                                | SOp::BitAnd | SOp::BitOr | SOp::BitXor
+                            SOp::Add | SOp::Sub | SOp::Mul | SOp::BitAnd | SOp::BitOr | SOp::BitXor
                         )
                         // Div/mod and shifts can return ArithmeticError or trap.
                         // A packed operation cannot exit on the first invalid lane.
@@ -441,24 +496,27 @@ pub(crate) fn run_simd_reduction(
     // n / i0 — the same resolutions as the map path.
     let n_val = match &plan.n_ref {
         OpRef::Const(c) => cond.consts[*c as usize].clone(),
-        OpRef::Param(p) if (*p as usize) >= cond.param_count => {
-            cond_outers.get(*p as usize - cond.param_count).cloned().unwrap_or(Value::NULL)
-        }
+        OpRef::Param(p) if (*p as usize) >= cond.param_count => cond_outers
+            .get(*p as usize - cond.param_count)
+            .cloned()
+            .unwrap_or(Value::NULL),
         _ => return false,
     };
     let n = n_val.as_i64();
     let i_val = match &plan.i_ref {
-        OpRef::Param(p) if (*p as usize) >= body.param_count => {
-            body_outers.get(*p as usize - body.param_count).cloned().unwrap_or(Value::NULL)
-        }
+        OpRef::Param(p) if (*p as usize) >= body.param_count => body_outers
+            .get(*p as usize - body.param_count)
+            .cloned()
+            .unwrap_or(Value::NULL),
         _ => return false,
     };
     let i0 = i_val.as_i64();
     // The i CELL (final write).
     let i_cell_val = match &plan.cond_i_cell {
-        OpRef::Param(p) if (*p as usize) >= cond.param_count => {
-            cond_outers.get(*p as usize - cond.param_count).cloned().unwrap_or(Value::NULL)
-        }
+        OpRef::Param(p) if (*p as usize) >= cond.param_count => cond_outers
+            .get(*p as usize - cond.param_count)
+            .cloned()
+            .unwrap_or(Value::NULL),
         _ => return false,
     };
     let i_cell_arc = match &i_cell_val {
@@ -467,12 +525,15 @@ pub(crate) fn run_simd_reduction(
         }
         _ => None,
     };
-    let Some(i_cell_arc) = i_cell_arc else { return false };
+    let Some(i_cell_arc) = i_cell_arc else {
+        return false;
+    };
     // The ACCUMULATOR cell.
     let acc_val = match &acc_cell_ref {
-        OpRef::Param(p) if (*p as usize) >= body.param_count => {
-            body_outers.get(*p as usize - body.param_count).cloned().unwrap_or(Value::NULL)
-        }
+        OpRef::Param(p) if (*p as usize) >= body.param_count => body_outers
+            .get(*p as usize - body.param_count)
+            .cloned()
+            .unwrap_or(Value::NULL),
         _ => return false,
     };
     let acc_arc = match &acc_val {
@@ -530,25 +591,22 @@ pub(crate) fn run_simd_reduction(
 
     // The acc read op evaluates as ZERO inside the contribution.
     let mut acc_vec = wide::i32x8::splat(acc0 as i32);
-    let getlane = |r: &OpRef,
-                   lane: &rustc_hash::FxHashMap<u32, wide::i32x8>|
-     -> Option<wide::i32x8> {
-        match r {
-            OpRef::Op(k) => {
-                if *k == acc_read {
-                    return Some(wide::i32x8::splat(0));
+    let getlane =
+        |r: &OpRef, lane: &rustc_hash::FxHashMap<u32, wide::i32x8>| -> Option<wide::i32x8> {
+            match r {
+                OpRef::Op(k) => {
+                    if *k == acc_read {
+                        return Some(wide::i32x8::splat(0));
+                    }
+                    lane.get(k).copied()
                 }
-                lane.get(k).copied()
+                OpRef::Const(c) => Some(wide::i32x8::splat(body.consts[*c as usize].as_i32())),
+                OpRef::Param(p) if (*p as usize) >= body.param_count => body_outers
+                    .get(*p as usize - body.param_count)
+                    .map(|v| wide::i32x8::splat(v.as_i32())),
+                _ => None,
             }
-            OpRef::Const(c) => {
-                Some(wide::i32x8::splat(body.consts[*c as usize].as_i32()))
-            }
-            OpRef::Param(p) if (*p as usize) >= body.param_count => body_outers
-                .get(*p as usize - body.param_count)
-                .map(|v| wide::i32x8::splat(v.as_i32())),
-            _ => None,
-        }
-    };
+        };
 
     let mut i = i0;
     while i + 8 <= n {
@@ -558,9 +616,15 @@ pub(crate) fn run_simd_reduction(
             let b = bufs[k2];
             lane.insert(
                 f,
-                wide::i32x8::new([
-                    b[base], b[base + 1], b[base + 2], b[base + 3], b[base + 4], b[base + 5],
-                    b[base + 6], b[base + 7],
+                wide::i32x8::from([
+                    b[base],
+                    b[base + 1],
+                    b[base + 2],
+                    b[base + 3],
+                    b[base + 4],
+                    b[base + 5],
+                    b[base + 6],
+                    b[base + 7],
                 ]),
             );
         }
@@ -587,11 +651,9 @@ pub(crate) fn run_simd_reduction(
             }
         }
         // The accumulator write's value = the contribution for these 8.
-        if let Some(DSop::DerefWrite { val, .. }) = body
-            .ops
-            .iter()
-            .find(|o| matches!(o, DSop::DerefWrite { cell, .. } if Some(*cell) == Some(acc_cell_ref)))
-        {
+        if let Some(DSop::DerefWrite { val, .. }) = body.ops.iter().find(
+            |o| matches!(o, DSop::DerefWrite { cell, .. } if Some(*cell) == Some(acc_cell_ref)),
+        ) {
             if let Some(v) = getlane(val, &lane) {
                 acc_vec = acc_vec + v;
             } else {
@@ -620,9 +682,28 @@ pub(crate) fn run_simd_reduction(
             temps.insert(f, feed_vals[k2].clone());
         }
         for &k2 in plan.exprs.iter() {
-            if let DSop::Scalar { a, b, ty, op, unary } = &body.ops[k2 as usize] {
-                let va = temps.get(match a { OpRef::Op(v) => v, _ => &u32::MAX }).cloned().unwrap_or(Value::NULL);
-                let vb = temps.get(match b { OpRef::Op(v) => v, _ => &u32::MAX }).cloned().unwrap_or(Value::NULL);
+            if let DSop::Scalar {
+                a,
+                b,
+                ty,
+                op,
+                unary,
+            } = &body.ops[k2 as usize]
+            {
+                let va = temps
+                    .get(match a {
+                        OpRef::Op(v) => v,
+                        _ => &u32::MAX,
+                    })
+                    .cloned()
+                    .unwrap_or(Value::NULL);
+                let vb = temps
+                    .get(match b {
+                        OpRef::Op(v) => v,
+                        _ => &u32::MAX,
+                    })
+                    .cloned()
+                    .unwrap_or(Value::NULL);
                 let (va, vb) = match (a, b) {
                     (OpRef::Const(c), _) => (body.consts[*c as usize].clone(), vb),
                     (_, OpRef::Const(c)) => (va, body.consts[*c as usize].clone()),
@@ -632,11 +713,9 @@ pub(crate) fn run_simd_reduction(
                 temps.insert(k2, v);
             }
         }
-        if let Some(DSop::DerefWrite { val, .. }) = body
-            .ops
-            .iter()
-            .find(|o| matches!(o, DSop::DerefWrite { cell, .. } if Some(*cell) == Some(acc_cell_ref)))
-        {
+        if let Some(DSop::DerefWrite { val, .. }) = body.ops.iter().find(
+            |o| matches!(o, DSop::DerefWrite { cell, .. } if Some(*cell) == Some(acc_cell_ref)),
+        ) {
             out_val = match val {
                 OpRef::Op(v) => temps.get(v).cloned().unwrap_or(Value::NULL),
                 OpRef::Const(c) => body.consts[*c as usize].clone(),
@@ -696,12 +775,21 @@ fn simd_tail_eval(
     // temps indexed by op index (only feeds/exprs are needed).
     let mut temps: rustc_hash::FxHashMap<u32, Value> = rustc_hash::FxHashMap::default();
     for &f in plan.feeds.iter() {
-        temps.insert(f, feed_vals[plan.feeds.iter().position(|&x| x == f).unwrap()].clone());
+        temps.insert(
+            f,
+            feed_vals[plan.feeds.iter().position(|&x| x == f).unwrap()].clone(),
+        );
     }
     let _ = i;
     for &k in plan.exprs.iter() {
         match &prog.ops[k as usize] {
-            DSop::Scalar { a, b, ty, op, unary } => {
+            DSop::Scalar {
+                a,
+                b,
+                ty,
+                op,
+                unary,
+            } => {
                 let va = fetch_opref(a, &temps, prog);
                 let vb = fetch_opref(b, &temps, prog);
                 let v = exec_scalar_op(*ty, *op, *unary, &va, &vb);
@@ -725,7 +813,6 @@ fn fetch_opref(r: &OpRef, temps: &rustc_hash::FxHashMap<u32, Value>, prog: &Scal
     }
 }
 
-
 /// Executes a recognized map loop lane-packed. Returns false (and does
 /// nothing) when any RUNTIME precondition fails — the caller falls back to
 /// the scalar tight loop.
@@ -747,16 +834,18 @@ pub(crate) fn run_simd_map(
     // Resolve the trip bound and the i cell.
     let n_val = match &plan.n_ref {
         OpRef::Const(c) => cond.consts[*c as usize].clone(),
-        OpRef::Param(p) if (*p as usize) >= cond.param_count => {
-            cond_outers.get(*p as usize - cond.param_count).cloned().unwrap_or(Value::NULL)
-        }
+        OpRef::Param(p) if (*p as usize) >= cond.param_count => cond_outers
+            .get(*p as usize - cond.param_count)
+            .cloned()
+            .unwrap_or(Value::NULL),
         _ => return false,
     };
     let n = n_val.as_i64();
     let i_cell_val = match &plan.cond_i_cell {
-        OpRef::Param(p) if (*p as usize) >= cond.param_count => {
-            cond_outers.get(*p as usize - cond.param_count).cloned().unwrap_or(Value::NULL)
-        }
+        OpRef::Param(p) if (*p as usize) >= cond.param_count => cond_outers
+            .get(*p as usize - cond.param_count)
+            .cloned()
+            .unwrap_or(Value::NULL),
         _ => return false,
     };
     let cell_arc = match &i_cell_val {
@@ -765,7 +854,9 @@ pub(crate) fn run_simd_map(
         }
         _ => None,
     };
-    let Some(cell_arc) = cell_arc else { return false };
+    let Some(cell_arc) = cell_arc else {
+        return false;
+    };
     let i0 = {
         let p = std::sync::Arc::as_ptr(&cell_arc) as *mut HeapObj;
         unsafe {
@@ -800,7 +891,9 @@ pub(crate) fn run_simd_map(
     if feed_arrs.len() != plan.feeds.len() {
         return false;
     }
-    let Some(store_op) = plan.store else { return false };
+    let Some(store_op) = plan.store else {
+        return false;
+    };
     let out_arc = match &body.ops[store_op as usize] {
         DSop::ArrayStore { arr, .. } => match arr {
             OpRef::Param(p) if (*p as usize) >= body.param_count => body_outers
@@ -885,11 +978,17 @@ pub(crate) fn run_simd_map(
 
     match plan.family {
         SimdFamily::I32x8 => {
-            let bufs: Vec<&Vec<i32>> = feed_arrs.iter().map(|a| soa_i32(a)).collect::<Option<Vec<_>>>().unwrap_or_default();
+            let bufs: Vec<&Vec<i32>> = feed_arrs
+                .iter()
+                .map(|a| soa_i32(a))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
             if bufs.len() != feed_arrs.len() {
                 return false;
             }
-            let Some(out_buf) = soa_i32_mut(&out_arc) else { return false };
+            let Some(out_buf) = soa_i32_mut(&out_arc) else {
+                return false;
+            };
             if bufs.iter().any(|b| b.len() < n as usize) || out_buf.len() < n as usize {
                 return false; // OOB possible — scalar path panics correctly
             }
@@ -901,15 +1000,28 @@ pub(crate) fn run_simd_map(
                     rustc_hash::FxHashMap::default();
                 for (k, &f) in plan.feeds.iter().enumerate() {
                     let b = bufs[k];
-                    lane.insert(f, wide::i32x8::new([
-                        b[base], b[base + 1], b[base + 2], b[base + 3],
-                        b[base + 4], b[base + 5], b[base + 6], b[base + 7],
-                    ]));
+                    lane.insert(
+                        f,
+                        wide::i32x8::from([
+                            b[base],
+                            b[base + 1],
+                            b[base + 2],
+                            b[base + 3],
+                            b[base + 4],
+                            b[base + 5],
+                            b[base + 6],
+                            b[base + 7],
+                        ]),
+                    );
                 }
-                let getlane = |r: &OpRef, lane: &rustc_hash::FxHashMap<u32, wide::i32x8>| -> Option<wide::i32x8> {
+                let getlane = |r: &OpRef,
+                               lane: &rustc_hash::FxHashMap<u32, wide::i32x8>|
+                 -> Option<wide::i32x8> {
                     match r {
                         OpRef::Op(k) => lane.get(k).copied(),
-                        OpRef::Const(c) => Some(wide::i32x8::splat(body.consts[*c as usize].as_i32())),
+                        OpRef::Const(c) => {
+                            Some(wide::i32x8::splat(body.consts[*c as usize].as_i32()))
+                        }
                         OpRef::Param(p) if (*p as usize) >= body.param_count => body_outers
                             .get(*p as usize - body.param_count)
                             .map(|v| v.as_i32())
@@ -933,7 +1045,10 @@ pub(crate) fn run_simd_map(
                             SOp::BitAnd => va & vb,
                             SOp::BitOr => va | vb,
                             SOp::BitXor => va ^ vb,
-                            _ => { ok = false; break }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
                         };
                         lane.insert(k, v);
                     }
@@ -962,11 +1077,17 @@ pub(crate) fn run_simd_map(
             }
         }
         SimdFamily::F64x4 => {
-            let bufs: Vec<&Vec<f64>> = feed_arrs.iter().map(|a| soa_f64(a)).collect::<Option<Vec<_>>>().unwrap_or_default();
+            let bufs: Vec<&Vec<f64>> = feed_arrs
+                .iter()
+                .map(|a| soa_f64(a))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
             if bufs.len() != feed_arrs.len() {
                 return false;
             }
-            let Some(out_buf) = soa_f64_mut(&out_arc) else { return false };
+            let Some(out_buf) = soa_f64_mut(&out_arc) else {
+                return false;
+            };
             if bufs.iter().any(|b| b.len() < n as usize) || out_buf.len() < n as usize {
                 return false;
             }
@@ -977,12 +1098,19 @@ pub(crate) fn run_simd_map(
                     rustc_hash::FxHashMap::default();
                 for (k, &f) in plan.feeds.iter().enumerate() {
                     let b = bufs[k];
-                    lane.insert(f, wide::f64x4::new([b[base], b[base + 1], b[base + 2], b[base + 3]]));
+                    lane.insert(
+                        f,
+                        wide::f64x4::from([b[base], b[base + 1], b[base + 2], b[base + 3]]),
+                    );
                 }
-                let getlane = |r: &OpRef, lane: &rustc_hash::FxHashMap<u32, wide::f64x4>| -> Option<wide::f64x4> {
+                let getlane = |r: &OpRef,
+                               lane: &rustc_hash::FxHashMap<u32, wide::f64x4>|
+                 -> Option<wide::f64x4> {
                     match r {
                         OpRef::Op(k) => lane.get(k).copied(),
-                        OpRef::Const(c) => Some(wide::f64x4::splat(body.consts[*c as usize].as_f64())),
+                        OpRef::Const(c) => {
+                            Some(wide::f64x4::splat(body.consts[*c as usize].as_f64()))
+                        }
                         OpRef::Param(p) if (*p as usize) >= body.param_count => body_outers
                             .get(*p as usize - body.param_count)
                             .map(|v| v.as_f64())
@@ -1002,7 +1130,10 @@ pub(crate) fn run_simd_map(
                             SOp::Sub => va - vb,
                             SOp::Mul => va * vb,
                             SOp::Div => va / vb,
-                            _ => { ok = false; break }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
                         };
                         lane.insert(k, v);
                     }
@@ -1062,7 +1193,9 @@ const CF_RECORD_FIELD_GET: u32 = 30;
 pub fn classify_scalar_cf(cf: u32) -> Option<(STy, SOp)> {
     use SOp::*;
     use STy::*;
-    const INT_OPS: [SOp; 12] = [Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr, Neg, BitNot];
+    const INT_OPS: [SOp; 12] = [
+        Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr, Neg, BitNot,
+    ];
     const FLOAT_OPS: [SOp; 6] = [Add, Sub, Mul, Div, Mod, Neg];
     const CMP_OPS: [SOp; 6] = [Eq, Ne, Lt, Gt, Le, Ge];
     let int = match cf {
@@ -1163,83 +1296,87 @@ pub fn exec_scalar_op(ty: STy, op: SOp, unary: bool, a: &Value, b: &Value) -> Va
     /// Integer family: div/mod/shifts are Option kernels (throw on zero
     /// divisor / out-of-range shift); everything else direct.
     macro_rules! int_ty {
-        ($fn_name:ident, $variant:ident, $tyname:ident, $acc:ident, $ctor:ident) => { pastey::paste! {
-            fn $fn_name(op: SOp, unary: bool, a: &Value, b: &Value) -> Value {
-                let a = a.$acc();
-                if unary {
-                    return match op {
-                        SOp::Neg => Value::$ctor(crate::value::[<arith_neg_ $tyname>](a)),
-                        SOp::BitNot => Value::$ctor(crate::value::[<arith_bitnot_ $tyname>](a)),
-                        _ => unreachable!("bad int unary op"),
-                    };
-                }
-                let b_raw = b;
-                let b = b_raw.$acc();
-                match op {
-                    SOp::Add => Value::$ctor(crate::value::[<arith_add_ $tyname>](a, b)),
-                    SOp::Sub => Value::$ctor(crate::value::[<arith_sub_ $tyname>](a, b)),
-                    SOp::Mul => Value::$ctor(crate::value::[<arith_mul_ $tyname>](a, b)),
-                    SOp::Div => match crate::value::[<arith_div_ $tyname>](a, b) {
-                        Some(v) => Value::$ctor(v),
-                        None => crate::ir::Compute::make_arith_throw(
-                            "DivideByZero", "integer divide by zero"),
-                    },
-                    SOp::Mod => match crate::value::[<arith_mod_ $tyname>](a, b) {
-                        Some(v) => Value::$ctor(v),
-                        None => crate::ir::Compute::make_arith_throw(
-                            "DivideByZero", "integer modulo by zero"),
-                    },
-                    SOp::BitAnd => Value::$ctor(crate::value::[<arith_bitand_ $tyname>](a, b)),
-                    SOp::BitOr => Value::$ctor(crate::value::[<arith_bitor_ $tyname>](a, b)),
-                    SOp::BitXor => Value::$ctor(crate::value::[<arith_bitxor_ $tyname>](a, b)),
-                    SOp::Shl => match crate::value::[<arith_shl_ $tyname>](a, b_raw.as_i32()) {
-                        Some(v) => Value::$ctor(v),
-                        None => crate::ir::Compute::make_arith_throw(
-                            "ShiftOutOfRange", "shift amount out of range"),
-                    },
-                    SOp::Shr => match crate::value::[<arith_shr_ $tyname>](a, b_raw.as_i32()) {
-                        Some(v) => Value::$ctor(v),
-                        None => crate::ir::Compute::make_arith_throw(
-                            "ShiftOutOfRange", "shift amount out of range"),
-                    },
-                    SOp::Eq => Value::bool_val(a == b),
-                    SOp::Ne => Value::bool_val(a != b),
-                    SOp::Lt => Value::bool_val(a < b),
-                    SOp::Gt => Value::bool_val(a > b),
-                    SOp::Le => Value::bool_val(a <= b),
-                    SOp::Ge => Value::bool_val(a >= b),
-                    _ => unreachable!("bad int binary op"),
+        ($fn_name:ident, $variant:ident, $tyname:ident, $acc:ident, $ctor:ident) => {
+            pastey::paste! {
+                fn $fn_name(op: SOp, unary: bool, a: &Value, b: &Value) -> Value {
+                    let a = a.$acc();
+                    if unary {
+                        return match op {
+                            SOp::Neg => Value::$ctor(crate::value::[<arith_neg_ $tyname>](a)),
+                            SOp::BitNot => Value::$ctor(crate::value::[<arith_bitnot_ $tyname>](a)),
+                            _ => unreachable!("bad int unary op"),
+                        };
+                    }
+                    let b_raw = b;
+                    let b = b_raw.$acc();
+                    match op {
+                        SOp::Add => Value::$ctor(crate::value::[<arith_add_ $tyname>](a, b)),
+                        SOp::Sub => Value::$ctor(crate::value::[<arith_sub_ $tyname>](a, b)),
+                        SOp::Mul => Value::$ctor(crate::value::[<arith_mul_ $tyname>](a, b)),
+                        SOp::Div => match crate::value::[<arith_div_ $tyname>](a, b) {
+                            Some(v) => Value::$ctor(v),
+                            None => crate::ir::Compute::make_arith_throw(
+                                "DivideByZero", "integer divide by zero"),
+                        },
+                        SOp::Mod => match crate::value::[<arith_mod_ $tyname>](a, b) {
+                            Some(v) => Value::$ctor(v),
+                            None => crate::ir::Compute::make_arith_throw(
+                                "DivideByZero", "integer modulo by zero"),
+                        },
+                        SOp::BitAnd => Value::$ctor(crate::value::[<arith_bitand_ $tyname>](a, b)),
+                        SOp::BitOr => Value::$ctor(crate::value::[<arith_bitor_ $tyname>](a, b)),
+                        SOp::BitXor => Value::$ctor(crate::value::[<arith_bitxor_ $tyname>](a, b)),
+                        SOp::Shl => match crate::value::[<arith_shl_ $tyname>](a, b_raw.as_i32()) {
+                            Some(v) => Value::$ctor(v),
+                            None => crate::ir::Compute::make_arith_throw(
+                                "ShiftOutOfRange", "shift amount out of range"),
+                        },
+                        SOp::Shr => match crate::value::[<arith_shr_ $tyname>](a, b_raw.as_i32()) {
+                            Some(v) => Value::$ctor(v),
+                            None => crate::ir::Compute::make_arith_throw(
+                                "ShiftOutOfRange", "shift amount out of range"),
+                        },
+                        SOp::Eq => Value::bool_val(a == b),
+                        SOp::Ne => Value::bool_val(a != b),
+                        SOp::Lt => Value::bool_val(a < b),
+                        SOp::Gt => Value::bool_val(a > b),
+                        SOp::Le => Value::bool_val(a <= b),
+                        SOp::Ge => Value::bool_val(a >= b),
+                        _ => unreachable!("bad int binary op"),
+                    }
                 }
             }
-        } };
+        };
     }
     macro_rules! float_ty {
-        ($fn_name:ident, $variant:ident, $tyname:ident, $acc:ident, $ctor:ident) => { pastey::paste! {
-            fn $fn_name(op: SOp, unary: bool, a: &Value, b: &Value) -> Value {
-                let a = a.$acc();
-                if unary {
-                    return match op {
-                        SOp::Neg => Value::$ctor(crate::value::[<arith_neg_ $tyname>](a)),
-                        _ => unreachable!("bad float unary op"),
-                    };
-                }
-                let b = b.$acc();
-                match op {
-                    SOp::Add => Value::$ctor(crate::value::[<arith_add_ $tyname>](a, b)),
-                    SOp::Sub => Value::$ctor(crate::value::[<arith_sub_ $tyname>](a, b)),
-                    SOp::Mul => Value::$ctor(crate::value::[<arith_mul_ $tyname>](a, b)),
-                    SOp::Div => Value::$ctor(crate::value::[<arith_div_ $tyname>](a, b)),
-                    SOp::Mod => Value::$ctor(crate::value::[<arith_mod_ $tyname>](a, b)),
-                    SOp::Eq => Value::bool_val(a == b),
-                    SOp::Ne => Value::bool_val(a != b),
-                    SOp::Lt => Value::bool_val(a < b),
-                    SOp::Gt => Value::bool_val(a > b),
-                    SOp::Le => Value::bool_val(a <= b),
-                    SOp::Ge => Value::bool_val(a >= b),
-                    _ => unreachable!("bad float binary op"),
+        ($fn_name:ident, $variant:ident, $tyname:ident, $acc:ident, $ctor:ident) => {
+            pastey::paste! {
+                fn $fn_name(op: SOp, unary: bool, a: &Value, b: &Value) -> Value {
+                    let a = a.$acc();
+                    if unary {
+                        return match op {
+                            SOp::Neg => Value::$ctor(crate::value::[<arith_neg_ $tyname>](a)),
+                            _ => unreachable!("bad float unary op"),
+                        };
+                    }
+                    let b = b.$acc();
+                    match op {
+                        SOp::Add => Value::$ctor(crate::value::[<arith_add_ $tyname>](a, b)),
+                        SOp::Sub => Value::$ctor(crate::value::[<arith_sub_ $tyname>](a, b)),
+                        SOp::Mul => Value::$ctor(crate::value::[<arith_mul_ $tyname>](a, b)),
+                        SOp::Div => Value::$ctor(crate::value::[<arith_div_ $tyname>](a, b)),
+                        SOp::Mod => Value::$ctor(crate::value::[<arith_mod_ $tyname>](a, b)),
+                        SOp::Eq => Value::bool_val(a == b),
+                        SOp::Ne => Value::bool_val(a != b),
+                        SOp::Lt => Value::bool_val(a < b),
+                        SOp::Gt => Value::bool_val(a > b),
+                        SOp::Le => Value::bool_val(a <= b),
+                        SOp::Ge => Value::bool_val(a >= b),
+                        _ => unreachable!("bad float binary op"),
+                    }
                 }
             }
-        } };
+        };
     }
     if ty == STy::Bool {
         let a = a.as_bool();
@@ -1324,11 +1461,15 @@ impl SelectIndex {
         let mut owners = vec![u32::MAX; graph.node_count()];
         for (idx, sg) in graph.subgraphs.iter().enumerate() {
             let (start, end) = sg.node_range;
-            if start.0 >= end.0 { continue; }
+            if start.0 >= end.0 {
+                continue;
+            }
             for owner in &mut owners[start.0 as usize..end.0 as usize] {
                 if let Some(previous) = graph.subgraphs.get(*owner as usize) {
                     let (lo, hi) = previous.node_range;
-                    if hi.0 - lo.0 <= end.0 - start.0 { continue; }
+                    if hi.0 - lo.0 <= end.0 - start.0 {
+                        continue;
+                    }
                 }
                 *owner = idx as u32;
             }
@@ -1336,7 +1477,9 @@ impl SelectIndex {
         let mut launchers = rustc_hash::FxHashMap::default();
         for gate in graph.gate_branches.iter().flatten() {
             for (_, target, params) in &gate.branches {
-                launchers.entry(target.0).or_insert_with(|| params.iter().map(|p| p.0).collect());
+                launchers
+                    .entry(target.0)
+                    .or_insert_with(|| params.iter().map(|p| p.0).collect());
             }
         }
         Self { owners, launchers }
@@ -1355,9 +1498,16 @@ pub(crate) fn build_scalar_prog(
         return None;
     }
     let ret = graph.subgraphs[sg_id.0 as usize].return_node;
-    build_scalar_prog_for_ex(graph, sg_id, plan, ret, &[], &rustc_hash::FxHashMap::default(), select_index)
+    build_scalar_prog_for_ex(
+        graph,
+        sg_id,
+        plan,
+        ret,
+        &[],
+        &rustc_hash::FxHashMap::default(),
+        select_index,
+    )
 }
-
 
 /// Select pre-expansion: walks the plan; every Gate whose shape is a PURE
 /// VALUE SELECTION gets its else-chain recursively inlined.
@@ -1379,7 +1529,11 @@ fn expand_selects(
     sg_id: SubGraphId,
     plan: &[NodeId],
     select_index: &std::cell::OnceCell<SelectIndex>,
-) -> Option<(Vec<NodeId>, rustc_hash::FxHashMap<u32, (u32, u32, u32)>, rustc_hash::FxHashMap<u32, u32>)> {
+) -> Option<(
+    Vec<NodeId>,
+    rustc_hash::FxHashMap<u32, (u32, u32, u32)>,
+    rustc_hash::FxHashMap<u32, u32>,
+)> {
     use rustc_hash::FxHashMap;
 
     let mut has_gate = false;
@@ -1410,13 +1564,19 @@ fn expand_selects(
                 return gid;
             }
             let owner = index.owners[gid as usize];
-            let Some(osg) = graph.subgraphs.get(owner as usize) else { return gid };
+            let Some(osg) = graph.subgraphs.get(owner as usize) else {
+                return gid;
+            };
             let pidx = gid.wrapping_sub(osg.node_range.0 .0);
             if pidx >= osg.param_count as u32 {
                 return gid;
             }
-            let Some(params) = launcher.get(&owner) else { return gid };
-            let Some(nx) = params.get(pidx as usize) else { return gid };
+            let Some(params) = launcher.get(&owner) else {
+                return gid;
+            };
+            let Some(nx) = params.get(pidx as usize) else {
+                return gid;
+            };
             if *nx == gid {
                 return gid;
             }
@@ -1429,7 +1589,10 @@ fn expand_selects(
     // does the per-node classification (a bail there reverts everything).
     let arm_ok = |sidx: usize| -> bool {
         let s = &graph.subgraphs[sidx];
-        !s.has_suspend && s.event_source_decls.is_empty() && s.defer_table.is_empty() && s.nested_ranges.is_empty()
+        !s.has_suspend
+            && s.event_source_decls.is_empty()
+            && s.defer_table.is_empty()
+            && s.nested_ranges.is_empty()
     };
 
     // Resolve a sg's return VALUE node (through SEQ forwards).
@@ -1556,7 +1719,18 @@ fn expand_selects(
         let fval = match next_gate {
             Some(ng) => {
                 inline_arm(fsg_i, &fparams, nodes, param_src, launcher)?;
-                expand_gate(graph, ng, nodes, gate_info, param_src, arm_ok, ret_value, depth + 1, launcher, resolve_ph)?;
+                expand_gate(
+                    graph,
+                    ng,
+                    nodes,
+                    gate_info,
+                    param_src,
+                    arm_ok,
+                    ret_value,
+                    depth + 1,
+                    launcher,
+                    resolve_ph,
+                )?;
                 ng
             }
             None => {
@@ -1679,7 +1853,15 @@ pub(crate) fn build_scalar_prog_for(
     return_node: NodeId,
     select_index: &std::cell::OnceCell<SelectIndex>,
 ) -> Option<std::sync::Arc<ScalarProg>> {
-    build_scalar_prog_for_ex(graph, sg_id, plan, return_node, &[], &rustc_hash::FxHashMap::default(), select_index)
+    build_scalar_prog_for_ex(
+        graph,
+        sg_id,
+        plan,
+        return_node,
+        &[],
+        &rustc_hash::FxHashMap::default(),
+        select_index,
+    )
 }
 
 /// `export_slots`: sg-local slots whose per-iteration values the caller needs
@@ -1711,8 +1893,7 @@ pub(crate) fn build_scalar_prog_for_ex(
     // the selected path. Original-plan nodes are exempt (they execute anyway
     // in order; the normal classification still gates them).
     if !gate_info.is_empty() {
-        let in_plan: rustc_hash::FxHashSet<u32> =
-            plan.iter().map(|g| g.0).collect();
+        let in_plan: rustc_hash::FxHashSet<u32> = plan.iter().map(|g| g.0).collect();
         for &g in node_list.iter() {
             if in_plan.contains(&g.0) {
                 continue;
@@ -1945,18 +2126,34 @@ pub(crate) fn build_scalar_prog_for_ex(
     let total = slot_count + outer_count;
     let ops = optimize_sops_ex(ops, param_count, total, return_slot, export_slots);
 
-    let (dops, consts, return_ref, slot_ops) =
-        lower_to_def_use_ex(ops, param_count, slot_count, outer_count, return_slot, undef_remap);
+    let (dops, consts, return_ref, slot_ops) = lower_to_def_use_ex(
+        ops,
+        param_count,
+        slot_count,
+        outer_count,
+        return_slot,
+        undef_remap,
+    );
     // The graph executor forces lazy cast operands. Only bypass it when the
     // producer proves the operand is already evaluated. A cast of a parameter,
     // for example, must still be able to execute the caller's thunk.
     for op in &dops {
-        if let DSop::Convert { src, conversion: ScalarConversion::Cast(_) } = op {
+        if let DSop::Convert {
+            src,
+            conversion: ScalarConversion::Cast(_),
+        } = op
+        {
             match src {
                 OpRef::Const(_) => {}
-                OpRef::Op(i) if matches!(&dops[*i as usize],
-                    DSop::Convert { .. } | DSop::Scalar { op: SOp::Add | SOp::Sub | SOp::Mul, .. }
-                ) => {}
+                OpRef::Op(i)
+                    if matches!(
+                        &dops[*i as usize],
+                        DSop::Convert { .. }
+                            | DSop::Scalar {
+                                op: SOp::Add | SOp::Sub | SOp::Mul,
+                                ..
+                            }
+                    ) => {}
                 _ => return None,
             }
         }
@@ -2060,10 +2257,16 @@ pub(crate) fn build_cond_with_body(
         };
         for op in probe.ops.iter() {
             match op {
-                DSop::Scalar { a, b, .. } => { note(a, &mut undef); note(b, &mut undef); }
+                DSop::Scalar { a, b, .. } => {
+                    note(a, &mut undef);
+                    note(b, &mut undef);
+                }
                 DSop::CellAlloc { src } => note(src, &mut undef),
                 DSop::Convert { src, .. } => note(src, &mut undef),
-                DSop::DerefWrite { cell, val } => { note(cell, &mut undef); note(val, &mut undef); }
+                DSop::DerefWrite { cell, val } => {
+                    note(cell, &mut undef);
+                    note(val, &mut undef);
+                }
                 DSop::DerefRead { cell } => note(cell, &mut undef),
                 DSop::RecordConstruct { fields, .. } => {
                     fields.iter().for_each(|f| note(f, &mut undef))
@@ -2082,7 +2285,7 @@ pub(crate) fn build_cond_with_body(
                     note(arr, &mut undef);
                     note(idx, &mut undef);
                     note(val, &mut undef);
-                },
+                }
             }
         }
         note(&probe.return_ref, &mut undef);
@@ -2132,7 +2335,15 @@ pub(crate) fn build_cond_with_body(
             cond_exports.push(local);
         }
     }
-    let cprog = build_scalar_prog_for_ex(graph, sg_id, &tree, cond, &cond_exports, &remap, select_index)?;
+    let cprog = build_scalar_prog_for_ex(
+        graph,
+        sg_id,
+        &tree,
+        cond,
+        &cond_exports,
+        &remap,
+        select_index,
+    )?;
     let _ = &plan;
     Some((cprog, body))
 }
@@ -2224,7 +2435,10 @@ pub fn lower_to_def_use_ex(
                 consts.push(Value::VOID);
                 slot_def[dst as usize] = Some(Binding::Const(idx));
             }
-            Sop::Seq { dst, src: Some(src) } => {
+            Sop::Seq {
+                dst,
+                src: Some(src),
+            } => {
                 slot_def[dst as usize] = slot_def[src as usize].clone();
             }
             Sop::Seq { dst, src: None } => {
@@ -2232,11 +2446,24 @@ pub fn lower_to_def_use_ex(
                 consts.push(Value::VOID);
                 slot_def[dst as usize] = Some(Binding::Const(idx));
             }
-            Sop::Scalar { dst, a, b, ty, op, unary } => {
+            Sop::Scalar {
+                dst,
+                a,
+                b,
+                ty,
+                op,
+                unary,
+            } => {
                 let ra = as_ref(&slot_def[a as usize], a);
                 let rb = as_ref(&slot_def[b as usize], b);
                 let idx = dops.len() as u32;
-                dops.push(DSop::Scalar { a: ra, b: rb, ty, op, unary });
+                dops.push(DSop::Scalar {
+                    a: ra,
+                    b: rb,
+                    ty,
+                    op,
+                    unary,
+                });
                 slot_def[dst as usize] = Some(Binding::Op(idx));
             }
             Sop::CellAlloc { dst, src } => {
@@ -2245,7 +2472,11 @@ pub fn lower_to_def_use_ex(
                 dops.push(DSop::CellAlloc { src: rsrc });
                 slot_def[dst as usize] = Some(Binding::Op(idx));
             }
-            Sop::Convert { dst, src, conversion } => {
+            Sop::Convert {
+                dst,
+                src,
+                conversion,
+            } => {
                 let src = as_ref(&slot_def[src as usize], src);
                 slot_def[dst as usize] = Some(Binding::Op(dops.len() as u32));
                 dops.push(DSop::Convert { src, conversion });
@@ -2254,7 +2485,10 @@ pub fn lower_to_def_use_ex(
                 let rcell = as_ref(&slot_def[cell as usize], cell);
                 let rval = as_ref(&slot_def[val as usize], val);
                 let idx = dops.len() as u32;
-                dops.push(DSop::DerefWrite { cell: rcell, val: rval });
+                dops.push(DSop::DerefWrite {
+                    cell: rcell,
+                    val: rval,
+                });
                 // The write op's result IS the written value.
                 slot_def[dst as usize] = Some(Binding::Op(idx));
             }
@@ -2295,7 +2529,11 @@ pub fn lower_to_def_use_ex(
                     continue;
                 }
                 let idx = dops.len() as u32;
-                dops.push(DSop::Select { cond: rc, a: ra, b: rb });
+                dops.push(DSop::Select {
+                    cond: rc,
+                    a: ra,
+                    b: rb,
+                });
                 slot_def[dst as usize] = Some(Binding::Op(idx));
             }
             Sop::ArrayIndex { dst, arr, idx } => {
@@ -2310,12 +2548,19 @@ pub fn lower_to_def_use_ex(
                 let ri = as_ref(&slot_def[idx as usize], idx);
                 let rv = as_ref(&slot_def[val as usize], val);
                 let k = dops.len() as u32;
-                dops.push(DSop::ArrayStore { arr: ra, idx: ri, val: rv });
+                dops.push(DSop::ArrayStore {
+                    arr: ra,
+                    idx: ri,
+                    val: rv,
+                });
                 slot_def[dst as usize] = Some(Binding::Op(k));
             }
         }
     }
-    let return_ref = as_ref(&slot_def[return_slot.min(total.saturating_sub(1) as u32) as usize], return_slot);
+    let return_ref = as_ref(
+        &slot_def[return_slot.min(total.saturating_sub(1) as u32) as usize],
+        return_slot,
+    );
     let slot_ops: Vec<Option<u32>> = slot_def
         .iter()
         .map(|b| match b {
@@ -2336,11 +2581,22 @@ pub fn lower_to_def_use_ex(
 ///    Escaping cells keep the real-object semantics.
 /// 2. Liveness DCE: ops whose destination is never read (and is not the
 ///    return slot) are dropped — typically thousands of seq/noop chain ops.
-pub fn optimize_sops(ops: Vec<Sop>, param_count: usize, slot_count: usize, return_slot: u32) -> Vec<Sop> {
+pub fn optimize_sops(
+    ops: Vec<Sop>,
+    param_count: usize,
+    slot_count: usize,
+    return_slot: u32,
+) -> Vec<Sop> {
     optimize_sops_ex(ops, param_count, slot_count, return_slot, &[])
 }
 
-pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, return_slot: u32, export_slots: &[u32]) -> Vec<Sop> {
+pub fn optimize_sops_ex(
+    ops: Vec<Sop>,
+    param_count: usize,
+    slot_count: usize,
+    return_slot: u32,
+    export_slots: &[u32],
+) -> Vec<Sop> {
     // ── Escape-analysis layer 0: field forwarding ──
     // A FieldGet whose operand resolves (through Seq forwards) to a
     // RecordConstruct IN THIS PROGRAM forwards to the construct's field
@@ -2352,8 +2608,7 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
     // vanish — zero-copy layer-0 without frame plumbing).
     let ops = if ops.iter().any(|op| matches!(op, Sop::FieldGet { .. })) {
         // def map: dst slot → defining op (index), precomputed once.
-        let mut def_by_slot: rustc_hash::FxHashMap<u32, usize> =
-            rustc_hash::FxHashMap::default();
+        let mut def_by_slot: rustc_hash::FxHashMap<u32, usize> = rustc_hash::FxHashMap::default();
         for (i, op) in ops.iter().enumerate() {
             let dst = match op {
                 Sop::Const { dst, .. }
@@ -2372,7 +2627,10 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
             };
             def_by_slot.insert(dst, i);
         }
-        let resolve_seq = |mut slot: u32, def: &rustc_hash::FxHashMap<u32, usize>, ops: &[Sop]| -> Option<usize> {
+        let resolve_seq = |mut slot: u32,
+                           def: &rustc_hash::FxHashMap<u32, usize>,
+                           ops: &[Sop]|
+         -> Option<usize> {
             for _ in 0..16 {
                 let i = *def.get(&slot)?;
                 match &ops[i] {
@@ -2388,22 +2646,33 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
                 Sop::FieldGet { dst, src, name } => (*dst, *src, name.clone()),
                 _ => continue,
             };
-            let Some(di) = resolve_seq(src, &def_by_slot, &rewritten) else { continue };
+            let Some(di) = resolve_seq(src, &def_by_slot, &rewritten) else {
+                continue;
+            };
             let (src, pack) = match &rewritten[di] {
-                Sop::RecordConstruct { srcs, shape, .. } => match shape
-                    .field_names
-                    .position(&name)
+                Sop::RecordConstruct { srcs, shape, .. } => match shape.field_names.position(&name)
                 {
-                    Some(j) if j < srcs.len() && j < shape.field_packs.len() => (srcs[j], shape.field_packs[j]),
+                    Some(j) if j < srcs.len() && j < shape.field_packs.len() => {
+                        (srcs[j], shape.field_packs[j])
+                    }
                     _ => continue,
                 },
                 _ => continue,
             };
             rewritten[wi] = if pack == crate::value::PACK_VALUE_SLOT {
-                Sop::Seq { dst, src: Some(src) }
+                Sop::Seq {
+                    dst,
+                    src: Some(src),
+                }
             } else if let Ok(tag) = ValueTag::try_from(pack) {
-                if !tag.is_scalar() { continue; }
-                Sop::Convert { dst, src, conversion: ScalarConversion::PackedField(tag) }
+                if !tag.is_scalar() {
+                    continue;
+                }
+                Sop::Convert {
+                    dst,
+                    src,
+                    conversion: ScalarConversion::PackedField(tag),
+                }
             } else {
                 continue;
             };
@@ -2430,14 +2699,20 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
     for op in &ops {
         let mut mark = |slot: u32| escapes[slot as usize] = true;
         match op {
-            Sop::Void { .. } | Sop::Const { .. }
-            | Sop::DerefReadCell { .. } | Sop::DerefWriteCell { .. } => {}
-            Sop::CellAlloc { src, .. } | Sop::FieldGet { src, .. }
-            | Sop::Convert { src, .. } | Sop::Seq { src: Some(src), .. } => mark(*src),
+            Sop::Void { .. }
+            | Sop::Const { .. }
+            | Sop::DerefReadCell { .. }
+            | Sop::DerefWriteCell { .. } => {}
+            Sop::CellAlloc { src, .. }
+            | Sop::FieldGet { src, .. }
+            | Sop::Convert { src, .. }
+            | Sop::Seq { src: Some(src), .. } => mark(*src),
             Sop::Seq { src: None, .. } => {}
             Sop::Scalar { a, b, unary, .. } => {
                 mark(*a);
-                if !unary { mark(*b); }
+                if !unary {
+                    mark(*b);
+                }
             }
             Sop::RecordConstruct { srcs, .. } => srcs.iter().copied().for_each(mark),
             Sop::Select { cond, a, b, .. } => [*cond, *a, *b].into_iter().for_each(mark),
@@ -2454,12 +2729,24 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
     let mut prog = Vec::with_capacity(ops.len());
     for op in ops {
         let op = match op {
-            Sop::CellAlloc { dst, src } if devirt(dst) => Sop::Seq { dst, src: Some(src) },
+            Sop::CellAlloc { dst, src } if devirt(dst) => Sop::Seq {
+                dst,
+                src: Some(src),
+            },
             Sop::DerefWriteCell { dst, cell, val } if devirt(cell) => {
-                prog.push(Sop::Seq { dst: cell, src: Some(val) });
-                Sop::Seq { dst, src: Some(val) }
+                prog.push(Sop::Seq {
+                    dst: cell,
+                    src: Some(val),
+                });
+                Sop::Seq {
+                    dst,
+                    src: Some(val),
+                }
             }
-            Sop::DerefReadCell { dst, cell } if devirt(cell) => Sop::Seq { dst, src: Some(cell) },
+            Sop::DerefReadCell { dst, cell } if devirt(cell) => Sop::Seq {
+                dst,
+                src: Some(cell),
+            },
             other => other,
         };
         prog.push(op);
@@ -2504,9 +2791,15 @@ pub fn optimize_sops_ex(ops: Vec<Sop>, param_count: usize, slot_count: usize, re
         // has no observer (the chain never escapes this program), so dead
         // constructs drop like pure ops — inlined select arms rely on this
         // (the unselected construct chains vanish entirely).
-        let effectful =
-            matches!(op, Sop::DerefWriteCell { .. } | Sop::ArrayStore { .. }
-                | Sop::Convert { conversion: ScalarConversion::Cast(_), .. });
+        let effectful = matches!(
+            op,
+            Sop::DerefWriteCell { .. }
+                | Sop::ArrayStore { .. }
+                | Sop::Convert {
+                    conversion: ScalarConversion::Cast(_),
+                    ..
+                }
+        );
         if !live[dst as usize] && !effectful {
             continue;
         }
@@ -2615,8 +2908,11 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
                 if p < prog.param_count {
                     args.get(p).unwrap_or(&Value::NULL)
                 } else {
-                    prog.outer_gids.get(p - prog.param_count)
-                        .map_or(&Value::NULL, |&gid| frame.get_value_by_global_ref(NodeId(gid)))
+                    prog.outer_gids
+                        .get(p - prog.param_count)
+                        .map_or(&Value::NULL, |&gid| {
+                            frame.get_value_by_global_ref(NodeId(gid))
+                        })
                 }
             }
         }
@@ -2624,7 +2920,14 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
     // A common loop condition is one cell read followed by a comparison.
     // Its producer fits in a local value; exports can read the two results
     // directly. Read the cell anew on each call (the body can alias it).
-    if let [DSop::DerefRead { cell }, DSop::Scalar { a: OpRef::Op(0), b, ty, op, unary: false }] = prog.ops.as_slice() {
+    if let [DSop::DerefRead { cell }, DSop::Scalar {
+        a: OpRef::Op(0),
+        b,
+        ty,
+        op,
+        unary: false,
+    }] = prog.ops.as_slice()
+    {
         if prog.return_ref == OpRef::Op(1) {
             temps.clear();
             let source = fetch(cell, &[], prog, args, frame, body_exports);
@@ -2632,7 +2935,14 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
                 Some(crate::value::HeapObj::Cell(c)) => c.get(),
                 _ => source.clone(),
             };
-            let rhs = fetch(b, std::slice::from_ref(&value), prog, args, frame, body_exports);
+            let rhs = fetch(
+                b,
+                std::slice::from_ref(&value),
+                prog,
+                args,
+                frame,
+                body_exports,
+            );
             let result = match (ty, op) {
                 (STy::I32, SOp::Lt) => Value::bool_val(value.as_i32() < rhs.as_i32()),
                 (STy::I64, SOp::Lt) => Value::bool_val(value.as_i64() < rhs.as_i64()),
@@ -2640,7 +2950,11 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
             };
             if let Some(out) = export_out {
                 for &(_, index) in &prog.exports {
-                    out.push(if index == 0 { value.clone() } else { result.clone() });
+                    out.push(if index == 0 {
+                        value.clone()
+                    } else {
+                        result.clone()
+                    });
                 }
             }
             return result;
@@ -2649,7 +2963,13 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
     temps.clear();
     for op in &prog.ops {
         let v = match op {
-            DSop::Scalar { a, b, ty, op, unary } => {
+            DSop::Scalar {
+                a,
+                b,
+                ty,
+                op,
+                unary,
+            } => {
                 let va = fetch(a, &temps, prog, args, frame, body_exports);
                 let vb = fetch(b, &temps, prog, args, frame, body_exports);
                 exec_scalar_op(*ty, *op, *unary, va, vb)
@@ -2686,9 +3006,9 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
             DSop::RecordConstruct { fields, shape } => {
                 // Mirrors compute_record_construct: fields in input
                 // order, written straight into the block tail.
-                let vals = fields.iter().map(|f| {
-                    fetch(f, &temps, prog, args, frame, body_exports).clone()
-                });
+                let vals = fields
+                    .iter()
+                    .map(|f| fetch(f, &temps, prog, args, frame, body_exports).clone());
                 Value::Record(crate::value::RecordRef::new_from_iter(shape.clone(), vals))
             }
             DSop::Select { cond, a, b } => {
@@ -2711,11 +3031,9 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
                     })
                 } else {
                     match rv.heap_obj() {
-                        Some(crate::value::HeapObj::Array(a)) => {
-                            a.get(i).unwrap_or_else(|| {
-                                panic!("index {} out of bounds (len {})", i, a.len())
-                            })
-                        }
+                        Some(crate::value::HeapObj::Array(a)) => a.get(i).unwrap_or_else(|| {
+                            panic!("index {} out of bounds (len {})", i, a.len())
+                        }),
                         _ => panic!("index on non-indexable type"),
                     }
                 }
@@ -2723,8 +3041,7 @@ pub(crate) fn run_scalar_prog_ex_with_temps(
             DSop::ArrayStore { arr, idx, val } => {
                 let av = fetch(arr, &temps, prog, args, frame, body_exports);
                 let iv = fetch(idx, &temps, prog, args, frame, body_exports);
-                let vv =
-                    fetch(val, &temps, prog, args, frame, body_exports).clone();
+                let vv = fetch(val, &temps, prog, args, frame, body_exports).clone();
                 if let Value::Ref(arc) = av {
                     crate::ir::Compute::array_store_inplace(arc, iv.as_usize(), &vv);
                 }

@@ -1,5 +1,5 @@
 import backend.Llvm
-import types.Ty
+import types.Ty.{Ty, TBool, TI32, TI64, TI8, TU64}
 import std.collections.Map
 import backend.Target.{current_module}
 import backend.layout.Aggregate.{str_layout}

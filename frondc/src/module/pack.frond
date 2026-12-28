@@ -1,5 +1,8 @@
 // Module loading, project-manifest parsing, and standard-library path definitions.
 pub pack StdPaths
+pub pack Strings
+pub pack RuntimeSources
+pub pack RuntimeAbiBuild
 pub pack Toml
 pub pack Loader
 pub pack Manifest

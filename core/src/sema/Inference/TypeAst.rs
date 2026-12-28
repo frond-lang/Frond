@@ -6,10 +6,113 @@
 // Adds InferContext methods ported from `src/sema/type_check.zig` and `throw_check.zig`.
 // =========================================================================
 
-
 use super::*;
 
 impl<'a> InferContext<'a> {
+    // Source spellings must resolve through the caller's bindings. Internally
+    // stored field signatures already carry their defining module's keys.
+    pub(super) fn type_is_in_scope(&self, name: &str) -> bool {
+        let sema = &*self.sema_result;
+        let caller = &sema.current_module_name;
+        if name_to_concrete(name).is_some() || is_builtin_generic_type(name)
+            || name == crate::types::NAME_LIB
+            || caller.starts_with("std/") || caller.starts_with("builtin/")
+            || caller.starts_with("runtime/abi/") || caller.is_empty()
+        {
+            return true;
+        }
+        let canonical = sema.resolve_type_key(name);
+        let owner = sema.type_def_owner(&canonical)
+            .or_else(|| sema.trait_def_owner(&sema.resolve_trait_key(name)));
+        let Some(owner) = owner else {
+            // A loaded user's type is stored under its canonical key. An
+            // unbound short spelling must not become a fresh placeholder.
+            return !name.contains('.') && !sema.type_defs.values().any(|t|
+                t.name.rsplit_once('.').is_some_and(|(_, tail)| tail == name))
+                && !sema.trait_defs.values().any(|t|
+                    t.name.rsplit_once('.').is_some_and(|(_, tail)| tail == name));
+        };
+        if owner == caller {
+            return true;
+        }
+        let Some(path) = module_logical_path(owner) else { return false };
+        let member = canonical.rsplit('.').next().unwrap_or(&canonical);
+        if !name.contains('.') {
+            if crate::module::StdlibEmbed::PRELUDE_FILES.iter().any(|(key, _)| *key == owner) {
+                return true;
+            }
+            if sema.explicit_type_aliases.get(caller).is_some_and(|aliases| aliases.contains_key(name)) {
+                return true;
+            }
+        }
+        let (first, suffix) = name.split_once('.').unwrap_or((name, ""));
+        let Some(base) = sema.module_aliases.get(caller).and_then(|aliases| aliases.get(first)) else {
+            return false;
+        };
+        let qualified = if suffix.is_empty() { base.clone() } else { format!("{base}.{suffix}") };
+        qualified == format!("{path}.{member}")
+            || (qualified == path && path.rsplit('.').next() == Some(member))
+    }
+
+    fn type_name_is_publicly_accessible(&self, canonical: &str, is_trait: bool) -> bool {
+        let caller = if self.current_module_name.is_empty() {
+            self.sema_result.current_module_name.as_str()
+        } else {
+            self.current_module_name.as_str()
+        };
+        if caller.starts_with("std/")
+            || caller.starts_with("builtin/")
+            || caller.starts_with("runtime/abi/")
+        {
+            return true;
+        }
+        let owner = if is_trait {
+            self.sema_result.trait_def_owner(canonical)
+        } else {
+            self.sema_result.type_def_owner(canonical)
+        };
+        let Some(owner) = owner else {
+            return true;
+        };
+        if owner == caller {
+            return true;
+        }
+        let Some(owner_path) = crate::sema::Sema::module_logical_path(owner) else {
+            return true;
+        };
+        let public_module = crate::sema::Sema::module_path_is_public(self.sema_result, &owner_path);
+        let member = canonical.rsplit('.').next().unwrap_or(canonical);
+        let exports = if is_trait {
+            &self.sema_result.public_module_traits
+        } else {
+            &self.sema_result.public_module_types
+        };
+        public_module && exports.get(&owner_path).is_some_and(|names| names.contains(member))
+    }
+
+    // Bounds and parent clauses store names directly, outside TypeNode.
+    pub(super) fn check_bound_visibility(
+        &mut self,
+        bound: &crate::ast::Ast::TraitBound<'_>,
+        ast: &AstArena<'_>,
+        span: crate::ast::Ast::Span,
+    ) {
+        if self.is_compiler_module() { return; }
+        let name = bound.trait_name;
+        let is_trait = self.sema_result.is_trait_annotation(name);
+        let canonical = if is_trait { self.sema_result.resolve_trait_key(name) }
+            else { self.sema_result.resolve_type_key(name) };
+        if !self.type_is_in_scope(name) || !self.type_name_is_publicly_accessible(&canonical, is_trait) {
+            self.add_error_at(
+                &format!("bound '{}' is private or not exported in this scope", name),
+                span.line, span.column,
+            );
+        }
+        for arg in &bound.type_args {
+            self.type_from_ast(*arg, ast);
+        }
+    }
+
     /// Resolves an AST TypeNode to a TypeHandle (convenience overload, with no type-parameter map).
     pub fn type_from_ast(&mut self, type_ref: AstTypeRef, ast: &AstArena<'_>) -> TypeHandle {
         let empty = FxHashMap::default();
@@ -26,6 +129,7 @@ impl<'a> InferContext<'a> {
         name: &str,
         type_param_map: &FxHashMap<String, TypeHandle>,
         visiting: &mut FxHashSet<String>,
+        span: crate::ast::Ast::Span,
     ) -> TypeHandle {
         // 1. Type-parameter map.
         if let Some(ty) = type_param_map.get(name) {
@@ -45,11 +149,29 @@ impl<'a> InferContext<'a> {
         }
         if self.sema_result.is_trait_annotation(name) {
             let canonical = self.sema_result.resolve_trait_key(name);
+            if !self.type_name_is_publicly_accessible(&canonical, true) {
+                self.add_error_at(
+                    &format!("trait '{}' is private or not exported", name),
+                    span.line,
+                    span.column,
+                );
+                visiting.remove(canonical.as_str());
+                return self.arena.make(Type::Unknown);
+            }
             return self.arena.make_trait(canonical.into(), Box::new([]));
         }
         // Module-scoped canonical key: own module shadows std, imports follow,
         // std bare keys then unique user fallbacks (resolve_type_key).
         let canonical = self.sema_result.resolve_type_key(name);
+        if !self.type_name_is_publicly_accessible(&canonical, false) {
+            self.add_error_at(
+                &format!("type '{}' is private or not exported", name),
+                span.line,
+                span.column,
+            );
+            visiting.remove(canonical.as_str());
+            return self.arena.make(Type::Unknown);
+        }
         // Alias cycle detection.
         if visiting.contains(canonical.as_str()) {
             return self.arena.make_adt(canonical.into(), Box::new([]));
@@ -62,7 +184,13 @@ impl<'a> InferContext<'a> {
             .sema_result
             .get_type_def(&canonical)
             .filter(|td| td.kind == TypeDefKind::Alias)
-            .map(|td| (td.target_type, td.target_type_name.as_deref().map(String::from), td.type_params.len()));
+            .map(|td| {
+                (
+                    td.target_type,
+                    td.target_type_name.as_deref().map(String::from),
+                    td.type_params.len(),
+                )
+            });
         if let Some((alias_target_ty, alias_target_name, param_count)) = alias_info {
             if param_count > 0 {
                 // A GENERIC alias must be applied, not used bare — the stored
@@ -80,7 +208,7 @@ impl<'a> InferContext<'a> {
                 return inner_ty;
             }
             if let Some(target_name) = alias_target_name {
-                let result = self.resolve_name_to_type(&target_name, type_param_map, visiting);
+                let result = self.resolve_name_to_type(&target_name, type_param_map, visiting, span);
                 visiting.remove(canonical.as_str());
                 return result;
             }
@@ -122,34 +250,43 @@ impl<'a> InferContext<'a> {
         type_param_map: &FxHashMap<String, TypeHandle>,
     ) -> TypeHandle {
         let tn = &ast.ty(type_ref).node;
+        if let TypeNode::Named { name } | TypeNode::Generic { name, .. } = tn {
+            // Diagnose nonexistent qualified types separately from known
+            // declarations that the current module did not import.
+            if name.contains('.') && !self.known_qualified(name) {
+                let span = ast.ty(type_ref).span;
+                self.add_error_at(
+                    &format!("unknown type '{}': no module of that name is imported or loaded", name),
+                    span.line, span.column,
+                );
+                return self.arena.make(Type::Unknown);
+            }
+            if !type_param_map.contains_key(*name) && self.lookup_type_binding(name).is_none()
+                && !self.type_is_in_scope(name)
+            {
+                let span = ast.ty(type_ref).span;
+                self.add_error_at(
+                    &format!("type '{}' is not in scope: import its module or select the type explicitly", name),
+                    span.line, span.column,
+                );
+                return self.arena.make(Type::Unknown);
+            }
+        }
         match tn {
             TypeNode::Named { name } => {
-                // Qualified spelling sanity gate: unlike bare names (which
-                // fall through to an Adt for forward-reference recovery), a
-                // dotted path that maps to no module and no definition is
-                // always a real error — fail loudly with the spelling.
-                if name.contains('.') && !self.known_qualified(name) {
-                    let span = ast.ty(type_ref).span;
-                    self.add_error_at(
-                        &format!(
-                            "unknown type '{}': no module of that name is imported or loaded",
-                            name
-                        ),
-                        span.line,
-                        span.column,
-                    );
-                    return self.arena.make(Type::Unknown);
-                }
                 // Delegate to resolve_name_to_type: builtin scalar → trait → alias unfolding → Adt.
                 let mut visiting = FxHashSet::default();
-                self.resolve_name_to_type(name, type_param_map, &mut visiting)
-
+                self.resolve_name_to_type(name, type_param_map, &mut visiting, ast.ty(type_ref).span)
             }
             TypeNode::ThisType => match self.current_this_type() {
                 Some(ty) => ty,
                 None => {
                     let span = ast.ty(type_ref).span;
-                    self.add_error_at("This type can only be used within type or trait methods", span.line, span.column);
+                    self.add_error_at(
+                        "This type can only be used within type or trait methods",
+                        span.line,
+                        span.column,
+                    );
                     self.arena.make(Type::Void)
                 }
             },
@@ -161,20 +298,6 @@ impl<'a> InferContext<'a> {
                     .collect();
                 let args_box: Box<[TypeHandle]> = new_args.into_boxed_slice();
 
-                // Qualified spelling sanity gate (see the Named arm).
-                if name.contains('.') && !self.known_qualified(name) {
-                    let span = ast.ty(type_ref).span;
-                    self.add_error_at(
-                        &format!(
-                            "unknown type '{}': no module of that name is imported or loaded",
-                            name
-                        ),
-                        span.line,
-                        span.column,
-                    );
-                    return self.arena.make(Type::Unknown);
-                }
-
                 // Higher-kinded type (HKT) in the type-parameter map: F<T> where F is a type parameter.
                 if let Some(&param_handle) = type_param_map.get(*name) {
                     // Kind check: verify that F's kind matches the number and kinds of the arguments.
@@ -182,11 +305,12 @@ impl<'a> InferContext<'a> {
                     // If constructor_kind is not Star (i.e. F is a type constructor),
                     // or args is non-empty (i.e. an F<T> application), perform the kind check.
                     if !matches!(constructor_kind, SemKind::Star) || !args_box.is_empty() {
-                        let arg_kinds: Vec<SemKind> = args_box
-                            .iter()
-                            .map(|&a| self.arena.kind_of(a))
-                            .collect();
-                        if let Err(kind_err) = self.arena.check_kind_application(&constructor_kind, &arg_kinds) {
+                        let arg_kinds: Vec<SemKind> =
+                            args_box.iter().map(|&a| self.arena.kind_of(a)).collect();
+                        if let Err(kind_err) = self
+                            .arena
+                            .check_kind_application(&constructor_kind, &arg_kinds)
+                        {
                             // Error recovery: record the error but keep constructing the type.
                             let span = ast.ty(type_ref).span;
                             self.add_error_at(&kind_err, span.line, span.column);
@@ -202,11 +326,29 @@ impl<'a> InferContext<'a> {
                 // trait definition → Trait type (module-scoped canonical).
                 if self.sema_result.is_trait_annotation(name) {
                     let canonical = self.sema_result.resolve_trait_key(name);
+                    if !self.type_name_is_publicly_accessible(&canonical, true) {
+                        let span = ast.ty(type_ref).span;
+                        self.add_error_at(
+                            &format!("trait '{}' is private or not exported", name),
+                            span.line,
+                            span.column,
+                        );
+                        return self.arena.make(Type::Unknown);
+                    }
                     return self.arena.make_trait(canonical.into(), args_box);
                 }
                 // Module-scoped canonical key for the user-type lookups below
                 // (own module shadows std bare names).
                 let canonical = self.sema_result.resolve_type_key(name);
+                if !self.type_name_is_publicly_accessible(&canonical, false) {
+                    let span = ast.ty(type_ref).span;
+                    self.add_error_at(
+                        &format!("type '{}' is private or not exported", name),
+                        span.line,
+                        span.column,
+                    );
+                    return self.arena.make(Type::Unknown);
+                }
                 // Generic TYPE ALIAS application (`CmpFn<i32>`): unfold to the
                 // alias target with the params substituted by the applied
                 // arguments. Previously this became an opaque Adt that never
@@ -281,7 +423,10 @@ impl<'a> InferContext<'a> {
                 let inner_ty = self.type_from_ast_with_params(*inner, ast, type_param_map);
                 self.arena.make_ref(inner_ty, true)
             }
-            TypeNode::Function { params, return_type } => {
+            TypeNode::Function {
+                params,
+                return_type,
+            } => {
                 let new_params: Vec<TypeHandle> = params
                     .iter()
                     .map(|&p| self.type_from_ast_with_params(p, ast, type_param_map))
@@ -313,5 +458,4 @@ impl<'a> InferContext<'a> {
     }
 
     // ── freshen_type / apply_type_subst ──
-
 }

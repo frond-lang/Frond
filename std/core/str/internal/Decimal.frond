@@ -1,6 +1,6 @@
 // Target-only integer conversion for IEEE binary16/32/64/128. The caller
 // provides three equally sized work areas and a separate output buffer.
-import builtin.address.Raw.{raw_load32, raw_store32, raw_store8}
+import runtime.abi.target.Core.Raw.{raw_load32, raw_store32, raw_store8}
 
 // Little-endian base 10^9. A limb times 2^32 plus carry fits in one u64.
 fun mul_add(p: u64, size: u64, factor: u64, add: u64): u64 {

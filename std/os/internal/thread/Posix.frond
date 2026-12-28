@@ -1,5 +1,5 @@
-import builtin.address.Raw.{raw_load, raw_os_free, raw_store, raw_trap}
-import builtin.thread.Raw.{raw_os_clock_gettime, raw_os_pthread_cond_timedwait, raw_darwin, raw_os_getcontext, raw_os_makecontext, raw_os_nanosleep, raw_os_pthread_detach, raw_os_pthread_self, raw_os_sched_yield, raw_os_swapcontext, raw_os_pthread_cond_destroy, raw_os_pthread_cond_init, raw_os_pthread_cond_signal, raw_os_pthread_cond_wait, raw_os_pthread_create, raw_os_pthread_join, raw_os_pthread_mutex_destroy, raw_os_pthread_mutex_init, raw_os_pthread_mutex_lock, raw_os_pthread_mutex_unlock}
+import runtime.abi.target.Core.Raw.{raw_load, raw_os_free, raw_store, raw_trap}
+import runtime.abi.target.Platform.Raw.{raw_os_clock_gettime, raw_os_pthread_cond_timedwait, raw_darwin, raw_os_getcontext, raw_os_makecontext, raw_os_nanosleep, raw_os_pthread_detach, raw_os_pthread_self, raw_os_sched_yield, raw_os_swapcontext, raw_os_pthread_cond_destroy, raw_os_pthread_cond_init, raw_os_pthread_cond_signal, raw_os_pthread_cond_wait, raw_os_pthread_create, raw_os_pthread_join, raw_os_pthread_mutex_destroy, raw_os_pthread_mutex_init, raw_os_pthread_mutex_lock, raw_os_pthread_mutex_unlock}
 import std.core.mem.internal.Storage.{zeroed}
 
 // Aligned caller storage for pthread_mutex_t and pthread_cond_t on Darwin

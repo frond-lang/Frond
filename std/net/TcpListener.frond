@@ -4,7 +4,7 @@
 // All IO operations are async, return Async<Throw<T, IOError>>.
 //
 // Underlying @extern("C") primitives (__net_tcp_listen_v4 / __net_tcp_close_raw)
-// are declared in builtin/net/Raw.frond. __net_tcp_listen is a Frond wrapper.
+// are declared in runtime/abi/host/Platform/Raw.frond. __net_tcp_listen is a Frond wrapper.
 // __net_tcp_close is defined in TcpStream.frond (shared by TCP/UDP).
 // Native operations use nonblocking sockets and suspend the current task while
 // the listener is not ready. The host implementation retains its own behavior.

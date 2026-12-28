@@ -51,7 +51,9 @@ impl<'a> IrBuilder<'a> {
     /// Returns None when the type does not support arithmetic.
     /// The base comes from `scalar_meta`, kept in single-point sync with the compute_fn_table! indices.
     pub(super) fn arith_base(ty_name: &str) -> Option<u32> {
-        crate::value::ValueTag::from_name(ty_name).and_then(scalar_meta).map(|m| m.arith_base)
+        crate::value::ValueTag::from_name(ty_name)
+            .and_then(scalar_meta)
+            .map(|m| m.arith_base)
     }
 
     /// Select a compute_fn id by op + expression type.
@@ -70,18 +72,21 @@ impl<'a> IrBuilder<'a> {
         let has_lhs_ty = self.expr_type_name(lhs_expr).is_some();
         if !has_lhs_ty {
             self.errors.push(format!(
-                "internal: missing ExprInfo for expr {:?} in binary_op", lhs_expr));
+                "internal: missing ExprInfo for expr {:?} in binary_op",
+                lhs_expr
+            ));
         }
         let lhs_ty = self.expr_type_name(lhs_expr).unwrap_or("i32");
         let ty_name = match self.expr_type_name(binary_expr_id) {
-            Some(t) if Self::type_family(t) == crate::types::TypeFamily::Bool => lhs_ty,  // comparison: use operand type
-            Some(t) => t,             // arithmetic: use promoted type
-            None => lhs_ty,           // no sema record: fall back to lhs type
+            Some(t) if Self::type_family(t) == crate::types::TypeFamily::Bool => lhs_ty, // comparison: use operand type
+            Some(t) => t,   // arithmetic: use promoted type
+            None => lhs_ty, // no sema record: fall back to lhs type
         };
         let ty_meta = crate::value::ValueTag::from_name(ty_name).and_then(scalar_meta);
         let is_float = ty_meta.as_ref().map(|m| m.is_float).unwrap_or(false);
         // f128 needs a dedicated comparison path: going through to_f64 drops 60 bits of precision, causing distinct f128 values to be misjudged as equal
-        let is_f128 = crate::value::ValueTag::from_name(ty_name) == Some(crate::value::ValueTag::F128);
+        let is_f128 =
+            crate::value::ValueTag::from_name(ty_name) == Some(crate::value::ValueTag::F128);
         // is_int: non-float and non-bool (reuses the TypeFamily enum, eliminating string comparison)
         let is_int = !is_float && Self::int_family(ty_name) != crate::types::TypeFamily::Bool;
         let base = Self::arith_base(ty_name);
@@ -102,8 +107,10 @@ impl<'a> IrBuilder<'a> {
         // ==/!= for nullable types: ?. short-circuit or null literals produce Value::Null,
         // and dedicated comparison functions for str/i32 etc. do not handle Null (heap_obj() returns None, always false).
         // Dispatch to CF_EQ_OBJ/CF_NE_OBJ (value_equals_with_arena correctly handles Null discrimination).
-        if matches!(op, crate::ast::Ast::BinaryOp::Eq | crate::ast::Ast::BinaryOp::NotEq)
-            && self.expr_is_nullable(lhs_expr)
+        if matches!(
+            op,
+            crate::ast::Ast::BinaryOp::Eq | crate::ast::Ast::BinaryOp::NotEq
+        ) && self.expr_is_nullable(lhs_expr)
         {
             return match op {
                 crate::ast::Ast::BinaryOp::Eq => CF_EQ_OBJ,
@@ -139,8 +146,10 @@ impl<'a> IrBuilder<'a> {
         // Rationale: scalar_meta being None means a non-scalar type. At this point Str and Nullable
         // are already handled above; the remaining None cases are all composite types (Array/Ref/Fn/Adt/Record/...).
         // scalar_meta is the single source of truth for scalar types, so is_none() is the necessary and sufficient condition for composite types.
-        if matches!(op, crate::ast::Ast::BinaryOp::Eq | crate::ast::Ast::BinaryOp::NotEq)
-            && ty_meta.is_none()
+        if matches!(
+            op,
+            crate::ast::Ast::BinaryOp::Eq | crate::ast::Ast::BinaryOp::NotEq
+        ) && ty_meta.is_none()
         {
             return match op {
                 crate::ast::Ast::BinaryOp::Eq => CF_EQ_OBJ,
@@ -217,36 +226,62 @@ impl<'a> IrBuilder<'a> {
         // The macro only expands the cascade block (=> right side); match patterns stay explicit to preserve the compiler's exhaustive check.
         macro_rules! cmp_arm {
             ($f128:ident, $f64:ident, $bool:ident, $i128:ident, $i64:ident, $i32:ident) => {
-                if is_f128 { $f128 }
-                else if is_float { $f64 }
-                else if fam == TypeFamily::Bool { $bool }
+                if is_f128 {
+                    $f128
+                } else if is_float {
+                    $f64
+                } else if fam == TypeFamily::Bool {
+                    $bool
+                }
                 // Use the next wider signed domain for unsigned operands.
                 // This preserves the high bit of both u32 and u64/usize.
-                else if matches!(fam, TypeFamily::UnsignedInt64 | TypeFamily::SignedInt128) { $i128 }
-                else if matches!(fam, TypeFamily::UnsignedInt32 | TypeFamily::SignedInt64) { $i64 }
-                else { $i32 }
+                else if matches!(fam, TypeFamily::UnsignedInt64 | TypeFamily::SignedInt128) {
+                    $i128
+                } else if matches!(fam, TypeFamily::UnsignedInt32 | TypeFamily::SignedInt64) {
+                    $i64
+                } else {
+                    $i32
+                }
             };
             ($f128:ident, $f64:ident, $i128:ident, $i64:ident, $i32:ident) => {
-                if is_f128 { $f128 }
-                else if is_float { $f64 }
-                else if matches!(fam, TypeFamily::UnsignedInt64 | TypeFamily::SignedInt128) { $i128 }
-                else if matches!(fam, TypeFamily::UnsignedInt32 | TypeFamily::SignedInt64) { $i64 }
-                else { $i32 }
+                if is_f128 {
+                    $f128
+                } else if is_float {
+                    $f64
+                } else if matches!(fam, TypeFamily::UnsignedInt64 | TypeFamily::SignedInt128) {
+                    $i128
+                } else if matches!(fam, TypeFamily::UnsignedInt32 | TypeFamily::SignedInt64) {
+                    $i64
+                } else {
+                    $i32
+                }
             };
         }
         match op {
-            crate::ast::Ast::BinaryOp::Eq => cmp_arm!(CF_EQ_F128, CF_EQ_F64, CF_EQ_BOOL, CF_EQ_I128, CF_EQ_I64, CF_EQ_I32),
-            crate::ast::Ast::BinaryOp::NotEq => cmp_arm!(CF_NE_F128, CF_NE_F64, CF_NE_BOOL, CF_NE_I128, CF_NE_I64, CF_NE_I32),
-            crate::ast::Ast::BinaryOp::Lt => cmp_arm!(CF_LT_F128, CF_LT_F64, CF_LT_I128, CF_LT_I64, CF_LT_I32),
-            crate::ast::Ast::BinaryOp::Gt => cmp_arm!(CF_GT_F128, CF_GT_F64, CF_GT_I128, CF_GT_I64, CF_GT_I32),
-            crate::ast::Ast::BinaryOp::LtEq => cmp_arm!(CF_LE_F128, CF_LE_F64, CF_LE_I128, CF_LE_I64, CF_LE_I32),
-            crate::ast::Ast::BinaryOp::GtEq => cmp_arm!(CF_GE_F128, CF_GE_F64, CF_GE_I128, CF_GE_I64, CF_GE_I32),
+            crate::ast::Ast::BinaryOp::Eq => {
+                cmp_arm!(CF_EQ_F128, CF_EQ_F64, CF_EQ_BOOL, CF_EQ_I128, CF_EQ_I64, CF_EQ_I32)
+            }
+            crate::ast::Ast::BinaryOp::NotEq => {
+                cmp_arm!(CF_NE_F128, CF_NE_F64, CF_NE_BOOL, CF_NE_I128, CF_NE_I64, CF_NE_I32)
+            }
+            crate::ast::Ast::BinaryOp::Lt => {
+                cmp_arm!(CF_LT_F128, CF_LT_F64, CF_LT_I128, CF_LT_I64, CF_LT_I32)
+            }
+            crate::ast::Ast::BinaryOp::Gt => {
+                cmp_arm!(CF_GT_F128, CF_GT_F64, CF_GT_I128, CF_GT_I64, CF_GT_I32)
+            }
+            crate::ast::Ast::BinaryOp::LtEq => {
+                cmp_arm!(CF_LE_F128, CF_LE_F64, CF_LE_I128, CF_LE_I64, CF_LE_I32)
+            }
+            crate::ast::Ast::BinaryOp::GtEq => {
+                cmp_arm!(CF_GE_F128, CF_GE_F64, CF_GE_I128, CF_GE_I64, CF_GE_I32)
+            }
             crate::ast::Ast::BinaryOp::And => CF_AND_BOOL, // and_bool
-            crate::ast::Ast::BinaryOp::Or => CF_OR_BOOL,  // or_bool
-            crate::ast::Ast::BinaryOp::ConcatList => CF_CONCAT_LIST,     // concat_list
-            crate::ast::Ast::BinaryOp::Range => CF_RANGE,          // range
+            crate::ast::Ast::BinaryOp::Or => CF_OR_BOOL,   // or_bool
+            crate::ast::Ast::BinaryOp::ConcatList => CF_CONCAT_LIST, // concat_list
+            crate::ast::Ast::BinaryOp::Range => CF_RANGE,  // range
             crate::ast::Ast::BinaryOp::RangeInclusive => CF_RANGE_INCLUSIVE, // range_inclusive
-            crate::ast::Ast::BinaryOp::Elvis => CF_ELVIS,          // elvis
+            crate::ast::Ast::BinaryOp::Elvis => CF_ELVIS,  // elvis
             _ => CF_NOOP,
         }
     }
@@ -258,7 +293,10 @@ impl<'a> IrBuilder<'a> {
         operand_expr: crate::ast::Ast::ExprId,
     ) -> ComputeFnId {
         let ty_name = self.expr_type_name_checked(operand_expr, "unary_op");
-        let is_float = crate::value::ValueTag::from_name(ty_name).and_then(scalar_meta).map(|m| m.is_float).unwrap_or(false);
+        let is_float = crate::value::ValueTag::from_name(ty_name)
+            .and_then(scalar_meta)
+            .map(|m| m.is_float)
+            .unwrap_or(false);
         let base = Self::arith_base(ty_name);
         match op {
             crate::ast::Ast::UnaryOp::Not => CF_NOT_BOOL, // not_bool
@@ -332,8 +370,7 @@ impl<'a> IrBuilder<'a> {
                         } else {
                             self.make_reflect_format_node(rhs_node)
                         };
-                        let inputs_offset =
-                            self.graph.inputs_pool.push(&[lhs_final, rhs_final]);
+                        let inputs_offset = self.graph.inputs_pool.push(&[lhs_final, rhs_final]);
                         return self.graph.add_node(Node {
                             kind: NodeKind::BinOp,
                             input_count: 2,
@@ -417,10 +454,7 @@ impl<'a> IrBuilder<'a> {
             GateBranches {
                 capture: false,
                 condition_input: cond_node,
-                branches: vec![
-                    (true, then_sg, then_inputs),
-                    (false, else_sg, else_inputs),
-                ],
+                branches: vec![(true, then_sg, then_inputs), (false, else_sg, else_inputs)],
             },
         );
         gate_node
@@ -452,9 +486,7 @@ impl<'a> IrBuilder<'a> {
             loop_kind: crate::ir::Ir::LoopKind::None,
             loop_parent_sg: None,
             cond_node: None,
-            function_id: self.current_function_sg
-                .map(|sg| sg.0)
-                .unwrap_or(0),
+            function_id: self.current_function_sg.map(|sg| sg.0).unwrap_or(0),
             iter_next_node: None,
             upvalue_count: 0,
             upvalue_outer_nodes: Vec::new(),
@@ -674,5 +706,4 @@ impl<'a> IrBuilder<'a> {
         self.graph.set_cast_target_type(node, target_ty.clone());
         node
     }
-
 }

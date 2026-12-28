@@ -3,12 +3,16 @@
 
 import backend.Llvm
 import syntax.Ast
+import syntax.Ast.{Prm, Tp, Md, AstArena, BOp, COp, ModuleAst, Span, DivA, ModA, Range, RangeIncl, Shl, ShlA, Shr, ShrA, Decl, ExprN, Ip, LBody, Marm, PatN, Plit, Rfe, Se, SelArm, Spn, Ss, St, StmtN, UOp, AddA, MulA, SubA}
 import memory.Escape.{consumes_match, has_result_slot}
 import sema.Semares
-import sema.Data
+import sema.Semares.{TraitMethod, SemaRes}
+import sema.Data.{Ctor}
 import sema.Mono
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TU8, TVoid, TBool, TChar, TI32, TI64, TI8, TU64}
+import types.Ty as SemTy
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
@@ -17,28 +21,29 @@ import backend.Target.{array_length, begin_loop_array_lengths, current_module, e
 import backend.instance.Dispatch.{method_handle, record_address}
 import backend.instance.Derive.{derive_ghost_instance}
 import backend.instance.Generics.{infer_ctor_args, recv_segs, subst_ty}
-import backend.instance.Registry.{function_row, function_row_mode, instance_row, mark_reachable, method_base_mode, receiver_method_row, receiver_method_row_mode, record_upcast, register_local_type, registered_modules, row_async, row_body, row_handle, row_instance, row_module, row_name, row_params, row_result, row_type}
+import backend.instance.Registry.{default_method_row_mode, function_row, function_row_mode, instance_row, mark_reachable, method_base_mode, receiver_method_row, receiver_method_row_mode, record_upcast, register_local_type, registered_modules, row_async, row_body, row_handle, row_instance, row_module, row_name, row_params, row_result, row_type}
 import backend.layout.Aggregate.{error_field, init_record, record_header, record_tag, adt_ctor_layout, ctor_fields, field_index, record_fields_h, load_at, record_layout_h}
-import backend.layout.Scalar.{cmp_build, conv_to_bool, conv_to_i32, cop_apply_unchecked, is_agg_kind, llty_for, opaque_ptr, tmp, ty_bits, ty_kind, ty_signed, void_ir_value}
-import backend.layout.Types.{agg_kind, arr_elem_of, has_open_elem, is_open_var, llty_for_h, record_name_of, sanitize_arg, trait_name, ty_generic_poisoned, ty_same}
+import backend.layout.Scalar.{cmp_build, conv_to_bool, conv_to_i32, cop_apply_unchecked, is_agg_kind, llty_for, opaque_ptr, tmp, ty_bits, ty_kind, void_ir_value}
+import backend.layout.Types.{agg_kind, arr_elem_of, has_open_elem, is_open_var, llty_for_h, record_name_of, sanitize_arg, trait_name, ty_generic_poisoned, ty_key, ty_same}
 import backend.lower.Append.{append_in_loop}
 import backend.lower.Arrays.{arr_concat, arr_slice, indexed_address}
-import backend.lower.Closures.{bind_slot, bind_value, binding_address, is_cell, lexical_closure, local_row}
+import backend.lower.Closures.{specialize_local, is_template, bind_slot, bind_value, binding_address, is_cell, lexical_closure, local_row}
 import backend.lower.Concurrent.{async_call, box_value, managed_pack, invoke_closure, make_closure, runtime_call, thread_call, thread_module, unbox_value}
 import backend.lower.Convert.{conv_value, repr_value_ir}
 import backend.lower.Equality.{deep_eq, nullable_values_eq}
-import backend.lower.ExprTypes.{expr_ty, expr_ty_sl, inference_tables, known_type_name, receiver_type, set_receiver_type, set_type_overlay, static_type_arm, static_type_guard}
+import backend.lower.ExprTypes.{source_type_name, reset_type_names, remember_type_name, expr_ty, expr_ty_sl, inference_tables, known_type_name, receiver_type, set_receiver_type, set_type_overlay, static_type_arm, static_type_guard}
+import backend.lower.Foreign.{argument_atom, argument_type, call_native}
 import backend.lower.Globals.{find_gvar, global_address, global_slot, global_type, resolved_global_address, resolved_global_key, set_global_type}
 import backend.lower.Intrinsics.{copy_string_range}
 import backend.lower.LoopSafepoints.{can_defer_array_loop_poll, loop_array_exprs}
 import backend.lower.Library.{export_symbol, library_handle, ffi_error_throw, ffi_value_llvm_type, foreign_fn_box, foreign_fn_layout, lib_symbol_ir, loader_c_string, lower_lib_close, lower_lib_open, lower_lib_embed}
-import backend.lower.Literals.{int_digits, int_radix, parse_dec_idx, parse_int_digits}
+import backend.lower.Literals.{float_digits, int_digits, int_radix, parse_dec_idx, parse_int_digits}
 import backend.lower.Reflection.{reflect_value}
 import backend.lower.Returns.{caller_slot, ok_slot, emit_implicit_ret, emit_value_return, in_main, main_tail_nonint, needs_return_value, return_type, return_value_ir}
 import backend.lower.Shared.{empty_message, shared_method, shared_new}
 import backend.lower.Strings.{copy_byte_payload, slice_error_text, str_append, str_concat, str_eq, str_index_char, str_len_chars, str_lit_global, str_slice}
 import backend.lower.Variants.{adt_tag_index, build_adt, build_throw, load_binding, null_global_canon, nullable_box_val, nullable_tag, nullable_unbox_val, throw_box_val, throw_unbox_val, value_ctor_def}
-import backend.runtime.Tracing.{gc_tagged, emit_poll, emit_write, end_temporaries, enter_no_safepoint_region, leave_no_safepoint_region, foreign_reference, root_scope_mark, clear_scoped_roots, clear_temporaries, keep_deferred_slot, leave_root_scope, root_slot, root_value, temporary_mark, tracing, uses_concurrency}
+import backend.runtime.Tracing.{begin_roots, finish_roots, gc_tagged, emit_poll, emit_write, end_temporaries, enter_no_safepoint_region, leave_no_safepoint_region, foreign_reference, root_scope_mark, clear_scoped_roots, clear_temporaries, keep_deferred_slot, leave_root_scope, root_slot, root_value, temporary_mark, tracing, uses_concurrency}
 import backend.runtime.Alloc.{agg_size, alloc_array, alloc_buffer, alloc_record, alloc_small, check_count, emit_trap, release_buffer, release_owned}
 import backend.runtime.Args.{emit_main_prologue}
 import backend.runtime.FloatText.{emit_float_parser}
@@ -46,10 +51,12 @@ import backend.runtime.Memory.{emit_memory}
 import backend.runtime.Externals.{external_handle, external_params, external_returns_void, external_type, has_external, runtime_fn}
 import backend.runtime.System.{declare_data_primitive, declare_process_primitive, emit_clock, is_process_primitive}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // The this context for the current method body is set during emission. expr_ty, identifier lowering, and lower_call
 // read it when needed.
 var cur_this_slot: u64 = 0
+var ctor_entry_id: i64 = 0
 
 // Cache namespace ownership by path. An empty module name means the lookup missed.
 var ns_mod_cache: Map<str, str> = Map.empty<str, str>()
@@ -261,8 +268,20 @@ fun lower_repr(lib: Lib, ctx: u64, b: u64, f: u64, a: TypeArena, s: SemaRes,
 
 // Resolve a field by its declared name before computing its physical address.
 fun rec_field_place(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
-    a: TypeArena, s: SemaRes, rec_ptr: u64, rec_h: u32,
+    a: TypeArena, s: SemaRes, recv_value: u64, recv_h: u32,
     field: str, nid: i64): Throw<void, FfiError> {
+    // Methods receive the record itself, including fun &name methods. Only
+    // an actual &Record value uses the owner/offset reference representation.
+    var rec_ptr = recv_value
+    var rec_h = recv_h
+    if agg_kind(a, s, rec_h) == 14 {
+        reference_place(lib, ctx, builder, cache, a, rec_h, rec_ptr)?
+        rec_h = place_ty
+        rec_ptr = load_at(lib, ctx, builder, cache, a, s, place_ptr, rec_h)?
+    }
+    if agg_kind(a, s, rec_h) != 7 {
+        throw FfiError(Other, "field '{field}' accessed on non-record (node {nid})")
+    }
     val rh = sanitize_arg(a, s, rec_h)
     val fid = field_index(a, s, rh, field)
     if fid < 0 {
@@ -285,6 +304,20 @@ fun rec_field_place(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Ok(void)
 }
 
+// Method receivers are passed as record values even when the declared
+// receiver is `&Record`. The semantic type of `this` therefore differs from
+// the ABI value passed to the method body. Use the body receiver type for
+// explicit `this.field` access so it is not decoded as a general reference.
+fun field_receiver_type(ast: AstArena, recv: i64, recv_h: u32): u32 {
+    match ast.expr(recv).node {
+        Ident(name) => {
+            if name == "this" && receiver_type() != 0 { return receiver_type() }
+        }
+        _ => {}
+    }
+    recv_h
+}
+
 // A reference carries one traced owner and a byte offset. Keeping an
 // interior pointer in a root would confuse the collector and compaction.
 // Global slots have a null owner, with their absolute address in the word.
@@ -302,7 +335,7 @@ fun reference_place(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
     a: TypeArena, h: u32, value: u64): Throw<void, FfiError> {
     val rh = Arena.resolve(a, h)
     match Arena.get(a, rh) {
-        TRef(_) => {}
+        SemTy.TRef(_) => {}
         _ => throw FfiError(Other, "cannot dereference '{Arena.display(a, h)}'")
     }
     val parts = Arena.ref_parts(a, rh)
@@ -338,7 +371,7 @@ fun lower_place(lib: Lib, ctx: u64, builder: u64, fref: u64,
             match slots.get(name) {
                 null => {
                     // A module-level var or val place, used by compound assignment and address-taking.
-                    if find_gvar(mname, name) {
+                    if find_gvar(s, mname, name) {
                         var gth3 = global_type(resolved_global_key())
                         if gth3 == null {
                             gth3 = if true { expr_ty(a, s, mname, eid)? } else { null }
@@ -361,16 +394,13 @@ fun lower_place(lib: Lib, ctx: u64, builder: u64, fref: u64,
             }
         },
         FieldAccessE(recv, field) => {
-            val recv_h = expr_ty(a, s, mname, recv)?
-            if agg_kind(a, s, recv_h) != 7 {
-                throw FfiError(Other, "slice 2: field write on non-record (expr {eid})")
-            }
-            val rec_ptr = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
+            val recv_h = field_receiver_type(ast, recv,
+                expr_ty_sl(a, s, mname, recv, ast, tyslots)?)
+            val recv_value = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
             if flow_stopped {
                 return Ok(void)
             }
-            rec_field_place(lib, ctx, builder, cache, a, s, rec_ptr, recv_h, field, eid)?
-            Ok(void)
+            rec_field_place(lib, ctx, builder, cache, a, s, recv_value, recv_h, field, eid)
         },
         IndexE(arr, idx) => {
             val arr_h = expr_ty(a, s, mname, arr)?
@@ -829,7 +859,6 @@ fun emit_one_gvar_init(lib: Lib, ctx: u64, builder: u64, fref: u64, a: TypeArena
             val ih = expr_ty(a, s, m.name, init)?
             if global_type(key) == null {
                 set_global_type(key, ih)
-                set_global_type(name, ih)
             }
             val th2 = global_type(key) ?? ih
             val vc = conv_value(lib, ctx, builder, cache, a, s, iv, ih, th2, tmp())?
@@ -853,35 +882,19 @@ fun lower_expr(lib: Lib, ctx: u64, builder: u64, fref: u64,
     lower_expr_result(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, eid, true)
 }
 
-fun lower_field_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
-    a: TypeArena, s: SemaRes, recv_value: u64, recv_h: u32, field: str,
-    eid: i64): Throw<u64, FfiError> {
-    var base_value = recv_value
-    var base_h = recv_h
-    if agg_kind(a, s, base_h) == 14 {
-        reference_place(lib, ctx, builder, cache, a, base_h, base_value)?
-        val pointee_h = place_ty
-        base_value = load_at(lib, ctx, builder, cache, a, s, place_ptr, pointee_h)?
-        base_h = pointee_h
-    }
-    if agg_kind(a, s, base_h) != 7 {
-        throw FfiError(Other, "slice 2: safe field read on non-record (expr {eid})")
-    }
-    rec_field_place(lib, ctx, builder, cache, a, s, base_value, base_h, field, eid)?
-    load_binding(lib, ctx, builder, cache, a, s, place_ptr, place_ty, place_ty)
-}
-
 fun lower_safe_access(lib: Lib, ctx: u64, builder: u64, fref: u64,
     a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, tyslots: Map<str, u32>, cache: Map<str, u64>,
     eid: i64, recv: i64, field: str): Throw<u64, FfiError> {
     val recv_h = expr_ty_sl(a, s, mname, recv, ast, tyslots)?
     val recv_nullable = agg_kind(a, s, recv_h) == 9
-    val inner_h = if recv_nullable { Arena.nullable_inner(a, Arena.resolve(a, recv_h)) } else { recv_h }
+    val inner_h = field_receiver_type(ast, recv,
+        if recv_nullable { Arena.nullable_inner(a, Arena.resolve(a, recv_h)) } else { recv_h })
     val recv_value = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
     if flow_stopped { return void_ir_value(lib, ctx, cache) }
     if !recv_nullable {
-        return lower_field_value(lib, ctx, builder, cache, a, s, recv_value, inner_h, field, eid)
+        rec_field_place(lib, ctx, builder, cache, a, s, recv_value, inner_h, field, eid)?
+        return load_at(lib, ctx, builder, cache, a, s, place_ptr, place_ty)
     }
     root_value(lib, recv_value)?
     val i64ty = Llvm.i64_type(lib, ctx)?
@@ -898,8 +911,9 @@ fun lower_safe_access(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Llvm.position_builder_at_end(lib, builder, value_blk)?
     val base_value = nullable_unbox_val(lib, ctx, builder, cache, a, s, recv_value, inner_h)?
     root_value(lib, base_value)?
-    val field_value = lower_field_value(lib, ctx, builder, cache, a, s, base_value, inner_h, field, eid)?
+    rec_field_place(lib, ctx, builder, cache, a, s, base_value, inner_h, field, eid)?
     val field_h = place_ty
+    val field_value = load_at(lib, ctx, builder, cache, a, s, place_ptr, field_h)?
     root_value(lib, field_value)?
     val some_value = if agg_kind(a, s, field_h) == 9 { field_value }
         else { nullable_box_val(lib, ctx, builder, cache, a, s, field_value, field_h)? }
@@ -1010,7 +1024,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
         },
         FloatLit(text, _) => {
             val lt = llty_for(lib, ctx, cache, Arena.get(a, my_ty))?
-            Llvm.const_real_str(lib, lt, text)
+            Llvm.const_real_str(lib, lt, float_digits(text))
         },
         BoolLit(bv) => {
             val lt = llty_for(lib, ctx, cache, TBool)?
@@ -1103,7 +1117,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
             match slots.get(name) {
                 null => {
                     // Resolve an unqualified field in a method body as this.field after checking for a module-level variable.
-                    if find_gvar(mname, name) {
+                    if find_gvar(s, mname, name) {
                         val gth = global_type(resolved_global_key()) ?? (expr_ty(a, s, mname, eid)?)
                         if global_type(resolved_global_key()) == null {
                             set_global_type(resolved_global_key(), gth)
@@ -1144,22 +1158,45 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                         }
                         _ => {}
                     }
+                    match Arena.get(a, Arena.resolve(a, my_ty)) {
+                        TFn(_) => {
+                            val selected_ctor = Semares.selected_member_name(s, mname, name)
+                            match value_ctor_def(a, s, my_ty, selected_ctor) {
+                                null => {}
+                                ctor => {
+                                    if ctor!.name == selected_ctor {
+                                        return make_constructor_closure(lib, ctx, builder,
+                                            a, s, cache, my_ty, selected_ctor)
+                                    }
+                                },
+                            }
+                        }
+                        _ => {}
+                    }
                     // A bare-name form of a zero-argument ADT constructor, such as Nil or Red.
                     // Local bindings take precedence over constructors; semantic analysis has already checked shadowing.
-                    match value_ctor_def(a, s, my_ty, name) {
+                    val ctor_name = Semares.selected_member_name(s, mname, name)
+                    match value_ctor_def(a, s, my_ty, ctor_name) {
                         null => throw FfiError(Other, "slice 0: identifier '{name}' is not a local (params/globals arrive in later slices)")
                         cd => {
+                            match Arena.get(a, Arena.resolve(a, my_ty)) {
+                                TFn(_) => {
+                            return make_constructor_closure(lib, ctx, builder, a, s,
+                                cache, my_ty, ctor_name)
+                                }
+                                _ => {}
+                            }
                             val tn = (cd ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")).type_name
                             val owner = record_name_of(a, my_ty) ?? tn
-                            if agg_kind(a, s, my_ty) == 7 && Semares.adt_ctor_index(s, owner, name) == 0 &&
+                            if agg_kind(a, s, my_ty) == 7 && Semares.adt_ctor_index(s, owner, ctor_name) == 0 &&
                                 cd.field_types.len() == 0 {
                                 return lower_ctor(lib, ctx, builder, fref, a, s, mname, ast,
-                                    slots, tyslots, cache, eid, name, [], consume)
+                                    slots, tyslots, cache, eid, ctor_name, [], consume)
                             }
                             if !Semares.type_def_is_multi_ctor_adt(s, tn) {
                                 throw FfiError(Other, "slice 0: identifier '{name}' is not a local (params/globals arrive in later slices)")
                             }
-                            val cidx = Semares.adt_ctor_index(s, tn, name)
+                            val cidx = Semares.adt_ctor_index(s, tn, ctor_name)
                             if cidx < 0 {
                                 throw FfiError(Other, "slice 3: ctor '{name}' not found on '{tn}' (expr {eid})")
                             }
@@ -1418,7 +1455,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                     val origin = s.super_traits.get(Semares.module_expr_key(mname, eid))
                     if origin != null {
                         val async_mode = s.method_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
-                        val ri = Registry.default_method_row_mode(lib, ctx, a, s, cache,
+                        val ri = default_method_row_mode(lib, ctx, a, s, cache,
                             receiver_type(), origin!, method, async_mode)? as usize
                         return lower_method_call(lib, ctx, builder, fref, a, s, mname, ast,
                             slots, tyslots, cache, eid, ri, -2i64, receiver_type(), args, consume)
@@ -1450,7 +1487,7 @@ fun lower_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                             }
                         }
                         TTimer(_) => { task_op = method == "await" }
-                        TAdt(_) | TGeneric(_) => {
+                        SemTy.TAdt(_) | SemTy.TGeneric(_) => {
                             val def = Semares.get_type_def(s, record_name_of(a, h) ?? "")
                             task_op = method == "await" && def != null && def.constructors.len() > 0 &&
                                 def.constructors[0].def_module == "std/time/Timer.frond" &&
@@ -1747,7 +1784,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                     val length = array_length(lib, builder, word, array)?
                     val empty = Llvm.build_icmp(lib, builder, length, Llvm.const_null(lib, word)?, 32u32, "empty")?
                     return Llvm.build_select(lib, builder, empty, str_lit_global(lib, ctx, cache, "array")?,
-                        str_lit_global(lib, ctx, cache, ExprTypes.source_type_name(a, recv_h))?, "array.name")
+                        str_lit_global(lib, ctx, cache, source_type_name(a, recv_h))?, "array.name")
                 }
                 // A static result still evaluates its receiver once. A local
                 // identifier is the only read we can discard unconditionally.
@@ -1759,7 +1796,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                     lower_expr_result(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv, false)?
                     if flow_stopped { return void_ir_value(lib, ctx, cache) }
                 }
-                Ok(str_lit_global(lib, ctx, cache, ExprTypes.source_type_name(a, recv_h))?)
+                Ok(str_lit_global(lib, ctx, cache, source_type_name(a, recv_h))?)
             } else
             // Look up the method on the receiver type, preferring the type’s own implementation over a trait default.
             // Register a generic method instance on first use, then infer its body from the concrete this type during emission.
@@ -1840,6 +1877,21 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 match ast.expr(recv).node {
                     Ident(qualifier) => {
                         val owner = Semares.resolve_type_key_in(s, mname, qualifier)
+                        match Arena.get(a, Arena.resolve(a, my_ty)) {
+                            TFn(_) => {
+                                match value_ctor_def(a, s, my_ty, field) {
+                                    null => {}
+                                    ctor => {
+                                        if ctor!.name == field && owner ==
+                                            Semares.resolve_type_key(s, ctor!.type_name) {
+                                            return make_constructor_closure(lib, ctx, builder,
+                                                a, s, cache, my_ty, field)
+                                        }
+                                    },
+                                }
+                            }
+                            _ => {}
+                        }
                         if owner == record_name_of(a, my_ty) {
                             val idx = Semares.adt_ctor_index(s, owner, field)
                             if idx >= 0 {
@@ -1858,74 +1910,68 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 }
             }
             // Read a record field. Load scalars directly and load aggregate pointers for aggregate fields.
-            var recv_h = expr_ty(a, s, mname, recv)?
-            if ty_generic_poisoned(a, s, recv_h) {
-                match ast.expr(recv).node {
-                    Ident(iname2) => {
-                        match tyslots.get(iname2) {
-                            null => {}
-                            st2 => { recv_h = st2 ?? recv_h }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            // A module-qualified name can refer to a zero-argument constructor or a module-level variable. Construct the former and load the latter from its global slot.
+            val recv_h = field_receiver_type(ast, recv,
+                expr_ty_sl(a, s, mname, recv, ast, tyslots)?)
+            // A module member always refers to the declaring module. Values
+            // and function references take precedence over constructor lookup.
             val rhr2 = Arena.resolve(a, recv_h)
             match Arena.get(a, rhr2) {
                 TModuleRef(_) => {
                     val mp = Arena.module_ref_parts(a, rhr2)
-                    match value_ctor_def(a, s, my_ty, field) {
-                        null => {
-                            val modpath = Str.replace(mp.a, ".", "/") + ".frond"
-                            val gk = "{modpath}\u{0}{field}"
-                            var gkey = gk
-                            var gg = global_slot(gk)
-                            if gg == null {
-                                gkey = field
-                                gg = global_slot(field)
+                    val modpath = Str.replace(mp.a, ".", "/") + ".frond"
+                    val key = fn_key(modpath, field)
+                    if global_slot(key) != null {
+                        val ty = global_type(key) ?? my_ty
+                        return load_binding(lib, ctx, builder, cache, a, s,
+                            global_address(lib, ctx, builder, key)?, ty, my_ty)
+                    }
+                    match Arena.get(a, Arena.resolve(a, my_ty)) {
+                        TFn(_) => {
+                            val row = function_row(key)
+                            if row != null {
+                                val ri = (row ?? 0i64) as usize
+                                mark_reachable(ri)
+                                val empty = Llvm.const_null(lib, opaque_ptr(lib, ctx, cache)?)?
+                                return make_closure(lib, ctx, builder, cache, a, s, ri, empty, false)
                             }
-                            match gg {
-                                null => throw FfiError(Other, "slice 6g: no symbol '{field}' in module '{mp.a}' (expr {eid})")
-                                g2 => {
-                                    var gty = global_type(gk)
-                                    if gty == null {
-                                        gty = global_type(field)
-                                    }
-                                    match gty {
-                                        null => throw FfiError(Other, "slice 6g: no type for module const '{mp.a}.{field}' (expr {eid})")
-                                        t2 => {
-                                            return load_binding(lib, ctx, builder, cache, a, s,
-                                                global_address(lib, ctx, builder, gkey)?, t2 ?? 0u32, my_ty)
-                                        },
+                            match value_ctor_def(a, s, my_ty, field) {
+                                null => {}
+                                ctor => {
+                                    if ctor!.name == field && ctor!.def_module == modpath {
+                                        return make_constructor_closure(lib, ctx, builder,
+                                            a, s, cache, my_ty, field)
                                     }
                                 },
                             }
-                        }
-                        cd => {
-                            val tn2 = (cd ?? Ctor("", "", [], [], [], false, null, null, [], Span(0, 0), "")).type_name
-                            val tcan2 = Semares.resolve_type_key(s, tn2) ?? tn2
-                            if !Semares.type_def_is_multi_ctor_adt(s, tcan2) {
-                                throw FfiError(Other, "slice 6g: qualified ctor '{field}' on non-enum '{tcan2}' (expr {eid})")
-                            }
-                            val cidx2 = Semares.adt_ctor_index(s, tcan2, field)
-                            if cidx2 < 0 {
-                                throw FfiError(Other, "slice 6g: ctor '{field}' not on '{tcan2}' (expr {eid})")
-                            }
-                            return build_adt(lib, ctx, builder, cache, a, s, my_ty, cidx2, [], consume, false)
                         },
+                        _ => {}
                     }
+                    val cd = value_ctor_def(a, s, my_ty, field)
+                    if cd != null && cd.def_module == modpath {
+                        match Arena.get(a, Arena.resolve(a, my_ty)) {
+                            TFn(_) => {
+                                return make_constructor_closure(lib, ctx, builder, a, s,
+                                    cache, my_ty, field)
+                            }
+                            _ => {
+                                if cd!.field_types.len() == 0 {
+                                    return lower_ctor(lib, ctx, builder, fref, a, s, mname, ast,
+                                        slots, tyslots, cache, eid, field, [], consume)
+                                }
+                            },
+                        }
+                    }
+                    throw FfiError(Other, "slice 6g: no value '{field}' in module '{mp.a}' (expr {eid})")
                 },
                 _ => {},
             }
-            if agg_kind(a, s, recv_h) != 7 {
-                throw FfiError(Other, "slice 2: field read on non-record (expr {eid})")
-            }
-            val rec_ptr = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
+            val rec_value = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, recv)?
             if flow_stopped {
                 return Ok(void_ir_value(lib, ctx, cache)?)
             }
-            rec_field_place(lib, ctx, builder, cache, a, s, rec_ptr, recv_h, field, eid)?
+            rec_field_place(lib, ctx, builder, cache, a, s, rec_value, recv_h, field, eid)?
+            // A narrowed field still stores its nullable wrapper. Use the
+            // same storage-to-expression conversion as a narrowed local.
             load_binding(lib, ctx, builder, cache, a, s, place_ptr, place_ty, my_ty)
         },
         IndexE(arr, idx) => {
@@ -1999,16 +2045,16 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
         NonNullAssertE(sub) => {
             // A non-null assertion traps on a null tag and otherwise loads the payload.
             val sh = expr_ty(a, s, mname, sub)?
-            if agg_kind(a, s, sh) != 9 {
-                // A preceding guard may already have unboxed this operand.
-                return lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, sub)
-            }
-            val inner = Arena.nullable_inner(a, Arena.resolve(a, sh))
             val v = lower_expr_use(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, sub, true, true, 0u64)?
             if flow_stopped {
                 return Ok(void_ir_value(lib, ctx, cache)?)
             }
-            checked_payload(lib, ctx, builder, fref, a, s, cache, v, inner)
+            if agg_kind(a, s, sh) == 9 {
+                val inner = Arena.nullable_inner(a, Arena.resolve(a, sh))
+                return checked_payload(lib, ctx, builder, fref, a, s, cache, v, inner)
+            }
+            // Field reads and preceding guards already unbox narrowed operands.
+            Ok(v)
         },
         PropagateE(sub) => {
             // A void body exits without a payload. The native main ABI
@@ -2030,7 +2076,7 @@ match s.call_instantiations.get(Semares.module_expr_key(mname, eid)) {
                 val src = Arena.thr_parts(a, Arena.resolve(a, sh)).b
                 val dst = Arena.thr_parts(a, Arena.resolve(a, return_type())).b
                 if !is_open_var(a, src) && !is_open_var(a, dst) && !ty_same(a, s, src, dst)
-                    && !Registry.record_upcast(a, s, src, dst) {
+                    && !record_upcast(a, s, src, dst) {
                     throw FfiError(Other, "cannot propagate '{Arena.display(a, src)}' as '{Arena.display(a, dst)}' (expr {eid})")
                 }
             }
@@ -2232,10 +2278,11 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
     spelling: str, subpats: i64[], sv: u64, sh: u32,
     ok_blk: u64, fail_blk: u64): Throw<void, FfiError> {
     val k = agg_kind(a, s, sh)
-    val cname = Semares.cached_tail_seg(s, spelling)
-    if spelling != cname && (k == 7 || k == 8) {
+    val tail = Semares.cached_tail_seg(s, spelling)
+    val cname = if spelling == tail { Semares.selected_member_name(s, mname, spelling) } else { tail }
+    if spelling != tail && (k == 7 || k == 8) {
         val tn = record_name_of(a, sh) ?? ""
-        val qual = Str.substring(spelling, 0, spelling.len() - cname.len() - 1)
+        val qual = spelling[0..spelling.len() - cname.len() - 1]
         val def = Semares.get_type_def(s, tn)
         if def != null && def.constructors.len() > 0 && qual != tn && qual != Semares.cached_tail_seg(s, tn) {
             val tables = inference_tables()
@@ -2290,7 +2337,7 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
         // then recursively match a single-value pattern against its type.
         val tp = Arena.thr_parts(a, Arena.resolve(a, sh))
         val error_type = record_name_of(a, tp.b) ?? ""
-        val concrete_name = Semares.resolve_type_key_in(s, mname, cname)
+        val concrete_name = Semares.resolve_type_key_in(s, mname, spelling)
         val concrete_type = Arena.make_adt(a, concrete_name, [])
         val same_error_type = cname == Semares.cached_tail_seg(s, error_type)
         val concrete = cname != "Ok" && cname != "Error" && cname != "Err" &&
@@ -2314,7 +2361,7 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
         val pv = throw_unbox_val(lib, ctx, builder, cache, a, s, sv, payload_h, is_err_arm)?
         if concrete {
             return ctor_test(lib, ctx, builder, fref, a, s, mname, ast, aslots, atys, cache,
-                cname, subpats, pv, payload_h, ok_blk, fail_blk)
+                spelling, subpats, pv, payload_h, ok_blk, fail_blk)
         }
         pat_test(lib, ctx, builder, fref, a, s, mname, ast, aslots, atys, cache,
             subpats[0], pv, payload_h, ok_blk, fail_blk)
@@ -2336,7 +2383,7 @@ fun ctor_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
             Llvm.build_cond_br(lib, builder, hit, body, fail_blk)?
             Llvm.position_builder_at_end(lib, builder, body)?
             return ctor_test(lib, ctx, builder, fref, a, s, mname, ast, aslots, atys, cache,
-                cname, subpats, sv, actual, ok_blk, fail_blk)
+                spelling, subpats, sv, actual, ok_blk, fail_blk)
         }
         if Semares.adt_ctor_index(s, rn, cname) != 0 {
             throw FfiError(Other, "slice 3: constructor '{cname}' not found on '{rn}'")
@@ -2373,7 +2420,7 @@ fun pat_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
         },
         PVar(name) => {
             // If a name matches a constructor, lower it as a constructor pattern. Otherwise bind it as a variable.
-            match value_ctor_def(a, s, sh, name) {
+            match value_ctor_def(a, s, sh, Semares.selected_member_name(s, mname, name)) {
                 null => {
                     pat_bind(lib, ctx, builder, cache, a, s, name, sv, sh, aslots, atys)?
                     Llvm.build_br(lib, builder, ok_blk)?
@@ -2442,7 +2489,7 @@ fun pat_test(lib: Lib, ctx: u64, builder: u64, fref: u64,
                         throw FfiError(Other, "slice 3: float pattern on aggregate/nullable scrutinee (unsupported narrowing)")
                     }
                     val lt = llty_for_h(lib, ctx, cache, a, s, sh)?
-                    val c = Llvm.const_real_str(lib, lt, txt)?
+                    val c = Llvm.const_real_str(lib, lt, float_digits(txt))?
                     val b = Llvm.build_fcmp(lib, builder, sv, c, 1u32, tmp())?
                     Llvm.build_cond_br(lib, builder, b, ok_blk, fail_blk)?
                     Llvm.position_builder_at_end(lib, builder, ok_blk)?
@@ -3112,8 +3159,8 @@ fun ffi_arg_value(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
         val offset = Llvm.const_int(lib, i64ty, 16u64, false)?
         return Llvm.build_inbounds_gep2(lib, builder, i8ty, value, [offset], "ffi_array_data")
     }
-    if ty_kind(Arena.get(a, Arena.resolve(a, arg_h))) == 2 {
-        return Llvm.build_zext(lib, builder, value, llty_for(lib, ctx, cache, TU8)?, tmp())
+    if kind == 0 || kind == 2 || kind == 3 {
+        return conv_value(lib, ctx, builder, cache, a, s, value, arg_h, Arena.make(a, TI64), tmp())
     }
     Ok(value)
 }
@@ -3128,8 +3175,7 @@ fun lower_lib_lookup(lib: Lib, ctx: u64, builder: u64, fref: u64,
     val symbol_name = lower_expr(lib, ctx, builder, fref, a, s, mname, ast,
         slots, tyslots, cache, args[0])?
     if flow_stopped { return Ok(void_ir_value(lib, ctx, cache)?) }
-    // Keep source-level evaluation order. The indirect call ABI is recovered
-    // from the statically typed call arguments.
+    // Retain the declared signature alongside the symbol and library owner.
     val signature = lower_expr(lib, ctx, builder, fref, a, s, mname, ast,
         slots, tyslots, cache, args[1])?
     if flow_stopped { return Ok(void_ir_value(lib, ctx, cache)?) }
@@ -3174,7 +3220,7 @@ fun lower_lib_lookup(lib: Lib, ctx: u64, builder: u64, fref: u64,
     Llvm.build_store(lib, builder, missing_error, result_slot)?
     Llvm.build_br(lib, builder, done)?
     Llvm.position_builder_at_end(lib, builder, found)?
-    val foreign_fn = foreign_fn_box(lib, ctx, builder, cache, symbol, library_cell)?
+    val foreign_fn = foreign_fn_box(lib, ctx, builder, cache, symbol, library_cell, signature)?
     val result_parts = Arena.thr_parts(a, Arena.resolve(a, result_h))
     val ok_value = build_throw(lib, ctx, builder, cache, a, s,
         foreign_fn, result_parts.a, false, consume, 0u64)?
@@ -3195,8 +3241,11 @@ fun lower_foreign_fn_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
     val ptr = opaque_ptr(lib, ctx, cache)?
     val function_slot = Llvm.build_struct_gep(lib, builder, layout, foreign_fn, 0u32, tmp())?
     val library_slot = Llvm.build_struct_gep(lib, builder, layout, foreign_fn, 1u32, tmp())?
+    val signature_slot = Llvm.build_struct_gep(lib, builder, layout, foreign_fn, 2u32, tmp())?
     val function = Llvm.build_load(lib, builder, ptr, function_slot, "foreign_function")?
     val library_cell = Llvm.build_load(lib, builder, ptr, library_slot, "foreign_library")?
+    val signature = Llvm.build_load(lib, builder, ptr, signature_slot, "foreign_signature")?
+    root_value(lib, signature)?
     val handle = Llvm.build_load(lib, builder, ptr, library_cell, "foreign_handle")?
     val nil = Llvm.const_null(lib, ptr)?
     val closed_test = Llvm.build_icmp(lib, builder, handle, nil, 32u32, "foreign_closed")?
@@ -3233,33 +3282,59 @@ fun lower_foreign_fn_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
         Llvm.build_cond_br(lib, builder, expired, closed, invoke)?
         Llvm.position_builder_at_end(lib, builder, invoke)?
     }
+    var atoms: str[] = []
+    var arg_types: u32[] = []
+    var lengths: bool[] = []
+    i = 0
+    while i < args.len() {
+        val arg_h = expr_ty_sl(a, s, mname, args[i], ast, tyslots)?
+        arg_types = arg_types ++ [arg_h]
+        atoms = atoms ++ [argument_atom(a, s, arg_h)]
+        val kind = agg_kind(a, s, arg_h)
+        lengths = lengths ++ [kind == 5 || kind == 6]
+        i = i + 1
+    }
+    val byte = Llvm.int_type(lib, ctx, 8u32)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val mode_type = Llvm.array_type2(lib, byte, if args.len() == 0 { 1u64 } else { args.len() as u64 })?
+    val modes = Llvm.build_alloca(lib, builder, mode_type, "ffi.modes")?
+    val check_type = Llvm.function_type(lib, Llvm.i32_type(lib, ctx)?, [ptr, ptr, ptr], false)?
+    val check = runtime_fn(lib, current_module(), "__ffi_call_signature", check_type)?
+    val valid = Llvm.build_call2(lib, builder, check_type, check,
+        [signature, str_lit_global(lib, ctx, cache, Str.join(atoms, ","))?, modes], "ffi.arguments_valid")?
+    val valid_test = Llvm.build_icmp(lib, builder, valid,
+        Llvm.const_int(lib, Llvm.i32_type(lib, ctx)?, 0u64, false)?, 33u32, tmp())?
+    val bad_arguments = Llvm.append_block(lib, ctx, fref, "foreign_bad_arguments")?
+    val marshal = Llvm.append_block(lib, ctx, fref, "foreign_marshal")?
+    Llvm.build_cond_br(lib, builder, valid_test, marshal, bad_arguments)?
+    Llvm.position_builder_at_end(lib, builder, bad_arguments)?
+    val call_error = ffi_error_throw(lib, ctx, builder, cache, a, s,
+        result_h, "CallFailed", "foreign arguments do not match the declared signature")?
+    Llvm.build_store(lib, builder, call_error, result_slot)?
+    Llvm.build_br(lib, builder, done)?
+    Llvm.position_builder_at_end(lib, builder, marshal)?
     var params: u64[] = []
     var values: u64[] = []
     var string_buffers: u64[] = []
     i = 0
     while i < args.len() {
-        val arg_h = expr_ty_sl(a, s, mname, args[i], ast, tyslots)?
-        params = params ++ [ffi_value_llvm_type(lib, ctx, cache, a, s, arg_h)?]
+        val arg_h = arg_types[i]
+        params = params ++ [argument_type(lib, ctx, cache, a, s, arg_h)?]
         values = values ++ [ffi_arg_value(lib, ctx, builder, cache, a, s, raw_args[i], arg_h)?]
         if agg_kind(a, s, arg_h) == 5 {
             string_buffers = string_buffers ++ [values[values.len() - 1]]
+        }
+        if lengths[i] {
+            values = values ++ [Llvm.build_load(lib, builder, word, raw_args[i], "ffi.length")?]
         }
         i = i + 1
     }
     val result_parts = Arena.thr_parts(a, Arena.resolve(a, result_h))
     val return_h = result_parts.a
     val return_type = ffi_value_llvm_type(lib, ctx, cache, a, s, return_h)?
-    val function_type = if params.len() == 0 {
-        Llvm.function_type0(lib, return_type, false)?
-    } else {
-        Llvm.function_type(lib, return_type, params, false)?
-    }
     val is_void = ty_kind(Arena.get(a, Arena.resolve(a, return_h))) == 4
-    val call_value = if values.len() == 0 {
-        Llvm.build_call2_0(lib, builder, function_type, function, if is_void { "" } else { tmp() })?
-    } else {
-        Llvm.build_call2(lib, builder, function_type, function, values, if is_void { "" } else { tmp() })?
-    }
+    val call_value = call_native(lib, ctx, builder, cache, function, modes,
+        return_type, is_void, params, lengths, values)?
     var payload = call_value
     if is_void {
         payload = Llvm.const_int(lib, llty_for(lib, ctx, cache, TI64)?, 0u64, false)?
@@ -3327,6 +3402,108 @@ fun lower_record_literal(lib: Lib, ctx: u64, b: u64, fref: u64,
         i = i + 1
     }
     Ok(record)
+}
+
+// Parameterized constructors are callable values. Build the ordinary
+// {entry, env, async} closure and give it a thunk that constructs the chosen
+// record or ADT variant from the closure call packet.
+fun constructor_closure_value(lib: Lib, ctx: u64, builder: u64,
+    cache: Map<str, u64>, entry: u64): Throw<u64, FfiError> {
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    val code = Llvm.build_ptrtoint(lib, builder, entry, word, "ctor.entry.code")?
+    managed_pack(lib, ctx, builder, cache, [word, ptr, word],
+        [code, Llvm.const_null(lib, ptr)?, Llvm.const_int(lib, word, 0u64, false)?],
+        if tracing() { 4u64 } else { 0u64 })
+}
+
+fun make_constructor_closure(lib: Lib, ctx: u64, builder: u64,
+    a: TypeArena, s: SemaRes, cache: Map<str, u64>, fn_h: u32,
+    spelling: str): Throw<u64, FfiError> {
+    val fn_resolved = Arena.resolve(a, fn_h)
+    val fn_parts = Arena.fn_parts(a, fn_resolved)
+    val result_h = sanitize_arg(a, s, fn_parts.ret)
+    val ctor = value_ctor_def(a, s, result_h, spelling)
+    if ctor == null { throw FfiError(Other, "unknown constructor function '{spelling}'") }
+    val ctor_name = ctor!.name
+    val type_name = record_name_of(a, result_h) ?? ctor!.type_name
+    val ctor_idx = Semares.adt_ctor_index(s, type_name, ctor_name)
+    if ctor_idx < 0 { throw FfiError(Other, "constructor '{spelling}' not found on '{type_name}'") }
+    val field_types = ctor_fields(a, s, result_h, ctor_idx)
+    if field_types.len() != fn_parts.ps.len() {
+        throw FfiError(Other, "constructor function '{spelling}' has an invalid signature")
+    }
+    val cache_key = "constructor.closure:" + ty_key(a, s, fn_resolved) + ":" + type_name + ":" + ctor_name
+    match cache.get(cache_key) {
+        null => {}
+        value => { return constructor_closure_value(lib, ctx, builder, cache, value ?? 0u64) }
+    }
+
+    val ptr = opaque_ptr(lib, ctx, cache)?
+    val word = Llvm.i64_type(lib, ctx)?
+    var packet_types = [ptr]
+    var i: usize = 0
+    while i < fn_parts.ps.len() {
+        packet_types = packet_types ++ [llty_for_h(lib, ctx, cache, a, s, fn_parts.ps[i])?]
+        i = i + 1
+    }
+    val packet_layout = Llvm.struct_type(lib, ctx, packet_types)?
+    val entry_type = Llvm.function_type(lib, ptr, [ptr], false)?
+    ctor_entry_id = ctor_entry_id + 1
+    val entry = Llvm.add_function(lib, current_module(), "constructor.entry.{ctor_entry_id}", entry_type)?
+    Llvm.set_linkage_private(lib, entry)?
+    val body = Llvm.create_builder(lib, ctx)?
+    defer Llvm.dispose_builder(lib, body)
+    Llvm.position_builder_at_end(lib, body, Llvm.append_block(lib, ctx, entry, "entry")?)?
+    val packet = Llvm.get_param(lib, entry, 0u32)?
+    var values: u64[] = []
+    i = 0
+    while i < fn_parts.ps.len() {
+        val address = Llvm.build_struct_gep(lib, body, packet_layout, packet, (i + 1) as u32, "ctor.arg")?
+        val value = Llvm.build_load(lib, body, packet_types[i + 1], address, "ctor.value")?
+        values = values ++ [conv_value(lib, ctx, body, cache, a, s, value,
+            fn_parts.ps[i], field_types[i], tmp())?]
+        i = i + 1
+    }
+
+    var result_value = 0u64
+    val def = Semares.declared_type(s, type_name)
+    if def == null { throw FfiError(Other, "missing definition for constructor type '{type_name}'") }
+    if def!.constructors.len() != 1 {
+        result_value = build_adt(lib, ctx, body, cache, a, s, result_h, ctor_idx,
+            values, false, false)?
+    } else {
+        val layout = record_layout_h(lib, ctx, cache, a, s, result_h)?
+        val size = Llvm.abi_size_of_type(lib, target_data(), layout)?
+        var local_resource = false
+        if tracing() && !s.restricted {
+            val owner = def!.constructors[0].def_module
+            local_resource = (owner == "std/os/Proc.frond" && ctor_name == "Process") ||
+                (owner == "std/io/File.frond" && ctor_name == "File") ||
+                (owner == "std/net/TcpStream.frond" && ctor_name == "TcpStream") ||
+                (owner == "std/net/TcpListener.frond" && ctor_name == "TcpListener") ||
+                (owner == "std/net/TcpListener.frond" && ctor_name == "AcceptResult") ||
+                (owner == "std/net/UdpSocket.frond" && ctor_name == "UdpSocket")
+        }
+        result_value = if local_resource {
+            gc_tagged(lib, ctx, body, cache, layout, size, false, 5u64)?
+        } else {
+            alloc_record(lib, ctx, cache, body, layout, size, false)?
+        }
+        init_record(lib, ctx, body, a, s, result_h, result_value)?
+        i = 0
+        while i < values.len() {
+            val field = Llvm.build_struct_gep(lib, body, layout, result_value,
+                record_header(a, result_h) + (i as u32), "ctor.field")?
+            Llvm.build_store(lib, body, values[i], field)?
+            i = i + 1
+        }
+    }
+    val boxed = box_value(lib, ctx, body, cache, a, s, result_h, result_value)?
+    Llvm.build_ret(lib, body, boxed)?
+
+    cache.set(cache_key, entry)
+    constructor_closure_value(lib, ctx, builder, cache, entry)
 }
 
 // Qualified and unqualified calls use the same concrete layout. Resolve
@@ -3440,7 +3617,7 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 // A method can have the same name as an unrelated global.
                 // Only a binding with a function type contains a closure.
                 val bound = if slots.has(name) { tyslots.get(name) }
-                    else if find_gvar(mname, name) { global_type(resolved_global_key()) }
+                    else if find_gvar(s, mname, name) { global_type(resolved_global_key()) }
                     else { null }
                 match bound {
                     null => false,
@@ -3453,9 +3630,9 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
             match ast.expr(callee).node {
                 Ident(name) => {
                     val slot = slots.get(name) ?? 0u64
-                    if Closures.is_template(slot) {
+                    if is_template(slot) {
                         val hints = match ast.expr(eid).node { CallE(_, _, ts) => ts, _ => [] }
-                        val ri = Closures.specialize_local(lib, ctx, a, s, cache, slot, name, args, hints,
+                        val ri = specialize_local(lib, ctx, a, s, cache, slot, name, args, hints,
                             Semares.get_expr(s, mname, eid) ?? 0u32)?
                         val ph = row_params(ri)
                         if ph.len() != args.len() + 1 { throw FfiError(Other, "argument count mismatch calling '{name}'") }
@@ -3572,7 +3749,7 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 return lower_extern_call(lib, ctx, builder, fref, a, s, mname, ast,
                     slots, tyslots, cache, eid, name, args)
             }
-            // Resolve local functions first, then cross-module functions through selective imports or a unique signature.
+            // Resolve local functions before explicit cross-module bindings.
             val async_mode = s.function_async_calls.get(Semares.module_expr_key(mname, eid)) ?? false
             match function_row_mode(mname, name, async_mode) {
                 null => {
@@ -3585,16 +3762,16 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                             }
                             match function_row_mode(target.module_name, target.name, async_mode) {
                                 null => {
-                                    if target.module_name == "builtin/os/Raw.frond" && is_process_primitive(target.name) {
+                                    if target.module_name == "runtime/abi/host/Platform/Raw.frond" && is_process_primitive(target.name) {
                                         declare_process_primitive(lib, ctx, cache, a, target.name)?
-                                    } else if target.module_name == "builtin/mem/Raw.frond" && Str.starts_with(target.name, "__mem_") {
+                                    } else if target.module_name == "runtime/abi/host/Kernel/Raw.frond" && Str.starts_with(target.name, "__mem_") {
                                         emit_memory(lib, ctx, cache, a, target.name)?
-                                    } else if target.module_name == "builtin/str/Raw.frond" && Str.starts_with(target.name, "__fp_") {
+                                    } else if target.module_name == "runtime/abi/host/Kernel/Raw.frond" && Str.starts_with(target.name, "__fp_") {
                                         emit_float_parser(lib, ctx, cache, a, target.name)?
-                                    } else if target.module_name == "builtin/time/Raw.frond" &&
+                                    } else if target.module_name == "runtime/abi/host/Platform/Raw.frond" &&
                                         (target.name == "__instant_now_ns" || target.name == "__systemtime_now_ns") {
                                         emit_clock(lib, ctx, cache, target.name == "__systemtime_now_ns")?
-                                    } else if !(target.module_name == "builtin/str/Raw.frond" && target.name == "__fnv1a_str")
+                                    } else if !(target.module_name == "runtime/abi/host/Kernel/Raw.frond" && target.name == "__fnv1a_str")
                                         && !declare_data_primitive(lib, ctx, cache, a, target.module_name, target.name)? {
                                         throw FfiError(Other, "slice 6: cross-module callee '{name}' (owner '{target.module_name}') not collected (expr {eid} in '{mname}')")
                                     }
@@ -3637,8 +3814,14 @@ fun lower_call(lib: Lib, ctx: u64, builder: u64, fref: u64,
                             _ => throw FfiError(Other, "slice 4: 'Ok' construction with non-Throw expected type (expr {eid})"),
                         }
                     } else {
+                        // Calling a namespace uses the member named after the
+                        // original module, regardless of its local alias.
+                        val ctor_name = match Semares.module_alias_path(s, mname, name) {
+                            null => Semares.selected_member_name(s, mname, name)
+                            path => Semares.cached_tail_seg(s, path ?? name)
+                        }
                         lower_ctor(lib, ctx, builder, fref, a, s, mname, ast,
-                            slots, tyslots, cache, eid, name, args, consume)
+                            slots, tyslots, cache, eid, ctor_name, args, consume)
                     }
                 },
                 row => {
@@ -3770,12 +3953,12 @@ fun empty_ctor_index(a: TypeArena, s: SemaRes, mname: str, ast: AstArena,
     slots: Map<str, u64>, eid: i64, owner: str): i64 {
     val name = match ast.expr(eid).node {
         Ident(id) => {
-            if slots.has(id) || find_gvar(mname, id) { return -1 }
+            if slots.has(id) || find_gvar(s, mname, id) { return -1 }
             if receiver_type() != 0 && agg_kind(a, s, receiver_type()) == 7 {
                 val rn = record_name_of(a, receiver_type()) ?? "?"
                 if Semares.record_field_idx(s, rn, id) >= 0 { return -1 }
             }
-            id
+            Semares.selected_member_name(s, mname, id)
         },
         FieldAccessE(recv, id) => {
             if Semares.get_expr(s, mname, recv) != null { return -1 }
@@ -3865,7 +4048,7 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
     // For comparisons, convert operands to the LHS type after semantic peer unification and produce i1.
     // For other operators, convert operands to the expression type.
     val is_cmp = match op {
-        Eq | Neq | RefEq | RefNeq | Lt | Gt | LtEq | GtEq => true
+        Ast.Eq | Ast.Neq | Ast.RefEq | Ast.RefNeq | Ast.Lt | Ast.Gt | Ast.LtEq | Ast.GtEq => true
         _ => false
     }
     val operand_h = if is_cmp { expr_ty(a, s, mname, lhs)? } else { my_ty }
@@ -3935,8 +4118,8 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
     // Compare strings by bytes for Eq and Neq. Compare underlying pointers for RefEq and RefNeq.
     if opk == 5 {
         match op {
-            Eq => { return str_eq(lib, ctx, builder, cache, lvc, rvc) }
-            Lt | LtEq | Gt | GtEq => {
+            Ast.Eq => { return str_eq(lib, ctx, builder, cache, lvc, rvc) }
+            Ast.Lt | Ast.LtEq | Ast.Gt | Ast.GtEq => {
                 val size = llty_for(lib, ctx, cache, TI64)?
                 val byte = llty_for(lib, ctx, cache, TI8)?
                 val hdr = Llvm.const_int(lib, size, 8u64, false)?
@@ -3947,17 +4130,17 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 val cmp = Llvm.build_call2(lib, builder, external_type("__str_bytes_cmp"),
                     external_handle("__str_bytes_cmp"), [left, nl, right, nr], "str.cmp")?
                 val zero = Llvm.const_null(lib, llty_for(lib, ctx, cache, TI32)?)?
-                val pred = match op { Lt => 40u32, LtEq => 41u32, Gt => 38u32, _ => 39u32 }
+                val pred = match op { Ast.Lt => 40u32, Ast.LtEq => 41u32, Ast.Gt => 38u32, _ => 39u32 }
                 return Llvm.build_icmp(lib, builder, cmp, zero, pred, tmp())
             }
-            Neq => {
+            Ast.Neq => {
                 val eq = str_eq(lib, ctx, builder, cache, lvc, rvc)?
                 val i1ty = llty_for(lib, ctx, cache, TBool)?
                 val t = Llvm.const_int(lib, i1ty, 1u64, false)?
                 return Llvm.build_xor(lib, builder, eq, t, tmp())
             }
-            RefEq => { return Llvm.build_icmp(lib, builder, lvc, rvc, 32u32, tmp()) }
-            RefNeq => { return Llvm.build_icmp(lib, builder, lvc, rvc, 33u32, tmp()) }
+            Ast.RefEq => { return Llvm.build_icmp(lib, builder, lvc, rvc, 32u32, tmp()) }
+            Ast.RefNeq => { return Llvm.build_icmp(lib, builder, lvc, rvc, 33u32, tmp()) }
             _ => throw FfiError(Other, "slice 2: unsupported str operator (expr {eid})"),
         }
     }
@@ -3977,12 +4160,12 @@ fun lower_binary(lib: Lib, ctx: u64, builder: u64, fref: u64,
         Shr => checked_cop_apply(lib, ctx, builder, fref, a, s, mname, ast, cache,
             ShrA, lvc, rvc, operand_raw, shift_amount, Arena.get(a, Arena.resolve(a, shift_type)), tmp()),
         And | Or => throw FfiError(Other, "unreachable: short-circuit dispatched before operand lowering"),
-        Eq => cmp_build(lib, builder, operand_raw, lvc, rvc, 32u32, 1u32),
-        Neq => cmp_build(lib, builder, operand_raw, lvc, rvc, 33u32, 14u32),
-        Lt => cmp_build(lib, builder, operand_raw, lvc, rvc, 40u32, 4u32),
-        Gt => cmp_build(lib, builder, operand_raw, lvc, rvc, 38u32, 2u32),
-        LtEq => cmp_build(lib, builder, operand_raw, lvc, rvc, 41u32, 5u32),
-        GtEq => cmp_build(lib, builder, operand_raw, lvc, rvc, 39u32, 3u32),
+        Ast.Eq => cmp_build(lib, builder, operand_raw, lvc, rvc, 32u32, 1u32),
+        Ast.Neq => cmp_build(lib, builder, operand_raw, lvc, rvc, 33u32, 14u32),
+        Ast.Lt => cmp_build(lib, builder, operand_raw, lvc, rvc, 40u32, 4u32),
+        Ast.Gt => cmp_build(lib, builder, operand_raw, lvc, rvc, 38u32, 2u32),
+        Ast.LtEq => cmp_build(lib, builder, operand_raw, lvc, rvc, 41u32, 5u32),
+        Ast.GtEq => cmp_build(lib, builder, operand_raw, lvc, rvc, 39u32, 3u32),
         _ => throw FfiError(Other, "slice 0: unsupported binary operator (expr {eid})"),
     }
 }
@@ -4131,7 +4314,7 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                     Ok(false)
                 },
                 TraitDeclD(_, _, _, _, _, _) => { Ok(false) }
-                ImportDeclD(_, _, _) | PackDeclD(_, _) => { Ok(false) }
+                ImportDeclD(_, _, _, _) | PackDeclD(_, _) => { Ok(false) }
                 _ => throw FfiError(Other, "unsupported local type or trait declaration (stmt {sid})")
             }
         },
@@ -4164,7 +4347,7 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                 match ast.stmt(sid).node {
                     ValDeclS(_, _, _, _) => {
                         val known = known_type_name(a, s, mname, ast, tyslots, init)?
-                        if known != null { ExprTypes.remember_type_name(slot, known!) }
+                        if known != null { remember_type_name(slot, known!) }
                     }
                     _ => {}
                 }
@@ -4179,7 +4362,7 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
                     match slots.get(name) {
                         null => {
                             // Write to a module-level var or val global slot.
-                            if find_gvar(mname, name) {
+                            if find_gvar(s, mname, name) {
                                 val addr = resolved_global_address(lib, ctx, builder)?
                                 var gth2 = global_type(resolved_global_key())
                                 if gth2 == null {
@@ -4283,15 +4466,13 @@ fun lower_statement_node(lib: Lib, ctx: u64, builder: u64, fref: u64,
         FieldAssignS(object, field, value) => {
             // Write a record field by evaluating any object expression, obtaining its record pointer, then storing through the
             // field address. The place result is read and copied immediately.
-            val obj_h = expr_ty(a, s, mname, object)?
-            if agg_kind(a, s, obj_h) != 7 {
-                throw FfiError(Other, "slice 2: field write on non-record (stmt {sid})")
-            }
-            val rec_ptr = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, object)?
+            val obj_h = field_receiver_type(ast, object,
+                expr_ty_sl(a, s, mname, object, ast, tyslots)?)
+            val obj_value = lower_expr(lib, ctx, builder, fref, a, s, mname, ast, slots, tyslots, cache, object)?
             if flow_stopped {
                 return Ok(true)
             }
-            rec_field_place(lib, ctx, builder, cache, a, s, rec_ptr, obj_h, field, sid)?
+            rec_field_place(lib, ctx, builder, cache, a, s, obj_value, obj_h, field, sid)?
             val addr = place_ptr
             val owner = place_base
             val ty_h = place_ty
@@ -4625,7 +4806,7 @@ pub fun reset_namespace_cache(): void {
 
 // Reset function-local state so control flow and this bindings from the previous function cannot affect the current one.
 pub fun begin_body(fref: u64, receiver: u32, slots: Map<str, u64>, body: i64, ast: AstArena): void {
-    ExprTypes.reset_type_names()
+    reset_type_names()
     set_receiver_type(receiver)
     cur_this_slot = 0
     flow_stopped = false

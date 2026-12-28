@@ -1,0 +1,123 @@
+import backend.Llvm
+import backend.Target.{current_module}
+import backend.layout.Scalar.{opaque_ptr, tmp, ty_kind}
+import backend.layout.Types.{agg_kind, arr_elem_of}
+import backend.lower.Library.{ffi_value_llvm_type}
+import types.Arena
+import types.Arena.{TypeArena}
+import types.Ty as SemTy
+import sema.Semares.{SemaRes}
+import std.collections.Map
+import std.ffi.FfiError
+
+// All scalar integers use a word carrier, matching the dynamic host ABI.
+// Strings and scalar arrays can contribute either one or two C parameters.
+pub fun argument_atom(a: TypeArena, s: SemaRes, h: u32): str {
+    val kind = agg_kind(a, s, h)
+    val raw = Arena.get(a, Arena.resolve(a, h))
+    if kind == 0 || kind == 2 || kind == 3 { return "word" }
+    if kind == 5 { return "str" }
+    if kind == 6 {
+        val elem = Arena.get(a, Arena.resolve(a, arr_elem_of(a, h)))
+        val ek = ty_kind(elem)
+        if ek >= 0 && ek <= 3 { return SemTy.ty_name(elem) + "[]" }
+        return "invalid"
+    }
+    if kind > 6 { return "ptr" }
+    SemTy.ty_name(raw)
+}
+
+pub fun argument_type(lib: Lib, ctx: u64, cache: Map<str, u64>,
+    a: TypeArena, s: SemaRes, h: u32): Throw<u64, FfiError> {
+    val kind = agg_kind(a, s, h)
+    if kind == 0 || kind == 2 || kind == 3 { return Llvm.i64_type(lib, ctx) }
+    ffi_value_llvm_type(lib, ctx, cache, a, s, h)
+}
+
+fun invoke(lib: Lib, b: u64, ft: u64, function: u64, values: u64[], is_void: bool): Throw<u64, FfiError> {
+    val result = if values.len() == 0 {
+        Llvm.build_call2_0(lib, b, ft, function, tmp())?
+    } else {
+        Llvm.build_call2(lib, b, ft, function, values, tmp())?
+    }
+    if is_void { Llvm.clear_value_name(lib, result)? }
+    Ok(result)
+}
+
+fun adapter_path(lib: Lib, ctx: u64, b: u64, helper: u64, function: u64, modes: u64,
+    result_type: u64, is_void: bool, types: u64[], lengths: bool[], index: usize, offset: u32,
+    params: u64[], values: u64[]): Throw<void, FfiError> {
+    if index == types.len() {
+        val ft = if params.len() == 0 { Llvm.function_type0(lib, result_type, false)? }
+            else { Llvm.function_type(lib, result_type, params, false)? }
+        val result = invoke(lib, b, ft, function, values, is_void)?
+        if is_void { Llvm.build_ret_void(lib, b)? }
+        else { Llvm.build_ret(lib, b, result)? }
+        return Ok(void)
+    }
+    val value = Llvm.get_param(lib, helper, offset)?
+    val next_params = params ++ [types[index]]
+    val next_values = values ++ [value]
+    if !lengths[index] {
+        return adapter_path(lib, ctx, b, helper, function, modes, result_type, is_void,
+            types, lengths, index + 1, offset + 1u32, next_params, next_values)
+    }
+    val word = Llvm.i64_type(lib, ctx)?
+    val byte = Llvm.int_type(lib, ctx, 8u32)?
+    val mode_slot = Llvm.build_inbounds_gep2(lib, b, byte, modes,
+        [Llvm.const_int(lib, word, index as u64, false)?], "ffi.mode")?
+    val mode = Llvm.build_load(lib, b, byte, mode_slot, "ffi.expanded")?
+    val expanded = Llvm.build_icmp(lib, b, mode, Llvm.const_int(lib, byte, 0u64, false)?, 33u32, tmp())?
+    val single = Llvm.append_block(lib, ctx, helper, "ffi.pointer")?
+    val pair = Llvm.append_block(lib, ctx, helper, "ffi.data_length")?
+    Llvm.build_cond_br(lib, b, expanded, pair, single)?
+    Llvm.position_builder_at_end(lib, b, single)?
+    adapter_path(lib, ctx, b, helper, function, modes, result_type, is_void,
+        types, lengths, index + 1, offset + 2u32, next_params, next_values)?
+    Llvm.position_builder_at_end(lib, b, pair)?
+    val len = Llvm.get_param(lib, helper, offset + 1u32)?
+    adapter_path(lib, ctx, b, helper, function, modes, result_type, is_void,
+        types, lengths, index + 1, offset + 2u32, next_params ++ [word], next_values ++ [len])
+}
+
+// Cache adapters by their source ABI shape. A ForeignFn can escape its lookup
+// scope, and its signature can be built at runtime, so the call site chooses
+// the declared pointer/length shape at runtime as well.
+pub fun call_native(lib: Lib, ctx: u64, b: u64, cache: Map<str, u64>,
+    function: u64, modes: u64, result_type: u64, is_void: bool,
+    types: u64[], lengths: bool[], values: u64[]): Throw<u64, FfiError> {
+    var key = "ffi.adapter:{result_type}"
+    var params = [opaque_ptr(lib, ctx, cache)?, opaque_ptr(lib, ctx, cache)?]
+    var i: usize = 0
+    var has_length = false
+    while i < types.len() {
+        key = key + ":{types[i]}:{lengths[i]}"
+        params = params ++ [types[i]]
+        if lengths[i] {
+            has_length = true
+            params = params ++ [Llvm.i64_type(lib, ctx)?]
+        }
+        i = i + 1
+    }
+    if !has_length {
+        val ft = if types.len() == 0 { Llvm.function_type0(lib, result_type, false)? }
+            else { Llvm.function_type(lib, result_type, types, false)? }
+        return invoke(lib, b, ft, function, values, is_void)
+    }
+    val ft = Llvm.function_type(lib, result_type, params, false)?
+    val helper = match cache.get(key) {
+        null => {
+            val fnref = Llvm.add_function(lib, current_module(), ".ffi.call", ft)?
+            Llvm.set_linkage_private(lib, fnref)?
+            val builder = Llvm.create_builder(lib, ctx)?
+            defer Llvm.dispose_builder(lib, builder)
+            Llvm.position_builder_at_end(lib, builder, Llvm.append_block(lib, ctx, fnref, "entry")?)?
+            adapter_path(lib, ctx, builder, fnref, Llvm.get_param(lib, fnref, 0u32)?,
+                Llvm.get_param(lib, fnref, 1u32)?, result_type, is_void, types, lengths, 0, 2u32, [], [])?
+            cache.set(key, fnref)
+            fnref
+        },
+        found => found ?? 0u64,
+    }
+    invoke(lib, b, ft, helper, [function, modes] ++ values, is_void)
+}

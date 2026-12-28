@@ -6,7 +6,8 @@
 
 | 需要知道的事情 | 归属 | 例子 |
 | --- | --- | --- |
-| 指令、外部符号或平台 ABI | [std/builtin](../std/builtin/) 各领域的 `Raw.frond`，后端负责绑定 | 地址读写、原子比较交换、申请和释放原始存储、启动线程 |
+| 语言语义要求编译器识别、验证或降低的原语 | [builtin](src/builtin/) | 反射运算符、编译器专用控制流或类型操作 |
+| 编译器与运行时约定的外部符号、宿主 FFI 或目标平台 ABI | [runtime/abi](src/runtime/abi/) 下的 `Raw.frond`，随编译器二进制嵌入，后端负责绑定 | 地址读写、原子操作、线程及平台接口 |
 | 尺寸、对齐、字缓冲区或与平台无关的算法 | [std/core](../std/core/) | 对齐、游标分配、位图扫描、页链、迭代、排序 |
 | 操作系统、句柄、管道、编码或文件协议 | [std/os](../std/os/)、[std/io](../std/io/) 等领域包 | 进程参数、环境、等待、线程唤醒、控制台、错误转换 |
 | 任务边界、对象头、根帧、回收轮次或目标布局 | [frondc/src](src/) | 何时销毁页链、哪些边要记录、哪些对象可迁移、如何插入安全点 |
@@ -17,10 +18,12 @@
 
 ```text
 Frond/
+  frondc/
+    src/builtin/                                        语言语义原语清单与实现
+    src/runtime/abi/                                    编译器/运行时拥有的 Raw ABI 声明
+      address/  atomics/  handles/  thread/  process/
+      io/  os/  mem/  str/  time/  …
   std/
-    builtin/
-      address/  atomics/  handles/  thread/  process/   目标程序原语
-      io/  os/  mem/  str/  time/  …                   普通标准库原语
     prelude/modules.frond             默认可见模块导入声明
     core/
       mem/
@@ -72,11 +75,15 @@ Frond/
 
 core 不反向依赖 collections、os、io 或编译器。依赖容器内部结构的迭代器放在 collections。平台编码和系统对象由 os 或对应领域管理。LLVM 句柄、根帧、对象头和回收调度保留在编译器内。
 
-## builtin 与默认可见性
+## builtin、runtime ABI 与模块私有实现
 
-[普通标准库清单](../core/src/module/StdlibEmbed.rs) 包括 17 个 builtin 文件、3 个默认模块和 112 个其他标准库文件。目标专用的 Raw、`internal` 和 `memory/target` 走独立清单，不通过公共 pack 导出。
+- `builtin` 只放 Frond 语言本身的语义原语。某项能力需要编译器特殊识别、验证或降低，才能符合语言定义时，才属于这里。普通函数、平台调用、宿主 FFI 和运行时服务都不因“底层”而成为语言 builtin。builtin 源码通过 `frondc/src/builtin/manifest.txt` 纳入编译器。
+- `runtime/abi` 放编译器和运行时拥有的 ABI 声明，包括宿主 FFI 与目标平台 raw 接口。数据源是 `frondc/src/runtime/abi/Manifest.frond`，由 Frond 命令 `abi-gen` 生成内嵌源码 provider。当前 Rust bootstrap 构建仍读取生成的 `manifest.txt` 兼容文件，后续阶段会移除这条 Rust 解析路径。ABI 不属于可供用户导入的 `std/` API。当前稳定入口按边界分组为 `host/Platform/Raw.frond`、`host/Kernel/Raw.frond`、`target/Core/Raw.frond` 和 `target/Platform/Raw.frond`。host adapter 显式指向 `core/src/ffi/host/platform.inc` 或 `kernel.inc`，不再从目录名推导。
+- `std/<module>/internal` 放所属标准库模块的私有实现。例如 OS 的进程和线程实现留在 `std/os/internal`，网络与编码实现留在 `std/net/internal` 和 `std/encoding/internal`。私有实现可以依赖 `runtime/abi`，公共接口则由所属模块导出。
+- `pack.frond` 只负责组织目录模块的导出，不决定代码是否 builtin、是否嵌入编译器或是否私有。`internal` 与 `memory/target` 通过受限清单加载，不通过公共 pack 导出。
 
-- `builtin` 目录只保留 `Raw.frond` 和需要的 `pack.frond`。原语权限由清单、模块身份和绑定签名决定。用户同名函数按用户定义解析。
+ABI facade 只改变声明的归属，不把不同调用编码成通用的字符串或参数总线。函数继续使用静态签名，句柄统一为机器字宽标量，变长结果使用 `*_into(..., u8[])` 并返回状态或写入长度。平台错误码、结构体布局和 POSIX/Win32 分支由 `std/<module>/internal` 消化。
+
 - [prelude 模块声明](../std/prelude/modules.frond) 只包含通用错误协议和值，以及迭代协议。Console I/O、排序和领域错误由使用方显式导入。[Reflect 模块](../std/core/reflect/Reflect.frond) 声明 `Type` 和 `Value` 协议，`.repr()`、`.type_name()` 等方法由编译器内建。Rust 构建脚本和 [StdPaths 生成器](../../tests/scripts/gen_std_paths.py) 共同读取该文件。显式导入同一模块时复用声明和类型身份。
 - [通用错误](../std/core/error/) 留在 core，格式化、IO、OS、时间、JSON 与 FFI 错误分别跟随所属接口。[迭代](../std/core/iter/) 和[反射](../std/core/reflect/) 提供基础协议。[排序](../std/core/sort/Sort.frond) 使用 Frond 泛型堆排序，原生后端按元素类型实例化。Rust 宿主对适用的标量数组提供直接排序操作，保留比较器及其他类型的 Frond 路径。
 - 两个加载器阻止程序直接或间接导入保留路径。普通源码不能通过别名、标准库同名文件、目录回退或缓存授予自己原语权限。标准库私有函数在导入和引用处参与检查。
@@ -89,7 +96,7 @@ Rust 宿主用 [ffi/host](../core/src/ffi/host/) 中的 C 适配实现部分 `@e
 
 [TargetModules](src/backend/runtime/TargetModules.frond) 单独解析各文件并保留原始位置，先预声明签名及带类型的标量全局，再解析显式导入，允许相互引用的回收阶段使用各自的命名空间。它检查每个选中模块的声明、语句、表达式及调用。无隐式托管分配、未知调用、间接调用或泛型实例。独立语义环境和函数表防止复用已插桩的函数体。[Primitives](src/backend/runtime/Primitives.frond) 绑定原语及需要的导出入口。可达定义直接写入应用的 LLVM 模块。
 
-普通发布使用内嵌版本。开发时可将 `FRONDC_RUNTIME` 指向含 `std/` 和 `frondc/src/` 的 **Frond 源码根**。修改目标源码后重新自举，发布前清除覆盖变量，验证内置版本与当前源码生成的 IR 一致。
+普通发布使用内嵌版本。开发时可将 `FRONDC_RUNTIME` 指向含 `std/`、`frondc/src/builtin/`、`frondc/src/runtime/abi/` 和 `frondc/src/` 的 **Frond 源码根**。修改目标源码后重新自举，发布前清除覆盖变量，验证内置版本与当前源码生成的 IR 一致。发布包的 `std/` 不包含 `builtin/` 或 `runtime/abi/`。
 
 ## 新增模块时的检查
 

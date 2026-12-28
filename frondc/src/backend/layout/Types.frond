@@ -1,11 +1,14 @@
-import syntax.Ast
 import sema.Semares
+import sema.Semares.{SemaRes}
 import sema.Data
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TNever, TI8}
+import types.Ty as SemTy
 import std.collections.Map
 import backend.layout.Scalar.{is_agg_kind, llty_for, llty_key, opaque_ptr, ty_kind, ty_variant_name}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Classify nominal types by their aggregate backend representation. Single-constructor records and ADTs use record layout,
 // multi-constructor ADTs use tagged constructor layouts, and nullable types use a tag plus payload.
@@ -18,10 +21,10 @@ pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
         return k
     }
     match raw {
-        TRef(_) => 14
+        SemTy.TRef(_) => 14
         TLazy(_) => 15
         TTrait(_) | TTraitObject(_) => 16
-        TNullable(_) => 9
+        SemTy.TNullable(_) => 9
         TThrow(_) => 10
         // Dynamic-library and foreign-function handles are passed and stored as opaque pointers.
         TLib => 11
@@ -31,7 +34,7 @@ pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
         // stored as TGeneric when Typeast falls back because a canonical lookup uses the module name where the type name is expected.
         // In that case, has_params may be incorrect. Both forms have pointer representation; resolve names through the global or dual-key table
         // and classify TGeneric the same way as TAdt.
-        TGeneric(_) => {
+        SemTy.TGeneric(_) => {
             val gparts = Arena.generic_parts(a, rh)
             match Semares.declared_type(s, gparts.a) {
                 null => -1
@@ -53,7 +56,7 @@ pub fun agg_kind(a: TypeArena, s: SemaRes, h: u32): i64 {
                 },
             }
         },
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             val parts = Arena.adt_parts(a, rh)
             // The flat parser may represent an array as Adt("array") in Mono.resolve_tn_flat.
             // This is the signature representation; array values use pointers.
@@ -112,10 +115,10 @@ pub fun llty_for_h(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, s: Se
 pub fun record_name_of(a: TypeArena, h: u32): str? {
     val rh = Arena.resolve(a, h)
     match Arena.get(a, rh) {
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             Arena.adt_parts(a, rh).a
         },
-        TGeneric(_) => {
+        SemTy.TGeneric(_) => {
             Arena.generic_parts(a, rh).a
         },
         _ => null,
@@ -146,7 +149,7 @@ pub fun is_open_var(a: TypeArena, h: u32): bool {
 pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
     val r = Arena.resolve(a, h)
     match Arena.get(a, r) {
-        TGeneric(_) => {
+        SemTy.TGeneric(_) => {
             val p = Arena.generic_parts(a, r)
             var ghs: u32[] = []
             var i: usize = 0
@@ -174,7 +177,7 @@ pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
             }
             r
         },
-        TAdt(_) => {
+        SemTy.TAdt(_) => {
             // Normalize nested generic arguments, such as List<TGeneric> to List<TAdt>.
             val p2 = Arena.adt_parts(a, r)
             if p2.b.len() == 0 {
@@ -188,10 +191,10 @@ pub fun sanitize_arg(a: TypeArena, s: SemaRes, h: u32): u32 {
             }
             Arena.make_adt(a, p2.a, na)
         },
-        TArray(_) => {
+        SemTy.TArray(_) => {
             Arena.make_array(a, sanitize_arg(a, s, (Arena.array_parts(a, r)).a), null)
         },
-        TNullable(_) => {
+        SemTy.TNullable(_) => {
             Arena.make_nullable(a, sanitize_arg(a, s, Arena.nullable_inner(a, r)))
         },
         _ => r,
@@ -212,19 +215,19 @@ fun ty_gp_depth(a: TypeArena, s: SemaRes, h: u32, depth: i64): bool {
     val r = Arena.resolve(a, h)
     match Arena.get(a, r) {
         TVoid | TUnknown | TTypeVar(_) => true
-        TArray(_) => {
+        SemTy.TArray(_) => {
             ty_gp_depth(a, s, (Arena.array_parts(a, r)).a, depth - 1)
         },
-        TNullable(_) => {
+        SemTy.TNullable(_) => {
             ty_gp_depth(a, s, Arena.nullable_inner(a, r), depth - 1)
         },
         TThrow(_) => {
             val tp2 = Arena.thr_parts(a, r)
             ty_gp_depth(a, s, tp2.a, depth - 1) || ty_gp_depth(a, s, tp2.b, depth - 1)
         },
-        TAdt(_) | TGeneric(_) => {
+        SemTy.TAdt(_) | SemTy.TGeneric(_) => {
             val p = match Arena.get(a, r) {
-                TGeneric(_) => Arena.generic_parts(a, r)
+                SemTy.TGeneric(_) => Arena.generic_parts(a, r)
                 _ => Arena.adt_parts(a, r)
             }
             var i: usize = 0
@@ -264,29 +267,29 @@ fun ty_key_d(a: TypeArena, s: SemaRes, h: u32, depth: i64): str {
     }
     match Arena.get(a, rh) {
         TStr => "str"
-        TArray(_) => {
+        SemTy.TArray(_) => {
             val p = Arena.array_parts(a, rh)
             val size = match p.b { null => "dyn", n => "{n}" }
             "array[{size}]" + ty_key_d(a, s, p.a, depth - 1)
         },
-        TRecord(d) => "record:{d}"
-        TAdt(_) => {
+        SemTy.TRecord(d) => "record:{d}"
+        SemTy.TAdt(_) => {
             val p = Arena.adt_parts(a, rh)
             if p.a == "array" && p.b.len() == 0 { return "builtin-array" }
             val kind = agg_kind(a, s, rh)
             (if kind == 8 { "adt:" } else { "record:" }) + p.a + ty_args_key(a, s, p.b, depth)
         },
-        TGeneric(_) => {
+        SemTy.TGeneric(_) => {
             val p = Arena.generic_parts(a, rh)
             "generic:" + p.a + ty_args_key(a, s, p.b, depth)
         },
-        TNullable(_) => "nullable(" + ty_key_d(a, s, Arena.nullable_inner(a, rh), depth - 1) + ")"
+        SemTy.TNullable(_) => "nullable(" + ty_key_d(a, s, Arena.nullable_inner(a, rh), depth - 1) + ")"
         TThrow(_) => {
             val p = Arena.thr_parts(a, rh)
             "throw(" + ty_key_d(a, s, p.a, depth - 1) + "," +
                 ty_key_d(a, s, p.b, depth - 1) + ")"
         },
-        TRef(_) => {
+        SemTy.TRef(_) => {
             val p = Arena.ref_parts(a, rh)
             (if p.b { "rawref(" } else { "ref(" }) + ty_key_d(a, s, p.a, depth - 1) + ")"
         },
@@ -312,7 +315,7 @@ fun ty_key_d(a: TypeArena, s: SemaRes, h: u32, depth: i64): str {
         },
         TTimer(id) => "timer:{id}"
         TTypeVar(id) => "var:{id}"
-        _ => ty_name(Arena.get(a, rh))
+        _ => SemTy.ty_name(Arena.get(a, rh))
     }
 }
 
@@ -326,14 +329,14 @@ fun ty_key_d(a: TypeArena, s: SemaRes, h: u32, depth: i64): str {
 pub fun deep_resolve(a: TypeArena, h: u32): u32 {
     val rh = Arena.resolve(a, h)
     match Arena.get(a, rh) {
-        TArray(_) => {
+        SemTy.TArray(_) => {
             val eh = Arena.resolve(a, (Arena.array_parts(a, rh)).a)
             match Arena.get(a, eh) {
                 TTypeVar(_) | TUnknown => rh
                 _ => Arena.make_array(a, deep_resolve(a, eh), null)
             }
         },
-        TNullable(_) => {
+        SemTy.TNullable(_) => {
             val ih = Arena.resolve(a, Arena.nullable_inner(a, rh))
             match Arena.get(a, ih) {
                 TTypeVar(_) | TUnknown => rh
@@ -348,7 +351,7 @@ pub fun deep_resolve(a: TypeArena, h: u32): u32 {
 pub fun has_open_elem(a: TypeArena, h: u32): bool {
     val rh = Arena.resolve(a, h)
     match Arena.get(a, rh) {
-        TArray(_) => {
+        SemTy.TArray(_) => {
             match Arena.get(a, Arena.resolve(a, (Arena.array_parts(a, rh)).a)) {
                 TTypeVar(_) | TUnknown => true
                 _ => false
@@ -397,9 +400,9 @@ pub fun ty_same(a: TypeArena, s: SemaRes, h1: u32, h2: u32): bool {
             return n1 != null && n2 != null && (n1 ?? "") == (n2 ?? "")
         }
         match Arena.get(a, r1) {
-            TRecord(d1) => {
+            SemTy.TRecord(d1) => {
                 match Arena.get(a, r2) {
-                    TRecord(d2) => {
+                    SemTy.TRecord(d2) => {
                         if d1 == d2 { return true }
                         val left = Arena.record_fields(a, r1)
                         val right = Arena.record_fields(a, r2)

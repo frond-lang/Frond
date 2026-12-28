@@ -1,9 +1,9 @@
 import std.core.types.Str
-import sema.Data
-import sema.Semares.{SemaRes, get_type_def}
+import sema.Data.{TDef, TAlias}
+import sema.Semares.{SemaRes, declared_type, module_ctor_defs, module_value_is_accessible}
 import sema.Ictx.{ICtx}
 
-// Shared by a qualified call, a function value and sibling lookups.
+// Shared by qualified calls and function values.
 // A local declaration with the same spelling belongs to its own module.
 pub fun private_std_function(ctx: ICtx, s: SemaRes, path: str, name: str): bool {
     if s.restricted || ctx.inst != null || Str.starts_with(ctx.current_module_name, "std/") {
@@ -13,9 +13,24 @@ pub fun private_std_function(ctx: ICtx, s: SemaRes, path: str, name: str): bool 
         s.private_functions.has(Str.replace(path, ".", "/") + ".frond\u{0}" + name))
 }
 
+// Enforce the same checks for calls, constructor values and namespace chains.
+pub fun module_value_privacy_error(ctx: ICtx, s: SemaRes, path: str, name: str): str? {
+    val caller = ctx.current_module_name
+    if Str.starts_with(caller, "std/") || Str.starts_with(caller, "builtin/") ||
+        Str.starts_with(caller, "runtime/abi/") { return null }
+    if !module_value_is_accessible(s, path, name) {
+        return "'{path}.{name}' is private or not exported"
+    }
+    if !s.ctor_def_index.has(name) { return null }
+    match module_ctor_defs(s, path, name).get(0) {
+        null => null
+        ctor => ctor_privacy_error(ctx, s, ctor.type_name, ctor.name)
+    }
+}
+
 // Fields are private to their module by default. Cross-module constructors require every field to be pub; methods are private by default.
 pub fun field_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, field: str): str? {
-    val def = get_type_def(s, type_name)
+    val def = declared_type(s, type_name)
     if def == null {
         return null
     }
@@ -51,7 +66,7 @@ pub fun field_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, field: str): 
 }
 
 pub fun ctor_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: str): str? {
-    val def = get_type_def(s, type_name)
+    val def = declared_type(s, type_name)
     if def == null {
         return null
     }
@@ -79,7 +94,10 @@ pub fun ctor_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: str
                 fi = fi + 1
             }
             if any_private {
-                return "constructor '{type_name}.{ctor_name}' has private fields: cannot be constructed outside module '{ctor.def_module}'"
+                val label = if type_name == ctor_name || Str.ends_with(type_name, "." + ctor_name) {
+                    type_name
+                } else { type_name + "." + ctor_name }
+                return "constructor '{label}' has private fields: cannot be constructed outside module '{ctor.def_module}'"
             }
             return null
         }
@@ -90,7 +108,7 @@ pub fun ctor_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, ctor_name: str
 
 pub fun method_privacy_error(ctx: ICtx, s: SemaRes, type_name: str, method: str,
     prefer_async: bool): str? {
-    val def = get_type_def(s, type_name)
+    val def = declared_type(s, type_name)
     if def == null {
         return null
     }

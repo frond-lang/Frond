@@ -6,7 +6,7 @@
 // characters. Round-trip guarantee: decode(encode(data)) == data.
 //
 // The inner loops are the C kernel __b64_encode/__b64_decode
-// (builtin/encoding/Raw.frond); this facade sizes the output (the decode
+// (runtime/abi/host/Kernel/Raw.frond); this facade sizes the output (the decode
 // buffer is the 3-per-group worst case, sliced down to the returned count)
 // and maps the kernel's -1 to null.
 

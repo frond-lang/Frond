@@ -4,8 +4,9 @@
 // Entries are allocated on first insertion (no default K/V needed).
 // The last entry is a filler for non-live cells and is never exposed.
 // Deletions leave a tombstone so they do not split a chain of probes.
-import std.core.hash
+import std.core.hash.Hash
 import std.collections.HashIterator
+import std.collections.HashIterator.{hash_iter_slots}
 import std.core.reflect.Reflect
 
 fun string_slot_hash(s: str): u64 {
@@ -23,7 +24,8 @@ fun integer_slot_hash(key: i64): u64 {
 
 pub type MapEntry<K, V> = MapEntry(pub key: K, pub value: V)
 
-type Map<K, V> = Map(tags: u32[], data: MapEntry<K, V>[], rows: MapEntry<K, V>[][], count: usize, used: usize) {
+// The `Map` module and `Map<K, V>` type coexist in expression and type contexts.
+pub type Map<K, V> = Map(tags: u32[], data: MapEntry<K, V>[], rows: MapEntry<K, V>[][], count: usize, used: usize) {
     pub fun len(): usize { count }
     pub fun is_empty(): bool { count == 0 }
 

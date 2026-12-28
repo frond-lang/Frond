@@ -1,7 +1,7 @@
 //! Module loader core: module cache, search paths, and transitive dependency loading.
 //!
 //! Merges the stdlib embed table and the filesystem as two backends, transparently to the caller.
-//! Raw and prelude modules are preloaded in `new()`.
+//! Compiler Raw and prelude modules are preloaded in `new()`.
 
 use bumpalo::Bump;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -11,7 +11,7 @@ use crate::ast::Ast::{Decl, ImportItem, Module, Visibility};
 use crate::ast::Parser::{ErrorCollector, Lexer, ParseError, Parser, Token, TokenCollector};
 
 use super::Error::{LoadError, LoadedModule};
-use super::StdlibEmbed::{defaults, STD_FILES, find};
+use super::StdlibEmbed::{defaults, find};
 
 /// The unified module loader.
 ///
@@ -52,7 +52,7 @@ impl ModuleLoader {
         self.search_paths.push(path.into());
     }
 
-    /// Parse Raw declarations, then the shared prelude in dependency order.
+    /// Parse compiler Raw declarations, then the shared prelude in dependency order.
     fn preload_builtins(&mut self) {
         for (path, source) in defaults() {
             match parse_source(path, source) {
@@ -81,11 +81,22 @@ impl ModuleLoader {
     /// parse failed) returns `None`; the failure reason is recorded structurally in
     /// `load_errors` for the caller to report via `load_errors()`.
     pub fn resolve_and_load<'a>(&'a mut self, path: &[&str]) -> Option<&'a Module<'a>> {
+        self.resolve_and_load_inner(path, false)
+    }
+
+    fn resolve_and_load_inner<'a>(
+        &'a mut self,
+        path: &[&str],
+        allow_compiler_private: bool,
+    ) -> Option<&'a Module<'a>> {
         let path_str = module_path_to_file(path);
 
-        if restricted_path(&path_str) {
+        if restricted_path(&path_str)
+            && !(allow_compiler_private && compiler_private_path(&path_str))
+        {
             if self.failed_paths.insert(path_str.clone()) {
-                self.load_errors.push(LoadError::ModuleNotFound { path: path_str });
+                self.load_errors
+                    .push(LoadError::ModuleNotFound { path: path_str });
             }
             return None;
         }
@@ -103,10 +114,7 @@ impl ModuleLoader {
         if let Some(source) = find(&path_str) {
             match parse_source(&path_str, source) {
                 Ok(loaded) => {
-                    self.modules.insert(
-                        path_str.clone(),
-                        loaded,
-                    );
+                    self.modules.insert(path_str.clone(), loaded);
                     return self.modules.get(&path_str).map(LoadedModule::module_ref);
                 }
                 Err(err) => {
@@ -123,31 +131,30 @@ impl ModuleLoader {
         }
 
         // 4. Look up the filesystem (user modules)
-        for base in self.search_paths.iter().filter(|_| !path_str.starts_with("std/")) {
+        for base in self
+            .search_paths
+            .iter()
+            .filter(|_| !path_str.starts_with("std/"))
+        {
             let full = base.join(&path_str);
             if full.exists() {
                 match std::fs::read_to_string(&full) {
-                    Ok(source) => {
-                        match parse_source(&path_str, &source) {
-                            Ok(loaded) => {
-                                self.modules.insert(
-                                    path_str.clone(),
-                                    loaded,
-                                );
-                                return self.modules.get(&path_str).map(LoadedModule::module_ref);
-                            }
-                            Err(err) => {
-                                self.failed_paths.insert(path_str.clone());
-                                self.load_errors.push(LoadError::ParseFailed {
-                                    path: path_str,
-                                    line: err.line,
-                                    column: err.column,
-                                    message: err.message,
-                                });
-                                return None;
-                            }
+                    Ok(source) => match parse_source(&path_str, &source) {
+                        Ok(loaded) => {
+                            self.modules.insert(path_str.clone(), loaded);
+                            return self.modules.get(&path_str).map(LoadedModule::module_ref);
                         }
-                    }
+                        Err(err) => {
+                            self.failed_paths.insert(path_str.clone());
+                            self.load_errors.push(LoadError::ParseFailed {
+                                path: path_str,
+                                line: err.line,
+                                column: err.column,
+                                message: err.message,
+                            });
+                            return None;
+                        }
+                    },
                     Err(_) => continue,
                 }
             }
@@ -163,54 +170,7 @@ impl ModuleLoader {
         {
             let pack_path_key = format!("{}/pack.frond", dir_name);
             if let Some(pack_source) = find(&pack_path_key) {
-                let pack_loaded =
-                    match parse_source(&pack_path_key, pack_source) {
-                        Ok(result) => result,
-                        Err(err) => {
-                            self.failed_paths.insert(path_str.clone());
-                            self.load_errors.push(LoadError::ParseFailed {
-                                path: path_str,
-                                line: err.line,
-                                column: err.column,
-                                message: err.message,
-                            });
-                            return None;
-                        }
-                    };
-                // Each declared submodule may be a FILE (dir/name.frond) or a
-                // NESTED DIRECTORY module (dir/name/pack.frond — std.core's
-                // `pub pack types`). Recursing through resolve_and_load covers
-                // both with one path: it finds the file directly or re-enters
-                // the directory-module branch, and its cache keys line up.
-                for sub_name in collect_pack_submodules(pack_loaded.module_ref()) {
-                    let sub_cache_key = format!("{}/{}.frond", dir_name, sub_name);
-                    if self.modules.contains_key(&sub_cache_key) {
-                        continue;
-                    }
-                    let sub_path = format!("{}/{}", dir_name, sub_name);
-                    let segs: Vec<&str> = sub_path.split('/').collect();
-                    let _ = self.resolve_and_load(&segs);
-                }
-                self.modules.insert(path_str.clone(), pack_loaded);
-                return self.modules.get(&path_str).map(LoadedModule::module_ref);
-            }
-        }
-
-        // 4b. Directory module detection: `path` refers not to a file but to a directory (containing pack.frond).
-        // e.g. `import Store` → Store.frond does not exist, but Store/pack.frond does.
-        // Load pack.frond to obtain submodule declarations, then load each submodule file.
-        for base in self.search_paths.iter().filter(|_| !path_str.starts_with("std/")) {
-            let pack_file = base.join(dir_name).join("pack.frond");
-            if !pack_file.exists() {
-                continue;
-            }
-            let pack_source = match std::fs::read_to_string(&pack_file) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let pack_path_key = format!("{}/pack.frond", dir_name);
-            let pack_loaded =
-                match parse_source(&pack_path_key, &pack_source) {
+                let pack_loaded = match parse_source(&pack_path_key, pack_source) {
                     Ok(result) => result,
                     Err(err) => {
                         self.failed_paths.insert(path_str.clone());
@@ -223,6 +183,55 @@ impl ModuleLoader {
                         return None;
                     }
                 };
+                // Each declared submodule may be a FILE (dir/name.frond) or a
+                // NESTED DIRECTORY module (dir/name/pack.frond — std.core's
+                // `pub pack types`). Recursing through resolve_and_load covers
+                // both with one path: it finds the file directly or re-enters
+                // the directory-module branch, and its cache keys line up.
+                for sub_name in collect_pack_submodules(pack_loaded.module_ref()) {
+                    let sub_cache_key = format!("{}/{}.frond", dir_name, sub_name);
+                    if self.modules.contains_key(&sub_cache_key) {
+                        continue;
+                    }
+                    let sub_path = format!("{}/{}", dir_name, sub_name);
+                    let segs: Vec<&str> = sub_path.split('/').collect();
+                    let _ = self.resolve_and_load_inner(&segs, allow_compiler_private);
+                }
+                self.modules.insert(path_str.clone(), pack_loaded);
+                return self.modules.get(&path_str).map(LoadedModule::module_ref);
+            }
+        }
+
+        // 4b. Directory module detection: `path` refers not to a file but to a directory (containing pack.frond).
+        // e.g. `import Store` → Store.frond does not exist, but Store/pack.frond does.
+        // Load pack.frond to obtain submodule declarations, then load each submodule file.
+        for base in self
+            .search_paths
+            .iter()
+            .filter(|_| !path_str.starts_with("std/"))
+        {
+            let pack_file = base.join(dir_name).join("pack.frond");
+            if !pack_file.exists() {
+                continue;
+            }
+            let pack_source = match std::fs::read_to_string(&pack_file) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let pack_path_key = format!("{}/pack.frond", dir_name);
+            let pack_loaded = match parse_source(&pack_path_key, &pack_source) {
+                Ok(result) => result,
+                Err(err) => {
+                    self.failed_paths.insert(path_str.clone());
+                    self.load_errors.push(LoadError::ParseFailed {
+                        path: path_str,
+                        line: err.line,
+                        column: err.column,
+                        message: err.message,
+                    });
+                    return None;
+                }
+            };
             // Load each submodule declared by the pack. Like the embed branch
             // (4a) above, recursion through resolve_and_load lets a declared
             // submodule be a file OR a nested directory with its own pack.frond.
@@ -233,78 +242,25 @@ impl ModuleLoader {
                 }
                 let sub_path = format!("{}/{}", dir_name, sub_name);
                 let segs: Vec<&str> = sub_path.split('/').collect();
-                let _ = self.resolve_and_load(&segs);
+                let _ = self.resolve_and_load_inner(&segs, allow_compiler_private);
             }
             // Register the pack module as the directory module representative (key is the original path_str, e.g. "Store.frond")
-            self.modules
-                .insert(path_str.clone(), pack_loaded);
+            self.modules.insert(path_str.clone(), pack_loaded);
             return self.modules.get(&path_str).map(LoadedModule::module_ref);
         }
 
-        // 5. Neither stdlib nor the filesystem matched: check whether this is a type/symbol
-        // exported by a sibling module. For example `import std.time.TimeComponents` →
-        // TimeComponents is a type exported by SystemTime.frond, not a standalone module file.
-        // In this case no error is reported; the symbol is visible through the already-loaded sibling module.
-        if let Some(symbol_name) = extract_last_segment(&path_str) {
-            let parent_prefix = parent_directory(&path_str);
-
-            // 5a. First check already-loaded sibling modules
-            let already_exported = self
-                .modules
-                .iter()
-                .any(|(mod_path, mod_data)| {
-                    mod_path.starts_with(&parent_prefix) && mod_data.exports.contains(&symbol_name)
-                });
-
-            if already_exported {
-                self.failed_paths.insert(path_str);
-                return None;
-            }
-
-            // 5b. Check sibling modules in the stdlib embed table that have not yet been loaded.
-            // Iterate over all files in BUILTIN_FILES and STD_FILES sharing the same parent directory,
-            // find the file that exports this symbol, and load it.
-            for (sibling_file, _) in defaults().chain(STD_FILES.iter()) {
-                if !sibling_file.starts_with(&parent_prefix) || *sibling_file == path_str {
-                    continue;
-                }
-                // Also check exports of already-loaded modules
-                if let Some(mod_data) = self.modules.get(*sibling_file) {
-                    if mod_data.exports.contains(&symbol_name) {
-                        self.failed_paths.insert(path_str);
-                        return None;
-                    }
-                    continue;
-                }
-                // Unloaded sibling module: load it and check its exports
-                if let Some(source) = find(sibling_file) {
-                    if let Ok(loaded) = parse_source(sibling_file, source) {
-                        if loaded.exports.contains(&symbol_name) {
-                            self.modules.insert(
-                                sibling_file.to_string(),
-                                loaded,
-                            );
-                            self.failed_paths.insert(path_str);
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 6. Genuinely not found: record module-not-found
+        // A dotted module path never falls back to a sibling declaration.
         self.failed_paths.insert(path_str.clone());
-        self.load_errors.push(LoadError::ModuleNotFound { path: path_str });
+        self.load_errors
+            .push(LoadError::ModuleNotFound { path: path_str });
         None
     }
 
-    /// Returns the Raw declarations and prelude in manifest order.
+    /// Returns preloaded compiler declarations and prelude in manifest order.
     pub fn builtin_modules<'a>(
         &'a self,
     ) -> impl Iterator<Item = (&'static str, &'a Module<'a>)> + 'a {
-        defaults().filter_map(|(path, _)| {
-            self.modules.get(*path).map(|m| (*path, m.module_ref()))
-        })
+        defaults().filter_map(|(path, _)| self.modules.get(*path).map(|m| (*path, m.module_ref())))
     }
 
     /// Returns all load failure records (module not found / parse failed), in occurrence order.
@@ -326,44 +282,69 @@ impl ModuleLoader {
     /// Post-order traversal: depended-on modules appear earlier in the return value, so that
     /// when the caller checks modules in the returned order, the definitions of depended-on
     /// modules have already been populated into the `SemaResult`.
-    /// builtin modules are preloaded in `new()` and are not included in the return value.
+    /// compiler-owned modules are preloaded in `new()` and are not included in the return value.
     ///
     /// Returns the module cache keys (in file-path form, e.g. `"std/io/File.frond"`) ordered for checking.
     pub fn load_transitive_imports(&mut self, module: &Module<'_>) -> Vec<String> {
         let mut order: Vec<String> = Vec::new();
         // visited: finalized modules (already registered in `order`)
         let mut visited: FxHashSet<String> = FxHashSet::default();
+        // Seeing a manifest for a direct submodule import does not expand
+        // its siblings. A later import of the package must still do that.
+        let mut manifests = FxHashSet::default();
         // visiting: modules currently on the stack being expanded but not yet finalized; used for cycle detection.
         // Under a circular dependency (A↔B), the second time (A, false) is encountered, visiting.contains(A) hits
         // and we skip it, avoiding infinite expansion. Post-order traversal remains correct for the acyclic parts.
         let mut visiting: FxHashSet<String> = FxHashSet::default();
         // Stack element: (module path segments, whether child dependencies have been collected)
-        let mut stack: Vec<(Vec<String>, bool)> = collect_imports(module)
+        let mut stack: Vec<(Vec<String>, bool, String)> = collect_imports(module)
             .into_iter()
-            .map(|(p, _)| (p.iter().map(|s| s.to_string()).collect::<Vec<String>>(), false))
+            .map(|(p, _)| {
+                (
+                    p.iter().map(|s| s.to_string()).collect::<Vec<String>>(),
+                    false,
+                    module.name.to_string(),
+                )
+            })
             .collect();
 
-        while let Some((path_segments, expanded)) = stack.pop() {
+        while let Some((path_segments, expanded, importer)) = stack.pop() {
+            // `std` is a compiler-provided namespace root, not a source file.
+            // Its children are already supplied by the embedded std manifest,
+            // so importing the root must participate in dependency traversal
+            // without trying to resolve a nonexistent `std.frond`.
+            if path_segments.len() == 1 && path_segments[0] == "std" {
+                continue;
+            }
             let path_refs: Vec<&str> = path_segments.iter().map(|s| s.as_str()).collect();
             let key = module_path_to_file(&path_refs);
+            let allow_compiler_private = compiler_private_import_allowed(&importer);
+            if restricted_path(&key) && !(allow_compiler_private && compiler_private_path(&key)) {
+                self.record_restricted_import(&key);
+                continue;
+            }
             if visited.contains(&key) {
                 continue;
             }
             if !expanded {
                 // Cycle detection: if `key` is already on the current expansion path, record an error and skip to avoid infinite loops
                 if visiting.contains(&key) {
-                    self.load_errors.push(LoadError::CircularImport {
-                        path: key.clone(),
-                    });
+                    self.load_errors
+                        .push(LoadError::CircularImport { path: key.clone() });
                     continue;
                 }
                 visiting.insert(key.clone());
                 // First visit: collect child dependency paths (owned), then push self back onto the stack
                 let mut child_segs_list: Vec<Vec<String>> = Vec::new();
-                if let Some(dep) = self.resolve_and_load(&path_refs) {
+                let mut child_importer = key.clone();
+                if let Some(dep) = self.resolve_and_load_inner(&path_refs, allow_compiler_private) {
+                    child_importer = dep.name.to_string();
                     for (child_path, _) in collect_imports(dep) {
                         child_segs_list.push(
-                            child_path.iter().map(|s| s.to_string()).collect::<Vec<String>>(),
+                            child_path
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect::<Vec<String>>(),
                         );
                     }
                     // Directory module: submodules declared in pack.frond must also be added to the check order
@@ -374,16 +355,48 @@ impl ModuleLoader {
                         child_segs_list.push(child_segs);
                     }
                 }
+                // A direct deep import must still load every enclosing
+                // directory package manifest. Those pack files carry the
+                // public edges used later by sema, including private parents
+                // whose own child declarations must not create a shortcut.
+                if path_segments.len() > 1
+                    && path_segments[0] != "std"
+                    && !restricted_path(&key)
+                {
+                    for prefix_len in 1..path_segments.len() {
+                        let prefix = path_segments[..prefix_len].to_vec();
+                        let pack_key = format!("{}.frond", prefix.join("/"));
+                        if manifests.contains(&pack_key) || visited.contains(&pack_key)
+                            || !self.has_user_pack_manifest(&prefix)
+                        {
+                            continue;
+                        }
+                        let prefix_refs: Vec<&str> = prefix.iter().map(String::as_str).collect();
+                        if let Some(pack) =
+                            self.resolve_and_load_inner(&prefix_refs, allow_compiler_private)
+                        {
+                            for (child_path, _) in collect_imports(pack) {
+                                child_segs_list.push(
+                                    child_path.iter().map(|s| s.to_string()).collect(),
+                                );
+                            }
+                            manifests.insert(pack_key.clone());
+                            order.push(pack_key);
+                        }
+                    }
+                }
                 // Push self back onto the stack (marked expanded); register it into `order` after its children are processed
-                stack.push((path_segments, true));
+                stack.push((path_segments, true, importer));
                 // Push children onto the stack (LIFO ensures post-order: children are registered into `order` before self)
                 for child_segs in child_segs_list {
-                    stack.push((child_segs, false));
+                    stack.push((child_segs, false, child_importer.clone()));
                 }
             } else {
                 visiting.remove(&key);
                 visited.insert(key.clone());
-                order.push(key);
+                if !manifests.contains(&key) {
+                    order.push(key);
+                }
             }
         }
         // Phase 2: build forward/reverse dependency graphs
@@ -407,13 +420,23 @@ impl ModuleLoader {
                 // Add new reverse_deps edges
                 for new in &new_deps {
                     if !old_deps.contains(new) {
-                        self.reverse_deps.entry(new.clone()).or_default().insert(key.clone());
+                        self.reverse_deps
+                            .entry(new.clone())
+                            .or_default()
+                            .insert(key.clone());
                     }
                 }
                 self.forward_deps.insert(key.clone(), new_deps);
             }
         }
         order
+    }
+
+    fn has_user_pack_manifest(&self, path_segments: &[String]) -> bool {
+        let dir = path_segments.join("/");
+        self.search_paths
+            .iter()
+            .any(|base| base.join(&dir).join("pack.frond").is_file())
     }
 
     /// Returns the loaded module by cache key (key is the return value of `module_path_to_file`, e.g. `"std/io/File.frond"`).
@@ -493,10 +516,7 @@ impl ModuleLoader {
 
                 // Compute exports and replace in cache.
                 // The old LoadedModule (if any) is dropped here, reclaiming its arena and source.
-                self.modules.insert(
-                    key.to_string(),
-                    loaded,
-                );
+                self.modules.insert(key.to_string(), loaded);
                 true
             }
             Err(_) => false,
@@ -523,34 +543,13 @@ fn module_path_to_file(path: &[&str]) -> String {
     }
 }
 
-/// Extracts the last path segment as the module name (stripping the `.frond` suffix).
-/// `"std/time/TimeComponents.frond"` → `"TimeComponents"`
-fn extract_last_segment(path: &str) -> Option<String> {
-    path.rsplit('/')
-        .next()
-        .and_then(|last| last.strip_suffix(".frond"))
-        .map(|s| s.to_string())
-}
-
-/// Returns the parent directory prefix of a file path.
-/// `"std/time/TimeComponents.frond"` → `"std/time/"`
-fn parent_directory(path: &str) -> String {
-    match path.rfind('/') {
-        Some(idx) => path[..=idx].to_string(),
-        None => String::new(),
-    }
-}
-
 /// Parses source code into an owned module entry. The AST lifetime is erased only
 /// while its source and bump arena are transferred into the same `LoadedModule`.
 ///
 /// On a fatal parse error, a `ParseError` is returned and all allocations are freed.
 /// Non-fatal parse errors (already recovered by the parser) are emitted to stderr as warnings
 /// and do not block loading.
-fn parse_source(
-    path: &str,
-    source: &str,
-) -> Result<LoadedModule, ParseError> {
+fn parse_source(path: &str, source: &str) -> Result<LoadedModule, ParseError> {
     let arena: Box<Bump> = Box::new(Bump::new());
     let source_owned: Box<str> = source.into();
 
@@ -658,9 +657,7 @@ pub fn collect_imports<'a>(
     let mut imports = Vec::new();
     for decl in &module.declarations {
         if let Decl::ImportDecl {
-            module_path,
-            items,
-            ..
+            module_path, items, ..
         } = &decl.node
         {
             let items_ref = items.as_deref();
@@ -673,10 +670,80 @@ pub fn collect_imports<'a>(
 fn restricted_path(path: &str) -> bool {
     let key = path.to_ascii_lowercase();
     let module = key.strip_suffix(".frond").unwrap_or(&key);
-    module == "builtin" || module.starts_with("builtin/")
-        || module == "memory/target" || module.starts_with("memory/target/")
-        || module == "std/prelude" || module.starts_with("std/prelude/")
-        || module == "std/builtin" || module.starts_with("std/builtin/")
+    module == "builtin"
+        || module.starts_with("builtin/")
+        || module == "runtime/abi"
+        || module.starts_with("runtime/abi/")
+        || module == "memory/target"
+        || module.starts_with("memory/target/")
+        || module == "std/prelude"
+        || module.starts_with("std/prelude/")
+        || module == "std/builtin"
+        || module.starts_with("std/builtin/")
         || (module.starts_with("std/")
             && (!path.starts_with("std/") || module.split('/').any(|part| part == "internal")))
+}
+
+fn runtime_abi_path(path: &str) -> bool {
+    let key = path.to_ascii_lowercase();
+    let module = key.strip_suffix(".frond").unwrap_or(&key);
+    module == "runtime/abi" || module.starts_with("runtime/abi/")
+}
+
+fn compiler_private_path(path: &str) -> bool {
+    if runtime_abi_path(path) {
+        return true;
+    }
+    let key = path.to_ascii_lowercase();
+    let module = key.strip_suffix(".frond").unwrap_or(&key);
+    module.starts_with("std/") && module.split('/').any(|part| part == "internal")
+}
+
+fn compiler_private_import_allowed(importer: &str) -> bool {
+    // Compiler-owned modules are embedded. User entries whose names happen to
+    // resemble a std/runtime path are canonicalized to a local path earlier.
+    crate::module::StdlibEmbed::find(importer).is_some()
+}
+
+impl ModuleLoader {
+    fn record_restricted_import(&mut self, path: &str) {
+        if self.failed_paths.insert(path.to_string()) {
+            self.load_errors.push(LoadError::ModuleNotFound {
+                path: path.to_string(),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod restricted_runtime_abi_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_abi_raw_and_directory_imports_are_rejected() {
+        let mut loader = ModuleLoader::new();
+        assert!(loader
+            .resolve_and_load(&["runtime", "abi", "host", "Platform", "Raw"])
+            .is_none());
+        assert!(loader
+            .resolve_and_load(&["runtime", "abi", "host", "Platform"])
+            .is_none());
+        assert!(loader.has_load_errors());
+    }
+
+    #[test]
+    fn runtime_abi_imports_are_rejected_transitively() {
+        let source = parse_source(
+            "Main.frond",
+            "import runtime.abi.host.Platform.Raw.{__file_open_raw}\nfun main(): void {}\n",
+        )
+        .expect("test entry should parse");
+        let mut loader = ModuleLoader::new();
+        let _ = loader.load_transitive_imports(source.module_ref());
+        assert!(loader.has_load_errors());
+        assert!(loader
+            .load_errors()
+            .iter()
+            .any(|error| matches!(error, LoadError::ModuleNotFound { path } if path == "runtime/abi/host/Platform/Raw.frond")));
+    }
 }

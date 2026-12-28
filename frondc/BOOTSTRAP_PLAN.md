@@ -1,6 +1,6 @@
 # 自举计划(BOOTSTRAP_PLAN)
 
-> 2026-12-23 更新。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
+> 2026-12-27 更新。此前记录的 CI 与平台复验只适用于其对应提交，不能作为当前 ABI 迁移的验证证据。当前实现见[标准库与编译器分工](STDLIB_ARCHITECTURE_PLAN.md)和[原生内存架构](MEMORY_ARCHITECTURE.md)。历史记录中的独立运行时目录、单独生成的 IR 和早期 builtin 布局已由逐模块打包与同模块生成取代。构建入口和开发覆盖路径以 [README](README.md) 为准。
 
 ## 当前状态（2026-12-23）
 
@@ -39,7 +39,7 @@ Linux ARM64 在 QEMU Alpine 虚拟机中使用 LLVM 和 lld 21.1.8 完成 O0 与
 | **Stage 3** | 从 Rust 宿主启动，原生 fronc 接管后连续编译自身 | 六个平台在 CI 的 `Self-hosting fixed point` 步骤验证目标文件固定点、源码自检和功能回归。复验命令及各平台记录见附二十九 |
 | **Stage 4a** | 原生 `fronc` 发行物包含自托管编译器、标准库和 LLVM/lld 资产，运行时不依赖 Rust | **完成**：release workflow 已发布六个平台的 `fronc-<target>`、SHA-256 清单和许可证。`v0.3.0-beta` 发布任务全部通过，发行包由上一版原生编译器构建，并通过固定点和解包冒烟验证 |
 | **Stage 4b** | 开发与 CI 切换到原生编译器，Rust 暂留 `.fndo` 兼容和差分验证 | **完成，进入维护期**：六个平台的常规功能、原生后端回归和 clean-room 冒烟使用匹配目标的原生发行包；`v0.3.0-beta` 已发布，发布工作流不安装或调用 Rust。Rust 仍用于单测和差分 oracle；`.fndo` 兼容、native negative parity 和 Linux musl 保留在手动维护入口 |
-| **Stage 4c** | Rust 引擎从默认编译与发布路径退役，`fronc` 成为唯一常规编译器 | **评估中，尚未退役**：`v0.3.0-beta` 已发布，六平台 native CI、standalone distribution 和 Rust maintenance 复验已通过。默认平台矩阵已关闭 Rust host，Linux musl 与 `.fndo` 已移到手动维护 workflow。剩余准入项是正式发布分支复验和 macOS 工具链资产回退清理。准入标准、迁移顺序和回滚点见 [`Stage 4c 退役评估`](STAGE4C_RETIREMENT_ASSESSMENT.md)；`.fndo` 兼容状态见 [兼容政策](FNDO_COMPATIBILITY.md) |
+| **Stage 4c** | Rust 引擎从默认编译与发布路径退役，`fronc` 成为唯一常规编译器 | **ABI 迁移复验中，尚未关闭**：基线 `1cd9e42` 的六平台 CI 曾全绿，但本次运行时 ABI 迁移不能使用 `v0.3.0-beta` 旧 seed。迁移门禁先用 Rust 宿主生成临时 `.fndo`，再由 native 编译器接管三代固定点及功能、负向、LXR 和发行包检查。Rust 差分 oracle 与 `.fndo` 当前格式维护独立运行。当前提交的六平台远端 CI、解包和 link-view 验收仍待完成。准入标准和记录见 [`Stage 4c 退役评估`](STAGE4C_RETIREMENT_ASSESSMENT.md)；`.fndo` 兼容状态见 [兼容政策](FNDO_COMPATIBILITY.md) |
 
 梯子的核心洞察:**Stage 1 不需要 LLVM**——后端从第一天就用 Frond 写
 (经 std.llvm),不用先写 Rust 后端再移植(双写税 ×2);std.llvm 已趟平

@@ -3,11 +3,10 @@
 
 import std.collections.List
 import std.collections.Map
-import syntax.Ast
-import types.Arena.{fresh_rigid_var, make_async, make_atomic, make_channel, make_foreign_fn, make_generic, make_lazy, make_receiver, make_sender, make_throw}
-import types.Ty
-
-import sema.Data.{new_flow, new_solver}
+import syntax.Ast.{AstArena, Tp}
+import types.Arena.{fresh_rigid_var, make_async, make_atomic, make_channel, make_foreign_fn, make_generic, make_lazy, make_receiver, make_sender, make_throw, TypeArena}
+import types.Ty.{from_type_name, Ty}
+import sema.Data.{new_flow, new_solver, DCall, FlowCtx, InstCtx, SolverRec}
 
 pub type ReturnReqKind =
     | RRNullable
@@ -48,6 +47,8 @@ pub type ICtx = ICtx(
     pub current_type_decl_traits: List<str>?,
     // Method calls with unresolved receiver types, retried after constraint solving.
     pub deferred_calls: List<DCall>,
+    // An outer call can revisit an inner call during the same retry pass.
+    pub deferred_call_keys: Map<str, bool>,
     // A var keeps its declaration id so a closure can mark the exact slot.
     // Immutable bindings use -1. Keys include the defining lexical scope.
     pub local_bindings: Map<str, i64>,
@@ -57,12 +58,14 @@ pub type ICtx = ICtx(
     pub pending_propagation_operands: List<PropOperand>,
     // `?` inside defer exits only the cleanup body.
     pub in_defer: bool,
+    // Predeclaration and body checking visit the same source annotation.
+    pub reported_hidden_types: Map<i64, bool>,
 )
 
 pub fun new_ictx(): ICtx {
     ICtx(List.empty<Map<str, u32>>(), List.empty<u32>(), null, Map.empty<str, u32>(), null, null, "",
-        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, i64>(),
-        List.empty<ReturnReq>(), List.empty<PropOperand>(), false)
+        null, new_solver(), new_flow(), "", null, List.empty<DCall>(), Map.empty<str, bool>(), Map.empty<str, i64>(),
+        List.empty<ReturnReq>(), List.empty<PropOperand>(), false, Map.empty<i64, bool>())
 }
 
 // Reset declaration-level inference state while preserving the current environment.
@@ -71,6 +74,7 @@ pub fun reset_state(ctx: ICtx): void {
     ctx.pending_return_requirements = List.empty<ReturnReq>()
     ctx.pending_propagation_operands = List.empty<PropOperand>()
     ctx.in_defer = false
+    ctx.reported_hidden_types = Map.empty<i64, bool>()
     ctx.tb_frames = List.empty<Map<str, u32>>()
     ctx.this_stack = List.empty<u32>()
     ctx.solver = new_solver()

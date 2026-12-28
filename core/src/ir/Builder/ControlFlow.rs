@@ -53,10 +53,7 @@ impl<'a> IrBuilder<'a> {
             GateBranches {
                 capture: false,
                 condition_input: cond_node,
-                branches: vec![
-                    (true, then_sg, then_inputs),
-                    (false, else_sg, else_inputs),
-                ],
+                branches: vec![(true, then_sg, then_inputs), (false, else_sg, else_inputs)],
             },
         );
         gate_node
@@ -79,7 +76,10 @@ impl<'a> IrBuilder<'a> {
     /// Returns `(subgraph id, list of captured outer nodes)`.
     /// The caller passes the outer-node list as `GateBranches.branch_inputs`; the Gate node
     /// injects the captured values via `start_subgraph` when launching the subgraph.
-    pub(super) fn compile_branch_subgraph(&mut self, expr: crate::ast::Ast::ExprId) -> (SubGraphId, Vec<NodeId>) {
+    pub(super) fn compile_branch_subgraph(
+        &mut self,
+        expr: crate::ast::Ast::ExprId,
+    ) -> (SubGraphId, Vec<NodeId>) {
         let node_start = self.graph.nodes.len() as u32;
 
         // Frame-chain passthrough (`root_frame_ptr`) lets the branch subgraph directly reference
@@ -254,7 +254,11 @@ impl<'a> IrBuilder<'a> {
             P::Constructor { name, .. } => (*name).into(),
             P::Record { .. } => "{..}".into(),
             P::OrPattern { left, right } => {
-                format!("{}|{}", self.pattern_desc(*left, arena), self.pattern_desc(*right, arena))
+                format!(
+                    "{}|{}",
+                    self.pattern_desc(*left, arena),
+                    self.pattern_desc(*right, arena)
+                )
             }
             P::Guard { pattern, .. } => format!("{} if", self.pattern_desc(*pattern, arena)),
         }
@@ -375,8 +379,9 @@ impl<'a> IrBuilder<'a> {
             // (see pattern_scrutinee_ty / int_pattern_eq_fn) and the ctor-match
             // null gate (pattern_scrutinee_nullable / handle_nullability).
             self.pattern_scrutinee_ty = self.expr_type_name(scrutinee).map(Box::from);
-            self.pattern_scrutinee_nullable =
-                self.expr_type_handle(scrutinee).and_then(|h| self.handle_nullability(h));
+            self.pattern_scrutinee_nullable = self
+                .expr_type_handle(scrutinee)
+                .and_then(|h| self.handle_nullability(h));
             let pattern_node = self.compile_pattern_match(scrutinee_in_frame, arm.pattern, None);
             self.pattern_scrutinee_ty = None;
             self.pattern_scrutinee_nullable = None;
@@ -419,7 +424,10 @@ impl<'a> IrBuilder<'a> {
             // If there is no else (non-exhaustive match), use a panic subgraph as runtime safety net.
             let (false_sg, false_inputs) = match pending_else_sg {
                 Some(else_sg) => (else_sg, vec![ad.scrutinee_in_frame]),
-                None => (self.compile_panic_subgraph_labeled(self.match_arms_label(arms)), Vec::new()),
+                None => (
+                    self.compile_panic_subgraph_labeled(self.match_arms_label(arms)),
+                    Vec::new(),
+                ),
             };
 
             // The Gate depends on pattern_node (the condition value) and the effect before this arm was compiled (prior side effects).
@@ -441,7 +449,7 @@ impl<'a> IrBuilder<'a> {
             self.graph.set_gate_branches(
                 gate_node,
                 GateBranches {
-                capture: false,
+                    capture: false,
                     condition_input: pattern_node,
                     branches: vec![
                         (true, ad.body_sg, ad.body_inputs.clone()),
@@ -464,7 +472,7 @@ impl<'a> IrBuilder<'a> {
                     return_node: gate_node,
                     has_suspend: false,
                     cancel_on_no_waiters: false,
-            arithmetic_error_return: false,
+                    arithmetic_error_return: false,
                     event_source_decls: Vec::new(),
                     defer_table: Vec::new(),
                     loop_kind: LoopKind::None,
@@ -474,9 +482,9 @@ impl<'a> IrBuilder<'a> {
                     iter_next_node: None,
                     upvalue_count: 0,
                     upvalue_outer_nodes: Vec::new(),
-                nested_ranges: Vec::new(),
-            reset_plan: None,
-            });
+                    nested_ranges: Vec::new(),
+                    reset_plan: None,
+                });
                 pending_else_sg = Some(wrap_sg);
             }
         }
@@ -504,13 +512,20 @@ impl<'a> IrBuilder<'a> {
         match &pattern.node {
             crate::ast::Ast::Pattern::Wildcard => self.compile_bool_const(true),
             crate::ast::Ast::Pattern::Variable { name } => {
-                // Nullary ADT constructors (e.g. JNull, Nil) cannot be distinguished from variables at parse time;
-                // disambiguate via sema's ctor_def_index: if it is a known constructor, compile as Constructor
-                if self.sema.ctor_def_has(name) {
-                    let type_name = self.sema.pattern_ctor_types
-                        .get(&(module_name.clone(), pattern_id.0))
-                        .map(|s| s.as_ref());
-                    self.compile_pattern_constructor(scrutinee_node, name, &[], type_name, parent_match)
+                // Sema distinguishes nullary constructors from variable bindings,
+                // including lowercase aliases of constructor names.
+                if let Some(type_name) = self
+                    .sema
+                    .pattern_ctor_types
+                    .get(&(module_name, pattern_id.0))
+                {
+                    self.compile_pattern_constructor(
+                        scrutinee_node,
+                        name,
+                        &[],
+                        Some(type_name),
+                        parent_match,
+                    )
                 } else {
                     self.bind_var(name, scrutinee_node);
                     self.compile_bool_const(true)
@@ -520,10 +535,18 @@ impl<'a> IrBuilder<'a> {
                 self.compile_pattern_literal_match(scrutinee_node, pl)
             }
             crate::ast::Ast::Pattern::Constructor { name, patterns } => {
-                let type_name = self.sema.pattern_ctor_types
+                let type_name = self
+                    .sema
+                    .pattern_ctor_types
                     .get(&(module_name, pattern_id.0))
                     .map(|s| s.as_ref());
-                self.compile_pattern_constructor(scrutinee_node, name, patterns, type_name, parent_match)
+                self.compile_pattern_constructor(
+                    scrutinee_node,
+                    name,
+                    patterns,
+                    type_name,
+                    parent_match,
+                )
             }
             crate::ast::Ast::Pattern::Record { fields } => {
                 self.compile_pattern_record(scrutinee_node, fields, parent_match)
@@ -534,7 +557,8 @@ impl<'a> IrBuilder<'a> {
                 self.compile_bool_or(left_match, right_match)
             }
             crate::ast::Ast::Pattern::Guard { pattern, condition } => {
-                let pattern_match = self.compile_pattern_match(scrutinee_node, *pattern, parent_match);
+                let pattern_match =
+                    self.compile_pattern_match(scrutinee_node, *pattern, parent_match);
                 let cond_node = self.compile_subexpr(*condition);
                 self.compile_bool_and(pattern_match, cond_node)
             }
@@ -645,7 +669,9 @@ impl<'a> IrBuilder<'a> {
             return match ValueTag::from_name(t) {
                 Some(ValueTag::U128) => CF_EQ_U128,
                 Some(ValueTag::I128) => CF_EQ_I128,
-                Some(ValueTag::I64 | ValueTag::U64 | ValueTag::Isize | ValueTag::Usize) => CF_EQ_I64,
+                Some(ValueTag::I64 | ValueTag::U64 | ValueTag::Isize | ValueTag::Usize) => {
+                    CF_EQ_I64
+                }
                 Some(ValueTag::Bool) => CF_EQ_BOOL,
                 // Integer literals on float scrutinees: generic numeric (as_f64
                 // on the int pattern loses nothing below 2^53, but the generic
@@ -663,9 +689,13 @@ impl<'a> IrBuilder<'a> {
 
     pub(super) fn select_literal_eq_fn(&self, s: &str, _is_unsigned: bool) -> ComputeFnId {
         // Strip hex/binary/octal prefix so 'x'/'b'/'o' is not mistaken for a type suffix.
-        let stripped = if s.starts_with("0x") || s.starts_with("0X")
-            || s.starts_with("0b") || s.starts_with("0B")
-            || s.starts_with("0o") || s.starts_with("0O") {
+        let stripped = if s.starts_with("0x")
+            || s.starts_with("0X")
+            || s.starts_with("0b")
+            || s.starts_with("0B")
+            || s.starts_with("0o")
+            || s.starts_with("0O")
+        {
             &s[2..]
         } else {
             s
@@ -738,7 +768,10 @@ impl<'a> IrBuilder<'a> {
         };
         // Constructor-name discriminant node
         let ctor_match_node = if self.pattern_scrutinee_nullable.is_some() {
-            let ctor_match_off = self.graph.inputs_pool.push(&[scrutinee_node, null_gate_node]);
+            let ctor_match_off = self
+                .graph
+                .inputs_pool
+                .push(&[scrutinee_node, null_gate_node]);
             self.graph.add_node(Node {
                 kind: NodeKind::BinOp,
                 input_count: 2,
@@ -757,15 +790,20 @@ impl<'a> IrBuilder<'a> {
         // Qualified pattern spellings (`A.TEf`) store the bare constructor
         // name: runtime AdtValue constructor names are bare — the module
         // prefix only disambiguated the sema lookup.
-        let bare_ctor_name = name.rsplit('.').next().unwrap_or(name);
-        self.graph.set_pattern_ctor_name(ctor_match_node, bare_ctor_name.to_string());
+        let bare_ctor_name = self
+            .sema
+            .pattern_constructor_name(self.expr_key_module(), name);
+        self.graph
+            .set_pattern_ctor_name(ctor_match_node, bare_ctor_name.to_string());
         // Record the constructor's owning type name for runtime disambiguation
         // (same-named constructors across different types, e.g. FileKind.File vs File).
         // Prefer the sema-disambiguated type_name; fall back to get_ctor_def.
         if let Some(tn) = type_name {
-            self.graph.set_pattern_type_name(ctor_match_node, tn.to_string());
-        } else if let Some(ctor_def) = self.sema.get_ctor_def(name) {
-            self.graph.set_pattern_type_name(ctor_match_node, ctor_def.type_name.to_string());
+            self.graph
+                .set_pattern_type_name(ctor_match_node, tn.to_string());
+        } else if let Some(ctor_def) = self.sema.get_ctor_def(bare_ctor_name) {
+            self.graph
+                .set_pattern_type_name(ctor_match_node, ctor_def.type_name.to_string());
         }
 
         // Nested sub-pattern scrutinee nullability: pre-copy this ctor's
@@ -773,7 +811,7 @@ impl<'a> IrBuilder<'a> {
         // recursion). Disambiguate same-named ctors by the sema-resolved
         // owning type when available; when no def is reachable the field
         // stays None (conservative pass-through).
-        let ctor_defs = self.sema.get_ctor_defs(name);
+        let ctor_defs = self.sema.get_ctor_defs(bare_ctor_name);
         let field_nullability: Vec<Option<bool>> = {
             let def = if let Some(tn) = type_name {
                 ctor_defs.into_iter().find(|d| &*d.type_name == tn)
@@ -781,7 +819,10 @@ impl<'a> IrBuilder<'a> {
                 ctor_defs.into_iter().next()
             };
             def.map(|d| {
-                d.field_types.iter().map(|&h| self.handle_nullability(h)).collect()
+                d.field_types
+                    .iter()
+                    .map(|&h| self.handle_nullability(h))
+                    .collect()
             })
             .unwrap_or_default()
         };
@@ -807,7 +848,8 @@ impl<'a> IrBuilder<'a> {
             if bare_ctor_name == crate::ir::Compute::CTOR_ERR
                 && self.graph.pattern_type_name(ctor_match_node.0 as usize) == Some("Error")
             {
-                self.graph.set_pattern_type_name(field_get_node, "Error".into());
+                self.graph
+                    .set_pattern_type_name(field_get_node, "Error".into());
             }
 
             // Recursively compile the sub-pattern (may bind variables). The
@@ -817,14 +859,18 @@ impl<'a> IrBuilder<'a> {
             let outer_scrutinee_ty = self.pattern_scrutinee_ty.take();
             let outer_nullable = self.pattern_scrutinee_nullable.take();
             self.pattern_scrutinee_nullable = field_nullability.get(i).copied().flatten();
-            let sub_match = self.compile_pattern_match(field_get_node, sub_pattern_id, Some(matched));
+            let sub_match =
+                self.compile_pattern_match(field_get_node, sub_pattern_id, Some(matched));
             self.pattern_scrutinee_ty = outer_scrutinee_ty;
             self.pattern_scrutinee_nullable = outer_nullable;
 
             // result = result && sub_match
             // field_get_node is an extra dependency input: ensures the variable-bound field-extraction node
             // executes before the Gate triggers (compute_and_bool only reads inputs[0..2]; inputs[2] is for scheduling only)
-            let and_off = self.graph.inputs_pool.push(&[result, sub_match, field_get_node]);
+            let and_off = self
+                .graph
+                .inputs_pool
+                .push(&[result, sub_match, field_get_node]);
             result = self.graph.add_node(Node {
                 kind: NodeKind::BinOp,
                 input_count: 3,
@@ -854,7 +900,8 @@ impl<'a> IrBuilder<'a> {
                 inputs_offset: field_get_off,
                 compute_fn: CF_RECORD_FIELD_GET, // record_field_get
             });
-            self.graph.set_field_set_name(field_get_node, field.name.to_string());
+            self.graph
+                .set_field_set_name(field_get_node, field.name.to_string());
 
             // Recursively compile the sub-pattern. The outer scrutinee's type
             // does not describe this FIELD: drop it so nested literal patterns
@@ -868,7 +915,10 @@ impl<'a> IrBuilder<'a> {
             self.pattern_scrutinee_nullable = outer_nullable;
 
             // field_get_node is an extra dependency input (same as compile_pattern_constructor)
-            let and_off = self.graph.inputs_pool.push(&[result, sub_match, field_get_node]);
+            let and_off = self
+                .graph
+                .inputs_pool
+                .push(&[result, sub_match, field_get_node]);
             result = self.graph.add_node(Node {
                 kind: NodeKind::BinOp,
                 input_count: 3,
@@ -881,14 +931,18 @@ impl<'a> IrBuilder<'a> {
     }
 
     /// Compile a literal pattern into a Const node.
-    pub(super) fn compile_pattern_literal(&mut self, pl: &crate::ast::Ast::PatternLiteral) -> NodeId {
+    pub(super) fn compile_pattern_literal(
+        &mut self,
+        pl: &crate::ast::Ast::PatternLiteral,
+    ) -> NodeId {
         let const_val = match pl {
             crate::ast::Ast::PatternLiteral::Int(s) => {
                 // Strip underscore separators
                 let cleaned: String = s.chars().filter(|c| *c != '_').collect();
                 // Detect radix prefix (0x/0b/0o) — the prefix letter must not be
                 // mistaken for a type suffix when separating digits from suffix.
-                let (radix, skip_prefix) = if cleaned.starts_with("0x") || cleaned.starts_with("0X") {
+                let (radix, skip_prefix) = if cleaned.starts_with("0x") || cleaned.starts_with("0X")
+                {
                     (16, 2)
                 } else if cleaned.starts_with("0b") || cleaned.starts_with("0B") {
                     (2, 2)
@@ -897,9 +951,10 @@ impl<'a> IrBuilder<'a> {
                 } else {
                     (10, 0)
                 };
-                // After the prefix, find the type suffix (first alphabetic char)
+                // Hexadecimal digits A-F belong to the number, including
+                // when the pattern also has a type suffix.
                 let after_prefix = &cleaned[skip_prefix..];
-                let suffix_pos = after_prefix.find(|c: char| c.is_ascii_alphabetic());
+                let suffix_pos = after_prefix.find(|c: char| !c.is_digit(radix));
                 let (digits, suffix) = if let Some(pos) = suffix_pos {
                     (&after_prefix[..pos], Some(&after_prefix[pos..]))
                 } else {
@@ -910,7 +965,10 @@ impl<'a> IrBuilder<'a> {
                 // 64-bit-or-wider type. The old i32-only parse overflowed to
                 // None for out-of-range literals, leaving the arm's const
                 // unpopulated — pattern 4294967296 could never match anything.
-                let needs_wide = matches!(suffix, Some("i64" | "u64" | "i128" | "u128" | "isize" | "usize"));
+                let needs_wide = matches!(
+                    suffix,
+                    Some("i64" | "u64" | "i128" | "u128" | "isize" | "usize")
+                );
                 if !needs_wide {
                     if let Ok(v) = i32::from_str_radix(digits, radix) {
                         Some(ConstValue::I32(v))
@@ -918,13 +976,23 @@ impl<'a> IrBuilder<'a> {
                         i64::from_str_radix(digits, radix)
                             .ok()
                             .map(ConstValue::I64)
-                            .or_else(|| i128::from_str_radix(digits, radix).ok().map(ConstValue::I128))
+                            .or_else(|| {
+                                i128::from_str_radix(digits, radix)
+                                    .ok()
+                                    .map(ConstValue::I128)
+                                    .or_else(|| u128::from_str_radix(digits, radix).ok().map(ConstValue::U128))
+                            })
                     }
                 } else {
                     i64::from_str_radix(digits, radix)
                         .ok()
                         .map(ConstValue::I64)
-                        .or_else(|| i128::from_str_radix(digits, radix).ok().map(ConstValue::I128))
+                        .or_else(|| {
+                            i128::from_str_radix(digits, radix)
+                                .ok()
+                                .map(ConstValue::I128)
+                                .or_else(|| u128::from_str_radix(digits, radix).ok().map(ConstValue::U128))
+                        })
                 }
             }
             crate::ast::Ast::PatternLiteral::Float(s) => {
@@ -937,25 +1005,36 @@ impl<'a> IrBuilder<'a> {
                 let is_hex = stripped.starts_with("0x") || stripped.starts_with("0X");
                 match suffix {
                     Some("f128") => {
-                        if is_hex { parse_hex_float_f128(stripped).map(ConstValue::F128) }
-                        else { parse_decimal_f128(stripped).map(ConstValue::F128) }
+                        if is_hex {
+                            parse_hex_float_f128(stripped).map(ConstValue::F128)
+                        } else {
+                            parse_decimal_f128(stripped).map(ConstValue::F128)
+                        }
                     }
                     Some("f32") => {
-                        if is_hex { parse_hex_float_f32(stripped).map(ConstValue::F32) }
-                        else { stripped.parse::<f32>().ok().map(ConstValue::F32) }
+                        if is_hex {
+                            parse_hex_float_f32(stripped).map(ConstValue::F32)
+                        } else {
+                            stripped.parse::<f32>().ok().map(ConstValue::F32)
+                        }
                     }
                     Some("f16") => {
-                        if is_hex { parse_hex_float_f16(stripped).map(ConstValue::F16) }
-                        else {
-                            stripped.parse::<f64>()
+                        if is_hex {
+                            parse_hex_float_f16(stripped).map(ConstValue::F16)
+                        } else {
+                            stripped
+                                .parse::<f64>()
                                 .ok()
                                 .map(|f| ConstValue::F16(crate::value::F16::from_f64(f).to_bits()))
                         }
                     }
                     // f64 or no suffix (default f64): f32/f16->f64 is lossless, can use CF_EQ_F64
                     _ => {
-                        if is_hex { parse_hex_float_f64(stripped).map(ConstValue::F64) }
-                        else { stripped.parse::<f64>().ok().map(ConstValue::F64) }
+                        if is_hex {
+                            parse_hex_float_f64(stripped).map(ConstValue::F64)
+                        } else {
+                            stripped.parse::<f64>().ok().map(ConstValue::F64)
+                        }
                     }
                 }
             }
@@ -976,5 +1055,4 @@ impl<'a> IrBuilder<'a> {
         self.graph.const_values[n.0 as usize] = const_val;
         n
     }
-
 }

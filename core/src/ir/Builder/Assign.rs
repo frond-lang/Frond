@@ -3,13 +3,56 @@
 use super::*;
 
 impl<'a> IrBuilder<'a> {
+    pub(super) fn compile_function_value(&mut self, subgraph_id: SubGraphId) -> NodeId {
+        let arity = self.graph.subgraphs[subgraph_id.0 as usize].param_count;
+        let inputs_offset = self.graph.inputs_pool.push(&[]);
+        let node = self.graph.add_node(Node {
+            kind: NodeKind::BinOp,
+            input_count: 0,
+            inputs_offset,
+            compute_fn: CF_CLOSURE_CONSTRUCT,
+        });
+        self.graph.set_closure_info(
+            node,
+            ClosureInfo {
+                subgraph_id,
+                arity,
+                self_upvalue_idx: -1,
+            },
+        );
+        node
+    }
+
+    /// A constructor value is a capture-free function whose parameters feed
+    /// the ordinary construction node. Only sema's chosen owner is eligible.
+    pub(super) fn compile_constructor_value(
+        &mut self,
+        expr: crate::ast::Ast::ExprId,
+        name: &str,
+    ) -> Option<NodeId> {
+        let key = crate::sema::Sema::module_expr_key(self.expr_key_module(), expr.0 as u64);
+        let owner = self.sema.symbols.resolve(*self.sema.ctor_resolutions.get(&key)?);
+        let idx = self.sema.type_def_idx(owner)?;
+        let ctor = self.sema.type_defs.get(&idx)?.constructors.iter()
+            .find(|c| c.name.as_ref() == name && !c.field_type_reprs.is_empty())?;
+        let info = self.ctor_field_info(ctor)?;
+        let Ok(arity) = u8::try_from(ctor.field_type_reprs.len()) else {
+            self.errors.push(format!("too many parameters in constructor '{owner}.{name}'"));
+            return Some(self.compile_const());
+        };
+        let sg = self.register_subgraph_placeholder(name, arity, false);
+        let params: Vec<_> = (0..arity).map(|_| self.compile_const()).collect();
+        let result = self.emit_constructor(info, name, &params);
+        let body = &mut self.graph.subgraphs[sg.0 as usize];
+        body.entry_node = params[0];
+        body.return_node = result;
+        body.node_range = (params[0], NodeId(result.0 + 1));
+        Some(self.compile_function_value(sg))
+    }
+
     /// Compile an `Expr::Ident(name)` reference: local var, captured/outer var, implicit-this
     /// field access, global load, or nullary ADT/type constructor.
-    pub(super) fn compile_ident(
-        &mut self,
-        expr_id: crate::ast::Ast::ExprId,
-        name: &str,
-    ) -> NodeId {
+    pub(super) fn compile_ident(&mut self, expr_id: crate::ast::Ast::ExprId, name: &str) -> NodeId {
         // Cell-backed binding (place model): name reads route through the
         // shared Cell (CF_DEREF_READ on the cell node), so `*r = v` and
         // `x = v` writes are observed in source order.
@@ -84,20 +127,13 @@ impl<'a> IrBuilder<'a> {
                         if self.expr_type_handle(expr_id).is_some_and(|ty| {
                             matches!(self.type_arena.get(ty), crate::types::Type::Fn(_))
                         }) {
+                            let ctor_name = self.sema.pattern_constructor_name(self.expr_key_module(), name);
+                            if let Some(node) = self.compile_constructor_value(expr_id, ctor_name) {
+                                return node;
+                            }
                             match self.resolve_func("function_value", name, None, None) {
                                 Some(Ok(subgraph_id)) => {
-                                    let arity = self.graph.subgraphs[subgraph_id.0 as usize].param_count;
-                                    let inputs_offset = self.graph.inputs_pool.push(&[]);
-                                    let node = self.graph.add_node(Node {
-                                        kind: NodeKind::BinOp,
-                                        input_count: 0,
-                                        inputs_offset,
-                                        compute_fn: CF_CLOSURE_CONSTRUCT,
-                                    });
-                                    self.graph.set_closure_info(node, ClosureInfo {
-                                        subgraph_id, arity, self_upvalue_idx: -1,
-                                    });
-                                    return node;
+                                    return self.compile_function_value(subgraph_id);
                                 }
                                 Some(Err(diag)) => self.errors.push(diag),
                                 None => {}
@@ -106,20 +142,25 @@ impl<'a> IrBuilder<'a> {
                         // Nullary ADT / type constructor detection: when an Ident is neither a
                         // local nor a global variable, check whether it is a nullary constructor
                         // (e.g. `Lt`/`Leaf`/`Red`) and compile it as a nullary construct node.
-                        // Parameterized constructors (non-empty `field_names`) are not handled
-                        // here (they go through the `Call` path with arguments).
+                        // Parameterized constructor values were handled above.
                         // A newtype always has an inner value, so it can never be nullary.
                         // S2 ID path first (NAME_RESOLUTION_PLAN): sema's expected-type
                         // adjudication (infer_nullary_ctor_with_expected) recorded the owning
                         // type — the bare-name ctor tables below are first-wins and pick the
                         // WRONG entry under cross-module same-named constructors (case #0:
                         // nullary `TDK.TAdt` vs unary `Ty.TAdt` silently compiled to void).
+                        let selected = self.sema.selected_constructor(self.expr_key_module(), name);
+                        let name = selected.map_or(name, |ctor| ctor.name.as_ref());
                         let tf_info = self
                             .ctor_tf_info_from_resolution(expr_id, name, 0)
+                            .or_else(|| selected.and_then(|ctor| self.ctor_field_info(ctor)))
                             .or_else(|| self.lookup_constructor_field_names(name))
                             .or_else(|| self.lookup_type_field_names(name));
                         match tf_info {
-                            Some(info) if info.field_names.is_empty() && info.kind != RecordLitKind::Newtype => {
+                            Some(info)
+                                if info.field_names.is_empty()
+                                    && info.kind != RecordLitKind::Newtype =>
+                            {
                                 let inputs_offset = self.graph.inputs_pool.push(&[]);
                                 let node = self.graph.add_node(Node {
                                     kind: NodeKind::BinOp,
@@ -127,13 +168,16 @@ impl<'a> IrBuilder<'a> {
                                     inputs_offset,
                                     compute_fn: CF_RECORD_CONSTRUCT, // record_construct
                                 });
-                                self.graph.set_record_lit_info(node, RecordLitInfo {
-                                    type_name: info.type_name.clone(),
-                                    field_names: Vec::new(),
-                                    constructor: name.to_string(),
-                                    kind: info.kind,
-                    field_tags: Vec::new(),
-                                });
+                                self.graph.set_record_lit_info(
+                                    node,
+                                    RecordLitInfo {
+                                        type_name: info.type_name.clone(),
+                                        field_names: Vec::new(),
+                                        constructor: name.to_string(),
+                                        kind: info.kind,
+                                        field_tags: Vec::new(),
+                                    },
+                                );
                                 node
                             }
                             Some(_) => {
@@ -206,7 +250,9 @@ impl<'a> IrBuilder<'a> {
                 // Implicit-this field assignment: `field = value` inside a method body
                 // resolves to `this.field = value`. Without this, the bare name would
                 // create a local binding instead of mutating the instance field.
-                if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) = self.expr_implicit_this(target).cloned() {
+                if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) =
+                    self.expr_implicit_this(target).cloned()
+                {
                     let this_node = self
                         .lookup_var("this")
                         .expect("this binding must exist in method body");
@@ -291,7 +337,9 @@ impl<'a> IrBuilder<'a> {
             crate::ast::Ast::Expr::Ident(name) => {
                 // Implicit-this field compound assignment: `field op= value` inside a
                 // method body resolves to `this.field op= value`.
-                if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) = self.expr_implicit_this(target).cloned() {
+                if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) =
+                    self.expr_implicit_this(target).cloned()
+                {
                     let this_node = self
                         .lookup_var("this")
                         .expect("this binding must exist in method body");
@@ -401,5 +449,4 @@ impl<'a> IrBuilder<'a> {
             _ => self.compile_void_const(),
         }
     }
-
 }

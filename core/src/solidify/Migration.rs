@@ -15,7 +15,7 @@
 //! migration entries. Rebuild them from source to regenerate the subgraph
 //! arithmetic-error flags.
 
-use super::Spec::{SOLIDIFY_SCHEMA_VERSION, SOLIDIFY_ABI_VERSION};
+use super::Spec::{SOLIDIFY_ABI_VERSION, SOLIDIFY_SCHEMA_VERSION};
 
 /// Migration function type: takes the old version body bytes and returns the new version body bytes.
 pub type MigrationFn = fn(&[u8]) -> Result<Vec<u8>, String>;

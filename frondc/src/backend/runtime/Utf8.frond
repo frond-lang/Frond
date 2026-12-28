@@ -1,12 +1,13 @@
 import backend.Llvm
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TI64, TI8}
 import std.collections.Map
 import backend.layout.Scalar.{llty_for, opaque_ptr}
 import backend.runtime.Externals.{external_fn, has_external, register_external}
 import std.ffi.FfiError
 
-// UTF-8 primitives used by builtin.str.Raw and std.core.iter.StringIterator.
+// UTF-8 primitives used by runtime.abi.host.Kernel.Raw and std.core.iter.StringIterator.
 // Frond str is {i64 len, ptr data}; the C ABI receives data and len separately.
 pub fun emit_rt_str_utf8(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena): Throw<void, FfiError> {
@@ -237,7 +238,7 @@ fun load_packed_u32(lib: Lib, builder: u64, i8ty: u64, i64ty: u64,
         Llvm.build_or(lib, builder, v1, Llvm.build_or(lib, builder, v2, v3, "h23")?, "h123")?, "length")
 }
 
-// Native twin of builtin/str/Raw.frond's packed string join primitive.
+// Native twin of runtime/abi/host/Kernel/Raw.frond's packed string join primitive.
 pub fun emit_rt_str_join_packed(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena): Throw<void, FfiError> {
     if has_external("__str_join_packed_into") {

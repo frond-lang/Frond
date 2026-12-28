@@ -2,12 +2,17 @@
 // Definition lists preserve registration order. Indexes map canonical names and composite keys to list positions.
 // Constructor indexes allow same-named definitions; trait witnesses and module imports preserve deterministic order.
 
+import module.StdPaths.{is_prelude_module}
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{strip_frond, suffix_from_byte}
 import syntax.Ast
+import syntax.Ast.{AstArena, Md, ModuleAst}
+import types.Ty.{TMS}
 import sema.Data
-import sema.Envs.{new_enva}
+import sema.Data.{new_err_path, TDef, WEnt, BodyTypes, Ctor, FSig, InhI, Mono, SErr, TDefI, TTDef, TAlias}
+import sema.Envs.{new_enva, EnvA}
 
 type NodeTypes = NodeTypes(pub expressions: u64[], pub declarations: u64[])
 pub type TraitMethod = TraitMethod(pub owner: str, pub ast: AstArena, pub method: Md, pub args: u32[])
@@ -16,13 +21,15 @@ pub type SemaRes = SemaRes(
     // ── Type definitions ──
     pub type_defs: List<TDef>,
     pub type_def_index: Map<str, i64>,
-    pub type_by_tail: Map<str, str>,
+    // A known foreign type missing a local binding needs an import diagnostic.
+    pub declared_type_names: Map<str, bool>,
     // Map each type definition index to its registering module for idempotent same-module insertion.
     pub type_def_owner: Map<str, str>,
     // ── Trait definitions ──
     pub trait_defs: List<TTDef>,
     pub trait_def_index: Map<str, i64>,
-    pub trait_by_tail: Map<str, str>,
+    // Module that registered each canonical trait key.
+    pub trait_def_owner: Map<str, str>,
     // ── Function signatures, keyed by "module\0name\0sync|async" ──
     pub func_sigs: List<FSig>,
     pub func_sig_index: Map<str, i64>,
@@ -39,7 +46,6 @@ pub type SemaRes = SemaRes(
     pub witness_index: Map<str, i64>,
     // ── Module context ──
     pub current_module_name: str,
-    pub module_imports: Map<str, str[]>,
     pub user_module_paths: List<str>,
     pub user_modules_by_suffix: Map<str, List<str>>,
     pub pending_own_types: List<str>,
@@ -50,9 +56,15 @@ pub type SemaRes = SemaRes(
     pub type_qualified_names: Map<str, Map<str, str>>,
     pub tail_segments: Map<str, str>,
     pub module_envs: Map<str, u32>,
+    // Namespace aliases introduced by import declarations. Key is caller module + NUL + local name.
+    pub module_aliases: Map<str, str>,
+    // Selective imports use a separate table so type names survive forward references.
+    pub member_aliases: Map<str, str>,
+    // Public names keyed by logical path, namespace and spelling.
+    pub module_public_members: Map<str, bool>,
+    // Public module paths exported through pub pack declarations.
+    pub public_module_paths: Map<str, bool>,
     pub env: EnvA,
-    // Map standard-library bindings to their origin modules for import re-export.
-    pub std_binding_origins: Map<str, str>,
     // ── Instance tables ──
     pub monomorph_instances: List<Mono>,
     pub trait_default_instances: List<TDefI>,
@@ -92,16 +104,13 @@ pub type SemaRes = SemaRes(
     pub super_targets: Map<str, bool>,
     // A super call names a specific default body, even when this overrides it.
     pub super_traits: Map<str, str>,
-    // Prebuilt subtree and directory indexes for standard-library origins. process_import_decls builds them once; lookups scale with matches.
-    pub origin_subtree: Map<str, List<str>>,
-    pub origin_direct: Map<str, List<str>>,
-    pub origin_index_built: bool,
     // Watermark for incremental alias and duplicate checks. Scan only type_defs added by each module.
     pub checks_scan_base: usize,
     // Selective imports map (caller module, local name) to (declaration module, original name); both ends use function-signature keys.
     pub import_alias_targets: Map<str, str>,
     pub restricted: bool,
     pub raw_owners: Map<str, str>,
+    pub prelude_owners: Map<str, str>,
     pub private_functions: Map<str, bool>,
     pub lambda_scopes: Map<i64, str>,
     pub lambda_captures: Map<str, Map<str, bool>>,
@@ -119,17 +128,17 @@ pub type SemaRes = SemaRes(
 
 pub fun new_semares(): SemaRes {
     SemaRes(
-        List.empty<TDef>(), Map.empty<str, i64>(), Map.empty<str, str>(), Map.empty<str, str>(),
+        List.empty<TDef>(), Map.empty<str, i64>(), Map.empty<str, bool>(), Map.empty<str, str>(),
         List.empty<TTDef>(), Map.empty<str, i64>(), Map.empty<str, str>(),
         List.empty<FSig>(), Map.empty<str, i64>(), Map.empty<str, str>(),
         Map.empty<str, bool>(), Map.empty<str, i64>(),
         Map.empty<str, List<i64>>(), Map.empty<str, i64>(),
         List.empty<WEnt>(), Map.empty<str, i64>(),
-        "", Map.empty<str, str[]>(), List.empty<str>(), Map.empty<str, List<str>>(),
+        "", List.empty<str>(), Map.empty<str, List<str>>(),
         List.empty<str>(), List.empty<str>(),
         Map.empty<str, bool>(), Map.empty<str, bool>(), Map.empty<str, str>(),
         Map.empty<str, Map<str, str>>(), Map.empty<str, str>(),
-        Map.empty<str, u32>(), new_enva(), Map.empty<str, str>(),
+        Map.empty<str, u32>(), Map.empty<str, str>(), Map.empty<str, str>(), Map.empty<str, bool>(), Map.empty<str, bool>(), new_enva(),
         List.empty<Mono>(), List.empty<TDefI>(), List.empty<InhI>(),
         0,
         Map.empty<str, NodeTypes>(), "", null,
@@ -137,9 +146,8 @@ pub fun new_semares(): SemaRes {
         Map.empty<str, bool>(), Map.empty<str, bool>(),
         Map.empty<str, i64>(), Map.empty<str, i64>(), 0, [], null,
         Map.empty<str, bool>(), Map.empty<str, bool>(), Map.empty<str, str>(),
-        Map.empty<str, List<str>>(), Map.empty<str, List<str>>(), false,
         0,
-        Map.empty<str, str>(), false, Map.empty<str, str>(), Map.empty<str, bool>(),
+        Map.empty<str, str>(), false, Map.empty<str, str>(), Map.empty<str, str>(), Map.empty<str, bool>(),
         Map.empty<i64, str>(), Map.empty<str, Map<str, bool>>(), Map.empty<str, bool>(),
         Map.empty<str, bool>(), Map.empty<str, u32>(), Map.empty<str, TraitMethod>(),
         List.empty<SErr>(), List.empty<SErr>(), false,
@@ -216,7 +224,7 @@ pub fun set_pending_own_names(s: SemaRes, types: List<str>, traits: List<str>): 
     }
 }
 
-// Return the last occurrence of a substring, or -1 when absent.
+// Return the byte offset of the last occurrence, or -1 when absent.
 pub fun find_last_sub(s: str, sub: str): i64 {
     val sb = s.bytes()
     val ub = sub.bytes()
@@ -256,40 +264,25 @@ fun csv_push_owner(s: SemaRes, key: str, item: str): void {
 
 // ── Canonical keys and name lookup ───────────────────────────────────────────
 
-// Convert "std/io/File.frond" to "std.io.File" by removing the stdlib/ prefix. Return null unless the path ends in .frond.
+// Preserve the full loader key. A user directory named stdlib is an ordinary package.
 pub fun module_logical_path(name: str): str? {
-    if !Str.ends_with(name, ".frond") {
+    val p = strip_frond(name)
+    if p == name || p == "" {
         return null
     }
-    var p = Str.substring(name, 0, name.len() - 6)
-    if Str.starts_with(p, "stdlib/") {
-        p = Str.substring(p, 7, p.len())
-    }
-    if p.len() == 0 {
-        return null
-    }
-    Str.replace(p, "/", ".")
+    Str.replace(Str.replace(p, "\\", "."), "/", ".")
 }
 
-// Registration key for a module type. User modules include their path, such as src.Main.List; std and builtin types use bare names.
+// Registration key for a module type. User modules include their path, such as src.Main.List; std and runtime ABI types use bare names.
 pub fun canonical_type_key(module_name: str, bare: str): str {
     val is_std = module_name.len() == 0 || Str.starts_with(module_name, "std/")
-        || Str.starts_with(module_name, "builtin/")
+        || Str.starts_with(module_name, "builtin/") || Str.starts_with(module_name, "runtime/abi/")
     if is_std {
         return bare
     }
     match module_logical_path(module_name) {
         null => { bare }
-        mp0 => {
-            var mp = mp0
-            // A loader key for the entry module may be an absolute OS path. Anchor type identity after the final
-            // ".src." component, yielding a name such as "src.Main".
-            val pos = find_last_sub(mp, ".src.")
-            if pos >= 0 {
-                mp = Str.substring(mp, (pos + 1) as usize, mp.len())
-            }
-            mp + "." + bare
-        },
+        mp => { type_module_path(mp) + "." + bare },
     }
 }
 
@@ -297,17 +290,13 @@ pub fun canonical_type_key(module_name: str, bare: str): str {
 // every inferred type name. Cache it before resolving the per-use bare name.
 fun canonical_type_key_cached(s: SemaRes, module_name: str, bare: str): str {
     val is_std = module_name.len() == 0 || Str.starts_with(module_name, "std/")
-        || Str.starts_with(module_name, "builtin/")
+        || Str.starts_with(module_name, "builtin/") || Str.starts_with(module_name, "runtime/abi/")
     if is_std { return bare }
     // Only spelling is cached. Declaration and import lookup must still
     // observe declarations registered later in the same compilation.
     val names = match s.type_qualified_names.get(module_name) {
         null => {
-            val logical = module_logical_path(module_name) ?? ""
-            val pos = find_last_sub(logical, ".src.")
-            val prefix = if pos >= 0 {
-                Str.substring(logical, (pos + 1) as usize, logical.len())
-            } else { logical }
+            val prefix = type_module_path(module_logical_path(module_name) ?? "")
             s.type_module_prefixes.set(module_name, if prefix.len() == 0 { "" } else { prefix + "." })
             val fresh = Map.empty<str, str>()
             s.type_qualified_names.set(module_name, fresh)
@@ -369,17 +358,9 @@ pub fun type_def_has(s: SemaRes, name: str): bool {
     s.type_def_index.has(name)
 }
 
-// Global fallback matches only qualified names. If two qualified names share a final component, return the original bare name.
-fun index_qualified_tail(s: SemaRes, index: Map<str, str>, name: str): void {
-    val tail = cached_tail_seg(s, name)
-    if tail == name { return }
-    val prior = index.get(tail) ?? name
-    index.set(tail, if prior == name { name } else { tail })
-}
-
 fun type_def_set(s: SemaRes, name: str, idx: i64): void {
     s.type_def_index.set(name, idx)
-    index_qualified_tail(s, s.type_by_tail, name)
+    s.declared_type_names.set(cached_tail_seg(s, name), true)
 }
 
 pub fun trait_def_idx(s: SemaRes, name: str): i64? {
@@ -392,7 +373,7 @@ pub fun trait_def_has(s: SemaRes, name: str): bool {
 
 fun trait_def_set(s: SemaRes, name: str, idx: i64): void {
     s.trait_def_index.set(name, idx)
-    index_qualified_tail(s, s.trait_by_tail, name)
+    s.declared_type_names.set(cached_tail_seg(s, name), true)
 }
 
 pub fun func_sig_idx_of(s: SemaRes, module: str, name: str): i64? {
@@ -483,6 +464,11 @@ pub fun put_type_def(s: SemaRes, def: TDef, module_name: str): bool {
         val ctor = def.constructors[ci]
         val packed = (idx << 16) | (ci as i64)
         ctor_packed_push(s, ctor.name, packed)
+        // The record layout uses its canonical type key as the constructor
+        // name. Member lookup uses the spelling after the module qualifier.
+        if def.kind == Data.TRecord && Str.contains(ctor.name, ".") {
+            ctor_packed_push(s, cached_tail_seg(s, ctor.name), packed)
+        }
         ci = ci + 1
     }
     type_def_set(s, def.name, idx)
@@ -494,7 +480,7 @@ pub fun put_type_def(s: SemaRes, def: TDef, module_name: str): bool {
 // Field ID rules: ADT and newtype reserve __tag at 0 and start fields at 1; records use declaration-order indexes from 0; aliases have none.
 fun populate_field_ids(s: SemaRes, def: TDef, module_name: str): void {
     match def.kind {
-        TAdt => {
+        Data.TAdt => {
             var ci: usize = 0
             while ci < def.constructors.len() {
                 val ctor = def.constructors[ci]
@@ -527,7 +513,7 @@ fun populate_field_ids(s: SemaRes, def: TDef, module_name: str): void {
             }
             put_field_id(s, def.name, "__tag", 0)
         },
-        TRecord => {
+        Data.TRecord => {
             if def.constructors.len() > 0 {
                 val ctor = def.constructors[0]
                 var fi: usize = 0
@@ -582,12 +568,13 @@ pub fun get_type_def_in(s: SemaRes, module: str, name: str): TDef? {
 
 // ── Trait-definition registration and lookup ─────────────────────────────────
 
-pub fun put_trait_def(s: SemaRes, def: TTDef): bool {
+pub fun put_trait_def(s: SemaRes, def: TTDef, module_name: str): bool {
     if trait_def_has(s, def.name) {
         return false
     }
     val idx = s.trait_defs.len() as i64
     trait_def_set(s, def.name, idx)
+    s.trait_def_owner.set(def.name, module_name)
     s.trait_defs.push(def)
     true
 }
@@ -826,7 +813,14 @@ pub fun resolve_type_key_in(s: SemaRes, module_name: str, bare: str): str {
         }
         match map_qualified_key_in(s, module_name, bare) {
             null => {}
-            key => { return key ?? bare }
+            mapped => {
+                val key = mapped ?? bare
+                if s.module_envs.has(key) {
+                    val same_name = key + "." + cached_tail_seg(s, key)
+                    if type_def_has(s, same_name) { return same_name }
+                }
+                return key
+            }
         }
         return bare
     }
@@ -835,38 +829,26 @@ pub fun resolve_type_key_in(s: SemaRes, module_name: str, bare: str): str {
     if type_def_has(s, own) || (own != bare && s.pending_own_type_index.has(bare)) {
         return own
     }
-    resolve_imported_key(s, module_name, bare, s.type_def_index, s.type_by_tail)
+    imported_type_key(s, module_name, bare, s.type_def_index)
 }
 
-// Types and traits use the same import order. When a qualified name is unique and has no short-name conflict,
-// also use it for global fallback instead of trying each imported module prefix separately.
-fun resolve_imported_key(s: SemaRes, module_name: str, bare: str,
-    index: Map<str, i64>, by_tail: Map<str, str>): str {
-    val candidate = by_tail.get(bare) ?? ""
-    if candidate.len() == 0 { return bare }
-    if candidate != bare && !index.has(bare) { return candidate }
-    match s.module_imports.get(module_name) {
+// In type position an ordinary import can name the module's same-named
+// type. Only a selective import introduces a differently named member.
+fun imported_type_key(s: SemaRes, module_name: str, bare: str, index: Map<str, i64>): str {
+    match module_alias_path(s, module_name, bare) {
         null => {}
-        parts => {
-            var i: usize = 0
-            while i < parts.len() {
-                if candidate != bare {
-                    if candidate.len() == parts[i].len() + 1 + bare.len() && Str.starts_with(candidate, parts[i]) {
-                        return candidate
-                    }
-                    i = i + 1
-                    continue
-                }
-                val key = parts[i] + "." + bare
-                if index.has(key) {
-                    return key
-                }
-                i = i + 1
-            }
+        path0 => {
+            val path = path0 ?? ""
+            val tail = cached_tail_seg(s, path)
+            val key = if Str.starts_with(path, "std.") || Str.starts_with(path, "runtime.abi.") ||
+                Str.starts_with(path, "builtin.") { tail } else { path + "." + tail }
+            if index.has(key) { return key }
         },
     }
-    // Register standard-library and builtin types by short name.
-    bare
+    val member = s.member_aliases.get(module_name + "\u{0}" + bare) ?? bare
+    if Str.starts_with(member, "std.") || Str.starts_with(member, "runtime.abi.") ||
+        Str.starts_with(member, "builtin.") { return cached_tail_seg(s, member) }
+    member
 }
 
 pub fun resolve_type_key(s: SemaRes, bare: str): str {
@@ -876,7 +858,8 @@ pub fun resolve_type_key(s: SemaRes, bare: str): str {
 // A local type (including a forward declaration) can shadow a prelude
 // trait in a value type annotation. Trait bounds still resolve as traits.
 pub fun is_trait_annotation(s: SemaRes, name: str): bool {
-    if get_trait_def(s, name) == null { return false }
+    val canonical = resolve_trait_key(s, name)
+    if get_trait_def(s, canonical) == null { return false }
     if Str.contains(name, ".") { return true }
     val own = canonical_type_key_cached(s, s.current_module_name, name)
     own == name || (!type_def_has(s, own) && !s.pending_own_type_index.has(name))
@@ -890,7 +873,14 @@ pub fun resolve_trait_key_in(s: SemaRes, module_name: str, bare: str): str {
         }
         match map_qualified_key_in(s, module_name, bare) {
             null => {}
-            key => { return key ?? bare }
+            mapped => {
+                val key = mapped ?? bare
+                if s.module_envs.has(key) {
+                    val same_name = key + "." + cached_tail_seg(s, key)
+                    if trait_def_has(s, same_name) { return same_name }
+                }
+                return key
+            }
         }
         return bare
     }
@@ -898,7 +888,7 @@ pub fun resolve_trait_key_in(s: SemaRes, module_name: str, bare: str): str {
     if trait_def_has(s, own) || (own != bare && s.pending_own_trait_index.has(bare)) {
         return own
     }
-    resolve_imported_key(s, module_name, bare, s.trait_def_index, s.trait_by_tail)
+    imported_type_key(s, module_name, bare, s.trait_def_index)
 }
 
 pub fun resolve_trait_key(s: SemaRes, bare: str): str {
@@ -961,29 +951,262 @@ pub fun index_user_module(s: SemaRes, path: str): void {
     }
 }
 
-// A suffix may match several modules. Deduplicate imports while preserving match order.
-pub fun record_module_import(s: SemaRes, module_name: str, full_path: str): void {
-    if Str.starts_with(full_path, "std.") || Str.starts_with(full_path, "builtin.") {
-        return
+// Resolve a suffix import (such as `import Helper`) to its unique loaded
+// logical module path. Package roots like `Store` remain unchanged because
+// they are represented by the prefix environment created for Store/pack.
+pub fun canonical_import_path(s: SemaRes, full_path: str): str {
+    if full_path == "std" || Str.starts_with(full_path, "std.") ||
+        full_path == "builtin" || Str.starts_with(full_path, "builtin.") ||
+        full_path == "runtime.abi" || Str.starts_with(full_path, "runtime.abi.") {
+        return full_path
     }
     match s.user_modules_by_suffix.get(full_path) {
-        null => {}
+        null => { full_path }
         matches => {
-            var i: usize = 0
-            while i < matches.len() {
-                val lp = matches.get(i) ?? ""
-                val paths = s.module_imports.get(module_name) ?? []
-                var j: usize = 0
-                while j < paths.len() && paths[j] != lp { j = j + 1 }
-                if j == paths.len() {
-                    s.module_imports.set(module_name, paths ++ [lp])
-                }
-                i = i + 1
-            }
-        }
+            if matches.len() == 1 { matches.get(0) ?? full_path }
+            else { full_path }
+        },
     }
 }
 
+// Record an ordinary namespace alias introduced by `import path as local`.
+pub fun record_module_alias(s: SemaRes, module_name: str, full_path: str, local: str): void {
+    val key = module_name + "\u{0}" + local
+    val canonical = canonical_import_path(s, full_path)
+    // Keep the first declaration until process_import_decls diagnoses conflicts.
+    if !s.module_aliases.has(key) { s.module_aliases.set(key, canonical) }
+}
+
+pub fun module_alias_path(s: SemaRes, module_name: str, local: str): str? {
+    s.module_aliases.get(module_name + "\u{0}" + local)
+}
+
+pub fun selected_member_name(s: SemaRes, module_name: str, local: str): str {
+    match s.member_aliases.get(module_name + "\u{0}" + local) {
+        null => { local }
+        path => { cached_tail_seg(s, path ?? local) }
+    }
+}
+
+// Record names before constructing field and signature types. Value bindings
+// and duplicate diagnostics are handled once in process_import_decls.
+pub fun index_module_declarations(s: SemaRes, m: ModuleAst): void {
+    val logical = module_logical_path(m.name) ?? m.name
+    if s.module_public_members.has(logical) { return }
+    s.module_public_members.set(logical, true)
+    val is_pack = Str.ends_with(logical, ".pack")
+    val base = if is_pack { logical[0..logical.len() - 5] } else { logical }
+    // Only a loaded top-level source can establish a public root. A nested
+    // pack never authorizes its own incoming edge.
+    if !Str.contains(base, ".") || (is_pack && Str.starts_with(base, "std.") &&
+        !Str.contains(base[4..base.len()], ".")) {
+        mark_public_module(s, base)
+    }
+    var i: usize = 0
+    while i < m.decls.len() {
+        match m.decls[i].decl {
+            PackDeclD(vis, name) => {
+                if is_pack && vis == Ast.Pub { mark_public_module(s, base + "." + name) }
+            },
+            FunDeclD(vis, name, _, _, _, _, _, _, attrs, _) => {
+                var hidden = false
+                var ai: usize = 0
+                while ai < attrs.len() {
+                    if attrs[ai].name == "internal" { hidden = true }
+                    ai = ai + 1
+                }
+                if vis == Ast.Pub && !hidden { record_public_member(s, logical, "value", name) }
+            },
+            TraitDeclD(vis, name, _, _, _, _) => {
+                if vis == Ast.Pub { record_public_member(s, logical, "trait", name) }
+            },
+            TypeDeclD(vis, name, _, _, _, def, _) => {
+                if vis == Ast.Pub {
+                    record_public_member(s, logical, "type", name)
+                    match def {
+                        AdtD(ctors) => {
+                            var ci: usize = 0
+                            while ci < ctors.len() {
+                                record_public_member(s, logical, "value", ctors[ci].name)
+                                ci = ci + 1
+                            }
+                        }
+                        NewtypeD(ctor_name, _) => { record_public_member(s, logical, "value", ctor_name) }
+                        RecordD(_) => { record_public_member(s, logical, "value", name) }
+                        _ => {}
+                    }
+                }
+            },
+            ExprDeclD(_, stmt) => {
+                if stmt != null {
+                    match m.arena.stmt(stmt!).node {
+                        ValDeclS(name, _, _, vis) | VarDeclS(name, _, _, vis) => {
+                            if vis == Ast.Pub { record_public_member(s, logical, "value", name) }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            ImportDeclD(parts, items, alias, _) => {
+                if parts.len() > 0 {
+                    val full = canonical_import_path(s, str_join(parts, "."))
+                    match items {
+                        NoItems => {
+                            record_module_alias(s, m.name, full, alias ?? parts[parts.len() - 1])
+                        }
+                        Items(names) => {
+                            var j: usize = 0
+                            while j < names.len() {
+                                val item = names[j]
+                                val local = item.alias ?? item.name
+                                val child = full + "." + item.name
+                                val key = m.name + "\u{0}" + local
+                                if s.module_envs.has(child) {
+                                    record_module_alias(s, m.name, child, local)
+                                } else if !s.member_aliases.has(key) {
+                                    s.member_aliases.set(key, child)
+                                }
+                                j = j + 1
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        i = i + 1
+    }
+}
+
+// An exported constructor must never expose a private type of the same name,
+// or vice versa. A selective import can bind more than one public namespace.
+fun record_public_member(s: SemaRes, path: str, kind: str, name: str): void {
+    s.module_public_members.set("{path}\u{0}{kind}\u{0}{name}", true)
+}
+
+fun exported(s: SemaRes, path: str, kind: str, name: str): bool {
+    s.module_public_members.has("{path}\u{0}{kind}\u{0}{name}")
+}
+
+pub fun module_value_is_accessible(s: SemaRes, path: str, name: str): bool {
+    module_path_is_accessible(s, path) &&
+        (exported(s, path, "value", name) || module_path_is_accessible(s, path + "." + name))
+}
+
+pub fun module_member_is_accessible(s: SemaRes, path: str, name: str): bool {
+    module_path_is_accessible(s, path) &&
+        (exported(s, path, "type", name) || exported(s, path, "trait", name) ||
+            exported(s, path, "value", name) || module_path_is_accessible(s, path + "." + name))
+}
+
+// Check each exported package edge. A nested pack's public declarations do
+// not make the pack reachable through a private ancestor.
+pub fun module_path_is_accessible(s: SemaRes, path: str): bool {
+    if path == "std" || path == "builtin" || path == "runtime.abi" { return true }
+    val parts = Str.split(path, ".")
+    if parts.len() == 0 { return false }
+    var prefix = parts[0]
+    var next: usize = 1
+    if parts[0] == "std" {
+        prefix = "std"
+    } else if parts[0] == "runtime" && parts.len() > 1 && parts[1] == "abi" {
+        prefix = "runtime.abi"
+        next = 2
+    }
+    if prefix != "std" && prefix != "runtime.abi" && !is_public_module(s, prefix) {
+        return false
+    }
+    while next < parts.len() {
+        prefix = prefix + "." + parts[next]
+        val public_edge = if Str.starts_with(prefix, "std.") && next == 1 {
+            is_public_module(s, prefix)
+        } else {
+            s.public_module_paths.has(prefix)
+        }
+        if !public_edge { return false }
+        next = next + 1
+    }
+    true
+}
+
+// Validate the path as written in source. Reconstructed signature types
+// already carry their canonical names and never require a caller-side import.
+pub fun source_type_is_visible(s: SemaRes, caller: str, spelling: str): bool {
+    if s.restricted || Str.starts_with(caller, "std/") || Str.starts_with(caller, "builtin/") ||
+        Str.starts_with(caller, "runtime/abi/") { return true }
+    if s.pending_own_type_index.has(spelling) || s.pending_own_trait_index.has(spelling) { return true }
+    val is_trait = is_trait_annotation(s, spelling)
+    val key = if is_trait { resolve_trait_key_in(s, caller, spelling) }
+        else { resolve_type_key_in(s, caller, spelling) }
+    val owner = if is_trait {
+        s.trait_def_owner.get(key) ?? ""
+    } else {
+        val idx = type_def_idx(s, key)
+        if idx == null {
+            return !Str.contains(spelling, ".") && !s.declared_type_names.has(spelling)
+        }
+        s.type_def_owner.get("{idx}") ?? ""
+    }
+    if owner == "" || owner == caller || (is_prelude_module(owner) && key == spelling) { return true }
+    val path = module_logical_path(owner) ?? owner
+    val name = cached_tail_seg(s, key)
+    if !module_path_exports_type(s, path, name, is_trait) { return false }
+    val target = path + "." + name
+    val explicit = s.member_aliases.get(caller + "\u{0}" + spelling)
+    if explicit != null { return explicit == target }
+    val parts = Str.split(spelling, ".")
+    val first = module_alias_path(s, caller, parts[0])
+    if first == null { return false }
+    val expanded = (first ?? "") + spelling[parts[0].len()..spelling.len()]
+    expanded == target || (expanded == path && cached_tail_seg(s, path) == name)
+}
+
+// Resolve a type's owning module from its registration index, then verify
+// every package edge and the declaration itself for application code. This
+// covers fully-qualified type syntax and aliases that share a module name.
+pub fun type_name_is_accessible(s: SemaRes, caller: str, name: str): bool {
+    if Str.starts_with(caller, "std/") || Str.starts_with(caller, "builtin/") ||
+        Str.starts_with(caller, "runtime/abi/") { return true }
+    val canonical = resolve_type_key_in(s, caller, name)
+    match type_def_idx(s, canonical) {
+        null => { true }
+        idx => {
+            val owner = s.type_def_owner.get("{idx}") ?? ""
+            if owner == caller { return true }
+            val owner_path = module_logical_path(owner) ?? owner
+            module_path_exports_type(s, owner_path, cached_tail_seg(s, canonical), false)
+        },
+    }
+}
+
+pub fun trait_name_is_accessible(s: SemaRes, caller: str, name: str): bool {
+    if Str.starts_with(caller, "std/") || Str.starts_with(caller, "builtin/") ||
+        Str.starts_with(caller, "runtime/abi/") { return true }
+    val canonical = resolve_trait_key_in(s, caller, name)
+    match s.trait_def_owner.get(canonical) {
+        null => { true }
+        owner0 => {
+            val owner = owner0 ?? ""
+            if owner == caller { return true }
+            val owner_path = module_logical_path(owner) ?? owner
+            module_path_exports_type(s, owner_path, cached_tail_seg(s, canonical), true)
+        },
+    }
+}
+
+fun module_path_exports_type(s: SemaRes, owner_path: str, name: str, is_trait: bool): bool {
+    val kind = if is_trait { "trait" } else { "type" }
+    owner_path.len() == 0 ||
+        (module_path_is_accessible(s, owner_path) && exported(s, owner_path, kind, name))
+}
+
+pub fun mark_public_module(s: SemaRes, path: str): void {
+    if path.len() > 0 { s.public_module_paths.set(path, true) }
+}
+
+pub fun is_public_module(s: SemaRes, path: str): bool {
+    if path == "std" || path == "builtin" || path == "runtime.abi" { return true }
+    s.public_module_paths.has(path)
+}
 // ── Trait witnesses ─────────────────────────────────────────────────────────
 
 fun witness_key(trait_name: str, type_id: i64): str {
@@ -1138,26 +1361,97 @@ pub fun witness_type_name(s: SemaRes, trait_name: str, type_id: i64): str? {
     null
 }
 
-// Return every constructor definition with the given name to disambiguate same-named types.
+// A selected constructor has a single declaring module, even when another
+// module exports a constructor with the same spelling. Apply the same public
+// boundary to patterns and to construction in expression position.
 pub fun ctor_defs_of(s: SemaRes, name: str): List<Ctor> {
     val out = List.empty<Ctor>()
-    val list = ctor_packed_list(s, name)
+    val caller = s.current_module_name
+    val selected = s.member_aliases.get(caller + "\u{0}" + name)
+    val path = selected ?? name
+    val bare = cached_tail_seg(s, path)
+    if !s.ctor_def_index.has(bare) { return out }
+    var owner = ""
+    var type_key = ""
+    if path != bare {
+        val qual = path[0..path.len() - bare.len() - 1]
+        if selected != null {
+            owner = qual
+        } else {
+            val parts = Str.split(qual, ".")
+            match module_alias_path(s, caller, parts[0]) {
+                null => {
+                    if !source_type_is_visible(s, caller, qual) { return out }
+                    type_key = resolve_type_key_in(s, caller, qual)
+                }
+                first => {
+                    owner = (first ?? "") + qual[parts[0].len()..qual.len()]
+                    if !s.module_envs.has(owner) && source_type_is_visible(s, caller, qual) {
+                        type_key = resolve_type_key_in(s, caller, qual)
+                        owner = ""
+                    }
+                }
+            }
+        }
+    }
+    collect_ctors(s, bare, owner, type_key, out)
+    out
+}
+
+// Bare value lookup can see same-module and prelude constructors. A selective
+// import supplies its own module boundary. Pattern lookup remains separate.
+pub fun visible_value_constructors(s: SemaRes, name: str): List<Ctor> {
+    val candidates = ctor_defs_of(s, name)
+    val caller = s.current_module_name
+    if Str.starts_with(caller, "std/") || Str.starts_with(caller, "builtin/") ||
+        Str.starts_with(caller, "runtime/abi/") ||
+        s.member_aliases.has(caller + "\u{0}" + name) { return candidates }
+    val visible = List.empty<Ctor>()
+    var i: usize = 0
+    while i < candidates.len() {
+        val ctor = candidates.get(i)!
+        if ctor.def_module == caller || is_prelude_module(ctor.def_module) { visible.push(ctor) }
+        i = i + 1
+    }
+    visible
+}
+
+// A resolved module receiver already carries its full path. Never re-apply
+// the caller's own aliases to a member selected on that receiver.
+pub fun module_ctor_defs(s: SemaRes, owner: str, name: str): List<Ctor> {
+    val out = List.empty<Ctor>()
+    if s.ctor_def_index.has(name) { collect_ctors(s, name, owner, "", out) }
+    out
+}
+
+fun collect_ctors(s: SemaRes, bare: str, owner: str, type_key: str, out: List<Ctor>): void {
+    val caller = s.current_module_name
+    val list = ctor_packed_list(s, bare)
+    val trusted = Str.starts_with(caller, "std/") || Str.starts_with(caller, "builtin/") ||
+        Str.starts_with(caller, "runtime/abi/")
     var i: usize = 0
     while i < list.len() {
         val packed = list.get(i) ?? 0
+        i = i + 1
         val type_idx = (packed >> 16) as usize
         val ctor_idx = (packed & 0xFFFF) as usize
         match s.type_defs.get(type_idx) {
             null => {}
             def => {
-                if ctor_idx < def.constructors.len() {
-                    out.push(def.constructors[ctor_idx])
+                if ctor_idx >= def.constructors.len() { continue }
+                val c = def.constructors[ctor_idx]
+                if type_key != "" && c.type_name != type_key { continue }
+                if owner != "" || (!trusted && c.def_module != caller && c.def_module != "") {
+                    val module_path = module_logical_path(c.def_module) ?? c.def_module
+                    if owner != "" && owner != module_path { continue }
+                    if !trusted && c.def_module != caller &&
+                        (!module_path_exports_type(s, module_path, cached_tail_seg(s, c.type_name), false) ||
+                            !exported(s, module_path, "value", bare)) { continue }
                 }
+                out.push(c)
             },
         }
-        i = i + 1
     }
-    out
 }
 
 pub fun ctor_def_has(s: SemaRes, name: str): bool {
@@ -1186,27 +1480,33 @@ pub fun lookup_method_idx_mode(s: SemaRes, type_name: str, method_name: str,
     }
 }
 
-// Map a source-level module qualifier to a canonical anchor: first resolve imports, then check std and builtin names;
-// finally try a unique user-module suffix match. Return null when several modules match.
+// Expand a module alias before considering canonical module paths.
 pub type QRes = QRes(pub anchor: str, pub is_std: bool)
 
 pub fun resolve_module_qualifier(s: SemaRes, module_name: str, qual: str): QRes? {
-    match s.module_imports.get(module_name) {
-        null => {}
-        parts => {
-            val suffix = "." + qual
-            var i: usize = 0
-            while i < parts.len() {
-                val path = parts[i]
-                if path == qual || Str.ends_with(path, suffix) {
-                    return QRes(anchored_logical_path(path), false)
+    val qual_parts = Str.split(qual, ".")
+    if qual_parts.len() > 0 {
+        match module_alias_path(s, module_name, qual_parts[0]) {
+            null => {}
+            path0 => {
+                var mapped = path0 ?? ""
+                var ai: usize = 1
+                while ai < qual_parts.len() {
+                    mapped = mapped + "." + qual_parts[ai]
+                    ai = ai + 1
                 }
-                i = i + 1
-            }
-        },
+                if mapped == "std" || Str.starts_with(mapped, "std.") ||
+                    mapped == "builtin" || Str.starts_with(mapped, "builtin.") ||
+                    mapped == "runtime.abi" || Str.starts_with(mapped, "runtime.abi.") {
+                    return QRes("", true)
+                }
+                return QRes(mapped, false)
+            },
+        }
     }
     if qual == "std" || Str.starts_with(qual, "std.")
-        || qual == "builtin" || Str.starts_with(qual, "builtin.") {
+        || qual == "builtin" || Str.starts_with(qual, "builtin.")
+        || qual == "runtime.abi" || Str.starts_with(qual, "runtime.abi.") {
         return QRes("", true)
     }
     match s.user_modules_by_suffix.get(qual) {
@@ -1214,18 +1514,20 @@ pub fun resolve_module_qualifier(s: SemaRes, module_name: str, qual: str): QRes?
         matches => {
             if matches.len() == 1 {
                 val unique = matches.get(0) ?? ""
-                if unique.len() > 0 { return QRes(anchored_logical_path(unique), false) }
+                if unique.len() > 0 { return QRes(unique, false) }
             }
         }
     }
     null
 }
 
-// Anchor the logical path after the final ".src." component.
-fun anchored_logical_path(lp: str): str {
+// Keep entry type names stable across absolute build directories. Every
+// segment of an imported path belongs to its package, even one named src.
+fun type_module_path(lp: str): str {
+    if !Str.starts_with(lp, ".") && (lp.len() < 2 || lp.bytes()[1] != 58) { return lp }
     val pos = find_last_sub(lp, ".src.")
     if pos >= 0 {
-        return Str.substring(lp, (pos + 5) as usize, lp.len())
+        return suffix_from_byte(lp, (pos + 1) as usize)
     }
     lp
 }
@@ -1237,7 +1539,7 @@ pub fun map_qualified_key_in(s: SemaRes, module_name: str, dotted: str): str? {
         return null
     }
     val qual = Str.substring(dotted, 0, pos as usize)
-    val tail = Str.substring(dotted, (pos + 1) as usize, dotted.len())
+    val tail = suffix_from_byte(dotted, (pos + 1) as usize)
     match resolve_module_qualifier(s, module_name, qual) {
         null => { null }
         QRes(_, true) => { tail }
@@ -1368,7 +1670,7 @@ pub fun resolve_default_provider(s: SemaRes, implemented_traits: List<str>, meth
             while k < providers.len() && all_covered {
                 val o = providers.get(k) ?? ""
                 if o != c {
-                    if !Semares.list_has_str(trait_parent_closure(s, c), o) {
+                    if !list_has_str(trait_parent_closure(s, c), o) {
                         all_covered = false
                     }
                 }

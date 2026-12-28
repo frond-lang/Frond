@@ -8,9 +8,13 @@ import backend.lower.Closures.{force_lazy}
 import backend.lower.Strings.{str_lit_global}
 import backend.lower.Variants.{adt_positional_fields, adt_tag_index, nullable_tag, nullable_unbox_val}
 import sema.Data
+import sema.Data.{Ctor, TDef, TDK}
 import sema.Semares
+import sema.Semares.{SemaRes}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TNull, TI64, TU16, TU32}
+import types.Ty as SemTy
 import std.collections.Map
 import std.ffi.FfiError
 
@@ -24,10 +28,10 @@ fun kind_name(a: TypeArena, s: SemaRes, h: u32, k: i64): str {
         TNull => "Null"
         TVoid => "Void"
         TStr => "Str"
-        TArray(_) => "Array"
+        SemTy.TArray(_) => "Array"
         TThrow(_) => "Throw"
         TFn(_) => "Closure"
-        TRef(_) => "Cell"
+        SemTy.TRef(_) => "Cell"
         TLib => "Lib"
         TForeignFn(_) => "ForeignFn"
         TChannel(_) => "Channel"

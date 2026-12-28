@@ -9,10 +9,16 @@ impl<'a> IrBuilder<'a> {
     /// - `(Some("RangeIterator"), false)` -> static dispatch to `"RangeIterator.next"`.
     /// - `(Some("Iterator"), true)` -> vtable dynamic dispatch (a trait-object value).
     /// - `(None, false)` -> type inference failed; fall back to vtable dispatch.
-    pub(super) fn lookup_expr_iter_info(&self, expr: crate::ast::Ast::ExprId) -> (Option<String>, bool) {
+    pub(super) fn lookup_expr_iter_info(
+        &self,
+        expr: crate::ast::Ast::ExprId,
+    ) -> (Option<String>, bool) {
         let key = crate::sema::Sema::module_expr_key(self.expr_key_module(), expr.0 as u64);
         if let Some(info) = self.sema.expr_types.get(&key) {
-            return (info.type_name.as_deref().map(|s| s.to_string()), info.is_trait_object);
+            return (
+                info.type_name.as_deref().map(|s| s.to_string()),
+                info.is_trait_object,
+            );
         }
         (None, false)
     }
@@ -407,10 +413,7 @@ impl<'a> IrBuilder<'a> {
             GateBranches {
                 capture: false,
                 condition_input: cond_node,
-                branches: vec![
-                    (true, body_sg, vec![]),
-                    (false, void_sg, vec![]),
-                ],
+                branches: vec![(true, body_sg, vec![]), (false, void_sg, vec![])],
             },
         );
 
@@ -435,5 +438,4 @@ impl<'a> IrBuilder<'a> {
         self.while_entry_args = entry_args;
         sg_id
     }
-
 }

@@ -4,9 +4,9 @@
 
 use std::hash::Hash;
 
-use rayon::prelude::*;
 use pastey::paste;
-use wide::{f32x4, f64x4, i8x16, i16x8, i32x4, i64x4, u8x16, u16x8, u32x4, u64x4};
+use rayon::prelude::*;
+use wide::{f32x4, f64x4, i16x8, i32x4, i64x4, i8x16, u16x8, u32x4, u64x4, u8x16};
 
 pub use super::Tag::ValueTag;
 
@@ -81,76 +81,176 @@ impl_num_signed!(i8, i16, i32, i64, i128, isize);
 impl_num_unsigned!(u8, u16, u32, u64, u128, usize);
 
 impl Num for f32 {
-    fn checked_add(self, other: Self) -> Option<Self> { Some(self + other) }
-    fn checked_sub(self, other: Self) -> Option<Self> { Some(self - other) }
-    fn checked_mul(self, other: Self) -> Option<Self> { Some(self * other) }
-    fn checked_div(self, other: Self) -> Option<Self> { Some(self / other) }
-    fn checked_rem(self, other: Self) -> Option<Self> { Some(self % other) }
-    fn neg(self) -> Option<Self> { Some(-self) }
-    fn zero() -> Self { 0.0 }
-    fn wrapping_add(self, other: Self) -> Self { self + other }
-    fn wrapping_sub(self, other: Self) -> Self { self - other }
-    fn wrapping_mul(self, other: Self) -> Self { self * other }
-    fn wrapping_neg(self) -> Self { -self }
-    fn abs(self) -> Self { self.abs() }
-    fn to_u32(self) -> u32 { self as u32 }
+    fn checked_add(self, other: Self) -> Option<Self> {
+        Some(self + other)
+    }
+    fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(self - other)
+    }
+    fn checked_mul(self, other: Self) -> Option<Self> {
+        Some(self * other)
+    }
+    fn checked_div(self, other: Self) -> Option<Self> {
+        Some(self / other)
+    }
+    fn checked_rem(self, other: Self) -> Option<Self> {
+        Some(self % other)
+    }
+    fn neg(self) -> Option<Self> {
+        Some(-self)
+    }
+    fn zero() -> Self {
+        0.0
+    }
+    fn wrapping_add(self, other: Self) -> Self {
+        self + other
+    }
+    fn wrapping_sub(self, other: Self) -> Self {
+        self - other
+    }
+    fn wrapping_mul(self, other: Self) -> Self {
+        self * other
+    }
+    fn wrapping_neg(self) -> Self {
+        -self
+    }
+    fn abs(self) -> Self {
+        self.abs()
+    }
+    fn to_u32(self) -> u32 {
+        self as u32
+    }
 }
 
 impl Num for f64 {
-    fn checked_add(self, other: Self) -> Option<Self> { Some(self + other) }
-    fn checked_sub(self, other: Self) -> Option<Self> { Some(self - other) }
-    fn checked_mul(self, other: Self) -> Option<Self> { Some(self * other) }
-    fn checked_div(self, other: Self) -> Option<Self> { Some(self / other) }
-    fn checked_rem(self, other: Self) -> Option<Self> { Some(self % other) }
-    fn neg(self) -> Option<Self> { Some(-self) }
-    fn zero() -> Self { 0.0 }
-    fn wrapping_add(self, other: Self) -> Self { self + other }
-    fn wrapping_sub(self, other: Self) -> Self { self - other }
-    fn wrapping_mul(self, other: Self) -> Self { self * other }
-    fn wrapping_neg(self) -> Self { -self }
-    fn abs(self) -> Self { self.abs() }
-    fn to_u32(self) -> u32 { self as u32 }
+    fn checked_add(self, other: Self) -> Option<Self> {
+        Some(self + other)
+    }
+    fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(self - other)
+    }
+    fn checked_mul(self, other: Self) -> Option<Self> {
+        Some(self * other)
+    }
+    fn checked_div(self, other: Self) -> Option<Self> {
+        Some(self / other)
+    }
+    fn checked_rem(self, other: Self) -> Option<Self> {
+        Some(self % other)
+    }
+    fn neg(self) -> Option<Self> {
+        Some(-self)
+    }
+    fn zero() -> Self {
+        0.0
+    }
+    fn wrapping_add(self, other: Self) -> Self {
+        self + other
+    }
+    fn wrapping_sub(self, other: Self) -> Self {
+        self - other
+    }
+    fn wrapping_mul(self, other: Self) -> Self {
+        self * other
+    }
+    fn wrapping_neg(self) -> Self {
+        -self
+    }
+    fn abs(self) -> Self {
+        self.abs()
+    }
+    fn to_u32(self) -> u32 {
+        self as u32
+    }
 }
 
 // F16 Num impl: delegates to exact IEEE 754 binary16 arithmetic (no f64 intermediate)
 impl Num for F16 {
-    fn checked_add(self, other: Self) -> Option<Self> { Some(self + other) }
-    fn checked_sub(self, other: Self) -> Option<Self> { Some(self - other) }
-    fn checked_mul(self, other: Self) -> Option<Self> { Some(self * other) }
-    fn checked_div(self, other: Self) -> Option<Self> { Some(self / other) }
-    fn checked_rem(self, other: Self) -> Option<Self> { Some(self % other) }
-    fn neg(self) -> Option<Self> { Some(-self) }
-    fn zero() -> Self { F16(0) }
-    fn wrapping_add(self, other: Self) -> Self { self + other }
-    fn wrapping_sub(self, other: Self) -> Self { self - other }
-    fn wrapping_mul(self, other: Self) -> Self { self * other }
-    fn wrapping_neg(self) -> Self { -self }
+    fn checked_add(self, other: Self) -> Option<Self> {
+        Some(self + other)
+    }
+    fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(self - other)
+    }
+    fn checked_mul(self, other: Self) -> Option<Self> {
+        Some(self * other)
+    }
+    fn checked_div(self, other: Self) -> Option<Self> {
+        Some(self / other)
+    }
+    fn checked_rem(self, other: Self) -> Option<Self> {
+        Some(self % other)
+    }
+    fn neg(self) -> Option<Self> {
+        Some(-self)
+    }
+    fn zero() -> Self {
+        F16(0)
+    }
+    fn wrapping_add(self, other: Self) -> Self {
+        self + other
+    }
+    fn wrapping_sub(self, other: Self) -> Self {
+        self - other
+    }
+    fn wrapping_mul(self, other: Self) -> Self {
+        self * other
+    }
+    fn wrapping_neg(self) -> Self {
+        -self
+    }
     fn abs(self) -> Self {
         // Clear the sign bit
         F16(self.0 & 0x7FFF)
     }
-    fn to_u32(self) -> u32 { self.to_f32() as u32 }
+    fn to_u32(self) -> u32 {
+        self.to_f32() as u32
+    }
 }
 
 // F128 Num impl: delegates to exact IEEE 754 binary128 arithmetic (no f64 intermediate)
 impl Num for F128 {
-    fn checked_add(self, other: Self) -> Option<Self> { Some(self + other) }
-    fn checked_sub(self, other: Self) -> Option<Self> { Some(self - other) }
-    fn checked_mul(self, other: Self) -> Option<Self> { Some(self * other) }
-    fn checked_div(self, other: Self) -> Option<Self> { Some(self / other) }
-    fn checked_rem(self, other: Self) -> Option<Self> { Some(self % other) }
-    fn neg(self) -> Option<Self> { Some(-self) }
-    fn zero() -> Self { F128::from_f64(0.0) }
-    fn wrapping_add(self, other: Self) -> Self { self + other }
-    fn wrapping_sub(self, other: Self) -> Self { self - other }
-    fn wrapping_mul(self, other: Self) -> Self { self * other }
-    fn wrapping_neg(self) -> Self { -self }
+    fn checked_add(self, other: Self) -> Option<Self> {
+        Some(self + other)
+    }
+    fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(self - other)
+    }
+    fn checked_mul(self, other: Self) -> Option<Self> {
+        Some(self * other)
+    }
+    fn checked_div(self, other: Self) -> Option<Self> {
+        Some(self / other)
+    }
+    fn checked_rem(self, other: Self) -> Option<Self> {
+        Some(self % other)
+    }
+    fn neg(self) -> Option<Self> {
+        Some(-self)
+    }
+    fn zero() -> Self {
+        F128::from_f64(0.0)
+    }
+    fn wrapping_add(self, other: Self) -> Self {
+        self + other
+    }
+    fn wrapping_sub(self, other: Self) -> Self {
+        self - other
+    }
+    fn wrapping_mul(self, other: Self) -> Self {
+        self * other
+    }
+    fn wrapping_neg(self) -> Self {
+        -self
+    }
     fn abs(self) -> Self {
         // Clear the sign bit (bit 127)
         let bits = u128::from_le_bytes(self.0) & 0x7FFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
         F128(bits.to_le_bytes())
     }
-    fn to_u32(self) -> u32 { self.to_f64() as u32 }
+    fn to_u32(self) -> u32 {
+        self.to_f64() as u32
+    }
 }
 
 /// Bitwise operation trait.
@@ -193,27 +293,47 @@ impl_bitops!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, num_enum::TryFromPrimitive)]
 #[repr(u8)]
 pub enum BinOp {
-    Add = 0, Sub = 1, Mul = 2, Div = 3, Mod = 4, Band = 5, Bor = 6, Bxor = 7, Shl = 8, Shr = 9,
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Mod = 4,
+    Band = 5,
+    Bor = 6,
+    Bxor = 7,
+    Shl = 8,
+    Shr = 9,
 }
 
 /// Unary operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, num_enum::TryFromPrimitive)]
 #[repr(u8)]
 pub enum UnaryOp {
-    Neg = 0, Abs = 1, Bnot = 2,
+    Neg = 0,
+    Abs = 1,
+    Bnot = 2,
 }
 
 /// Comparison operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, num_enum::TryFromPrimitive)]
 #[repr(u8)]
 pub enum CmpOp {
-    Lt = 0, Gt = 1, Eq = 2, Ne = 3, Le = 4, Ge = 5,
+    Lt = 0,
+    Gt = 1,
+    Eq = 2,
+    Ne = 3,
+    Le = 4,
+    Ge = 5,
 }
 
 /// Reduction operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceOp {
-    Add, Mul, Band, Bor, Bxor,
+    Add,
+    Mul,
+    Band,
+    Bor,
+    Bxor,
 }
 
 /// Large-array parallel threshold: arrays longer than this use rayon parallel chunking.
@@ -281,7 +401,9 @@ fn binop_scalar_t<T: Num + BitOps>(a: T, b: T, op: BinOp) -> T {
 
 /// Generic unary operation dispatch.
 pub fn batch_unaryop<T>(dst: &mut [T], a: &[T], op: UnaryOp)
-where T: Num + BitOps {
+where
+    T: Num + BitOps,
+{
     let n = dst.len().min(a.len());
     for i in 0..n {
         dst[i] = match op {
@@ -381,8 +503,8 @@ macro_rules! impl_simd_float_binop {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let r = match op {
                             BinOp::Add => va + vb,
                             BinOp::Sub => va - vb,
@@ -443,8 +565,8 @@ macro_rules! impl_simd_float_cmp {
                 let blocks = n / $lanes;
                 for blk in 0..blocks {
                     let i = blk * $lanes;
-                    let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                    let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                    let va = <$vec>::from(&a[i..i + $lanes]);
+                    let vb = <$vec>::from(&b[i..i + $lanes]);
                     // wide float comparison returns a mask: true is all-1 bits (f32 appears as NaN),
                     // false is 0.0. Use to_bits() != 0 to test.
                     let m = match op {
@@ -503,13 +625,37 @@ macro_rules! impl_simd_int_binop {
                 BinOp::Sub => a.wrapping_sub(b),
                 BinOp::Mul => a.wrapping_mul(b),
                 // SIMD batch path: divide-by-zero returns 0 (wrapping semantics); single-node path returns Throw
-                BinOp::Div => if b == 0 { 0 } else { a.wrapping_div(b) },
-                BinOp::Mod => if b == 0 { 0 } else { a.wrapping_rem(b) },
+                BinOp::Div => {
+                    if b == 0 {
+                        0
+                    } else {
+                        a.wrapping_div(b)
+                    }
+                }
+                BinOp::Mod => {
+                    if b == 0 {
+                        0
+                    } else {
+                        a.wrapping_rem(b)
+                    }
+                }
                 BinOp::Band => a & b,
                 BinOp::Bor => a | b,
                 BinOp::Bxor => a ^ b,
-                BinOp::Shl => if (b as i64) < 0 || b as u32 >= <$ty>::BITS { a } else { a.wrapping_shl(b as u32) },
-                BinOp::Shr => if (b as i64) < 0 || b as u32 >= <$ty>::BITS { a } else { a.wrapping_shr(b as u32) },
+                BinOp::Shl => {
+                    if (b as i64) < 0 || b as u32 >= <$ty>::BITS {
+                        a
+                    } else {
+                        a.wrapping_shl(b as u32)
+                    }
+                }
+                BinOp::Shr => {
+                    if (b as i64) < 0 || b as u32 >= <$ty>::BITS {
+                        a
+                    } else {
+                        a.wrapping_shr(b as u32)
+                    }
+                }
             }
         }
 
@@ -525,8 +671,8 @@ macro_rules! impl_simd_int_binop {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let r = match op {
                             BinOp::Add => va + vb,
                             BinOp::Sub => va - vb,
@@ -579,13 +725,37 @@ macro_rules! impl_simd_int_binop_no_mul {
                 BinOp::Sub => a.wrapping_sub(b),
                 BinOp::Mul => a.wrapping_mul(b),
                 // SIMD batch path: divide-by-zero returns 0 (wrapping semantics); single-node path returns Throw
-                BinOp::Div => if b == 0 { 0 } else { a.wrapping_div(b) },
-                BinOp::Mod => if b == 0 { 0 } else { a.wrapping_rem(b) },
+                BinOp::Div => {
+                    if b == 0 {
+                        0
+                    } else {
+                        a.wrapping_div(b)
+                    }
+                }
+                BinOp::Mod => {
+                    if b == 0 {
+                        0
+                    } else {
+                        a.wrapping_rem(b)
+                    }
+                }
                 BinOp::Band => a & b,
                 BinOp::Bor => a | b,
                 BinOp::Bxor => a ^ b,
-                BinOp::Shl => if (b as i64) < 0 || b as u32 >= <$ty>::BITS { a } else { a.wrapping_shl(b as u32) },
-                BinOp::Shr => if (b as i64) < 0 || b as u32 >= <$ty>::BITS { a } else { a.wrapping_shr(b as u32) },
+                BinOp::Shl => {
+                    if (b as i64) < 0 || b as u32 >= <$ty>::BITS {
+                        a
+                    } else {
+                        a.wrapping_shl(b as u32)
+                    }
+                }
+                BinOp::Shr => {
+                    if (b as i64) < 0 || b as u32 >= <$ty>::BITS {
+                        a
+                    } else {
+                        a.wrapping_shr(b as u32)
+                    }
+                }
             }
         }
 
@@ -601,8 +771,8 @@ macro_rules! impl_simd_int_binop_no_mul {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let r = match op {
                             BinOp::Add => va + vb,
                             BinOp::Sub => va - vb,
@@ -668,8 +838,8 @@ macro_rules! impl_simd_signed_cmp {
                 let blocks = n / $lanes;
                 for blk in 0..blocks {
                     let i = blk * $lanes;
-                    let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                    let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                    let va = <$vec>::from(&a[i..i + $lanes]);
+                    let vb = <$vec>::from(&b[i..i + $lanes]);
                     // wide signed integer comparison returns a same-type mask (all 1/0); convert to bool
                     let arr = match op {
                         CmpOp::Eq => va.simd_eq(vb).to_array(),
@@ -737,8 +907,8 @@ macro_rules! impl_simd_unsigned_cmp {
                 if use_simd {
                     for blk in 0..blocks {
                         let i = blk * $lanes;
-                        let va = <$vec>::new(a[i..i + $lanes].try_into().unwrap());
-                        let vb = <$vec>::new(b[i..i + $lanes].try_into().unwrap());
+                        let va = <$vec>::from(&a[i..i + $lanes]);
+                        let vb = <$vec>::from(&b[i..i + $lanes]);
                         let arr = match op {
                             CmpOp::Eq => va.simd_eq(vb).to_array(),
                             CmpOp::Ne => {
@@ -840,16 +1010,16 @@ macro_rules! impl_arith_float {
 }
 
 // Integer type expansion (12 types × 12 operations)
-impl_arith_int!(i8,    i8);
-impl_arith_int!(i16,   i16);
-impl_arith_int!(i32,   i32);
-impl_arith_int!(i64,   i64);
-impl_arith_int!(i128,  i128);
-impl_arith_int!(u8,    u8);
-impl_arith_int!(u16,   u16);
-impl_arith_int!(u32,   u32);
-impl_arith_int!(u64,   u64);
-impl_arith_int!(u128,  u128);
+impl_arith_int!(i8, i8);
+impl_arith_int!(i16, i16);
+impl_arith_int!(i32, i32);
+impl_arith_int!(i64, i64);
+impl_arith_int!(i128, i128);
+impl_arith_int!(u8, u8);
+impl_arith_int!(u16, u16);
+impl_arith_int!(u32, u32);
+impl_arith_int!(u64, u64);
+impl_arith_int!(u128, u128);
 impl_arith_int!(isize, isize);
 impl_arith_int!(usize, usize);
 
@@ -863,6 +1033,15 @@ impl_arith_float!(f128, F128);
 // Boolean pure arithmetic — semantically consistent with Engine.rs compute_and_bool/or/not
 // =========================================================================
 
-#[inline] pub fn arith_and_bool(a: bool, b: bool) -> bool { a && b }
-#[inline] pub fn arith_or_bool(a: bool, b: bool) -> bool { a || b }
-#[inline] pub fn arith_not_bool(a: bool) -> bool { !a }
+#[inline]
+pub fn arith_and_bool(a: bool, b: bool) -> bool {
+    a && b
+}
+#[inline]
+pub fn arith_or_bool(a: bool, b: bool) -> bool {
+    a || b
+}
+#[inline]
+pub fn arith_not_bool(a: bool) -> bool {
+    !a
+}

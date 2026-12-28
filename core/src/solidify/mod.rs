@@ -12,7 +12,7 @@
 
 #![allow(non_snake_case)]
 
-pub mod Spec;
-pub mod Format;
 pub mod Accessors;
+pub mod Format;
 pub mod Migration;
+pub mod Spec;

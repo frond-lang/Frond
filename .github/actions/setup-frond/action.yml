@@ -13,6 +13,9 @@ inputs:
   prefetch-triple:
     description: 'LLVM release triple to fetch. Leave empty for host-only jobs.'
     default: ''
+  tests-ref:
+    description: 'Optional matching frond-lang/tests branch for coordinated migrations.'
+    default: main
   build-rust-host:
     description: 'Build the Rust host used by differential and maintenance jobs.'
     default: 'true'
@@ -25,10 +28,29 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: tests-ref
+      name: Resolve companion tests branch
+      shell: bash
+      env:
+        REQUESTED_REF: ${{ inputs.tests-ref }}
+      run: |
+        requested="${REQUESTED_REF:-main}"
+        if [[ "$requested" == "main" ]]; then
+          echo "ref=main" >> "$GITHUB_OUTPUT"
+        else
+          # Missing companion branches are normal. A failed remote query is not.
+          refs="$(git ls-remote --heads https://github.com/frond-lang/tests.git "refs/heads/$requested")"
+          if [[ -n "$refs" ]]; then
+            echo "ref=${refs%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+        fi
     - uses: actions/checkout@v5
       with:
         repository: frond-lang/tests
         path: tests
+        ref: ${{ steps.tests-ref.outputs.ref }}
     - uses: actions/checkout@v5
       with:
         repository: frond-lang/apps
@@ -51,6 +73,7 @@ runs:
     - uses: dtolnay/rust-toolchain@stable
       if: inputs.build-rust-host == 'true'
       with:
+        components: rust-src
         targets: ${{ inputs.rust-target }}
 
     - uses: Swatinem/rust-cache@v2
@@ -97,6 +120,7 @@ runs:
       shell: bash
       env:
         TRIPLE: ${{ inputs.prefetch-triple }}
+        BUILD_RUST_HOST: ${{ inputs.build-rust-host }}
       run: |
         set -euxo pipefail
         tmp="$(mktemp -d)"
@@ -146,11 +170,38 @@ runs:
           test -s "$gcc_runtime"
           cp "$gcc_runtime" "$dest/linkview/libgcc.a"
         fi
-        if [ "$RUNNER_OS" = macOS ]; then
-          # Releases preceding the bundled libSystem.tbd use the runner's SDK.
-          if [ ! -f "$dest/linkview/libSystem.tbd" ]; then
-            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+        if [ "$RUNNER_OS" = macOS ] && [ "$BUILD_RUST_HOST" = true ]; then
+          # Older LLVM assets predate the pinned libSystem stub. Bundle the
+          # same checked link interface used by the LLVM asset builder so the
+          # Frond release can link without an installed SDK.
+          if [ ! -s "$dest/linkview/libSystem.tbd" ]; then
+            curl -fsSL --retry 3 \
+              https://raw.githubusercontent.com/ziglang/zig/0.14.1/lib/libc/darwin/libSystem.tbd \
+              -o "$dest/linkview/libSystem.tbd"
           fi
+          echo "cdb2217019505764ef1c0ede11f4702e5cbc8900aae7759bd08aed08ba5e6b33  $dest/linkview/libSystem.tbd" \
+            | shasum -a 256 --check -
+          if [ ! -s "$dest/linkview/ZIG-MIT-LICENSE.txt" ]; then
+            curl -fsSL --retry 3 \
+              https://raw.githubusercontent.com/ziglang/zig/0.14.1/LICENSE \
+              -o "$dest/linkview/ZIG-MIT-LICENSE.txt"
+          fi
+          test -s "$dest/linkview/ZIG-MIT-LICENSE.txt"
+          echo "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177  $dest/linkview/ZIG-MIT-LICENSE.txt" \
+            | shasum -a 256 --check -
+          # During the ABI transition, build the target helper archive from
+          # the runner's Rust toolchain when the LLVM asset omits it.
+          if [ ! -s "$dest/linkview/libcompiler_builtins.a" ]; then
+            rustup target add "$TRIPLE"
+            libdir="$(rustc --print target-libdir --target "$TRIPLE")"
+            builtins=("$libdir"/libcompiler_builtins-*.rlib)
+            test "${#builtins[@]}" -eq 1
+            test -s "${builtins[0]}"
+            cp "${builtins[0]}" "$dest/linkview/libcompiler_builtins.a"
+            cp "$(rustc --print sysroot)/lib/rustlib/src/rust/library/compiler-builtins/LICENSE.txt" \
+              "$dest/linkview/COMPILER-BUILTINS-LICENSE.txt"
+          fi
+          test -s "$dest/linkview/COMPILER-BUILTINS-LICENSE.txt"
         fi
         cp "$root/VERSION" "$dest/"
 

@@ -1,7 +1,7 @@
-import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
-import builtin.atomics.Raw.{raw_fetch_add}
-import builtin.atomics.Raw.{raw_cas_acquire, raw_load_atomic, raw_store_atomic}
-import builtin.thread.Raw.{raw_invoke, raw_thread_entry}
+import runtime.abi.target.Core.Raw.{raw_load, raw_os_free, raw_store}
+import runtime.abi.target.Core.Raw.{raw_fetch_add}
+import runtime.abi.target.Core.Raw.{raw_cas_acquire, raw_load_atomic, raw_store_atomic}
+import runtime.abi.target.Platform.Raw.{raw_invoke, raw_thread_entry}
 import memory.target.concurrent.Tasks.{rt_frond_task_cancelled, rt_frond_task_shutdown}
 import memory.target.concurrent.Transfer.{free_packet, thaw}
 import memory.target.concurrent.Shared.{freeze, last_transfer_error}

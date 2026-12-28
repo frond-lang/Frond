@@ -18,7 +18,7 @@
 
 Windows 上的 Rust 宿主使用 MSVC。原生后端默认选择 `x86_64-w64-windows-gnu` 或 `aarch64-w64-windows-gnu`，两个架构的网络程序都需要 `libws2_32.a`。从 [LLVM 21.1.8 发行版](https://github.com/frond-lang/llvm/releases/tag/llvm-static-21.1.8) 获取工具链时，x86_64 使用 `llvm-static-x86_64-pc-windows-msvc.tar.gz`，ARM64 使用 `llvm-static-aarch64-w64-windows-gnu.tar.gz`。将 `FRONDC_TOOLCHAIN` 指向解包后包含 `bin`、`lib` 和 `linkview` 的目录。
 
-macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。原生发行包包含该静态库和许可证。CI 从已经校验的匹配原生 seed 复制这份资产，平台验收不需要安装 Rust。旧版 LLVM 工具链缺少该文件时，可用以下命令补齐。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
+macOS 链接时，编译器会检查链接目录中的 `libcompiler_builtins.a`。原生发行包包含该静态库和许可证。ABI 过渡期间，CI 从目标架构的 Rust 工具链补齐旧版 LLVM 资产中缺失的静态库，并从 `rust-src` 复制许可证。配置兼容的原生 seed 后，CI 使用已校验的随包工具链。使用旧版 LLVM 工具链开发时，可用以下命令补齐静态库。交叉编译时请将 `target` 改为已安装的目标三元组，并将 `view` 指向该目标的链接目录。
 
 ```bash
 target="$(rustc -vV | sed -n 's/^host: //p')"
@@ -27,16 +27,15 @@ libdir="$(rustc --print target-libdir --target "$target")"
 cp "$libdir"/libcompiler_builtins-*.rlib "$view/libcompiler_builtins.a"
 ```
 
-六个平台均已在 CI 完成原生回归、第三代固定点和源码自检。Windows ARM64 还逐代检查 PE 与 COFF 架构，Linux ARM64 有 QEMU Alpine 下的 O0/O2 复验记录。最新 CI 的逐分支结果与 runner 容量取消记录见[自举计划](BOOTSTRAP_PLAN.md)。
+受支持的六个平台、系统下限和链接要求见 [`SUPPORTED_PLATFORMS.md`](../SUPPORTED_PLATFORMS.md)。Windows ARM64 的 CI 会逐代检查 PE 与 COFF 架构，Linux ARM64 另有 QEMU Alpine 下的 O0/O2 复验记录。此前 CI 记录只适用于对应的旧提交，不能替代当前源树的六平台 CI、发行包解包和 link-view 复验。当前 ABI 迁移的准入状态见 [Stage 4c 退役评估](STAGE4C_RETIREMENT_ASSESSMENT.md)，历史运行记录见[自举计划](BOOTSTRAP_PLAN.md)。
 
-Rust 宿主仍用于差分对照和 `.fndo` 维护验证。`.fndo` 从 `v0.3.0-beta`
-发布时结束兼容窗口，当前 schema/ABI 的维护门禁仍保留。Stage 4c 退役评估和
-剩余 Rust CI 路径见 [退役评估](STAGE4C_RETIREMENT_ASSESSMENT.md) 与
-[`.fndo` 兼容政策](FNDO_COMPATIBILITY.md)。
-常规功能回归和原生后端回归使用匹配的原生 `fronc` 发行包。发布工作流已直接
-从上一版原生 `fronc` 自举，原生发行构建不需要 Rust。当前发行包可不安装 Rust
-单独运行。计算函数表已增至 357 项，solidify schema 为 8，旧 `.fndo` 需重新
-构建。Frond 编写的编译器从 AST 直接生成 LLVM IR。
+Rust 宿主仍用于差分对照和 `.fndo` 当前格式维护。跨版本 `.fndo` 兼容窗口在
+`v0.3.0-beta` 发布时结束。ABI 迁移期间，每个平台先由 Rust 宿主生成临时
+`.fndo`，再交给 native `fronc` 完成三代固定点和其余原生门禁。该临时文件不会
+打入发行包。首个兼容迁移版发布后，常规发行工作流恢复用上一版兼容的原生
+`fronc` 自举。已发布的原生发行包不需要 Rust 运行。计算函数表已增至 357 项，
+solidify schema 为 8，旧 `.fndo` 需从源码重新构建。Frond 编写的编译器从 AST
+直接生成 LLVM IR。
 
 ## 进程、线程和协程
 
@@ -163,7 +162,9 @@ python tests/scripts/native_functional.py Frond/frondc/out/fronc.exe --json resu
 - `std.net` 的 TCP、UDP 和 DNS 使用目标系统接口。TCP/UDP 以非阻塞套接字和就绪轮询执行，等待期间调度器会运行同线程的其他协程。DNS 在操作系统线程上调用解析器，并通过共享 Channel 返回地址，让调用线程继续调度任务。绑定端口为 0 时，`local_addr()` 返回系统分配的端口；TCP `accept()` 和 UDP `recv_from()` 返回真实对端地址。Windows 网络程序链接工具链中的 `linkview/libws2_32.a`。
 - 原生目标的 SHA-2、X25519、AES-GCM 与 ECDSA P-256/P-384 验签来自标准库的受限 Frond 模块。功能测试覆盖标准向量、篡改拒绝及本地 TLS 1.3 握手。这些实现尚未经过独立密码学审计。
 
-开发时可将 `FRONDC_RUNTIME` 设为 **Frond 源码根目录**的绝对路径，目录下应同时存在 `std/` 和 `frondc/src/`。重新自举后清除该变量，即可使用更新后的内置版本。
+`builtin` 仅承载需要编译器按语言语义识别、验证或降低的原语。宿主 FFI、目标平台 raw 声明和运行时 ABI 位于 `frondc/src/runtime/abi/`。ABI 通过 `host/Platform`、`host/Kernel`、`target/Core`、`target/Platform` 四个嵌入 facade 统一组织，标准库模块自己的私有实现位于对应的 `std/<module>/internal/`。
+
+开发时可将 `FRONDC_RUNTIME` 设为 **Frond 源码根目录**的绝对路径，目录下应同时存在 `std/`、`frondc/src/builtin/`、`frondc/src/runtime/abi/` 和 `frondc/src/`。重新自举后清除该变量，即可使用更新后的内置版本。
 
 表达力探针已转正为功能套件:`tests/functional/expressiveness/`
 (七探针含结果与耗时记录,验收口径 RESULT: ALL PASSED)。

@@ -6,19 +6,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build and release (e.g. v0.3.0-beta)'
+        description: 'Tag to build and release (e.g. v0.4.0-beta)'
         required: true
-      seed_tag:
-        description: 'Existing native release used to bootstrap this release'
+      transition_host:
+        description: 'Use the Rust host once to create a native seed during the runtime ABI transition'
+        type: boolean
         required: false
-        default: 'v0.3.0-beta'
+        default: false
+      seed_tag:
+        description: 'Compatible native seed tag. v0.3.0-beta predates this ABI. For the first transition release, set transition_host=true.'
+        required: false
+        default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  # Each release is bootstrapped by the matching native compiler from the
-  # previous release. Rust is not installed or used in this workflow.
+  # Use a native release seed by default. The explicit host transition is only
+  # for producing the first native release after a compiler ABI migration.
   native:
     name: native (${{ matrix.target }})
     strategy:
@@ -27,21 +32,28 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            llvm: x86_64-unknown-linux-gnu
             archive: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            llvm: aarch64-unknown-linux-gnu
             archive: tar.gz
           - os: macos-15
             target: aarch64-apple-darwin
+            llvm: aarch64-apple-darwin
             archive: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            llvm: x86_64-apple-darwin
             archive: tar.gz
           - os: windows-2025
             target: x86_64-w64-windows-gnu
+            llvm: x86_64-pc-windows-msvc
             archive: zip
           - os: windows-11-vs2026-arm
+            msvc-arch: amd64_arm64
             target: aarch64-w64-windows-gnu
+            llvm: aarch64-w64-windows-gnu
             archive: zip
 
     runs-on: ${{ matrix.os }}
@@ -67,85 +79,50 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Download native bootstrap package
-        id: seed
+      - id: transition
+        if: inputs.transition_host == true
+        uses: ./Frond/.github/actions/setup-frond
+        with:
+          msvc-arch: ${{ matrix.msvc-arch || 'x64' }}
+          prefetch-triple: ${{ matrix.llvm }}
+          build-rust-host: 'true'
+
+      - id: seed
+        if: inputs.transition_host != true
+        uses: ./Frond/.github/actions/native-seed
+        with:
+          tag: ${{ inputs.seed_tag || vars.FROND_NATIVE_SEED_TAG }}
+          target: ${{ matrix.target }}
+          archive: ${{ matrix.archive }}
+
+      - name: Build and self-host the standalone native compiler
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          SEED_TAG: ${{ inputs.seed_tag || 'v0.3.0-beta' }}
+          RELEASE_VERSION: ${{ inputs.tag || github.ref_name }}
+          TRANSITION_HOST: ${{ steps.transition.outputs.frond-bin }}
+          SEED: ${{ steps.seed.outputs.fronc }}
+          TOOLCHAIN: ${{ steps.seed.outputs.toolchain }}
         run: |
-          set -euxo pipefail
-          archive="fronc-${{ matrix.target }}.${{ matrix.archive }}"
-          seed_root="$RUNNER_TEMP/frond-native-seed"
-          mkdir -p "$seed_root/archive" "$seed_root/tree"
-          gh release download "$SEED_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "$archive" \
-            --dir "$seed_root/archive"
-          python - "$seed_root/archive/$archive" "$seed_root/tree" <<'PY'
-          import pathlib
-          import sys
-          import tarfile
-          import zipfile
-
-          archive = pathlib.Path(sys.argv[1])
-          destination = pathlib.Path(sys.argv[2])
-          if archive.name.endswith('.tar.gz'):
-              with tarfile.open(archive) as package:
-                  package.extractall(destination, filter='data')
-          elif archive.name.endswith('.zip'):
-              with zipfile.ZipFile(archive) as package:
-                  package.extractall(destination)
-          else:
-              raise SystemExit(f'unsupported native seed archive: {archive}')
-          PY
-          suffix=''
-          if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
-          test -s "$seed_root/tree/bin/fronc$suffix"
-          test -s "$seed_root/tree/assets/toolchain/VERSION"
-          echo "fronc=$seed_root/tree/bin/fronc$suffix" >> "$GITHUB_OUTPUT"
-          echo "toolchain=$seed_root/tree/assets/toolchain" >> "$GITHUB_OUTPUT"
-
-      - name: Select macOS SDK for native linking
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          if [ ! -f "${{ steps.seed.outputs.toolchain }}/linkview/libSystem.tbd" ]; then
-            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          set -euo pipefail
+          if [[ -n "$TRANSITION_HOST" ]]; then
+            bootstrap=(--host "$TRANSITION_HOST")
+            TOOLCHAIN="$GITHUB_WORKSPACE/tests/functional/llvm_probe/assets/toolchain"
+          else
+            bootstrap=(--seed-fronc "$SEED")
           fi
-
-      - name: Build standalone native compiler
-        shell: bash
-        run: |
-          set -euxo pipefail
           python Frond/.github/scripts/build-native-release.py \
-            --seed-fronc "${{ steps.seed.outputs.fronc }}" \
-            --toolchain "${{ steps.seed.outputs.toolchain }}" \
+            "${bootstrap[@]}" --toolchain "$TOOLCHAIN" \
             --llvm-source-root "$GITHUB_WORKSPACE/llvm" \
             --target "${{ matrix.target }}" \
             --source-root "$GITHUB_WORKSPACE/Frond" \
             --output "$GITHUB_WORKSPACE/dist/fronc-${{ matrix.target }}" \
-            --version "${{ inputs.tag || github.ref_name }}"
+            --version "$RELEASE_VERSION"
 
-      - name: Package native compiler (unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: tar czf "fronc-${{ matrix.target }}.tar.gz" -C "dist/fronc-${{ matrix.target }}" .
-
-      - name: Package native compiler (windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: Compress-Archive -Path "dist/fronc-${{ matrix.target }}/*" -DestinationPath "fronc-${{ matrix.target }}.zip"
-
-      - name: Generate native checksum
-        shell: bash
-        run: |
-          set -euxo pipefail
-          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            shasum -a 256 "fronc-${{ matrix.target }}.tar.gz" > "fronc-${{ matrix.target }}.tar.gz.sha256"
-          else
-            sha256sum "fronc-${{ matrix.target }}.zip" > "fronc-${{ matrix.target }}.zip.sha256"
-          fi
+      - name: Archive, verify and smoke the native distribution
+        uses: ./Frond/.github/actions/archive-native
+        with:
+          target: ${{ matrix.target }}
+          archive: ${{ matrix.archive }}
 
       - name: Upload native compiler artifact
         uses: actions/upload-artifact@v4
@@ -157,6 +134,8 @@ jobs:
   publish:
     name: Publish release assets
     needs: [native]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - name: Download all release assets
@@ -166,10 +145,22 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Verify all release archive checksums
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd release-assets
+          sidecars=(*.sha256)
+          test "${#sidecars[@]}" -eq 6
+          for sidecar in "${sidecars[@]}"; do
+            sha256sum --check "$sidecar"
+          done
+
       - name: Publish one GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           files: release-assets/*

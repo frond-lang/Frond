@@ -1,7 +1,9 @@
 import backend.Llvm
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TI128, TI32, TI64, TI8, TU64}
 import std.collections.Map
+import std.core.types.Str
 import backend.Target.{current_module, target_macos, target_windows}
 import backend.layout.Scalar.{llty_for, opaque_ptr}
 import backend.runtime.Alloc.{emit_trap}
@@ -63,18 +65,21 @@ fun declare_views(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
 // Bind only the primitives from the exact module selected by sema.
 pub fun declare_data_primitive(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena,
     owner: str, name: str): Throw<bool, FfiError> {
-    if owner == "builtin/crypto/Raw.frond" {
+    if owner == "runtime/abi/host/Kernel/Raw.frond" &&
+        (name == "__sha256_into" || name == "__sha512_into" || name == "__x25519" ||
+         name == "__ecdsa_p256_verify" || name == "__ecdsa_p384_verify" ||
+         name == "__aes_gcm_seal" || name == "__aes_gcm_open") {
         val spec = if name == "__sha256_into" { "aa" } else if name == "__sha512_into" { "aau" }
             else if name == "__x25519" || name == "__ecdsa_p256_verify" || name == "__ecdsa_p384_verify" { "aaa" }
             else if name == "__aes_gcm_seal" || name == "__aes_gcm_open" { "aaaaaa" } else { "" }
         return declare_views(lib, ctx, cache, a, name, spec)
     }
-    if owner == "builtin/net/Raw.frond" {
+    if owner == "runtime/abi/host/Platform/Raw.frond" && Str.starts_with(name, "__net_") {
         network_runtime_used = true
         if name != "__net_resolve_into" { emit_rt_instant_now_ns(lib, ctx, cache)? }
         return declare_views(lib, ctx, cache, a, name, network_params(name))
     }
-    if owner == "builtin/rand/Raw.frond" && name == "__rand_step" {
+    if owner == "runtime/abi/host/Kernel/Raw.frond" && name == "__rand_step" {
         if !has_external(name) {
             val word = llty_for(lib, ctx, cache, TU64)?
             val ft = Llvm.function_type(lib, word, [word], false)?
@@ -83,10 +88,12 @@ pub fun declare_data_primitive(lib: Lib, ctx: u64, cache: Map<str, u64>, a: Type
         }
         return Ok(true)
     }
-    if owner == "builtin/io/Raw.frond" {
+    // The file primitive table also owns __fs_realpath_into. Keep the list
+    // of exact names in one place and check the declaring module here.
+    if owner == "runtime/abi/host/Platform/Raw.frond" {
         return declare_file_primitive(lib, ctx, cache, a, name)
     }
-    if owner != "builtin/encoding/Raw.frond" { return Ok(false) }
+    if owner != "runtime/abi/host/Kernel/Raw.frond" { return Ok(false) }
     val encode = name == "__hex_encode" || name == "__b64_encode"
     if !encode && name != "__hex_decode" && name != "__b64_decode" { return Ok(false) }
     if !has_external(name) {
@@ -164,7 +171,7 @@ pub fun emit_rt_size_consts(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64
     Ok(void)
 }
 
-// builtin.os.Raw requires capacity strictly greater than the ASCII name length.
+// runtime.abi.host.Platform.Raw requires capacity strictly greater than the ASCII name length.
 pub fun emit_rt_os_name_into(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena, name: str, value: str): Throw<void, FfiError> {
     if has_external(name) {
@@ -612,7 +619,7 @@ pub fun emit_rt_os_env_get_into(lib: Lib, ctx: u64, module: u64, cache: Map<str,
     Ok(void)
 }
 
-// Current working directory as UTF-8 bytes, matching builtin/os/Raw.frond.
+// Current working directory as UTF-8 bytes, matching runtime/abi/host/Platform/Raw.frond.
 pub fun emit_rt_os_cwd_into(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
     a: TypeArena): Throw<void, FfiError> {
     if has_external("__os_cwd_into") {

@@ -77,17 +77,8 @@ def stage_runtime_toolchain(source: Path, destination: Path) -> None:
     builtins = destination / "linkview" / "libcompiler_builtins.a"
     builtins_license = destination / "linkview" / "COMPILER-BUILTINS-LICENSE.txt"
     if builtins.is_file() and not builtins_license.is_file():
-        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-        license_source = (
-            Path(sysroot) / "lib" / "rustlib" / "src" / "rust" / "library"
-            / "compiler-builtins" / "LICENSE.txt"
-        )
-        if not license_source.is_file():
-            raise SystemExit(
-                "the packaged link view contains libcompiler_builtins.a, but its license is missing. "
-                "Install the rust-src component before building this distribution."
-            )
-        shutil.copy2(license_source, builtins_license)
+        raise SystemExit("the input toolchain must provide COMPILER-BUILTINS-LICENSE.txt "
+                         "beside libcompiler_builtins.a")
 
 
 def stage_llvm_licenses(source: Path, destination: Path) -> None:
@@ -101,6 +92,22 @@ def stage_llvm_licenses(source: Path, destination: Path) -> None:
     if not license_source.is_file() or license_source.stat().st_size == 0:
         raise SystemExit(f"missing LLVM redistribution license: {license_source}")
     shutil.copy2(license_source, license_dir / "LLVM-PROJECT-LICENSE.TXT")
+
+
+def stage_link_view_licenses(toolchain: Path, destination: Path) -> None:
+    """Publish licenses for separately sourced target link-view assets."""
+    license_dir = destination / "licenses"
+    license_dir.mkdir(parents=True, exist_ok=True)
+    for filename, published_name in (
+        ("ZIG-MIT-LICENSE.txt", "ZIG-MIT-LICENSE.txt"),
+        ("LLVM-MINGW-LICENSE.txt", "LLVM-MINGW-LICENSE.txt"),
+        ("COMPILER-BUILTINS-LICENSE.txt", "RUST-COMPILER-BUILTINS-LICENSE.txt"),
+    ):
+        license_source = toolchain / "linkview" / filename
+        if license_source.is_file():
+            if license_source.stat().st_size == 0:
+                raise SystemExit(f"empty link-view license: {license_source}")
+            shutil.copy2(license_source, license_dir / published_name)
 
 
 def write_manifest(output: Path) -> None:
@@ -139,24 +146,41 @@ def smoke_test(package: Path, *, target: str, env: dict[str, str]) -> None:
     compiler = package / "bin" / executable_name
     if not compiler.is_file() or compiler.stat().st_size == 0:
         raise SystemExit(f"native compiler was not produced: {compiler}")
+    if not (package / "LICENSE").is_file() or (package / "LICENSE").stat().st_size == 0:
+        raise SystemExit("the native package is missing the Frond MIT license")
+    if (package / "std" / "builtin").exists():
+        raise SystemExit("release package still contains std/builtin")
+    if (package / "std" / "runtime").exists() or (package / "frondc" / "src" / "runtime" / "abi").exists():
+        raise SystemExit("release package still contains runtime ABI source directories")
 
     # This process must discover std/ and assets/toolchain/ from the compiler
     # path.  In particular, do not let a CI checkout or FRONDC_* variable hide
     # a broken standalone layout.
     isolated_env = without_frond_overrides(env)
+    isolated_env.pop("SDKROOT", None)
     with tempfile.TemporaryDirectory(prefix="frond-native-release-smoke-") as raw:
         work = Path(raw)
         source = work / "Main.frond"
-        source.write_text("fun main(): void { }\n", encoding="utf-8")
+        source.write_text(
+            'import std.io.Console.{println}\n'
+            'fun main(): void { println("embedded runtime ABI smoke") }\n',
+            encoding="utf-8",
+        )
         run([compiler, "native", "--target", target, source], cwd=work, env=isolated_env)
         output = work / ("Main.exe" if os.name == "nt" else "Main")
         if not output.is_file() or output.stat().st_size == 0:
             raise SystemExit(f"standalone compiler did not link {output}")
-        subprocess.run([output], cwd=work, env=isolated_env, check=True)
+        result = subprocess.run([output], cwd=work, env=isolated_env,
+                                capture_output=True, check=True)
+        if result.stdout != b"embedded runtime ABI smoke\n" or result.stderr:
+            raise SystemExit(
+                f"standalone runtime ABI smoke output mismatch: {result.stdout!r} {result.stderr!r}"
+            )
         print(f"standalone smoke test passed for {target}", flush=True)
 
 
-def verify_self_hosting(package: Path, *, target: str, source_root: Path, env: dict[str, str]) -> None:
+def verify_self_hosting(package: Path, *, target: str, source_root: Path,
+                        env: dict[str, str], expected_sha256: str | None) -> None:
     """Require the packaged compiler to reach its own object-file fixed point."""
     executable_name = "fronc.exe" if os.name == "nt" else "fronc"
     output_name = "Main.exe" if os.name == "nt" else "Main"
@@ -171,6 +195,7 @@ def verify_self_hosting(package: Path, *, target: str, source_root: Path, env: d
     # variables. Later generations keep their name Main, so provide the same
     # packaged paths explicitly to those generated executables.
     first_env = without_frond_overrides(env)
+    first_env.pop("SDKROOT", None)
     next_env = dict(first_env)
     next_env["FRONDC_TOOLCHAIN"] = str(toolchain)
     next_env["FRONDC_STD_ROOT"] = str(std)
@@ -207,6 +232,11 @@ def verify_self_hosting(package: Path, *, target: str, source_root: Path, env: d
 
         if object_hashes[1] != object_hashes[2]:
             raise SystemExit("self-hosting fixed point failed: generations 2 and 3 differ")
+        if expected_sha256 is not None:
+            if object_hashes[2] != expected_sha256:
+                raise SystemExit(f"package fixed point differs from the source build: "
+                                 f"{object_hashes[2]} != {expected_sha256}")
+            print(f"package matches the source fixed point: {object_hashes[2]}", flush=True)
 
         report = subprocess.run(
             [previous, "check", "--std", std, source],
@@ -214,8 +244,8 @@ def verify_self_hosting(package: Path, *, target: str, source_root: Path, env: d
             env=next_env,
             check=True,
             stdout=subprocess.PIPE,
-        ).stdout
-        if b"! errors 0" not in report:
+        ).stdout.splitlines()
+        if b"! errors 0" not in report or not report[-1].startswith(b"expr_types="):
             raise SystemExit("generation 3 did not check the compiler source with zero errors")
         print("generation 3 checked the compiler source: 0 errors", flush=True)
         shutil.copy2(previous, compiler)
@@ -237,6 +267,7 @@ def main() -> None:
     parser.add_argument("--toolchain", type=Path, required=True, help="prepared LLVM/lld release directory")
     parser.add_argument("--llvm-source-root", type=Path, required=True, help="checked-out LLVM slim-21.1.8 source")
     parser.add_argument("--target", required=True, help="native target triple used by fronc")
+    parser.add_argument("--expected-object-sha256", help="require the source build's fixed-point digest")
     parser.add_argument("--output", type=Path, required=True, help="empty staging directory")
     parser.add_argument("--version", default=os.environ.get("GITHUB_REF_NAME", "development"))
     parser.add_argument(
@@ -253,13 +284,21 @@ def main() -> None:
     toolchain = args.toolchain.resolve(strict=True)
     llvm_source = args.llvm_source_root.resolve(strict=True)
     std = source_root / "std"
+    runtime_abi = source_root / "frondc" / "src" / "runtime" / "abi"
     entry = source_root / "frondc" / "src" / "Main.frond"
     frondc = source_root / "frondc"
-    for path in (std, entry):
+    for path in (std, runtime_abi / "manifest.txt", entry):
         if not path.exists():
             raise SystemExit(f"missing Frond source input: {path}")
 
     output = prepare_output(args.output, source_root)
+    # Compile against the public std that will ship, including during the
+    # one-time host transition. Both seed types embed their runtime ABI.
+    bootstrap_std = output / "std"
+    copy_tree(std, bootstrap_std)
+    if (bootstrap_std / "builtin").is_dir():
+        # A migrated checkout can retain an empty legacy directory.
+        (bootstrap_std / "builtin").rmdir()
 
     build_env = without_frond_overrides(dict(os.environ))
     build_env["FRONDC_TOOLCHAIN"] = str(toolchain)
@@ -273,14 +312,15 @@ def main() -> None:
             seed = work / "frondc.fndo"
             run([host, "build", "-O", "2", "-o", seed], cwd=frondc, env=build_env)
             run(
-                [host, "run", seed, "--", "native", "--target", args.target, "--std", std, entry],
+                [host, "run", seed, "--", "native", "--target", args.target,
+                 "--std", bootstrap_std, entry],
                 cwd=native_work,
                 env=build_env,
             )
         else:
             assert seed_fronc is not None
             run(
-                [seed_fronc, "native", "--target", args.target, "--std", std, entry],
+                [seed_fronc, "native", "--target", args.target, "--std", bootstrap_std, entry],
                 cwd=native_work,
                 env=build_env,
             )
@@ -289,9 +329,14 @@ def main() -> None:
             raise SystemExit(f"bootstrap did not produce the native compiler: {generated}")
         shutil.copy2(generated, output / "bin" / generated.name.replace("Main", "fronc", 1))
 
-    copy_tree(std, output / "std")
     stage_runtime_toolchain(toolchain, output / "assets" / "toolchain")
     stage_llvm_licenses(llvm_source, output)
+    # Require toolchains to carry the matching licenses without calling rustc.
+    stage_link_view_licenses(output / "assets" / "toolchain", output)
+    frond_license = source_root / "LICENSE"
+    if not frond_license.is_file() or frond_license.stat().st_size == 0:
+        raise SystemExit(f"missing Frond source license: {frond_license}")
+    shutil.copy2(frond_license, output / "LICENSE")
     (output / "VERSION").write_text(
         f"frond native compiler {args.version}\ntarget: {args.target}\n"
         "bootstrap host: excluded from this distribution\n",
@@ -299,13 +344,16 @@ def main() -> None:
     )
     (output / "README.md").write_text(
         "# Frond native compiler\n\n"
-        "This package contains the self-hosted `fronc` compiler, the Frond "
-        "standard library, and the LLVM/lld link view it needs for native "
+        "This package contains the self-hosted `fronc` compiler with language builtin "
+        "and runtime ABI declarations embedded in the binary, the Frond standard library, and the LLVM/lld link view it needs for native "
         "programs. It does not require Rust at runtime. Linux requires glibc "
-        "2.28 or newer and a system C++ runtime providing GLIBCXX_3.4.22. "
-        "macOS uses the system libSystem. Windows packages include native "
-        "link-view files. The LLVM project license covering LLVM and lld "
-        "is in `licenses/`. Hashes for all other package files are in "
+        "2.28 or newer, libgcc_s.so.1, and libstdc++.so.6 providing "
+        "GLIBCXX_3.4.22 and CXXABI_1.3.11. "
+        "The macOS package targets macOS 11 or newer and uses the system libSystem. "
+        "The Windows package targets Windows 10 22H2 or newer and includes native "
+        "link-view files. Frond and its standard library are licensed under MIT "
+        "in `LICENSE`. Third-party licenses for LLVM/lld and any separately "
+        "sourced link-view assets are in `licenses/`. Hashes for all other package files are in "
         "`MANIFEST.sha256`.\n\n"
         "Add `bin` to PATH and run `fronc native path/to/Main.frond`. The "
         "compiler finds `std/` and `assets/toolchain/` beside its executable. "
@@ -313,7 +361,8 @@ def main() -> None:
         "and `FRONDC_TOOLCHAIN` to select another LLVM toolchain.\n",
         encoding="utf-8",
     )
-    verify_self_hosting(output, target=args.target, source_root=source_root, env=build_env)
+    verify_self_hosting(output, target=args.target, source_root=source_root, env=build_env,
+                        expected_sha256=args.expected_object_sha256)
     smoke_test(output, target=args.target, env=build_env)
     write_manifest(output)
     (output / ".frond-native-release-staging").unlink()

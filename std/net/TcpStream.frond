@@ -5,7 +5,7 @@
 // Single-shot read/write semantics (no looping block, consistent with File.read).
 //
 // Underlying network primitives (__net_tcp_connect_v4 / __net_tcp_close_raw etc.)
-// are declared in builtin/net/Raw.frond. Native tasks wait through the target
+// are declared in runtime/abi/host/Platform/Raw.frond. Native tasks wait through the target
 // scheduler. The host starts connects nonblocking and yields between readiness checks.
 //
 // read_until maintains an internal buffer across calls (rbuf/rpos/rcap), supporting correct

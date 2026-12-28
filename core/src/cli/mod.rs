@@ -7,17 +7,17 @@
 //! - `Init`/`Debug`/`Build`/`Run`/`Inspect`/`Fmt`/`Lint`/`Lsp`: per-subcommand implementations
 
 pub mod Args;
-pub mod Manifest;
-pub mod Pipeline;
-pub mod Dump;
-pub mod Init;
-pub mod Debug;
 pub mod Build;
-pub mod Run;
-pub mod Inspect;
+pub mod Debug;
+pub mod Dump;
 pub mod Fmt;
+pub mod Init;
+pub mod Inspect;
 pub mod Lint;
 pub mod Lsp;
+pub mod Manifest;
+pub mod Pipeline;
+pub mod Run;
 
 use clap::Parser;
 
@@ -33,7 +33,12 @@ pub fn run() {
         Commands::Debug { file, stage } => Debug::cmd_debug(file, stage),
         Commands::Inspect { file, verbose } => Inspect::cmd_inspect(&file, verbose),
         Commands::Fmt { path, check, stdin } => Fmt::cmd_fmt(path, check, stdin),
-        Commands::Lint { path, format, deny, stdin } => Lint::cmd_lint(path, format, deny, stdin),
+        Commands::Lint {
+            path,
+            format,
+            deny,
+            stdin,
+        } => Lint::cmd_lint(path, format, deny, stdin),
         Commands::Lsp => Lsp::cmd_lsp(),
     }
 }

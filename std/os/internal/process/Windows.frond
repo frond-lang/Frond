@@ -1,7 +1,7 @@
-import builtin.address.Raw.{raw_copy, raw_fill, raw_load, raw_load32, raw_load8, raw_os_calloc, raw_os_free, raw_os_malloc, raw_store, raw_store32, raw_store8}
-import builtin.handles.Raw.{raw_os_WaitForSingleObject}
-import builtin.process.Raw.{raw_os_GetComputerNameW, raw_os_GetSystemInfo, raw_os__isatty}
-import builtin.process.Raw.{raw_os_GetEnvironmentStringsW, raw_os_FreeEnvironmentStringsW, raw_os_GetTempPathW, raw_os__wputenv_s, raw_os_wcslen, raw_os_GetModuleFileNameW, raw_os_WideCharToMultiByte, raw_os_GetProcessId, raw_os_TerminateProcess, raw_os__wsystem, raw_os_CreateFileW, raw_os_CreatePipe, raw_os_CreateProcessW, raw_os_DeleteProcThreadAttributeList, raw_os_GetExitCodeProcess, raw_os_InitializeProcThreadAttributeList, raw_os_MultiByteToWideChar, raw_os_ReadFile, raw_os_UpdateProcThreadAttribute, raw_os_memchr}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_fill, raw_load, raw_load32, raw_load8, raw_os_calloc, raw_os_free, raw_os_malloc, raw_store, raw_store32, raw_store8}
+import runtime.abi.target.Platform.Raw.{raw_os_WaitForSingleObject}
+import runtime.abi.target.Platform.Raw.{raw_os_GetComputerNameW, raw_os_GetSystemInfo, raw_os__isatty}
+import runtime.abi.target.Platform.Raw.{raw_os_GetEnvironmentStringsW, raw_os_FreeEnvironmentStringsW, raw_os_GetTempPathW, raw_os__wputenv_s, raw_os_wcslen, raw_os_GetModuleFileNameW, raw_os_WideCharToMultiByte, raw_os_GetProcessId, raw_os_TerminateProcess, raw_os__wsystem, raw_os_CreateFileW, raw_os_CreatePipe, raw_os_CreateProcessW, raw_os_DeleteProcThreadAttributeList, raw_os_GetExitCodeProcess, raw_os_InitializeProcThreadAttributeList, raw_os_MultiByteToWideChar, raw_os_ReadFile, raw_os_UpdateProcThreadAttribute, raw_os_memchr}
 import std.core.mem.internal.Storage.{reserve, zeroed}
 import std.os.internal.handles.Windows.{close_handle, wait_handle}
 import std.os.internal.process.Process.{spawn_valid, valid_env_key}

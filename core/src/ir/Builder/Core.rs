@@ -155,7 +155,8 @@ pub struct IrBuilder<'a> {
     /// so a local `type List` wins inside its module without clobbering the
     /// std binding other modules compile against. Only user modules carry
     /// entries — std/builtin keep the historical flat base layer.
-    pub module_type_scopes: rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<String, TypeFieldInfo>>,
+    pub module_type_scopes:
+        rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<String, TypeFieldInfo>>,
     /// `function_id` of the function currently being compiled (used for subgraph tagging and
     /// `root_frame_ptr` inheritance decisions).
     pub current_function_id: u32,
@@ -312,22 +313,24 @@ pub(super) fn reflect_top_level_cf(name: &str) -> Option<ComputeFnId> {
 /// synthesizing witness-table entries and method bodies for every type, the
 /// Builder recognizes reflect method names structurally and lowers them
 /// directly to the corresponding `CF_REFLECT_*` compute_fn.
-pub(super) fn reflect_method_intrinsic(method: &str) -> Option<(crate::sema::Sema::IntrinsicKind, usize)> {
+pub(super) fn reflect_method_intrinsic(
+    method: &str,
+) -> Option<(crate::sema::Sema::IntrinsicKind, usize)> {
     use crate::sema::Sema::IntrinsicKind;
     // UnOp: receiver only, no extra args
     let un = |id: u32| Some((IntrinsicKind::UnOp(id), 0));
     // BinOp: receiver + one index arg
     let bin = |id: u32| Some((IntrinsicKind::BinOp(id), 1));
     match method {
-        "kind" => un(325),              // CF_REFLECT_KIND_STR (kind() returns str)
-        "type_name" => un(324),         // CF_REFLECT_TYPE_NAME
-        "size" => un(327),              // CF_REFLECT_LAYOUT_SIZE (aggregate)
-        "alignment" => un(328),         // CF_REFLECT_LAYOUT_ALIGN
-        "field_count" => un(329),       // CF_REFLECT_FIELD_COUNT
-        "repr" => un(288),               // CF_REFLECT_FORMAT (renamed from format 2026-08-17)
-        "constructor" => un(333),       // CF_REFLECT_ADT_CTOR
-        "clone" => un(348),             // CF_REFLECT_CLONE (deep copy, data domain)
-        "field_name" => bin(330),       // CF_REFLECT_FIELD_NAME
+        "kind" => un(325),        // CF_REFLECT_KIND_STR (kind() returns str)
+        "type_name" => un(324),   // CF_REFLECT_TYPE_NAME
+        "size" => un(327),        // CF_REFLECT_LAYOUT_SIZE (aggregate)
+        "alignment" => un(328),   // CF_REFLECT_LAYOUT_ALIGN
+        "field_count" => un(329), // CF_REFLECT_FIELD_COUNT
+        "repr" => un(288),        // CF_REFLECT_FORMAT (renamed from format 2026-08-17)
+        "constructor" => un(333), // CF_REFLECT_ADT_CTOR
+        "clone" => un(348),       // CF_REFLECT_CLONE (deep copy, data domain)
+        "field_name" => bin(330), // CF_REFLECT_FIELD_NAME
         // field_value removed: its return type cannot be expressed without an "any"
         // type in Frond's type system. CF_REFLECT_FIELD_VALUE (331) remains implemented
         // in Compute.rs for potential future use (e.g. a typed field_value<T>(i): T).
@@ -392,7 +395,11 @@ pub(crate) struct NonTailRecCtx {
 
 impl<'a> IrBuilder<'a> {
     /// Create a new builder.
-    pub fn new(sema: &'a crate::sema::Sema::SemaResult, type_arena: &'a crate::sema::Sema::TypeArena, module: &'a crate::ast::Ast::Module<'a>) -> Self {
+    pub fn new(
+        sema: &'a crate::sema::Sema::SemaResult,
+        type_arena: &'a crate::sema::Sema::TypeArena,
+        module: &'a crate::ast::Ast::Module<'a>,
+    ) -> Self {
         Self {
             sema,
             type_arena,
@@ -469,10 +476,7 @@ impl<'a> IrBuilder<'a> {
     }
 
     /// Set the builtin module list (builder style, chainable).
-    pub fn with_builtins(
-        mut self,
-        modules: Vec<&'a crate::ast::Ast::Module<'a>>,
-    ) -> Self {
+    pub fn with_builtins(mut self, modules: Vec<&'a crate::ast::Ast::Module<'a>>) -> Self {
         self.builtin_modules = modules;
         self
     }
@@ -481,10 +485,7 @@ impl<'a> IrBuilder<'a> {
     /// The report is only valid for the entry module; when compiling the entry module the
     /// `IrBuilder` consults the report to skip dead code/dead functions and to apply inlining
     /// and stack-allocation annotations.
-    pub fn with_analysis(
-        mut self,
-        analysis: &'a crate::pass::Analyzer::AnalysisReport,
-    ) -> Self {
+    pub fn with_analysis(mut self, analysis: &'a crate::pass::Analyzer::AnalysisReport) -> Self {
         self.analysis = Some(analysis);
         self
     }
@@ -508,7 +509,9 @@ impl<'a> IrBuilder<'a> {
     #[inline]
     pub(super) fn current_analysis(&self) -> Option<&'a crate::pass::Analyzer::AnalysisReport> {
         if let Some(builtin) = self.compiling_builtin {
-            let idx = self.builtin_modules.iter()
+            let idx = self
+                .builtin_modules
+                .iter()
                 .position(|&m| std::ptr::eq(m, builtin))?;
             self.builtin_analyses.get(idx).copied().flatten()
         } else {
@@ -519,21 +522,29 @@ impl<'a> IrBuilder<'a> {
     /// Query whether a statement is dead code.
     #[inline]
     pub(super) fn is_dead_stmt(&self, stmt_id: crate::ast::Ast::StmtId) -> bool {
-        self.current_analysis().map_or(false, |r| r.dead_code.dead_stmts.contains(&stmt_id))
+        self.current_analysis()
+            .map_or(false, |r| r.dead_code.dead_stmts.contains(&stmt_id))
     }
 
     /// Query whether a function is dead.
     /// `FuncId` = index into the current module's `declarations`.
     #[inline]
     pub(super) fn is_dead_func(&self, decl_idx: usize) -> bool {
-        self.current_analysis().map_or(false, |r| r.dead_func.dead.contains(&crate::pass::Analyzer::FuncId(decl_idx as u32)))
+        self.current_analysis().map_or(false, |r| {
+            r.dead_func
+                .dead
+                .contains(&crate::pass::Analyzer::FuncId(decl_idx as u32))
+        })
     }
 
     /// Query whether an expression is an inline-candidate call site.
     /// Returns the callee's `FuncId`; the `IrBuilder` should expand its body rather than launch
     /// a subgraph.
     #[inline]
-    pub(super) fn inline_target(&self, expr_id: crate::ast::Ast::ExprId) -> Option<crate::pass::Analyzer::FuncId> {
+    pub(super) fn inline_target(
+        &self,
+        expr_id: crate::ast::Ast::ExprId,
+    ) -> Option<crate::pass::Analyzer::FuncId> {
         let report = self.current_analysis()?;
         report.inline.expansions.get(&expr_id).copied()
     }
@@ -541,7 +552,8 @@ impl<'a> IrBuilder<'a> {
     /// Query whether an expression is marked for stack allocation.
     #[inline]
     pub(super) fn should_stack_alloc(&self, expr_id: crate::ast::Ast::ExprId) -> bool {
-        self.current_analysis().map_or(false, |r| r.stack_alloc.candidates.contains(&expr_id))
+        self.current_analysis()
+            .map_or(false, |r| r.stack_alloc.candidates.contains(&expr_id))
     }
 
     /// Return the module currently being compiled (builtin takes priority, otherwise the user
@@ -580,12 +592,19 @@ impl<'a> IrBuilder<'a> {
         if self.type_scope_stack.is_empty() {
             return;
         }
-        self.type_scope_stack[0].entry(name.to_string()).or_insert(info);
+        self.type_scope_stack[0]
+            .entry(name.to_string())
+            .or_insert(info);
     }
 
     /// Bind a user-module type/ctor binding into that module's dedicated
     /// scope (shadow layer above the base).
-    pub(super) fn bind_module_type_fields(&mut self, module_name: &str, name: &str, info: TypeFieldInfo) {
+    pub(super) fn bind_module_type_fields(
+        &mut self,
+        module_name: &str,
+        name: &str,
+        info: TypeFieldInfo,
+    ) {
         self.module_type_scopes
             .entry(module_name.to_string())
             .or_default()
@@ -645,7 +664,10 @@ impl<'a> IrBuilder<'a> {
     ///
     /// This is the single source of truth for captures, replacing the builder's
     /// own `collect_free_idents_expr` re-scan.
-    pub(super) fn lookup_captures(&self, scope_expr_id: crate::ast::Ast::ExprId) -> &[crate::sema::Sema::CaptureInfo] {
+    pub(super) fn lookup_captures(
+        &self,
+        scope_expr_id: crate::ast::Ast::ExprId,
+    ) -> &[crate::sema::Sema::CaptureInfo] {
         let module_name = self.current_module().name;
         let key = crate::sema::Sema::module_expr_key(module_name, scope_expr_id.0 as u64);
         self.sema.get_captures(key)
@@ -654,11 +676,14 @@ impl<'a> IrBuilder<'a> {
     /// Initialization and every access must select the same module's slot.
     /// The bare alias may belong to a different module with the same name.
     pub(super) fn lookup_global_var(&self, name: &str) -> Option<u32> {
-        let fallback = self.global_var_slots.get(name).copied()?;
-        let Some(module) = crate::sema::Sema::module_logical_path(self.current_module().name) else {
-            return Some(fallback);
+        let Some(module) = crate::sema::Sema::module_logical_path(self.current_module().name)
+        else {
+            return self.global_var_slots.get(name).copied();
         };
-        self.global_var_slots.get(&format!("{module}.{name}")).copied().or(Some(fallback))
+        self.global_var_slots
+            .get(&format!("{module}.{name}"))
+            .copied()
+            .or_else(|| self.global_var_slots.get(name).copied())
     }
 
     /// Compile a global-variable load node (`compute_global_load`, idx 270).
@@ -825,10 +850,7 @@ impl<'a> IrBuilder<'a> {
     /// Defer-body barrier exit: RESTORE the pre-entry snapshot. The defer
     /// body runs at exit time, so the enclosing function's subsequent code
     /// still sees pre-defer values (the defer's stores must not leak).
-    pub(super) fn cell_barrier_exit_defer(
-        &mut self,
-        saved: rustc_hash::FxHashMap<NodeId, NodeId>,
-    ) {
+    pub(super) fn cell_barrier_exit_defer(&mut self, saved: rustc_hash::FxHashMap<NodeId, NodeId>) {
         self.cell_values = saved;
     }
 
@@ -864,10 +886,13 @@ impl<'a> IrBuilder<'a> {
     ) -> ComputeFnId {
         use crate::ast::Ast::CompoundAssignOp;
         let ty = self.expr_type_name_checked(target_expr, "compound_assign_op");
-        let is_float = crate::value::ValueTag::from_name(ty).and_then(scalar_meta).map(|m| m.is_float).unwrap_or(false);
+        let is_float = crate::value::ValueTag::from_name(ty)
+            .and_then(scalar_meta)
+            .map(|m| m.is_float)
+            .unwrap_or(false);
         let base = Self::arith_base(ty).unwrap_or(CF_ADD_I32_FULL.0); // fallback: i32
-        // Integer offsets: add(0) sub(1) mul(2) div(3) mod(4) bitand(5) bitor(6) bitxor(7) shl(8) shr(9)
-        // Float offsets:   add(0) sub(1) mul(2) div(3) mod(4) neg(5)
+                                                                      // Integer offsets: add(0) sub(1) mul(2) div(3) mod(4) bitand(5) bitor(6) bitxor(7) shl(8) shr(9)
+                                                                      // Float offsets:   add(0) sub(1) mul(2) div(3) mod(4) neg(5)
         let offset = match op {
             CompoundAssignOp::AddAssign => 0,
             CompoundAssignOp::SubAssign => 1,
@@ -944,7 +969,11 @@ impl<'a> IrBuilder<'a> {
             }
 
             // Function call
-            crate::ast::Ast::Expr::Call { callee, args, type_args: _ } => {
+            crate::ast::Ast::Expr::Call {
+                callee,
+                args,
+                type_args: _,
+            } => {
                 // Implicit this: bare call resolved to an instance method by sema.
                 // Sema marks the callee Ident with `implicit_this = Method(name)`; synthesize an
                 // explicit `this.method(args)` dispatch using the already-bound `this` node.
@@ -953,14 +982,20 @@ impl<'a> IrBuilder<'a> {
                         let this_node = self
                             .lookup_var("this")
                             .expect("this binding must exist in method body");
-                        return self.compile_method_call(expr_id, *callee, &method, args, Some(this_node));
+                        return self.compile_method_call(
+                            expr_id,
+                            *callee,
+                            &method,
+                            args,
+                            Some(this_node),
+                        );
                     }
                 }
                 self.compile_call(expr_id, *callee, args)
             }
-            crate::ast::Ast::Expr::MethodCall { recv, method, args, .. } => {
-                self.compile_method_call(expr_id, *recv, method, args, None)
-            }
+            crate::ast::Ast::Expr::MethodCall {
+                recv, method, args, ..
+            } => self.compile_method_call(expr_id, *recv, method, args, None),
 
             // Field access
             crate::ast::Ast::Expr::FieldAccess { recv, field } => {
@@ -993,9 +1028,15 @@ impl<'a> IrBuilder<'a> {
             crate::ast::Ast::Expr::RecordLit(fields) => self.compile_record_lit(expr_id, fields),
 
             // Lambda expression -> closure subgraph + closure construct node
-            crate::ast::Ast::Expr::Lambda { params, body, is_async, .. } => {
+            crate::ast::Ast::Expr::Lambda {
+                params,
+                body,
+                is_async,
+                ..
+            } => {
                 let body_expr = match body {
-                    crate::ast::Ast::LambdaBody::Block(e) | crate::ast::Ast::LambdaBody::Expression(e) => *e,
+                    crate::ast::Ast::LambdaBody::Block(e)
+                    | crate::ast::Ast::LambdaBody::Expression(e) => *e,
                 };
                 self.compile_lambda(params, body_expr, *is_async, None, Some(expr_id))
             }
@@ -1010,9 +1051,7 @@ impl<'a> IrBuilder<'a> {
             // Consistent with the `Ident` logic of `Stmt::Assignment`:
             //   captured variable -> WriteBack; outer variable -> WriteBack;
             //   global variable -> global_store; local -> bind_var.
-            crate::ast::Ast::Expr::Assign { target, value } => {
-                self.compile_assign(*target, *value)
-            }
+            crate::ast::Ast::Expr::Assign { target, value } => self.compile_assign(*target, *value),
 
             // Compound assignment: `target op= value`
             crate::ast::Ast::Expr::CompoundAssign { op, target, value } => {
@@ -1045,7 +1084,8 @@ impl<'a> IrBuilder<'a> {
                         inputs_offset: off,
                         compute_fn: CF_THROW_OK, // compute_throw_ok
                     });
-                }                n
+                }
+                n
             }
 
             // Unary operations: `!` (logical not), `-` (arithmetic negation), `~` (bitwise not).
@@ -1067,14 +1107,10 @@ impl<'a> IrBuilder<'a> {
             }
 
             // Type cast `expr as T`: dispatch to the same codegen paths as the former cast syntax.
-            crate::ast::Ast::Expr::As { expr, target } => {
-                self.compile_as_cast(*expr, *target)
-            }
+            crate::ast::Ast::Expr::As { expr, target } => self.compile_as_cast(*expr, *target),
 
             // String interpolation: `"text {expr} more {expr}"` -> chained `str_concat`.
-            crate::ast::Ast::Expr::StrInterp(parts) => {
-                self.compile_str_interp(parts)
-            }
+            crate::ast::Ast::Expr::StrInterp(parts) => self.compile_str_interp(parts),
 
             // Take a reference `&expr` -> `compute_ref_of` (280): scalars are boxed into a Cell;
             // heap objects share an Arc.
@@ -1187,7 +1223,8 @@ impl<'a> IrBuilder<'a> {
                     if let crate::ast::Ast::Expr::Ident(name) =
                         &self.current_module().arena.expr(*inner).node
                     {
-                        let eligible = self.lookup_var(name)
+                        let eligible = self
+                            .lookup_var(name)
                             .map(|b| self.is_in_current_subgraph(b))
                             .unwrap_or(false)
                             && self.expr_type_is_scalar(*inner);
@@ -1240,7 +1277,9 @@ impl<'a> IrBuilder<'a> {
             }
 
             // Safe method call `recv?.method(args)`: compiled as a normal method call + safe flag.
-            crate::ast::Ast::Expr::SafeMethodCall { recv, method, args, .. } => {
+            crate::ast::Ast::Expr::SafeMethodCall {
+                recv, method, args, ..
+            } => {
                 let node = self.compile_method_call(expr_id, *recv, method, args, None);
                 self.graph.set_safe_op(node);
                 node
@@ -1256,15 +1295,20 @@ impl<'a> IrBuilder<'a> {
             crate::ast::Ast::Expr::Atomic(operand) => self.compile_atomic(*operand),
 
             // inline_trait expression -> per-method compiled subgraph + TraitValue construct node.
-            crate::ast::Ast::Expr::InlineTrait(methods) => self.compile_inline_trait(expr_id, methods),
+            crate::ast::Ast::Expr::InlineTrait(methods) => {
+                self.compile_inline_trait(expr_id, methods)
+            }
 
             // lazy expression -> thunk subgraph + LazyValue construct node.
             crate::ast::Ast::Expr::Lazy(operand) => self.compile_lazy(expr_id, *operand),
 
             // Slice `recv[start..end]` / `recv[start..=end]` -> three-input node + inclusive flag.
-            crate::ast::Ast::Expr::Slice { recv, start, end, inclusive } => {
-                self.compile_slice(*recv, *start, *end, *inclusive)
-            }
+            crate::ast::Ast::Expr::Slice {
+                recv,
+                start,
+                end,
+                inclusive,
+            } => self.compile_slice(*recv, *start, *end, *inclusive),
         }
     }
 
@@ -1383,7 +1427,10 @@ impl<'a> IrBuilder<'a> {
     /// Companion of `expr_type_name` with the same instance-local → global
     /// fallback order; used where the concrete type structure matters (e.g.
     /// extracting `ForeignFn[R]`'s `R` for Lib.lookup lowering).
-    pub(super) fn expr_type_handle(&self, expr_id: crate::ast::Ast::ExprId) -> Option<crate::types::TypeHandle> {
+    pub(super) fn expr_type_handle(
+        &self,
+        expr_id: crate::ast::Ast::ExprId,
+    ) -> Option<crate::types::TypeHandle> {
         let key = crate::sema::Sema::module_expr_key(self.expr_key_module(), expr_id.0 as u64);
         if let Some(inst_id) = self.current_instance_id {
             if let Some(inst) = self.sema.monomorph_instances.get(inst_id as usize) {
@@ -1422,13 +1469,19 @@ impl<'a> IrBuilder<'a> {
     /// A missing entry indicates a sema inference omission -- report a compile error (not silent),
     /// and use "i32" as a placeholder to continue compiling and surface further errors.
     #[inline]
-    pub(super) fn expr_type_name_checked(&mut self, expr_id: crate::ast::Ast::ExprId, context: &str) -> &str {
+    pub(super) fn expr_type_name_checked(
+        &mut self,
+        expr_id: crate::ast::Ast::ExprId,
+        context: &str,
+    ) -> &str {
         let has_type = self.expr_type_name(expr_id).is_some();
         if has_type {
             return self.expr_type_name(expr_id).unwrap();
         }
         self.errors.push(format!(
-            "internal: missing ExprInfo for expr {:?} in {}", expr_id, context));
+            "internal: missing ExprInfo for expr {:?} in {}",
+            expr_id, context
+        ));
         "i32"
     }
 
@@ -1442,7 +1495,12 @@ impl<'a> IrBuilder<'a> {
         self.sema
             .expr_types
             .get(&key)
-            .map(|info| matches!(self.type_arena.get(info.ty), crate::sema::Sema::Type::Nullable(_)))
+            .map(|info| {
+                matches!(
+                    self.type_arena.get(info.ty),
+                    crate::sema::Sema::Type::Nullable(_)
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -1526,6 +1584,13 @@ impl<'a> IrBuilder<'a> {
             if let Some(&sg) = self.func_subgraphs.get(key.as_str()) {
                 return Some(Ok(sg));
             }
+            if let Some(crate::sema::Sema::AliasTarget::Symbol(mangled)) =
+                self.sema.get_import_alias(self.current_module().name, name)
+            {
+                if let Some(&sg) = self.func_subgraphs.get(mangled.as_ref()) {
+                    return Some(Ok(sg));
+                }
+            }
         }
         // 4. package-scoped key
         if let Some(ref mp) = cur_path {
@@ -1601,7 +1666,7 @@ impl<'a> IrBuilder<'a> {
     }
 
     /// @internal access enforcement. Functions marked `@internal` are stdlib
-    /// implementation primitives: only `builtin/**` and `std/**` modules may
+    /// implementation primitives. Only compiler-owned modules and `std/**` may
     /// bind them. Consulted from `resolve_func` (subgraph-target calls) and
     /// the extern-dispatch branch of `compile_call` (CF_DYN_FFI_CALL). A
     /// same-named declaration in the caller's own module shadows the internal
@@ -1611,7 +1676,10 @@ impl<'a> IrBuilder<'a> {
             return false;
         }
         let caller = self.current_module().name;
-        if caller.starts_with("builtin/") || caller.starts_with("std/") {
+        if caller.starts_with("builtin/")
+            || caller.starts_with("std/")
+            || caller.starts_with("runtime/abi/")
+        {
             return false;
         }
         !self.current_module().find_function(name).is_some()
@@ -1642,7 +1710,15 @@ impl<'a> IrBuilder<'a> {
         for m in &all_modules {
             let module_path = crate::sema::Sema::module_logical_path(m.name);
             for d in &m.declarations {
-                if let crate::ast::Ast::Decl::FunDecl { name, params, is_async, attributes, visibility, .. } = &d.node {
+                if let crate::ast::Ast::Decl::FunDecl {
+                    name,
+                    params,
+                    is_async,
+                    attributes,
+                    visibility,
+                    ..
+                } = &d.node
+                {
                     let paired = self.sema.has_function_pair(m.name, name);
                     let mode_suffix = if paired && *is_async { "$async" } else { "" };
                     // @internal registry: bare names of stdlib implementation
@@ -1675,14 +1751,17 @@ impl<'a> IrBuilder<'a> {
                     let mangled_key = module_path
                         .as_ref()
                         .map(|mp| format!("{}.{}{}", mp, name, mode_suffix));
-                    let sg_id = match mangled_key.as_deref().and_then(|k| self.func_subgraphs.get(k)) {
+                    let sg_id = match mangled_key
+                        .as_deref()
+                        .and_then(|k| self.func_subgraphs.get(k))
+                    {
                         Some(&existing) => existing,
-                        None => self.register_subgraph_placeholder(name, params.len() as u8, *is_async),
+                        None => {
+                            self.register_subgraph_placeholder(name, params.len() as u8, *is_async)
+                        }
                     };
                     // Qualified display name for collision diagnostics.
-                    let qualified = mangled_key
-                        .clone()
-                        .unwrap_or_else(|| name.to_string());
+                    let qualified = mangled_key.clone().unwrap_or_else(|| name.to_string());
                     self.sg_qualified_names.insert(sg_id, qualified.clone());
                     // Bare-name policy (user-approved): std modules
                     // (stdlib/std/**, logical path "std.*") register NO bare
@@ -1695,10 +1774,13 @@ impl<'a> IrBuilder<'a> {
                     // error at the call site.
                     let is_std = module_path
                         .as_deref()
-                        .map(|mp| mp.starts_with("std."))
+                        .map(|mp| mp.starts_with("std.") || mp.starts_with("runtime.abi."))
                         .unwrap_or(false);
-                    if (!paired || !*is_async) && (!is_std || (crate::module::StdlibEmbed::is_default(m.name)
-                        && attributes.iter().any(|a| a.name == "export"))) {
+                    if (!paired || !*is_async)
+                        && (!is_std
+                            || (crate::module::StdlibEmbed::is_default(m.name)
+                                && attributes.iter().any(|a| a.name == "export")))
+                    {
                         if let Some(&prev_sg) = self.func_subgraphs.get(&**name) {
                             if prev_sg != sg_id {
                                 self.record_key_conflict(name, sg_id, prev_sg);
@@ -1779,7 +1861,10 @@ impl<'a> IrBuilder<'a> {
             for d in &m.declarations {
                 if let crate::ast::Ast::Decl::TypeDecl { name, methods, .. } = &d.node {
                     let canonical = self.sema.resolve_type_key_in(m.name, name);
-                    let type_id = self.sema.type_def_idx(&canonical).map(|idx| crate::types::dynamic_type_id(idx));
+                    let type_id = self
+                        .sema
+                        .type_def_idx(&canonical)
+                        .map(|idx| crate::types::dynamic_type_id(idx));
                     if let Some(tid) = type_id {
                         for (method_idx, method) in methods.iter().enumerate() {
                             if method.body.is_some() {
@@ -1789,7 +1874,8 @@ impl<'a> IrBuilder<'a> {
                                     method.params.len() as u8,
                                     method.is_async,
                                 );
-                                self.method_subgraphs.insert((tid, method_idx as u16), sg_id);
+                                self.method_subgraphs
+                                    .insert((tid, method_idx as u16), sg_id);
                                 self.func_subgraphs.insert(mangled, sg_id);
                             }
                         }
@@ -1815,12 +1901,17 @@ impl<'a> IrBuilder<'a> {
                         None => continue,
                     };
                     // Skip if already registered (top-level scan covered it)
-                    if self.method_subgraphs.contains_key(&(type_id, *method_idx as u16)) {
+                    if self
+                        .method_subgraphs
+                        .contains_key(&(type_id, *method_idx as u16))
+                    {
                         continue;
                     }
                     let mangled = format!("{}.{}", type_name, method_name);
-                    let sg_id = self.register_subgraph_placeholder(&mangled, params_count, is_async);
-                    self.method_subgraphs.insert((type_id, *method_idx as u16), sg_id);
+                    let sg_id =
+                        self.register_subgraph_placeholder(&mangled, params_count, is_async);
+                    self.method_subgraphs
+                        .insert((type_id, *method_idx as u16), sg_id);
                     self.func_subgraphs.insert(mangled, sg_id);
                 }
             }
@@ -1841,14 +1932,27 @@ impl<'a> IrBuilder<'a> {
                 && d.type_params.is_empty()
                 && d.constructors.len() == 1
                 && !d.bases.iter().any(|base| base.as_ref() == "Error")
-                && self.sema.witness_table.implements("Err", crate::types::dynamic_type_id(idx))
+                && self
+                    .sema
+                    .witness_table
+                    .implements("Err", crate::types::dynamic_type_id(idx))
             {
                 let ctor = &d.constructors[0];
-                if ctor.field_names.iter().zip(&ctor.field_types).any(|(name, &ty)| {
-                    name.as_deref() == Some("message")
-                        && matches!(self.type_arena.get(self.type_arena.resolve(ty)), crate::types::Type::Str)
-                }) {
-                    self.graph.inheritance_links.push((d.name.clone(), "Error".into()));
+                if ctor
+                    .field_names
+                    .iter()
+                    .zip(&ctor.field_types)
+                    .any(|(name, &ty)| {
+                        name.as_deref() == Some("message")
+                            && matches!(
+                                self.type_arena.get(self.type_arena.resolve(ty)),
+                                crate::types::Type::Str
+                            )
+                    })
+                {
+                    self.graph
+                        .inheritance_links
+                        .push((d.name.clone(), "Error".into()));
                 }
             }
         }
@@ -1909,7 +2013,9 @@ impl<'a> IrBuilder<'a> {
                         if let crate::ast::Ast::Decl::TypeDecl { name, methods, .. } = &d.node {
                             // base_type_name is a canonical key — match the
                             // AST declaration by bare (tail-segment) name.
-                            if inst.base_type_name.as_ref().rsplit('.').next() == Some(name.as_ref()) {
+                            if inst.base_type_name.as_ref().rsplit('.').next()
+                                == Some(name.as_ref())
+                            {
                                 if let Some(method) = methods.get(inst.base_method_idx as usize) {
                                     return Some((
                                         method.name.to_string(),
@@ -1929,37 +2035,17 @@ impl<'a> IrBuilder<'a> {
             // The child's own methods (registered above by the top-level
             // scan) take precedence for the same (type_id, idx) key — they
             // never collide by construction (inherited idx = own len + k).
-            if self.method_subgraphs.contains_key(&(inst.type_id, inst.method_idx)) {
+            if self
+                .method_subgraphs
+                .contains_key(&(inst.type_id, inst.method_idx))
+            {
                 continue;
             }
             let mangled = format!("{}.{}", inst.type_name, method_name);
             let sg_id = self.register_subgraph_placeholder(&mangled, params_count, is_async);
-            self.method_subgraphs.insert((inst.type_id, inst.method_idx), sg_id);
+            self.method_subgraphs
+                .insert((inst.type_id, inst.method_idx), sg_id);
             self.func_subgraphs.insert(mangled, sg_id);
-        }
-
-        // 0b. Register selective import aliases in func_subgraphs:
-        //     Iterate sema.import_aliases, mapping the alias name to the sg_id of the corresponding mangled name.
-        //     The alias name (e.g. "area") goes via import_alias -> mangled name (e.g. "Math.Geometry.circle_area")
-        //     -> func_subgraphs lookup for sg_id, registering the alias name to point to the same sg_id.
-        let alias_entries: Vec<(String, String)> = self.sema.import_aliases.iter()
-            .filter_map(|(alias, target)| match target {
-                crate::sema::Sema::AliasTarget::Symbol(mangled) => Some((alias.clone(), mangled.to_string())),
-                crate::sema::Sema::AliasTarget::Module(_) => None,
-            })
-            .collect();
-        for (alias, mangled) in &alias_entries {
-            if let Some(&sg_id) = self.func_subgraphs.get(mangled.as_str()) {
-                // Alias collisions go through the same tripwire: two imports
-                // binding the same alias name to different functions make any
-                // bare call through that alias a hard error.
-                if let Some(&prev_sg) = self.func_subgraphs.get(alias.as_str()) {
-                    if prev_sg != sg_id {
-                        self.record_key_conflict(alias, sg_id, prev_sg);
-                    }
-                }
-                self.func_subgraphs.insert(alias.clone(), sg_id);
-            }
         }
 
         // 0b. Collect top-level var/val declarations across all modules (entry + builtin/std/dep),
@@ -1970,9 +2056,16 @@ impl<'a> IrBuilder<'a> {
         //     Module index: None = entry module, Some(i) = builtin_modules[i]
         //     Also register mangled names (module_path.name) for selective import alias resolution.
         for d in &self.module.declarations {
-            if let crate::ast::Ast::Decl::ExprDecl { stmt: Some(stmt_id), .. } = &d.node {
+            if let crate::ast::Ast::Decl::ExprDecl {
+                stmt: Some(stmt_id),
+                ..
+            } = &d.node
+            {
                 let stmt = &self.module.arena.stmt(*stmt_id).node;
-                if matches!(stmt, crate::ast::Ast::Stmt::VarDecl { .. } | crate::ast::Ast::Stmt::ValDecl { .. }) {
+                if matches!(
+                    stmt,
+                    crate::ast::Ast::Stmt::VarDecl { .. } | crate::ast::Ast::Stmt::ValDecl { .. }
+                ) {
                     let name = match stmt {
                         crate::ast::Ast::Stmt::VarDecl { name, .. } => *name,
                         crate::ast::Ast::Stmt::ValDecl { name, .. } => *name,
@@ -2008,9 +2101,17 @@ impl<'a> IrBuilder<'a> {
         }
         for (i, m) in self.builtin_modules.iter().enumerate() {
             for d in &m.declarations {
-                if let crate::ast::Ast::Decl::ExprDecl { stmt: Some(stmt_id), .. } = &d.node {
+                if let crate::ast::Ast::Decl::ExprDecl {
+                    stmt: Some(stmt_id),
+                    ..
+                } = &d.node
+                {
                     let stmt = &m.arena.stmt(*stmt_id).node;
-                    if matches!(stmt, crate::ast::Ast::Stmt::VarDecl { .. } | crate::ast::Ast::Stmt::ValDecl { .. }) {
+                    if matches!(
+                        stmt,
+                        crate::ast::Ast::Stmt::VarDecl { .. }
+                            | crate::ast::Ast::Stmt::ValDecl { .. }
+                    ) {
                         let name = match stmt {
                             crate::ast::Ast::Stmt::VarDecl { name, .. } => *name,
                             crate::ast::Ast::Stmt::ValDecl { name, .. } => *name,
@@ -2042,13 +2143,19 @@ impl<'a> IrBuilder<'a> {
             }
         }
 
-        // 0b-2. Register selective import aliases in global_var_slots:
-        //       Iterate sema.import_aliases, mapping the alias to the slot of the corresponding mangled name.
-        //       e.g. "phi" -> "Math.Algebra.GOLDEN_RATIO" -> slot
-        for (alias, target) in &self.sema.import_aliases {
-            if let crate::sema::Sema::AliasTarget::Symbol(mangled) = target {
-                if let Some(&slot) = self.global_var_slots.get(mangled.as_ref()) {
-                    self.global_var_slots.insert(alias.clone(), slot);
+        // 0b-2. Register global aliases in the owning module's qualified
+        // namespace. Bare aliases are resolved through the current module,
+        // so two modules may independently use the same local spelling.
+        for (module_name, aliases) in &self.sema.import_aliases {
+            let Some(module_path) = crate::sema::Sema::module_logical_path(module_name) else {
+                continue;
+            };
+            for (alias, target) in aliases {
+                if let crate::sema::Sema::AliasTarget::Symbol(mangled) = target {
+                    if let Some(&slot) = self.global_var_slots.get(mangled.as_ref()) {
+                        self.global_var_slots
+                            .insert(format!("{module_path}.{alias}"), slot);
+                    }
                 }
             }
         }
@@ -2067,9 +2174,17 @@ impl<'a> IrBuilder<'a> {
         //     canonical base entry (unique per module).
         self.type_scope_stack.push(rustc_hash::FxHashMap::default());
         for m in &all_modules {
-            let is_user_module = !(m.name.starts_with("std/") || m.name.starts_with("builtin/"));
+            let is_user_module = !(m.name.starts_with("std/")
+                || m.name.starts_with("builtin/")
+                || m.name.starts_with("runtime/abi/"));
             for d in &m.declarations {
-                if let crate::ast::Ast::Decl::TypeDecl { name, def, base_types, .. } = &d.node {
+                if let crate::ast::Ast::Decl::TypeDecl {
+                    name,
+                    def,
+                    base_types,
+                    ..
+                } = &d.node
+                {
                     let canonical: String = self.sema.resolve_type_key_in(m.name, name);
                     // One bind closure: module scope + base-layer policy.
                     let bind = |b: &mut Self, key: &str, info: TypeFieldInfo| {
@@ -2092,9 +2207,12 @@ impl<'a> IrBuilder<'a> {
                     } else {
                         self.sema.type_def_idx(&canonical).and_then(|idx| {
                             let def = &self.sema.type_defs[&idx];
-                            if def.bases.is_empty() { return None; }
+                            if def.bases.is_empty() {
+                                return None;
+                            }
                             def.constructors.first().map(|c| {
-                                c.field_names.iter()
+                                c.field_names
+                                    .iter()
                                     .map(|n| n.as_deref().unwrap_or("_").to_string())
                                     .collect()
                             })
@@ -2105,12 +2223,16 @@ impl<'a> IrBuilder<'a> {
                             let field_names: Vec<String> = merged_names.unwrap_or_else(|| {
                                 fields.iter().map(|f| f.name.to_string()).collect()
                             });
-                            bind(&mut self, name, TypeFieldInfo {
-                                field_names,
-                                type_name: canonical.clone(),
-                                kind: RecordLitKind::Record,
-            field_tags: Vec::new(),
-                            });
+                            bind(
+                                &mut self,
+                                name,
+                                TypeFieldInfo {
+                                    field_names,
+                                    type_name: canonical.clone(),
+                                    kind: RecordLitKind::Record,
+                                    field_tags: Vec::new(),
+                                },
+                            );
                         }
                         crate::ast::Ast::TypeDef::Adt { constructors } => {
                             // Multi-ctor ADT children: the ctor set lives in
@@ -2127,12 +2249,16 @@ impl<'a> IrBuilder<'a> {
                                                 .iter()
                                                 .map(|n| n.as_deref().unwrap_or("_").to_string())
                                                 .collect();
-                                            bind(&mut self, c.name.as_ref(), TypeFieldInfo {
-                                                field_names,
-                                                type_name: canonical.clone(),
-                                                kind: RecordLitKind::Adt,
-            field_tags: Vec::new(),
-                                            });
+                                            bind(
+                                                &mut self,
+                                                c.name.as_ref(),
+                                                TypeFieldInfo {
+                                                    field_names,
+                                                    type_name: canonical.clone(),
+                                                    kind: RecordLitKind::Adt,
+                                                    field_tags: Vec::new(),
+                                                },
+                                            );
                                         }
                                         continue;
                                     }
@@ -2142,25 +2268,35 @@ impl<'a> IrBuilder<'a> {
                                 // std/builtin: original order — the type-name
                                 // entry first, then each ctor binding OVERWRITES
                                 // it (same key for single-ctor ADTs).
-                                bind(&mut self, name, TypeFieldInfo {
-                                    field_names: Vec::new(),
-                                    type_name: canonical.clone(),
-                                    kind: RecordLitKind::Adt,
-            field_tags: Vec::new(),
-                                });
+                                bind(
+                                    &mut self,
+                                    name,
+                                    TypeFieldInfo {
+                                        field_names: Vec::new(),
+                                        type_name: canonical.clone(),
+                                        kind: RecordLitKind::Adt,
+                                        field_tags: Vec::new(),
+                                    },
+                                );
                                 for ctor in constructors {
                                     let field_names: Vec<String> = match &merged_names {
                                         Some(names) if constructors.len() == 1 => names.clone(),
-                                        _ => ctor.fields.iter()
+                                        _ => ctor
+                                            .fields
+                                            .iter()
                                             .map(|f| f.name.unwrap_or("_").to_string())
                                             .collect(),
                                     };
-                                    bind(&mut self, ctor.name, TypeFieldInfo {
-                                        field_names,
-                                        type_name: canonical.clone(),
-                                        kind: RecordLitKind::Adt,
-            field_tags: Vec::new(),
-                                    });
+                                    bind(
+                                        &mut self,
+                                        ctor.name,
+                                        TypeFieldInfo {
+                                            field_names,
+                                            type_name: canonical.clone(),
+                                            kind: RecordLitKind::Adt,
+                                            field_tags: Vec::new(),
+                                        },
+                                    );
                                 }
                             } else {
                                 // USER modules: bind ctor entries FIRST. For
@@ -2176,16 +2312,22 @@ impl<'a> IrBuilder<'a> {
                                 for ctor in constructors {
                                     let field_names: Vec<String> = match &merged_names {
                                         Some(names) if constructors.len() == 1 => names.clone(),
-                                        _ => ctor.fields.iter()
+                                        _ => ctor
+                                            .fields
+                                            .iter()
                                             .map(|f| f.name.unwrap_or("_").to_string())
                                             .collect(),
                                     };
-                                    bind(&mut self, ctor.name, TypeFieldInfo {
-                                        field_names,
-                                        type_name: canonical.clone(),
-                                        kind: RecordLitKind::Adt,
-            field_tags: Vec::new(),
-                                    });
+                                    bind(
+                                        &mut self,
+                                        ctor.name,
+                                        TypeFieldInfo {
+                                            field_names,
+                                            type_name: canonical.clone(),
+                                            kind: RecordLitKind::Adt,
+                                            field_tags: Vec::new(),
+                                        },
+                                    );
                                 }
                                 let taken_module = self
                                     .module_type_scopes
@@ -2193,29 +2335,40 @@ impl<'a> IrBuilder<'a> {
                                     .map(|s| s.contains_key(&name.to_string()))
                                     .unwrap_or(false);
                                 if !taken_module {
-                                    self.bind_module_type_fields(m.name, name, TypeFieldInfo {
+                                    self.bind_module_type_fields(
+                                        m.name,
+                                        name,
+                                        TypeFieldInfo {
+                                            field_names: Vec::new(),
+                                            type_name: canonical.clone(),
+                                            kind: RecordLitKind::Adt,
+                                            field_tags: Vec::new(),
+                                        },
+                                    );
+                                }
+                                self.bind_type_fields_base_first_wins(
+                                    name,
+                                    TypeFieldInfo {
                                         field_names: Vec::new(),
                                         type_name: canonical.clone(),
                                         kind: RecordLitKind::Adt,
-            field_tags: Vec::new(),
-                                    });
-                                }
-                                self.bind_type_fields_base_first_wins(name, TypeFieldInfo {
-                                    field_names: Vec::new(),
-                                    type_name: canonical.clone(),
-                                    kind: RecordLitKind::Adt,
-            field_tags: Vec::new(),
-                                });
+                                        field_tags: Vec::new(),
+                                    },
+                                );
                             }
                         }
                         crate::ast::Ast::TypeDef::Newtype { name: nt_name, .. } => {
                             // Newtype: constructor name == type name, kind=Newtype
-                            bind(&mut self, nt_name, TypeFieldInfo {
-                                field_names: Vec::new(),
-                                type_name: canonical.clone(),
-                                kind: RecordLitKind::Newtype,
-            field_tags: Vec::new(),
-                            });
+                            bind(
+                                &mut self,
+                                nt_name,
+                                TypeFieldInfo {
+                                    field_names: Vec::new(),
+                                    type_name: canonical.clone(),
+                                    kind: RecordLitKind::Newtype,
+                                    field_tags: Vec::new(),
+                                },
+                            );
                         }
                         crate::ast::Ast::TypeDef::Alias { .. } => {}
                     }
@@ -2228,18 +2381,30 @@ impl<'a> IrBuilder<'a> {
         //     can find the mangled name (func_name#instance_id) during step 1 (builtin module compilation).
         //     Without this, call_target is never set -> compute_call_launch returns VOID at runtime.
         //     (Previously this ran as step 2d after step 1, causing cross-module generic calls to fail silently.)
-        for inst in self.sema.monomorph_instances.iter().filter(|inst| !inst.type_args.is_empty()) {
-            let mode_suffix = if self.sema.has_function_pair(&inst.module_name, &inst.func_name) && inst.is_async {
+        for inst in self
+            .sema
+            .monomorph_instances
+            .iter()
+            .filter(|inst| !inst.type_args.is_empty())
+        {
+            let mode_suffix = if self
+                .sema
+                .has_function_pair(&inst.module_name, &inst.func_name)
+                && inst.is_async
+            {
                 "$async"
             } else {
                 ""
             };
             let mangled = format!("{}{}#{}", inst.func_name, mode_suffix, inst.instance_id);
             if !self.func_subgraphs.contains_key(mangled.as_str()) {
-                let param_count = self.sema.get_func_sig_in_mode(&inst.module_name, &inst.func_name, inst.is_async)
+                let param_count = self
+                    .sema
+                    .get_func_sig_in_mode(&inst.module_name, &inst.func_name, inst.is_async)
                     .map(|sig| sig.param_is_ref.len() as u8)
                     .unwrap_or(0);
-                let sg_id = self.register_subgraph_placeholder(&mangled, param_count, inst.is_async);
+                let sg_id =
+                    self.register_subgraph_placeholder(&mangled, param_count, inst.is_async);
                 self.func_subgraphs.insert(mangled, sg_id);
             }
         }
@@ -2251,9 +2416,16 @@ impl<'a> IrBuilder<'a> {
             .enumerate()
             .flat_map(|(i, m)| {
                 m.declarations.iter().filter_map(move |d| match &d.node {
-                    crate::ast::Ast::Decl::FunDecl { name, is_async, extern_c_body, .. } => {
+                    crate::ast::Ast::Decl::FunDecl {
+                        name,
+                        is_async,
+                        extern_c_body,
+                        ..
+                    } => {
                         // Skip @extern("C") functions
-                        if extern_c_body.is_some() { return None; }
+                        if extern_c_body.is_some() {
+                            return None;
+                        }
                         Some((name.to_string().into_boxed_str(), i, *is_async))
                     }
                     _ => None,
@@ -2305,12 +2477,24 @@ impl<'a> IrBuilder<'a> {
             .iter()
             .enumerate()
             .filter_map(|(idx, d)| match &d.node {
-                crate::ast::Ast::Decl::FunDecl { name, is_async, extern_c_body, is_entry, .. } => {
-                    if extern_c_body.is_some() { return None; }
+                crate::ast::Ast::Decl::FunDecl {
+                    name,
+                    is_async,
+                    extern_c_body,
+                    is_entry,
+                    ..
+                } => {
+                    if extern_c_body.is_some() {
+                        return None;
+                    }
                     // Entry functions are never eliminated (the analyzer already excludes them; this is a double check)
-                    if *is_entry { return Some((name.to_string().into_boxed_str(), *is_async)); }
+                    if *is_entry {
+                        return Some((name.to_string().into_boxed_str(), *is_async));
+                    }
                     // Skip analyzer-flagged dead functions
-                    if self.is_dead_func(idx) { return None; }
+                    if self.is_dead_func(idx) {
+                        return None;
+                    }
                     Some((name.to_string().into_boxed_str(), *is_async))
                 }
                 _ => None,
@@ -2372,7 +2556,9 @@ impl<'a> IrBuilder<'a> {
         // 3a. Compile monomorphization instances: consumes Sema's monomorph_instances,
         //     generating a specialized subgraph for each generic function instance (registered under mangled name).
         //     Only handles instances with type_args (non-generic instances are covered by compile_function).
-        let instances: Vec<crate::sema::Sema::MonomorphInstance> = self.sema.monomorph_instances
+        let instances: Vec<crate::sema::Sema::MonomorphInstance> = self
+            .sema
+            .monomorph_instances
             .iter()
             .filter(|inst| !inst.type_args.is_empty())
             .cloned()
@@ -2394,7 +2580,12 @@ impl<'a> IrBuilder<'a> {
         // Set the entry subgraph: look up the function name in func_subgraphs (compile_function may
         // generate multiple subgraphs per function; declaration index and subgraph index are not 1:1)
         for d in &self.module.declarations {
-            if let crate::ast::Ast::Decl::FunDecl { name, is_entry: true, .. } = &d.node {
+            if let crate::ast::Ast::Decl::FunDecl {
+                name,
+                is_entry: true,
+                ..
+            } = &d.node
+            {
                 if let Some(&sg) = self.func_subgraphs.get(*name) {
                     self.graph.entry_subgraph = Some(sg);
                 }
@@ -2455,7 +2646,6 @@ impl<'a> IrBuilder<'a> {
             }
         }
     }
-
 }
 
 /// Bug #100 helper: collects the names assigned inside a loop body (Assignment /
@@ -2478,7 +2668,11 @@ pub(super) fn collect_assigned_names(
                 collect_assigned_names(arena, *t, out);
             }
         }
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             collect_assigned_names(arena, *cond, out);
             collect_assigned_names(arena, *then_branch, out);
             if let Some(e) = else_branch {
@@ -2517,7 +2711,11 @@ pub(super) fn collect_assigned_names_deep(
                 collect_assigned_names_deep(arena, *t, out);
             }
         }
-        Expr::If { cond, then_branch, else_branch } => {
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
             collect_assigned_names_deep(arena, *cond, out);
             collect_assigned_names_deep(arena, *then_branch, out);
             if let Some(e) = else_branch {

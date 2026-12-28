@@ -1,6 +1,6 @@
-import builtin.address.Raw.{raw_gc_context, raw_gc_context_set, raw_os_free, raw_trap, raw_load, raw_store}
-import builtin.atomics.Raw.{raw_cas_acquire}
-import builtin.thread.Raw.{raw_worker_entry, raw_shared_guard}
+import runtime.abi.target.Core.Raw.{raw_gc_context, raw_gc_context_set, raw_os_free, raw_trap, raw_load, raw_store}
+import runtime.abi.target.Core.Raw.{raw_cas_acquire}
+import runtime.abi.target.Platform.Raw.{raw_worker_entry, raw_shared_guard}
 import memory.target.lxr.Lxr.{run_batch_step}
 import memory.target.lxr.Parallel.{help_increments_step}
 import std.core.atomics.internal.Word.{load_acquire, store_release}

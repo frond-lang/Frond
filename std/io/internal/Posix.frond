@@ -1,11 +1,11 @@
-import builtin.address.Raw.{raw_copy, raw_load, raw_load8, raw_load32, raw_os_free, raw_store, raw_store32, raw_store8}
-import builtin.filesystem.Raw.{raw_os_statvfs}
-import builtin.filesystem.Raw.{raw_os_chdir, raw_os_chmod, raw_os_closedir, raw_os_fstat, raw_os_ftruncate, raw_os_open, raw_os_opendir, raw_os_readdir, raw_os_realpath, raw_os_write}
-import builtin.process.Raw.{raw_os_close, raw_os_memchr, raw_os_read, raw_os_strlen}
-import builtin.thread.Raw.{raw_darwin}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_load, raw_load8, raw_load32, raw_os_free, raw_store, raw_store32, raw_store8}
+import runtime.abi.target.Platform.Raw.{raw_os_statvfs}
+import runtime.abi.target.Platform.Raw.{raw_os_chdir, raw_os_chmod, raw_os_closedir, raw_os_fstat, raw_os_ftruncate, raw_os_open, raw_os_opendir, raw_os_readdir, raw_os_realpath, raw_os_write}
+import runtime.abi.target.Platform.Raw.{raw_os_close, raw_os_memchr, raw_os_read, raw_os_strlen}
+import runtime.abi.target.Platform.Raw.{raw_darwin}
 import std.core.mem.internal.Storage.{reserve}
 import std.os.internal.process.Platform.{terminated}
-import builtin.filesystem.Raw.{raw_os_mkstemp, raw_os_unlink, raw_os_dlopen, raw_os_dlclose}
+import runtime.abi.target.Platform.Raw.{raw_os_mkstemp, raw_os_unlink, raw_os_dlopen, raw_os_dlclose}
 
 fun rt_embed_close(handle: u64): i32 { raw_os_dlclose(handle) }
 

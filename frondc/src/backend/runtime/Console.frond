@@ -1,5 +1,7 @@
+import types.Ty.{TI32, TI64}
 import backend.Llvm
 import types.Arena
+import types.Arena.{TypeArena}
 import std.collections.Map
 import backend.Target.{target_windows}
 import backend.layout.Scalar.{llty_for, opaque_ptr}

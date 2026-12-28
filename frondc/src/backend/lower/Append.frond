@@ -1,6 +1,6 @@
-import syntax.Ast
-import sema.Semares
-import types.Arena
+import syntax.Ast.{AstArena, BOp, ExprN, StmtN}
+import sema.Semares.{SemaRes}
+import types.Arena.{TypeArena}
 import std.collections.Map
 import backend.layout.Types.{agg_kind}
 

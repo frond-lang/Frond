@@ -24,8 +24,8 @@ pub mod Arena;
 pub mod Registry;
 mod Shared;
 pub(crate) mod Transfer;
-pub use Shared::{AtomicValue, ChannelSendError, ChannelValue, ReceiverValue, SenderValue};
 pub(crate) use Shared::ChannelInbox;
+pub use Shared::{AtomicValue, ChannelSendError, ChannelValue, ReceiverValue, SenderValue};
 
 pub mod Ops;
 pub mod Reflect;

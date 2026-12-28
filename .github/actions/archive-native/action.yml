@@ -1,0 +1,57 @@
+name: Archive and check native compiler
+description: Package the distribution, verify both checksums and run an isolated compile/link/run.
+inputs:
+  target:
+    description: Native target triple
+    required: true
+  archive:
+    description: Archive extension, tar.gz or zip
+    required: true
+  extract-to:
+    description: Optional new directory in which to keep the verified package for seed checks
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Create tar archive
+      if: inputs.archive == 'tar.gz'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: tar czf "fronc-$TARGET.tar.gz" -C "dist/fronc-$TARGET" .
+
+    - name: Create ZIP archive
+      if: inputs.archive == 'zip'
+      shell: pwsh
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        Compress-Archive -Path "dist/fronc-$env:TARGET/*" `
+          -DestinationPath "fronc-$env:TARGET.zip" -CompressionLevel Optimal
+
+    - name: Check archive, manifest, link view and standalone compiler
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        ARCHIVE: fronc-${{ inputs.target }}.${{ inputs.archive }}
+        EXTRACT_TO: ${{ inputs.extract-to }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = macOS ]; then
+          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+        else
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+        fi
+        options=(--target "$TARGET" --checksum "$ARCHIVE.sha256")
+        if [[ "$RUNNER_OS" = Linux && -z "$EXTRACT_TO" ]]; then
+          EXTRACT_TO="$RUNNER_TEMP/frond-verified-package"
+        fi
+        if [[ -n "$EXTRACT_TO" ]]; then
+          options+=(--extract-to "$EXTRACT_TO")
+        fi
+        python Frond/.github/scripts/verify-native-archive.py "$ARCHIVE" "${options[@]}"
+        if [[ "$RUNNER_OS" = Linux ]]; then
+          bash Frond/.github/scripts/check-linux-baseline.sh "$EXTRACT_TO" "$TARGET"
+        fi

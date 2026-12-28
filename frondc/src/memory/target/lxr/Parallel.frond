@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
+import runtime.abi.target.Core.Raw.{raw_load, raw_os_free, raw_store}
 import memory.target.heap.Immix.{account, extent, owner, promoted}
 import memory.target.lxr.Trace.{edge}
 import memory.target.lxr.Work.{log_slot}

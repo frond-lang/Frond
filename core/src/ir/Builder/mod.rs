@@ -10,21 +10,21 @@
 use crate::ir::Ir::*;
 use std::sync::Arc;
 
-mod Core;
 mod Access;
 mod Assign;
 mod Call;
 mod Captures;
 mod Const;
 mod ControlFlow;
+mod Core;
 mod Function;
 mod Lambda;
+mod Literal;
 mod Loops;
 mod Ops;
 mod Recursion;
 mod Stmt;
-mod Literal;
 mod Versioning;
-use Core::*;
 pub use Core::IrBuilder;
+use Core::*;
 use Literal::*;

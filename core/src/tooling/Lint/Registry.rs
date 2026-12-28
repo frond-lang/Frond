@@ -1,6 +1,6 @@
 //! Lint rule registry and configuration.
 
-use crate::ast::Ast::{Module, AstArena};
+use crate::ast::Ast::{AstArena, Module};
 use crate::pass::Analyzer::AnalysisReport;
 use crate::sema::Sema::SemaResult;
 use crate::tooling::Common::Diagnostic::{Diagnostic, Severity};
@@ -71,48 +71,89 @@ impl RuleRegistry {
 
     fn register_all(&mut self) {
         // Correctness rules (wrap Analyzer)
-        self.register("K001", Severity::Error,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::non_exhaustive_match));
-        self.register("K002", Severity::Warning,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::unreachable_match_arm));
-        self.register("K003", Severity::Warning,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::unreachable_code));
-        self.register("K004", Severity::Warning,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::dead_variable));
-        self.register("K005", Severity::Warning,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::dead_function));
-        self.register("K006", Severity::Advice,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::dead_parameter));
+        self.register(
+            "K001",
+            Severity::Error,
+            RuleRunner::FromAnalysis(
+                crate::tooling::Lint::Rules::Correctness::non_exhaustive_match,
+            ),
+        );
+        self.register(
+            "K002",
+            Severity::Warning,
+            RuleRunner::FromAnalysis(
+                crate::tooling::Lint::Rules::Correctness::unreachable_match_arm,
+            ),
+        );
+        self.register(
+            "K003",
+            Severity::Warning,
+            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::unreachable_code),
+        );
+        self.register(
+            "K004",
+            Severity::Warning,
+            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::dead_variable),
+        );
+        self.register(
+            "K005",
+            Severity::Warning,
+            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::dead_function),
+        );
+        self.register(
+            "K006",
+            Severity::Advice,
+            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Correctness::dead_parameter),
+        );
 
         // Performance rules (wrap Analyzer)
-        self.register("PERF001", Severity::Advice,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Perf::memoizable));
-        self.register("PERF002", Severity::Advice,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Perf::inlineable));
-        self.register("PERF003", Severity::Advice,
-            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Perf::stack_allocable));
+        self.register(
+            "PERF001",
+            Severity::Advice,
+            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Perf::memoizable),
+        );
+        self.register(
+            "PERF002",
+            Severity::Advice,
+            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Perf::inlineable),
+        );
+        self.register(
+            "PERF003",
+            Severity::Advice,
+            RuleRunner::FromAnalysis(crate::tooling::Lint::Rules::Perf::stack_allocable),
+        );
 
         // Style rules (AST walk)
-        self.register("STYLE001", Severity::Advice,
-            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Style::naming));
-        self.register("STYLE002", Severity::Warning,
-            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Style::unused_import));
-        self.register("STYLE003", Severity::Advice,
-            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Style::redundant_paren));
+        self.register(
+            "STYLE001",
+            Severity::Advice,
+            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Style::naming),
+        );
+        self.register(
+            "STYLE002",
+            Severity::Warning,
+            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Style::unused_import),
+        );
+        self.register(
+            "STYLE003",
+            Severity::Advice,
+            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Style::redundant_paren),
+        );
 
         // Idiom rules (AST walk)
-        self.register("IDIOM001", Severity::Advice,
-            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Idioms::prefer_val));
-        self.register("IDIOM002", Severity::Advice,
-            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Idioms::string_interpolation));
+        self.register(
+            "IDIOM001",
+            Severity::Advice,
+            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Idioms::prefer_val),
+        );
+        self.register(
+            "IDIOM002",
+            Severity::Advice,
+            RuleRunner::AstWalk(crate::tooling::Lint::Rules::Idioms::string_interpolation),
+        );
     }
 
-    fn register(
-        &mut self,
-        code: &'static str,
-        default_severity: Severity,
-        runner: RuleRunner,
-    ) {
+    fn register(&mut self, code: &'static str, default_severity: Severity, runner: RuleRunner) {
         self.rules.push(RuleEntry {
             code,
             default_severity,
@@ -144,13 +185,13 @@ impl RuleRegistry {
                         Vec::new()
                     }
                 }
-                RuleRunner::AstWalk(f) => {
-                    f(module, arena, sema)
-                }
+                RuleRunner::AstWalk(f) => f(module, arena, sema),
             };
 
             // Apply config severity override
-            let severity = config.severity(entry.code).unwrap_or(entry.default_severity);
+            let severity = config
+                .severity(entry.code)
+                .unwrap_or(entry.default_severity);
             for mut d in rule_diags {
                 d.severity = severity;
                 diagnostics.push(d);

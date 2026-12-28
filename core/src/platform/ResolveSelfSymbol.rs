@@ -36,7 +36,10 @@ pub fn resolve_self_symbol(name: &str) -> Option<*mut core::ffi::c_void> {
         unsafe {
             extern "C" {
                 fn dlopen(filename: *const core::ffi::c_char, flag: i32) -> *mut core::ffi::c_void;
-                fn dlsym(handle: *mut core::ffi::c_void, symbol: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+                fn dlsym(
+                    handle: *mut core::ffi::c_void,
+                    symbol: *const core::ffi::c_char,
+                ) -> *mut core::ffi::c_void;
             }
             const RTLD_DEFAULT: *mut core::ffi::c_void = (-2isize) as *mut core::ffi::c_void;
             // RTLD_DEFAULT makes dlsym search every loaded module (equivalent to
@@ -54,7 +57,11 @@ pub fn resolve_self_symbol(name: &str) -> Option<*mut core::ffi::c_void> {
                 return None;
             }
             let addr = dlsym(handle, buf.as_ptr() as *const core::ffi::c_char);
-            if addr.is_null() { None } else { Some(addr) }
+            if addr.is_null() {
+                None
+            } else {
+                Some(addr)
+            }
         }
     }
 
@@ -67,14 +74,21 @@ pub fn resolve_self_symbol(name: &str) -> Option<*mut core::ffi::c_void> {
         unsafe {
             extern "system" {
                 fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
-                fn GetProcAddress(hModule: *mut core::ffi::c_void, lpProcName: *const u8) -> *mut core::ffi::c_void;
+                fn GetProcAddress(
+                    hModule: *mut core::ffi::c_void,
+                    lpProcName: *const u8,
+                ) -> *mut core::ffi::c_void;
             }
             let handle = GetModuleHandleW(core::ptr::null());
             if handle.is_null() {
                 return None;
             }
             let addr = GetProcAddress(handle, buf.as_ptr());
-            if addr.is_null() { None } else { Some(addr) }
+            if addr.is_null() {
+                None
+            } else {
+                Some(addr)
+            }
         }
     }
 

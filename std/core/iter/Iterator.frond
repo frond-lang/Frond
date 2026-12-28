@@ -61,7 +61,7 @@ pub fun range_iter(start: i64, end: i64, inclusive: bool): RangeIterator {
 
 // ---- String iterator ----
 // Iterates the string character by character by Unicode code point, next() returns i64? (code point, null means exhausted).
-// UTF-8 decoding is provided by the @extern("C") primitives in builtin/str/Raw.frond.
+// UTF-8 decoding is provided by the @extern("C") primitives in runtime/abi/host/Kernel/Raw.frond.
 // pos is the byte offset (not the code point index), termination is detected via char_len==0 (returns 0 when offset is out of bounds).
 pub type StringIterator: (Iterator<i64>) = StringIterator(data: str, pos: usize) {
     pub fun &next(): i64? {

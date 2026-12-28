@@ -1,0 +1,812 @@
+// Stable ABI facade: runtime/abi/host/Kernel/Raw.frond
+//
+// This file is generated from the former domain files during the ABI
+// consolidation. Keep declarations statically typed and preserve symbol names.
+
+// ===== legacy domain: str =====
+// runtime/abi/host/Kernel/Raw.frond — string UTF-8 decoding @extern("C") primitives
+//
+// Provides UTF-8 character-by-character decoding capability, used by StringIterator in std/core/iter/Iterator.frond.
+//
+// Primitives:
+//   __str_utf8_decode_at(s, offset)   → i64 (code point, -1=end/invalid)
+//   __str_utf8_char_len_at(s, offset) → usize (byte length of the character at this position 1-4, 0=out of range)
+
+// Decodes one UTF-8 character at byte offset offset in string s, returns the Unicode code point.
+// Returns -1 when offset is out of range or an invalid UTF-8 sequence is encountered.
+@internal
+@extern("C")
+@export
+fun __str_utf8_decode_at(s: str, offset: usize): i64
+
+// Returns the UTF-8 character byte length (1-4) at byte offset offset in string s.
+// Returns 0 when offset is out of range. Invalid UTF-8 leading bytes are treated as 1.
+@internal
+@extern("C")
+@export
+fun __str_utf8_char_len_at(s: str, offset: usize): usize
+
+// Joins a packed string-array blob into out, one pass per phase.
+//
+// blob format: repeated [uint32 LE byte-length][UTF-8 bytes] per piece.
+// Returns the joined byte count on success. When out is too small (including
+// the empty-probe call), returns -(required total) so the caller can size out
+// and call again. Malformed blob (truncated header/piece) returns -2.
+@internal
+@extern("C")
+@export
+fun __str_join_packed_into(blob: u8[], sep: str, out: u8[]): i64
+
+// ── Hot-path hash/scan kernels (std.core.hash / std.core.types.Str) ──
+//
+// The pure-Frond per-byte loops dominated real interpreter workloads
+// (frondc sema: key hashing + byte search were 44% of all node
+// executions). These C versions keep byte-identical semantics.
+
+// FNV-1a 64 over the normalize_zero FORM of s (Hash.key(str) without
+// materializing the normalized copy): a '-' followed by '0' and then a
+// non-digit non-'.' byte hashes as '0' (the IEEE -0.0 == 0.0 rule for
+// printed keys). Equal keys hash equal; bucket placement may differ from
+// the Frond path only for keys containing "-0" tokens, which `==`
+// disambiguates anyway.
+@internal
+@extern("C")
+@export
+fun __hash_key_str(s: str): u64
+
+// Strings compare byte-for-byte, so Map can skip printed-key normalization.
+// Keep Hash.key's "-0" handling separate for its public digest.
+@internal
+@extern("C")
+@export
+fun __fnv1a_str(s: str): u64
+
+// FNV-1a 64 over a byte buffer (C twin of Hash.fnv1a_bytes).
+@internal
+@extern("C")
+@export
+fun __fnv1a_bytes(data: u8[]): u64
+
+// Byte offset of the first occurrence of needle in hay at or after from;
+// -1 when absent. Empty needle matches at from (Str.find_bytes twin).
+@internal
+@extern("C")
+@export
+fun __find_bytes(hay: u8[], needle: u8[], from: usize): i64
+
+// Lexicographic byte compare (mirror sort key; -1 / 0 / 1). Zero-copy views.
+@internal
+@extern("C")
+@export
+fun __str_bytes_cmp(x: str, y: str): i32
+
+// ── IEEE 754 string→float kernels ──────────────────────────────────────────
+//
+// strtod/strtof are the C99 correctly-rounded decimal converters (round to
+// nearest, ties to even -- the IEEE 754 default rounding attribute), and they
+// also accept the C99 hexadecimal float form (0x1.8p3) plus the inf/infinity/
+// nan spellings (case-insensitive) recommended by IEEE 754-2019 exchange
+// format. ok[0]: 0 = malformed / trailing junk / leading whitespace,
+// 1 = ok, 2 = syntactically finite but overflows the width to infinity.
+// Underflow is NOT an error: it rounds to 0.0 or a subnormal per IEEE 754.
+
+@internal
+@extern("C")
+@export
+fun __fp_parse_f64(s: str, ok: u8[]): f64
+
+// Same contract via strtof, so binary32 gets direct correct rounding (never
+// a parse-to-f64-then-narrow double rounding).
+@internal
+@extern("C")
+@export
+fun __fp_parse_f32(s: str, ok: u8[]): f32
+
+// binary16: strtod for the correctly-rounded binary64 value, then one exact
+// round-to-nearest-even narrowing into binary16 bits, returned as the raw u16
+// bit pattern (f16 values cannot cross the builtin return path; the F16
+// wrapper reconstructs the value exactly in f64 arithmetic). A value that
+// overflows binary16 to infinity without the input spelling inf reports
+// ok[0] == 2.
+@internal
+@extern("C")
+@export
+fun __fp_parse_f16(s: str, ok: u8[]): u16
+
+// Reassembles a binary128 from its little-endian 64-bit halves (out_data[0]
+// = low, out_data[1] = high). f128 values cross FFI only as bit patterns, so
+// F128.parse computes exact hex-float bits in Frond and hands them here.
+@internal
+@extern("C")
+@export
+fun __fp_f128_from_bits(hi: u64, lo: u64, out: f128[]): void
+
+// ===== legacy domain: rand =====
+// runtime/abi/host/Kernel/Raw.frond — PRNG primitives
+//
+// A single pure step function: xorshift64 with the splitmix-style final
+// multiply folded in. The caller owns the state (std/rand/Rand.frond keeps
+// it in a top-level var), so no C-side shared state is needed.
+
+@internal
+@extern("C")
+@export
+fun __rand_step(state: u64): u64
+
+// ===== legacy domain: crypto =====
+// Cryptographic primitives. Host implementations live in core/src/ffi/host/crypto.inc.
+
+@internal
+@extern("C")
+@export
+fun __sha256_into(data: u8[], out: u8[]): i64
+
+// SHA-512 / SHA-384 in one body: is384 selects the IV and truncates the
+// output to the first six words (384 bits); the compression rounds and the
+// 128-bit length field are shared. Same macro trick as SHA-256.
+@internal
+@extern("C")
+@export
+fun __sha512_into(data: u8[], out: u8[], is384: u32): i64
+
+// X25519 (RFC 7748) Diffie-Hellman scalar multiplication, 12-limb x 22-bit
+// form. Equal-width limbs keep the convolution weight-aligned; the fold
+// factor is 2^264 mod p = 19*512 = 9728; every intermediate stays below
+// 2^63 so plain uint64_t arithmetic is safe (MSVC: no __int128). The full
+// algorithm was validated in Python against PyNaCl before this translation.
+// Ladder formulas follow RFC 7748 section 5 verbatim (z_2 = E*(AA+a24*E));
+// the final encode folds 2^255-bits with 19*c and conditionally subtracts p.
+@internal
+@extern("C")
+@export
+fun __x25519(out: u8[], scalar: u8[], point: u8[]): i64
+
+// AES-GCM (FIPS-197 + NIST SP 800-38D), 128- and 256-bit keys selected by
+// key length. The S-box and encryption T-table are generated at call time
+// from the specification (GF(2^8) inverse + affine, then 2/1/1/3 column
+// weighting) — no hand-copied 256-entry constants to mistranscribe.
+// GHASH uses the right-shift bit-serial multiply (fast enough for download
+// workloads; table variants can come later if profiles demand).
+@internal
+@extern("C")
+@export
+fun __aes_gcm_seal(key: u8[], iv: u8[], aad: u8[], pt: u8[], out_ct: u8[], out_tag: u8[]): i64
+
+// open = verify tag then CTR-decrypt. Kept as a separate thin body that
+// reuses the same generated tables internally.
+@internal
+@extern("C")
+@export
+fun __aes_gcm_open(key: u8[], iv: u8[], aad: u8[], ct: u8[], tag: u8[], out_pt: u8[]): i64
+
+// ECDSA P-256 (secp256r1) signature verification, FIPS 186-4 style.
+// Portable C: 4x64-bit limbs, no __int128; fold reduction where each
+// fold CONSUMES the high limbs (V = L + H*2^256 == L + H*k mod m,
+// k = 2^256 - m); Jacobian coordinates, a = -3 doubling uses
+// E = 3*(A - Z^4); modular inverse by Fermat (m prime).
+// Validation trail: Python reference vs the cryptography library
+// (64 signatures + tampered negatives), C prototype vs the same plus
+// 336 exact mul64 vectors and ground-truth scalar multiples; the C
+// bugs fixed en route: fold must consume high limbs, Z^4 (not Z^2) in
+// the doubling E term, LSB-first scalar loop, out-aliasing in doubling
+// (Y3 written before the last read of Y1), and macro-hygiene shadowing.
+// All macro locals carry per-macro prefixes (m64/ra/rs/ma/ml/mm/mp/
+// mi/db/ad) so nested expansions cannot capture each other.
+@internal
+@extern("C")
+@export
+fun __ecdsa_p256_verify(pub_xy: u8[], hash: u8[], rs: u8[]): i64
+
+// ECDSA P-384 (secp384r1) signature verification — the P-256 kernel
+// widened to 6x64 limbs / 12-limb products / 384-bit exponent loops.
+// Same fold-reduction (2^384 == k mod m, high limbs CONSUMED), Jacobian
+// a = -3 doubling (E = 3*(A - Z^4)), Fermat inverse. Validated against
+// 16 signature vectors generated by the Python cryptography library.
+// Constant note: the curve b constant was initially mistranscribed and
+// then "re-derived" with a typo'd 408-bit p literal — the lesson (all
+// constants must come from formulas/limb tables, never hand-typed hex)
+// is recorded in the session notes. Macro locals carry the e3_ prefix.
+@internal
+@extern("C")
+@export
+fun __ecdsa_p384_verify(pub_xy: u8[], hash: u8[], rs: u8[]): i64
+
+// ===== legacy domain: mem =====
+// runtime/abi/host/Kernel/Raw.frond — u8[] buffer primitives over libc mem*
+//
+// The C fast path of std.core.mem: u8[] buffers route here (memset/memmove/
+// memcmp are 4 orders of magnitude faster than the pure-Frond element loop —
+// measured ~2s/MB interpreted vs tens of µs/MB in C). The generic T[] facade
+// dispatches on type_name(); every other element type falls back to the
+// pure-Frond loop in std/core/mem/Mem.frond.
+//
+// Bounds contract (panic, mirroring the engine's index-out-of-bounds trap):
+// a zero count is a no-op with no constraint; a positive count requires
+// [at, at+count) inside the buffer, violated → diagnostic on stderr + abort.
+
+// Fills the whole buffer with byte (memset).
+@internal
+@extern("C")
+@export
+fun __mem_fill(buf: u8[], byte: u8): void
+
+// Copies count bytes src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy(dst: u8[], dst_at: usize, src: u8[], src_at: usize, count: usize): void
+
+// Byte-wise equality: 1 when lengths match and contents are equal, else 0.
+@internal
+@extern("C")
+@export
+fun __mem_equal(a: u8[], b: u8[]): i32
+
+// Swaps buf[i] and buf[j].
+@internal
+@extern("C")
+@export
+fun __mem_swap(buf: u8[], i: usize, j: usize): void
+
+// Reverses the buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse(buf: u8[]): void
+
+// Lexicographic three-way comparison of two u8[] buffers (memcmp semantics:
+// element-wise, then shorter-is-less). Returns <0 / 0 / >0.
+@internal
+@extern("C")
+@export
+fun __mem_compare_u8(a: u8[], b: u8[]): i32
+
+// Byte offset of the first occurrence of needle in hay; -1 when absent.
+// Empty needle matches at 0. Naive O(n*m) — still ~100x the interpreted loop.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_u8(hay: u8[], needle: u8[]): i64
+
+// ── Scalar-intrinsic fast paths ─────────────────────────────────────────────
+// Same contracts as the u8[] primitives above, instantiated per scalar element
+// type. The generic facade in std/core/mem/Mem.frond routes by type_name();
+// every other element type (str[], records, 128-bit, f16) stays on the
+// pure-Frond path. Marshaling: the SoA column / element vector is serialized
+// to native-endian bytes in an 8-aligned buffer; `{p}_data` is a typed pointer
+// and `{p}_len` is the ELEMENT count. Float compare/index_of use IEEE `<`/`>`
+// /`!=` loops (memcmp would misorder negatives and equate NaN bit patterns —
+// the engine's equality is IEEE: NaN != NaN, -0.0 == 0.0).
+// isize[] marshals to int64_t (same width, no ssize_t on MSVC).
+// Fills the whole i8[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_i8(buf: i8[], v: i8): void
+// Fills the whole i16[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_i16(buf: i16[], v: i16): void
+// Fills the whole i32[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_i32(buf: i32[], v: i32): void
+// Fills the whole i64[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_i64(buf: i64[], v: i64): void
+// Fills the whole u16[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_u16(buf: u16[], v: u16): void
+// Fills the whole u32[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_u32(buf: u32[], v: u32): void
+// Fills the whole u64[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_u64(buf: u64[], v: u64): void
+// Fills the whole isize[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_isize(buf: isize[], v: isize): void
+// Fills the whole usize[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_usize(buf: usize[], v: usize): void
+// Fills the whole f32[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_f32(buf: f32[], v: f32): void
+// Fills the whole f64[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_f64(buf: f64[], v: f64): void
+// Reverses the i8[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_i8(buf: i8[]): void
+// Reverses the i16[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_i16(buf: i16[]): void
+// Reverses the i32[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_i32(buf: i32[]): void
+// Reverses the i64[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_i64(buf: i64[]): void
+// Reverses the u16[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_u16(buf: u16[]): void
+// Reverses the u32[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_u32(buf: u32[]): void
+// Reverses the u64[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_u64(buf: u64[]): void
+// Reverses the isize[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_isize(buf: isize[]): void
+// Reverses the usize[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_usize(buf: usize[]): void
+// Reverses the f32[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_f32(buf: f32[]): void
+// Reverses the f64[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_f64(buf: f64[]): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_i8(dst: i8[], dst_at: usize, src: i8[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_i16(dst: i16[], dst_at: usize, src: i16[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_i32(dst: i32[], dst_at: usize, src: i32[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_i64(dst: i64[], dst_at: usize, src: i64[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_u16(dst: u16[], dst_at: usize, src: u16[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_u32(dst: u32[], dst_at: usize, src: u32[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_u64(dst: u64[], dst_at: usize, src: u64[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_isize(dst: isize[], dst_at: usize, src: isize[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_usize(dst: usize[], dst_at: usize, src: usize[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_f32(dst: f32[], dst_at: usize, src: f32[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_f64(dst: f64[], dst_at: usize, src: f64[], src_at: usize, count: usize): void
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_i8(a: i8[], b: i8[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_i16(a: i16[], b: i16[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_i32(a: i32[], b: i32[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_i64(a: i64[], b: i64[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_u16(a: u16[], b: u16[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_u32(a: u32[], b: u32[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_u64(a: u64[], b: u64[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_isize(a: isize[], b: isize[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_usize(a: usize[], b: usize[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_f32(a: f32[], b: f32[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_f64(a: f64[], b: f64[]): i32
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_i8(hay: i8[], needle: i8[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_i16(hay: i16[], needle: i16[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_i32(hay: i32[], needle: i32[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_i64(hay: i64[], needle: i64[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_u16(hay: u16[], needle: u16[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_u32(hay: u32[], needle: u32[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_u64(hay: u64[], needle: u64[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_isize(hay: isize[], needle: isize[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_usize(hay: usize[], needle: usize[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent. IEEE
+// equality loop: NaN never matches (matches the engine's != semantics).
+@internal
+@extern("C")
+@export
+fun __mem_index_of_f32(hay: f32[], needle: f32[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent. IEEE
+// equality loop: NaN never matches (matches the engine's != semantics).
+@internal
+@extern("C")
+@export
+fun __mem_index_of_f64(hay: f64[], needle: f64[]): i64
+
+// ── Full-width scalar set (bool/char/i128/u128/f16/f128) ────────────────────
+// Completes the element-type matrix: every scalar element type now has a C
+// fast path. 128-bit elements marshal as native 16-byte blocks viewed as
+// uint64 pairs; their fill VALUES travel inside a single-element pattern
+// array (no portable 128-bit scalar param). f16 equality/ordering is IEEE
+// via half→float promotion (engine semantics); f128 equality is bitwise and
+// ordering is totalOrder (engine semantics) — see the compare bodies.
+// Fills the whole bool[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_bool(buf: bool[], v: bool): void
+// Fills the whole char[] buffer with value.
+@internal
+@extern("C")
+@export
+fun __mem_fill_char(buf: char[], v: char): void
+// Reverses the bool[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_bool(buf: bool[]): void
+// Reverses the char[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_char(buf: char[]): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_bool(dst: bool[], dst_at: usize, src: bool[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_char(dst: char[], dst_at: usize, src: char[], src_at: usize, count: usize): void
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_bool(a: bool[], b: bool[]): i32
+// Lexicographic three-way comparison (element-wise, shorter-is-less).
+@internal
+@extern("C")
+@export
+fun __mem_compare_char(a: char[], b: char[]): i32
+// Index of the first occurrence of needle in hay; -1 when absent
+// (equality is bitwise — exact for i128/u128, and for f128 whose engine
+// equality is byte-wise too).
+@internal
+@extern("C")
+@export
+fun __mem_index_of_bool(hay: bool[], needle: bool[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent
+// (equality is bitwise — exact for i128/u128, and for f128 whose engine
+// equality is byte-wise too).
+@internal
+@extern("C")
+@export
+fun __mem_index_of_char(hay: char[], needle: char[]): i64
+// Fills the whole i128[] buffer with the element bits taken from the
+// single-element pattern array (128-bit/f16 values cannot cross FFI as
+// scalars — MSVC has no 128-bit param convention and a u16 param would lose
+// the f16 bit pattern).
+@internal
+@extern("C")
+@export
+fun __mem_fill_i128(buf: i128[], pattern: i128[]): void
+// Fills the whole u128[] buffer with the element bits taken from the
+// single-element pattern array (128-bit/f16 values cannot cross FFI as
+// scalars — MSVC has no 128-bit param convention and a u16 param would lose
+// the f16 bit pattern).
+@internal
+@extern("C")
+@export
+fun __mem_fill_u128(buf: u128[], pattern: u128[]): void
+// Fills the whole f128[] buffer with the element bits taken from the
+// single-element pattern array (128-bit/f16 values cannot cross FFI as
+// scalars — MSVC has no 128-bit param convention and a u16 param would lose
+// the f16 bit pattern).
+@internal
+@extern("C")
+@export
+fun __mem_fill_f128(buf: f128[], pattern: f128[]): void
+// Reverses the i128[] buffer in place (2 x 8-byte word swaps per element).
+@internal
+@extern("C")
+@export
+fun __mem_reverse_i128(buf: i128[]): void
+// Reverses the u128[] buffer in place (2 x 8-byte word swaps per element).
+@internal
+@extern("C")
+@export
+fun __mem_reverse_u128(buf: u128[]): void
+// Reverses the f128[] buffer in place (2 x 8-byte word swaps per element).
+@internal
+@extern("C")
+@export
+fun __mem_reverse_f128(buf: f128[]): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_i128(dst: i128[], dst_at: usize, src: i128[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_u128(dst: u128[], dst_at: usize, src: u128[], src_at: usize, count: usize): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_f128(dst: f128[], dst_at: usize, src: f128[], src_at: usize, count: usize): void
+// Lexicographic three-way comparison over uint64-pair elements (signed 128: high word signed, low word unsigned (two's complement)).
+@internal
+@extern("C")
+@export
+fun __mem_compare_i128(a: i128[], b: i128[]): i32
+// Lexicographic three-way comparison over uint64-pair elements (unsigned 128).
+@internal
+@extern("C")
+@export
+fun __mem_compare_u128(a: u128[], b: u128[]): i32
+// Lexicographic three-way comparison using IEEE 754 totalOrder sort keys
+// (exact port of the engine's F128 Ord: negatives flip all bits, positives
+// set the sign bit — so -0.0 sorts strictly before +0.0, NaNs order by
+// payload). Elements are native uint64 lo/hi pairs.
+@internal
+@extern("C")
+@export
+fun __mem_compare_f128(a: f128[], b: f128[]): i32
+// Index of the first occurrence of needle in hay; -1 when absent
+// (equality is bitwise — exact for i128/u128, and for f128 whose engine
+// equality is byte-wise too).
+@internal
+@extern("C")
+@export
+fun __mem_index_of_i128(hay: i128[], needle: i128[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent
+// (equality is bitwise — exact for i128/u128, and for f128 whose engine
+// equality is byte-wise too).
+@internal
+@extern("C")
+@export
+fun __mem_index_of_u128(hay: u128[], needle: u128[]): i64
+// Index of the first occurrence of needle in hay; -1 when absent.
+// NUMERIC IEEE equality (NaN never matches, -0.0 == 0.0) — matching the
+// engine's observable f128 array semantics (its SoA-SIMD array `==` and
+// scalar != both treat NaN as unequal). Implemented bitwise: identical bits
+// that are not NaN, or the two zero signs.
+@internal
+@extern("C")
+@export
+fun __mem_index_of_f128(hay: f128[], needle: f128[]): i64
+// Fills the whole f16[] buffer with the raw bits of the single-element
+// pattern array (bit pattern preserved: NaN payloads survive).
+@internal
+@extern("C")
+@export
+fun __mem_fill_f16(buf: f16[], pattern: f16[]): void
+// Reverses the f16[] buffer in place.
+@internal
+@extern("C")
+@export
+fun __mem_reverse_f16(buf: f16[]): void
+// Copies count elements src[src_at..] → dst[dst_at..] (memmove: overlapping
+// windows of the same buffer behave as if taken out first, then written).
+@internal
+@extern("C")
+@export
+fun __mem_copy_f16(dst: f16[], dst_at: usize, src: f16[], src_at: usize, count: usize): void
+// Lexicographic three-way comparison, IEEE semantics via half→float
+// promotion (matches the engine: f16 </> == its f64-promoted comparison, so
+// NaN comparisons are false and -0.0 == 0.0).
+
+@internal
+@extern("C")
+@export
+fun __mem_compare_f16(a: f16[], b: f16[]): i32
+// Index of the first occurrence of needle in hay; -1 when absent. IEEE
+// numeric equality via half→float promotion (matches the engine's f16 ==:
+// NaN never equals anything, -0.0 == 0.0).
+@internal
+@extern("C")
+@export
+fun __mem_index_of_f16(hay: f16[], needle: f16[]): i64
+
+// ===== legacy domain: encoding =====
+// runtime/abi/host/Kernel/Raw.frond -- hex/base64 C kernels
+//
+// The C fast path of std.encoding: the encode/decode inner loops run as
+// native C over the marshalled u8[] buffers. hex encode/decode are
+// straight-line nibble math; the base64 kernels use the classic 3->4 /
+// 4->3 word packing -- branch-light loops the optimizer vectorizes well.
+//
+// Contract: the CALLER (std.encoding) pre-sizes dst and pre-checks the
+// length parity/modulo. Decode kernels validate every byte strictly and
+// return the written byte count, or -1 on malformed input (same "null on
+// bad data" contract the Frond facade exposes).
+//
+// NOTE: keep this file ASCII-only -- MSVC on a CJK code page rejects
+// non-representable bytes (warning C4819, then garbage).
+
+// -- hex -----------------------------------------------------------------
+
+// dst[2n] gets the lowercase hex digits of src[n].
+@internal
+@extern("C")
+@export
+fun __hex_encode(dst: u8[], src: u8[]): void
+
+// dst[n] gets the bytes of the 2n hex chars in src; -1 on odd length or
+// any non-hex byte. Accepts upper and lower case digits. src is a str:
+// the FFI marshals it as a zero-copy const char*/len view.
+@internal
+@extern("C")
+@export
+fun __hex_decode(dst: u8[], src: str): i64
+
+// -- base64 (RFC 4648 section 4) -----------------------------------------
+
+// dst[4*ceil(n/3)] gets the base64 of src[n] with mandatory '=' padding.
+@internal
+@extern("C")
+@export
+fun __b64_encode(dst: u8[], src: u8[]): void
+
+// Strict decode of 4k chars (0..2 trailing '='): dst[(len/4)*3] is the
+// worst case, the return value is the actual byte count. -1 on length not
+// a multiple of 4, any non-alphabet byte outside the pad tail, or '='
+// outside the last two positions. src is a str (zero-copy view).
+@internal
+@extern("C")
+@export
+fun __b64_decode(dst: u8[], src: str): i64

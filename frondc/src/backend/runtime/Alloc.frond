@@ -1,9 +1,9 @@
 import backend.Llvm
 import backend.runtime.Tracing.{gc_array, gc_record, tracing}
 import backend.runtime.Regions.{uses_regions}
-import sema.Semares
-import types.Arena
-import types.Ty
+import sema.Semares.{SemaRes}
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TI64, TI8}
 import std.collections.Map
 import backend.Target.{current_module, set_local_tls, target_data}
 import backend.layout.Scalar.{is_agg_kind, llty_for, opaque_ptr, tmp}
@@ -12,6 +12,7 @@ import backend.runtime.Console.{emit_rt_write}
 import backend.runtime.Externals.{external_fn, runtime_fn}
 import backend.runtime.Trap
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // ── Runtime allocation ───────────────────────────────────────────
 // frond_alloc wraps malloc and traps on OOM. Only private temporaries

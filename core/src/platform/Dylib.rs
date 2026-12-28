@@ -61,7 +61,10 @@ pub fn open(path: &str) -> Result<*mut core::ffi::c_void, String> {
             wide.push(0);
             let handle = LoadLibraryW(wide.as_ptr());
             if handle.is_null() {
-                Err(format!("LoadLibraryW('{}') failed (file missing, wrong arch, or dependency error)", path))
+                Err(format!(
+                    "LoadLibraryW('{}') failed (file missing, wrong arch, or dependency error)",
+                    path
+                ))
             } else {
                 Ok(handle)
             }
@@ -91,10 +94,17 @@ pub fn symbol(handle: *mut core::ffi::c_void, name: &str) -> Option<*mut core::f
         // caller's responsibility (the sig string in Lib.lookup).
         unsafe {
             extern "C" {
-                fn dlsym(handle: *mut core::ffi::c_void, symbol: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+                fn dlsym(
+                    handle: *mut core::ffi::c_void,
+                    symbol: *const core::ffi::c_char,
+                ) -> *mut core::ffi::c_void;
             }
             let addr = dlsym(handle, buf.as_ptr() as *const core::ffi::c_char);
-            if addr.is_null() { None } else { Some(addr) }
+            if addr.is_null() {
+                None
+            } else {
+                Some(addr)
+            }
         }
     }
 
@@ -103,10 +113,17 @@ pub fn symbol(handle: *mut core::ffi::c_void, name: &str) -> Option<*mut core::f
         // SAFETY: GetProcAddress on a valid HMODULE; NULL on a miss.
         unsafe {
             extern "system" {
-                fn GetProcAddress(hModule: *mut core::ffi::c_void, lpProcName: *const u8) -> *mut core::ffi::c_void;
+                fn GetProcAddress(
+                    hModule: *mut core::ffi::c_void,
+                    lpProcName: *const u8,
+                ) -> *mut core::ffi::c_void;
             }
             let addr = GetProcAddress(handle, buf.as_ptr());
-            if addr.is_null() { None } else { Some(addr) }
+            if addr.is_null() {
+                None
+            } else {
+                Some(addr)
+            }
         }
     }
 

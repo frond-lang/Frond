@@ -1,9 +1,8 @@
 //! LSP server: JSON-RPC transport + message dispatch.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write, Stdin, Stdout};
+use std::io::{self, BufRead, BufReader, Stdin, Stdout, Write};
 use std::path::PathBuf;
-
 
 use crate::module::ModuleLoader;
 use crate::sema::Sema::{SemaResult, TypeArena};
@@ -127,7 +126,10 @@ impl LspServer {
         while let Some(msg) = self.transport.read_message().unwrap_or(None) {
             let method = msg["method"].as_str().unwrap_or("");
             let id = msg.get("id").cloned();
-            let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+            let params = msg
+                .get("params")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
 
             match method {
                 "initialize" => self.handle_initialize(id, &params),
@@ -218,15 +220,24 @@ impl LspServer {
     }
 
     fn handle_did_open(&mut self, params: &serde_json::Value) {
-        let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
-        let text = params["textDocument"]["text"].as_str().unwrap_or("").to_string();
+        let uri = params["textDocument"]["uri"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let text = params["textDocument"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         let version = params["textDocument"]["version"].as_i64().unwrap_or(0) as i32;
 
         self.check_document(uri, DocState::new(text, version));
     }
 
     fn handle_did_change(&mut self, params: &serde_json::Value) {
-        let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+        let uri = params["textDocument"]["uri"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         let version = params["textDocument"]["version"].as_i64().unwrap_or(0) as i32;
 
         // Full sync: take the last change
@@ -284,7 +295,10 @@ impl LspServer {
     }
 
     fn handle_did_close(&mut self, params: &serde_json::Value) {
-        let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+        let uri = params["textDocument"]["uri"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         self.state.docs.remove(&uri);
         if self.state.cache_uri.as_ref() == Some(&uri) {
             self.state.cache_uri = None;
@@ -296,28 +310,31 @@ impl LspServer {
     }
 
     fn publish_diagnostics(&mut self, uri: &str, version: i32, diags: &[Diagnostic]) {
-        let lsp_diags: Vec<serde_json::Value> = diags.iter().map(|d| {
-            serde_json::json!({
-                "range": {
-                    "start": {
-                        "line": d.range.start.line.saturating_sub(1),
-                        "character": d.range.start.col.saturating_sub(1)
+        let lsp_diags: Vec<serde_json::Value> = diags
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "range": {
+                        "start": {
+                            "line": d.range.start.line.saturating_sub(1),
+                            "character": d.range.start.col.saturating_sub(1)
+                        },
+                        "end": {
+                            "line": d.range.end.line.saturating_sub(1),
+                            "character": d.range.end.col.saturating_sub(1)
+                        }
                     },
-                    "end": {
-                        "line": d.range.end.line.saturating_sub(1),
-                        "character": d.range.end.col.saturating_sub(1)
-                    }
-                },
-                "severity": match d.severity {
-                    crate::tooling::Common::Diagnostic::Severity::Error => 1,
-                    crate::tooling::Common::Diagnostic::Severity::Warning => 2,
-                    crate::tooling::Common::Diagnostic::Severity::Advice => 3,
-                },
-                "code": d.code,
-                "source": "frond",
-                "message": d.message,
+                    "severity": match d.severity {
+                        crate::tooling::Common::Diagnostic::Severity::Error => 1,
+                        crate::tooling::Common::Diagnostic::Severity::Warning => 2,
+                        crate::tooling::Common::Diagnostic::Severity::Advice => 3,
+                    },
+                    "code": d.code,
+                    "source": "frond",
+                    "message": d.message,
+                })
             })
-        }).collect();
+            .collect();
 
         let msg = serde_json::json!({
             "jsonrpc": "2.0",
@@ -370,9 +387,12 @@ impl LspServer {
         };
 
         match hover {
-            Some(content) => self.respond(id, serde_json::json!({
-                "contents": { "kind": "markdown", "value": content }
-            })),
+            Some(content) => self.respond(
+                id,
+                serde_json::json!({
+                    "contents": { "kind": "markdown", "value": content }
+                }),
+            ),
             None => self.respond(id, serde_json::json!(null)),
         }
     }
@@ -395,7 +415,10 @@ impl LspServer {
             None => Vec::new(),
         };
 
-        self.respond(id, serde_json::json!({ "isIncomplete": false, "items": items }));
+        self.respond(
+            id,
+            serde_json::json!({ "isIncomplete": false, "items": items }),
+        );
     }
 
     fn handle_doc_symbol(&mut self, id: Option<serde_json::Value>, params: &serde_json::Value) {
@@ -474,7 +497,11 @@ impl LspServer {
         }
     }
 
-    fn handle_workspace_symbol(&mut self, id: Option<serde_json::Value>, params: &serde_json::Value) {
+    fn handle_workspace_symbol(
+        &mut self,
+        id: Option<serde_json::Value>,
+        params: &serde_json::Value,
+    ) {
         let query = params["query"].as_str().unwrap_or("");
         let symbols: Vec<serde_json::Value> = match &self.state.index {
             Some(idx) if !query.is_empty() => idx
@@ -507,13 +534,16 @@ impl LspServer {
 
             // Return a single TextEdit replacing the entire document
             let line_count = doc.text.lines().count() as u32;
-            self.respond(id, serde_json::json!([{
-                "range": {
-                    "start": { "line": 0, "character": 0 },
-                    "end": { "line": line_count, "character": 0 }
-                },
-                "newText": formatted
-            }]));
+            self.respond(
+                id,
+                serde_json::json!([{
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": line_count, "character": 0 }
+                    },
+                    "newText": formatted
+                }]),
+            );
         } else {
             self.respond(id, serde_json::json!([]));
         }
@@ -624,9 +654,38 @@ fn complete_type_name(doc: &DocState, _index: &Option<WorkspaceIndex>) -> Vec<se
     }
     // Builtin types (21 scalars + 8 generics + This type keyword)
     for t in &[
-        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize",
-        "f16", "f32", "f64", "f128", "bool", "char", "str", "void", "null", "Throw", "Channel",
-        "Async", "Lazy", "Atomic", "Sender", "Receiver", "Timer", "This", "Lib", "ForeignFn",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "isize",
+        "usize",
+        "f16",
+        "f32",
+        "f64",
+        "f128",
+        "bool",
+        "char",
+        "str",
+        "void",
+        "null",
+        "Throw",
+        "Channel",
+        "Async",
+        "Lazy",
+        "Atomic",
+        "Sender",
+        "Receiver",
+        "Timer",
+        "This",
+        "Lib",
+        "ForeignFn",
     ] {
         items.push(serde_json::json!({ "label": t, "kind": 5 }));
     }
@@ -636,9 +695,9 @@ fn complete_type_name(doc: &DocState, _index: &Option<WorkspaceIndex>) -> Vec<se
 /// General completion: keywords + document symbols + builtin constructors.
 fn complete_general(doc: &DocState, _index: &Option<WorkspaceIndex>) -> Vec<serde_json::Value> {
     let keywords = [
-        "fun", "type", "trait", "override", "pack", "pub", "import", "as", "val", "var",
-        "match", "if", "else", "async", "channel", "select", "atomic", "loop", "for", "in",
-        "while", "break", "continue", "return", "throw", "lazy", "defer", "this",
+        "fun", "type", "trait", "override", "pack", "pub", "import", "as", "val", "var", "match",
+        "if", "else", "async", "channel", "select", "atomic", "loop", "for", "in", "while",
+        "break", "continue", "return", "throw", "lazy", "defer", "this",
     ];
     let mut items: Vec<serde_json::Value> = keywords
         .iter()
@@ -651,8 +710,8 @@ fn complete_general(doc: &DocState, _index: &Option<WorkspaceIndex>) -> Vec<serd
         }));
     }
     for ctor in &[
-        "Panic", "Ok", "channel", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32",
-        "u64", "u128", "isize", "usize", "f16", "f32", "f64", "f128", "bool", "char",
+        "Panic", "Ok", "channel", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64",
+        "u128", "isize", "usize", "f16", "f32", "f64", "f128", "bool", "char",
     ] {
         items.push(serde_json::json!({ "label": ctor, "kind": 3 }));
     }

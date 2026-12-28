@@ -19,8 +19,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::ir::Ir::*;
 use super::Spec::*;
+use crate::ir::Ir::*;
 
 // ==================== LE read helpers ====================
 
@@ -31,9 +31,14 @@ fn rd_u32(r: &[u8], off: usize) -> u32 {
 
 fn const_entry(blob: &[u8], offset: usize) -> Option<ConstValue> {
     let tag = blob[offset];
-    if tag == 0 { return None; }
+    if tag == 0 {
+        return None;
+    }
     let width = const_payload_len(tag);
-    Some(super::Format::parse_const_value(tag, &blob[offset + 1..][..width]))
+    Some(super::Format::parse_const_value(
+        tag,
+        &blob[offset + 1..][..width],
+    ))
 }
 
 // ==================== Accessor methods ====================
@@ -87,9 +92,7 @@ impl DataFlowGraph {
             // SAFETY: NodeId is #[repr(transparent)] over u32 (4 bytes, 4-byte aligned).
             // The Inputs section starts 4-byte aligned (section align = 4), and start = offset*4 is a multiple of 4.
             // The slice [start..start+n*4] is within the section bounds (checked above).
-            unsafe {
-                std::slice::from_raw_parts(r.as_ptr().add(start) as *const NodeId, n)
-            }
+            unsafe { std::slice::from_raw_parts(r.as_ptr().add(start) as *const NodeId, n) }
         } else {
             self.inputs_pool.get(offset, count)
         }
@@ -101,39 +104,65 @@ impl DataFlowGraph {
     // these accessors need no `mem` branching.
 
     #[inline]
-    pub fn call_target(&self, idx: usize) -> Option<SubGraphId> { self.call_targets.get(idx).copied().flatten() }
+    pub fn call_target(&self, idx: usize) -> Option<SubGraphId> {
+        self.call_targets.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn field_access_info(&self, idx: usize) -> Option<u16> { self.field_access_infos.get(idx).copied().flatten() }
+    pub fn field_access_info(&self, idx: usize) -> Option<u16> {
+        self.field_access_infos.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn vtable_call_method(&self, idx: usize) -> Option<u16> { self.vtable_call_methods.get(idx).copied().flatten() }
+    pub fn vtable_call_method(&self, idx: usize) -> Option<u16> {
+        self.vtable_call_methods.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn await_event_source(&self, idx: usize) -> Option<NodeId> { self.await_event_sources.get(idx).copied().flatten() }
+    pub fn await_event_source(&self, idx: usize) -> Option<NodeId> {
+        self.await_event_sources.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn global_load_slot(&self, idx: usize) -> Option<u32> { self.global_load_slots.get(idx).copied().flatten() }
+    pub fn global_load_slot(&self, idx: usize) -> Option<u32> {
+        self.global_load_slots.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn global_store_slot(&self, idx: usize) -> Option<u32> { self.global_store_slots.get(idx).copied().flatten() }
+    pub fn global_store_slot(&self, idx: usize) -> Option<u32> {
+        self.global_store_slots.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn pattern_field_index(&self, idx: usize) -> Option<u16> { self.pattern_field_indices.get(idx).copied().flatten() }
+    pub fn pattern_field_index(&self, idx: usize) -> Option<u16> {
+        self.pattern_field_indices.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn closure_call_arg_count(&self, idx: usize) -> Option<u8> { self.closure_call_arg_counts.get(idx).copied().flatten() }
+    pub fn closure_call_arg_count(&self, idx: usize) -> Option<u8> {
+        self.closure_call_arg_counts.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn lib_ret_kind(&self, idx: usize) -> Option<u8> { self.lib_ret_kinds.get(idx).copied().flatten() }
+    pub fn lib_ret_kind(&self, idx: usize) -> Option<u8> {
+        self.lib_ret_kinds.get(idx).copied().flatten()
+    }
     #[inline]
-    pub fn embed_info(&self, idx: usize) -> Option<u32> { self.embed_infos.get(idx).copied().flatten() }
+    pub fn embed_info(&self, idx: usize) -> Option<u32> {
+        self.embed_infos.get(idx).copied().flatten()
+    }
 
     /// Lib.embed resource by index (original path, bytes). Both paths read the
     /// owned Vec (load path materializes from the CResources section).
     pub fn resource(&self, idx: usize) -> Option<(&str, &[u8])> {
-        self.resources.get(idx).map(|(n, b)| (n.as_ref(), b.as_ref()))
+        self.resources
+            .get(idx)
+            .map(|(n, b)| (n.as_ref(), b.as_ref()))
     }
 
     // hoisted metadata: dropped from the v2 format — loaded graphs fill
     // sentinel values (no runtime consumer; post-rebuild hoisted nodes are
     // covered by their owning ranges).
     #[inline]
-    pub fn hoisted_owner(&self, idx: usize) -> SubGraphId { self.hoisted_owners[idx] }
+    pub fn hoisted_owner(&self, idx: usize) -> SubGraphId {
+        self.hoisted_owners[idx]
+    }
     #[inline]
-    pub fn is_hoisted_node(&self, idx: usize) -> bool { self.hoisted_node[idx] }
+    pub fn is_hoisted_node(&self, idx: usize) -> bool {
+        self.hoisted_node[idx]
+    }
 
     // ---- Category B: boolean tables (zerocopy, bitmap read) ----
 
@@ -188,15 +217,25 @@ impl DataFlowGraph {
     // ---- Category C: tables with strings (materialized at load; owned read) ----
 
     #[inline]
-    pub fn ffi_call_name(&self, idx: usize) -> Option<&str> { self.ffi_call_names.get(idx)?.as_deref() }
+    pub fn ffi_call_name(&self, idx: usize) -> Option<&str> {
+        self.ffi_call_names.get(idx)?.as_deref()
+    }
     #[inline]
-    pub fn field_set_name(&self, idx: usize) -> Option<&str> { self.field_set_names.get(idx)?.as_deref() }
+    pub fn field_set_name(&self, idx: usize) -> Option<&str> {
+        self.field_set_names.get(idx)?.as_deref()
+    }
     #[inline]
-    pub fn pattern_ctor_name(&self, idx: usize) -> Option<&str> { self.pattern_ctor_names.get(idx)?.as_deref() }
+    pub fn pattern_ctor_name(&self, idx: usize) -> Option<&str> {
+        self.pattern_ctor_names.get(idx)?.as_deref()
+    }
     #[inline]
-    pub fn pattern_type_name(&self, idx: usize) -> Option<&str> { self.pattern_type_names.get(idx)?.as_deref() }
+    pub fn pattern_type_name(&self, idx: usize) -> Option<&str> {
+        self.pattern_type_names.get(idx)?.as_deref()
+    }
     #[inline]
-    pub fn cast_target_type(&self, idx: usize) -> Option<&str> { self.cast_target_types.get(idx)?.as_deref() }
+    pub fn cast_target_type(&self, idx: usize) -> Option<&str> {
+        self.cast_target_types.get(idx)?.as_deref()
+    }
 
     // ---- Category D: fixed-width composite tables (materialized at load) ----
 
@@ -271,7 +310,10 @@ impl DataFlowGraph {
         if let Some(mem) = &self.mem {
             rd_u32(mem.section(SectionKind::ConstValues), 0) as usize
         } else {
-            self.const_values.iter().filter(|value| value.is_some()).count()
+            self.const_values
+                .iter()
+                .filter(|value| value.is_some())
+                .count()
         }
     }
 
@@ -288,7 +330,9 @@ impl DataFlowGraph {
             }
         } else {
             for (idx, value) in self.const_values.iter().enumerate() {
-                if let Some(value) = value { visit(idx, *value); }
+                if let Some(value) = value {
+                    visit(idx, *value);
+                }
             }
         }
     }
@@ -366,7 +410,10 @@ impl DataFlowGraph {
             let count = len as usize;
             // Bounds check BEFORE the raw slice (file-controlled offsets;
             // checked panic on a corrupt .fndo instead of an OOB read).
-            if byte_start.checked_add(count * 4).map_or(true, |end| end > r.len()) {
+            if byte_start
+                .checked_add(count * 4)
+                .map_or(true, |end| end > r.len())
+            {
                 panic!(
                     "corrupt .fndo: sg[{sg_idx}] upvalue nodes [{byte_start}..{} exceed SgUpvalueNodes section len {}",
                     byte_start + count * 4,
@@ -400,7 +447,9 @@ impl DataFlowGraph {
     #[inline]
     pub fn has_select_info(&self, idx: usize) -> bool {
         if self.mem.is_some() {
-            self.select_info_offsets.get(idx).map_or(false, |&o| o != u32::MAX)
+            self.select_info_offsets
+                .get(idx)
+                .map_or(false, |&o| o != u32::MAX)
         } else {
             self.select_infos.get(idx).map_or(false, |v| v.is_some())
         }
@@ -431,11 +480,7 @@ impl DataFlowGraph {
     }
 
     /// Parses a single GateBranches entry from the mmap GateBranches section (by offsets table).
-    fn parse_gate_branches_entry(
-        &self,
-        idx: usize,
-        offsets: &[u32],
-    ) -> Option<GateBranches> {
+    fn parse_gate_branches_entry(&self, idx: usize, offsets: &[u32]) -> Option<GateBranches> {
         let mem = self.mem.as_ref()?;
         let off = offsets.get(idx).copied()?;
         if off == u32::MAX {
@@ -462,30 +507,57 @@ impl DataFlowGraph {
             }
             branches.push((cond, sg, inputs));
         }
-        Some(GateBranches { condition_input, branches, capture })
+        Some(GateBranches {
+            condition_input,
+            branches,
+            capture,
+        })
     }
 
     /// Parses RecordLitInfo on demand (load path parses from the mmap section + string_pool).
     pub fn record_lit_info_at(&self, idx: usize) -> Option<RecordLitInfo> {
         if let Some(ref mem) = self.mem {
             let off = self.record_lit_info_offsets.get(idx).copied()?;
-            if off == u32::MAX { return None; }
+            if off == u32::MAX {
+                return None;
+            }
             let section = mem.section(SectionKind::RecordLitInfos);
             let mut r = &section[off as usize..];
             let valid = super::Spec::read_u8(&mut r);
-            if valid == 0 { return None; }
-            let type_name = { let o = super::Spec::read_u32(&mut r); let l = super::Spec::read_u32(&mut r); mem.read_str(o, l) };
+            if valid == 0 {
+                return None;
+            }
+            let type_name = {
+                let o = super::Spec::read_u32(&mut r);
+                let l = super::Spec::read_u32(&mut r);
+                mem.read_str(o, l)
+            };
             let fn_count = super::Spec::read_u32(&mut r) as usize;
             let mut field_names = Vec::with_capacity(fn_count);
             for _ in 0..fn_count {
-                let o = super::Spec::read_u32(&mut r); let l = super::Spec::read_u32(&mut r);
-                field_names.push(if o == u32::MAX { None } else { Some(mem.read_str(o, l)) });
+                let o = super::Spec::read_u32(&mut r);
+                let l = super::Spec::read_u32(&mut r);
+                field_names.push(if o == u32::MAX {
+                    None
+                } else {
+                    Some(mem.read_str(o, l))
+                });
             }
-            let constructor = { let o = super::Spec::read_u32(&mut r); let l = super::Spec::read_u32(&mut r); mem.read_str(o, l) };
+            let constructor = {
+                let o = super::Spec::read_u32(&mut r);
+                let l = super::Spec::read_u32(&mut r);
+                mem.read_str(o, l)
+            };
             let kind = super::Spec::u8_to_record_lit_kind(super::Spec::read_u8(&mut r));
             let tags_len = super::Spec::read_u32(&mut r) as usize;
             let field_tags = r[..tags_len].to_vec();
-            Some(RecordLitInfo { type_name, field_names, constructor, kind, field_tags })
+            Some(RecordLitInfo {
+                type_name,
+                field_names,
+                constructor,
+                kind,
+                field_tags,
+            })
         } else {
             self.record_lit_infos[idx].clone()
         }
@@ -495,18 +567,26 @@ impl DataFlowGraph {
     pub fn select_info_at(&self, idx: usize) -> Option<SelectInfo> {
         if let Some(ref mem) = self.mem {
             let off = self.select_info_offsets.get(idx).copied()?;
-            if off == u32::MAX { return None; }
+            if off == u32::MAX {
+                return None;
+            }
             let section = mem.section(SectionKind::SelectInfos);
             let mut r = &section[off as usize..];
             let valid = super::Spec::read_u8(&mut r);
-            if valid == 0 { return None; }
+            if valid == 0 {
+                return None;
+            }
             let branch_count = super::Spec::read_u32(&mut r) as usize;
             let mut branches = Vec::with_capacity(branch_count);
             for _ in 0..branch_count {
                 let subgraph_id = SubGraphId(super::Spec::read_u32(&mut r));
                 let event_kind = super::Spec::u8_to_event_kind(super::Spec::read_u8(&mut r));
                 let event_source_node = NodeId(super::Spec::read_u32(&mut r));
-                branches.push(SelectBranch { subgraph_id, event_kind, event_source_node });
+                branches.push(SelectBranch {
+                    subgraph_id,
+                    event_kind,
+                    event_source_node,
+                });
             }
             Some(SelectInfo { branches })
         } else {
@@ -518,16 +598,25 @@ impl DataFlowGraph {
     pub fn trait_construct_info_at(&self, idx: usize) -> Option<TraitConstructInfo> {
         if let Some(ref mem) = self.mem {
             let off = self.trait_construct_info_offsets.get(idx).copied()?;
-            if off == u32::MAX { return None; }
+            if off == u32::MAX {
+                return None;
+            }
             let section = mem.section(SectionKind::TraitConstructInfos);
             let mut r = &section[off as usize..];
             let valid = super::Spec::read_u8(&mut r);
-            if valid == 0 { return None; }
-            let trait_name = { let o = super::Spec::read_u32(&mut r); let l = super::Spec::read_u32(&mut r); mem.read_str(o, l) };
+            if valid == 0 {
+                return None;
+            }
+            let trait_name = {
+                let o = super::Spec::read_u32(&mut r);
+                let l = super::Spec::read_u32(&mut r);
+                mem.read_str(o, l)
+            };
             let mn_count = super::Spec::read_u32(&mut r) as usize;
             let mut method_names = Vec::with_capacity(mn_count);
             for _ in 0..mn_count {
-                let o = super::Spec::read_u32(&mut r); let l = super::Spec::read_u32(&mut r);
+                let o = super::Spec::read_u32(&mut r);
+                let l = super::Spec::read_u32(&mut r);
                 method_names.push(mem.read_str(o, l));
             }
             let m_count = super::Spec::read_u32(&mut r) as usize;
@@ -537,7 +626,11 @@ impl DataFlowGraph {
                 buf.copy_from_slice(super::Spec::read_bytes(&mut r, 8));
                 methods.push(super::Spec::bytes_to_trait_method_entry(&buf));
             }
-            Some(TraitConstructInfo { trait_name, method_names, methods })
+            Some(TraitConstructInfo {
+                trait_name,
+                method_names,
+                methods,
+            })
         } else {
             self.trait_construct_infos[idx].clone()
         }
@@ -547,15 +640,20 @@ impl DataFlowGraph {
     pub fn record_extend_info_at(&self, idx: usize) -> Option<RecordExtendInfo> {
         if let Some(ref mem) = self.mem {
             let off = self.record_extend_info_offsets.get(idx).copied()?;
-            if off == u32::MAX { return None; }
+            if off == u32::MAX {
+                return None;
+            }
             let section = mem.section(SectionKind::RecordExtendInfos);
             let mut r = &section[off as usize..];
             let valid = super::Spec::read_u8(&mut r);
-            if valid == 0 { return None; }
+            if valid == 0 {
+                return None;
+            }
             let un_count = super::Spec::read_u32(&mut r) as usize;
             let mut update_names = Vec::with_capacity(un_count);
             for _ in 0..un_count {
-                let o = super::Spec::read_u32(&mut r); let l = super::Spec::read_u32(&mut r);
+                let o = super::Spec::read_u32(&mut r);
+                let l = super::Spec::read_u32(&mut r);
                 update_names.push(mem.read_str(o, l));
             }
             Some(RecordExtendInfo { update_names })

@@ -60,12 +60,18 @@ fn debug_ast(source: &str) {
             print!("{}", output);
         }
         Err(err) => {
-            eprintln!("Parse error at {}:{}: {}", err.line, err.column, err.message);
+            eprintln!(
+                "Parse error at {}:{}: {}",
+                err.line, err.column, err.message
+            );
             process::exit(1);
         }
     }
     for err in parser.errors() {
-        eprintln!("Warning: parse error at {}:{}: {}", err.line, err.column, err.message);
+        eprintln!(
+            "Warning: parse error at {}:{}: {}",
+            err.line, err.column, err.message
+        );
     }
 }
 
@@ -82,7 +88,10 @@ fn debug_emit_c(source: &str) {
         Ok(module) => {
             if !parser.errors().is_empty() {
                 for err in parser.errors() {
-                    eprintln!("Error: parse error at {}:{}: {}", err.line, err.column, err.message);
+                    eprintln!(
+                        "Error: parse error at {}:{}: {}",
+                        err.line, err.column, err.message
+                    );
                 }
                 process::exit(1);
             }
@@ -95,7 +104,10 @@ fn debug_emit_c(source: &str) {
             }
         }
         Err(err) => {
-            eprintln!("Parse error at {}:{}: {}", err.line, err.column, err.message);
+            eprintln!(
+                "Parse error at {}:{}: {}",
+                err.line, err.column, err.message
+            );
             process::exit(1);
         }
     }

@@ -1,9 +1,10 @@
 import backend.Llvm
-import syntax.Ast
 import sema.Semares
-import sema.Data
+import sema.Semares.{SemaRes}
+import sema.Data.{Ctor}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena, fn_parts}
+import types.Ty.{Ty, TI64}
 import std.collections.Map
 import backend.Target.{current_function, current_module, target_data}
 import backend.layout.Aggregate.{adt_ctor_layout, load_at, nullable_layout}
@@ -88,7 +89,12 @@ pub fun nullable_unbox_val(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64
 
 // Same-named constructors can have different tags and field types. Prefer the result type from semantic analysis.
 pub fun value_ctor_def(a: TypeArena, s: SemaRes, result_h: u32, name: str): Ctor? {
-    match record_name_of(a, result_h) {
+    val resolved = Arena.resolve(a, result_h)
+    val value_h = match Arena.get(a, resolved) {
+        TFn(_) => fn_parts(a, resolved).ret
+        _ => resolved
+    }
+    match record_name_of(a, value_h) {
         null => {}
         type_name => {
             val idx = Semares.adt_ctor_index(s, type_name, name)

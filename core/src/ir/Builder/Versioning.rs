@@ -41,7 +41,10 @@ use rustc_hash::FxHashMap;
 /// arbitrary effects). They become the "epoch" for subsequent reads.
 fn is_epoch_setter(node: Node) -> bool {
     is_launch_kind(node.kind)
-        || matches!(effect_class(node.compute_fn), EffectClass::Ffi | EffectClass::Async | EffectClass::Runtime)
+        || matches!(
+            effect_class(node.compute_fn),
+            EffectClass::Ffi | EffectClass::Async | EffectClass::Runtime
+        )
 }
 
 /// One pending loop-body fixup: an aliased read inside a LoopBody (or nested
@@ -103,9 +106,8 @@ impl IrBuilder<'_> {
         in_loop: Option<((u32, u32), NodeId)>,
     ) -> bool {
         let (start, end) = self.graph.subgraphs[sg_id.0 as usize].node_range;
-        let mut children: Vec<(u32, u32)> = self.graph.subgraphs[sg_id.0 as usize]
-            .nested_ranges
-            .clone();
+        let mut children: Vec<(u32, u32)> =
+            self.graph.subgraphs[sg_id.0 as usize].nested_ranges.clone();
         children.sort_unstable();
         let mut saw_effect = false;
         let mut ci = 0usize; // next child index
@@ -128,7 +130,8 @@ impl IrBuilder<'_> {
                             .loop_parent_sg
                             .and_then(|p| {
                                 let psg = &self.graph.subgraphs[p.0 as usize];
-                                psg.cond_node.map(|c| (psg.node_range.0 .0, psg.node_range.1 .0, c))
+                                psg.cond_node
+                                    .map(|c| (psg.node_range.0 .0, psg.node_range.1 .0, c))
                             })
                             .map(|(ls, le, cond)| ((ls, le), cond))
                     } else {
@@ -144,7 +147,8 @@ impl IrBuilder<'_> {
                     // own Gate/launch-Call (an epoch setter) is scanned.
                     let saved_versions = state.versions.clone();
                     let saved_epoch = state.epoch;
-                    let child_saw = self.scan_subgraph(child_id, range_to_sg, state, fixups, child_in_loop);
+                    let child_saw =
+                        self.scan_subgraph(child_id, range_to_sg, state, fixups, child_in_loop);
                     state.versions = saved_versions;
                     state.epoch = saved_epoch;
                     state.last_exited_end = state.last_exited_end.max(ce);
@@ -159,7 +163,8 @@ impl IrBuilder<'_> {
                             .loop_parent_sg
                             .and_then(|p| {
                                 let psg = &self.graph.subgraphs[p.0 as usize];
-                                psg.cond_node.map(|c| (psg.node_range.0 .0, psg.node_range.1 .0, c))
+                                psg.cond_node
+                                    .map(|c| (psg.node_range.0 .0, psg.node_range.1 .0, c))
                             });
                         if let Some((ls, le, cond)) = loop_info {
                             let mut i = 0;
@@ -185,7 +190,11 @@ impl IrBuilder<'_> {
             let node = self.graph.nodes[idx];
             let cf = node.compute_fn;
             if is_versioned_read_cf(cf) {
-                let root = self.graph.inputs_pool.get(node.inputs_offset, node.input_count)[0].0;
+                let root = self
+                    .graph
+                    .inputs_pool
+                    .get(node.inputs_offset, node.input_count)[0]
+                    .0;
                 let mut vers = state.versions.get(&root).copied();
                 // Collapse a stale version (pointing into an exited child
                 // range) up to the epoch if one exists.
@@ -214,7 +223,11 @@ impl IrBuilder<'_> {
                     });
                 }
             } else if is_versioned_write_cf(cf) {
-                let root = self.graph.inputs_pool.get(node.inputs_offset, node.input_count)[0].0;
+                let root = self
+                    .graph
+                    .inputs_pool
+                    .get(node.inputs_offset, node.input_count)[0]
+                    .0;
                 let mut vers = state.versions.get(&root).copied();
                 if vers.is_some_and(|v| v < state.last_exited_end) {
                     vers = state.epoch.or(vers);
@@ -235,14 +248,11 @@ impl IrBuilder<'_> {
                 // the same-frame Gate/Call that actually orders later reads.
                 if state.last_exited_end > 0 {
                     let e = pos;
-                    state
-                        .versions
-                        .values_mut()
-                        .for_each(|v| {
-                            if *v < state.last_exited_end {
-                                *v = e;
-                            }
-                        });
+                    state.versions.values_mut().for_each(|v| {
+                        if *v < state.last_exited_end {
+                            *v = e;
+                        }
+                    });
                 }
                 state.epoch = Some(pos);
                 saw_effect = true;
@@ -257,8 +267,11 @@ impl IrBuilder<'_> {
     fn append_version_inputs(&mut self, node: NodeId, candidates: &[u32]) -> Vec<usize> {
         let idx = node.0 as usize;
         let n = self.graph.nodes[idx];
-        let existing: Vec<NodeId> =
-            self.graph.inputs_pool.get(n.inputs_offset, n.input_count).to_vec();
+        let existing: Vec<NodeId> = self
+            .graph
+            .inputs_pool
+            .get(n.inputs_offset, n.input_count)
+            .to_vec();
         let mut new_inputs = existing.clone();
         let mut positions = Vec::new();
         for &c in candidates {

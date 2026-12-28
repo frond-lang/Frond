@@ -1,4 +1,5 @@
-import syntax.Ast
+import syntax.Ast.{AstArena}
+import types.Arena
 import types.Arena.{TypeArena, async_value, display, resolve}
 import sema.Semares.{SemaRes}
 import sema.Ictx.{ICtx}

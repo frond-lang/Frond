@@ -2,9 +2,9 @@
 // Arena — type allocator + unify/occurs/resolve.
 // =========================================================================
 
+use super::Display::TypeDisplay;
 use super::Tag::*;
 use super::Ty::*;
-use super::Display::TypeDisplay;
 
 /// Arena-based `Type` allocator: manages type slots, structural details, type variables,
 /// and kind variables.
@@ -121,23 +121,30 @@ impl TypeArena {
         self.make(Type::ForeignFn(id))
     }
     pub fn make_array(&mut self, elem: TypeHandle, size: Option<u64>) -> TypeHandle {
-        let id = self.make_detail(TypeDetail::Array { elem, size, fixed_length: false });
+        let id = self.make_detail(TypeDetail::Array {
+            elem,
+            size,
+            fixed_length: false,
+        });
         self.make(Type::Array(id))
     }
     pub fn make_fixed_array(&mut self, elem: TypeHandle, size: Option<u64>) -> TypeHandle {
-        let id = self.make_detail(TypeDetail::Array { elem, size, fixed_length: size.is_some() });
+        let id = self.make_detail(TypeDetail::Array {
+            elem,
+            size,
+            fixed_length: size.is_some(),
+        });
         self.make(Type::Array(id))
     }
     pub fn make_ref(&mut self, inner: TypeHandle, is_raw: bool) -> TypeHandle {
         let id = self.make_detail(TypeDetail::Ref { inner, is_raw });
         self.make(Type::Ref(id))
     }
-    pub fn make_fn(
-        &mut self,
-        params: Box<[TypeHandle]>,
-        return_type: TypeHandle,
-    ) -> TypeHandle {
-        let id = self.make_detail(TypeDetail::Fn { params, return_type });
+    pub fn make_fn(&mut self, params: Box<[TypeHandle]>, return_type: TypeHandle) -> TypeHandle {
+        let id = self.make_detail(TypeDetail::Fn {
+            params,
+            return_type,
+        });
         self.make(Type::Fn(id))
     }
     pub fn make_nullable(&mut self, inner: TypeHandle) -> TypeHandle {
@@ -151,27 +158,15 @@ impl TypeArena {
         let id = self.make_detail(TypeDetail::Nullable { inner });
         self.make(Type::Nullable(id))
     }
-    pub fn make_adt(
-        &mut self,
-        name: Box<str>,
-        type_args: Box<[TypeHandle]>,
-    ) -> TypeHandle {
+    pub fn make_adt(&mut self, name: Box<str>, type_args: Box<[TypeHandle]>) -> TypeHandle {
         let id = self.make_detail(TypeDetail::Adt { name, type_args });
         self.make(Type::Adt(id))
     }
-    pub fn make_record(
-        &mut self,
-        fields: Box<[FieldType]>,
-        name: Option<Box<str>>,
-    ) -> TypeHandle {
+    pub fn make_record(&mut self, fields: Box<[FieldType]>, name: Option<Box<str>>) -> TypeHandle {
         let id = self.make_detail(TypeDetail::Record { fields, name });
         self.make(Type::Record(id))
     }
-    pub fn make_trait(
-        &mut self,
-        name: Box<str>,
-        type_args: Box<[TypeHandle]>,
-    ) -> TypeHandle {
+    pub fn make_trait(&mut self, name: Box<str>, type_args: Box<[TypeHandle]>) -> TypeHandle {
         let id = self.make_detail(TypeDetail::Trait { name, type_args });
         self.make(Type::Trait(id))
     }
@@ -190,11 +185,7 @@ impl TypeArena {
         let id = self.make_detail(TypeDetail::ModuleRef { path, env });
         self.make(Type::ModuleRef(id))
     }
-    pub fn make_generic(
-        &mut self,
-        name: Box<str>,
-        args: Box<[TypeHandle]>,
-    ) -> TypeHandle {
+    pub fn make_generic(&mut self, name: Box<str>, args: Box<[TypeHandle]>) -> TypeHandle {
         let id = self.make_detail(TypeDetail::Generic { name, args });
         self.make(Type::Generic(id))
     }
@@ -321,7 +312,10 @@ impl TypeArena {
     #[inline]
     pub fn fn_parts(&self, h: TypeHandle) -> (&[TypeHandle], TypeHandle) {
         match self.detail(self.detail_id_of(self.get(h))) {
-            TypeDetail::Fn { params, return_type } => (params.as_ref(), *return_type),
+            TypeDetail::Fn {
+                params,
+                return_type,
+            } => (params.as_ref(), *return_type),
             _ => unreachable!(),
         }
     }
@@ -532,8 +526,14 @@ impl TypeArena {
                 Ok(())
             }
             (
-                SemKind::Arrow { param: p1, result: r1 },
-                SemKind::Arrow { param: p2, result: r2 },
+                SemKind::Arrow {
+                    param: p1,
+                    result: r1,
+                },
+                SemKind::Arrow {
+                    param: p2,
+                    result: r2,
+                },
             ) => {
                 self.unify_kind(p1, p2)?;
                 self.unify_kind(r1, r2)
@@ -580,7 +580,10 @@ impl TypeArena {
                 let arg_kind_resolved = self.resolve_kind(arg_kinds[0].clone());
                 let param_resolved = self.resolve_kind((**param).clone());
                 if param_resolved != arg_kind_resolved {
-                    if self.unify_kind(&param_resolved, &arg_kind_resolved).is_err() {
+                    if self
+                        .unify_kind(&param_resolved, &arg_kind_resolved)
+                        .is_err()
+                    {
                         return Err(format!(
                             "kind mismatch: expected argument of kind {:?}, found {:?}",
                             param_resolved, arg_kind_resolved
@@ -654,8 +657,7 @@ impl TypeArena {
             Type::TypeVar(idx) => idx == var_idx,
             Type::Fn(_) => {
                 let (params, return_type) = self.fn_parts(ty);
-                params.iter().any(|&p| self.occurs(var_idx, p))
-                    || self.occurs(var_idx, return_type)
+                params.iter().any(|&p| self.occurs(var_idx, p)) || self.occurs(var_idx, return_type)
             }
             Type::Record(_) => self
                 .record_fields(ty)
@@ -800,8 +802,11 @@ impl TypeArena {
                 if fa.len() != fb.len() {
                     return Err(UnifyError::TypeMismatch);
                 }
-                let pairs: Vec<(TypeHandle, TypeHandle)> =
-                    fa.iter().zip(fb.iter()).map(|(x, y)| (x.ty, y.ty)).collect();
+                let pairs: Vec<(TypeHandle, TypeHandle)> = fa
+                    .iter()
+                    .zip(fb.iter())
+                    .map(|(x, y)| (x.ty, y.ty))
+                    .collect();
                 for (x, y) in pairs {
                     self.unify(x, y)?;
                 }
@@ -823,7 +828,9 @@ impl TypeArena {
 
             (Type::Adt(_), Type::Adt(_)) => self.unify_named_args(a, b, Self::adt_parts),
 
-            (Type::Generic(_), Type::Generic(_)) => self.unify_named_args(a, b, Self::generic_parts),
+            (Type::Generic(_), Type::Generic(_)) => {
+                self.unify_named_args(a, b, Self::generic_parts)
+            }
 
             (Type::Trait(_), Type::Trait(_)) => self.unify_named_args(a, b, Self::trait_parts),
 
@@ -881,9 +888,7 @@ impl TypeArena {
             (Type::Async(_), Type::Async(_)) => {
                 self.unify(self.async_value(a), self.async_value(b))
             }
-            (Type::Lazy(_), Type::Lazy(_)) => {
-                self.unify(self.lazy_value(a), self.lazy_value(b))
-            }
+            (Type::Lazy(_), Type::Lazy(_)) => self.unify(self.lazy_value(a), self.lazy_value(b)),
             (Type::Atomic(_), Type::Atomic(_)) => {
                 self.unify(self.atomic_elem(a), self.atomic_elem(b))
             }
@@ -936,9 +941,16 @@ impl TypeArena {
         if t.is_scalar()
             || matches!(
                 t,
-                Type::Str | Type::Null | Type::Void | Type::Throw(_) | Type::Channel(_)
-                    | Type::Async(_) | Type::Lazy(_) | Type::Atomic(_)
-                    | Type::Sender(_) | Type::Receiver(_)
+                Type::Str
+                    | Type::Null
+                    | Type::Void
+                    | Type::Throw(_)
+                    | Type::Channel(_)
+                    | Type::Async(_)
+                    | Type::Lazy(_)
+                    | Type::Atomic(_)
+                    | Type::Sender(_)
+                    | Type::Receiver(_)
             )
         {
             return Some(t.source_name());

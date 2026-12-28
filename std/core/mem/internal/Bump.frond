@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_load, raw_store}
+import runtime.abi.target.Core.Raw.{raw_load, raw_store}
 
 // Caller supplies a valid [next, end) pair. A failed request leaves both
 // words untouched. Refill and page ownership belong to the caller.

@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_trap}
+import runtime.abi.target.Core.Raw.{raw_trap}
 import std.core.mem.internal.Arena.{arena_alloc, arena_reset, arena_size}
 import std.core.mem.internal.Storage.{zeroed}
 

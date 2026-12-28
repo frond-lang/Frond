@@ -1,10 +1,10 @@
 import backend.Llvm
 import backend.Target.{set_local_tls, target_data}
 import backend.runtime.Tracing.{uses_concurrency}
-import syntax.Ast
-import sema.Semares
+import syntax.Ast.{AstArena, ModuleAst, Decl, ExprN, Se, Spn, Ss, St, StmtN}
+import sema.Semares.{SemaRes}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
 import std.core.types.Str
 import std.collections.List
 import std.collections.Map
@@ -13,9 +13,9 @@ import backend.layout.Scalar.{ty_kind}
 import backend.layout.Types.{llty_for_h}
 import backend.lower.Literals.{int_digits, int_radix}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Store the lookup result in gv_ptr and gv_key so callers can read the slot and its type.
-var restricted_globals: bool = false
 var gv_ptr: u64 = 0
 var gv_key: str = ""
 
@@ -55,7 +55,6 @@ pub fun save_compiler_globals(lib: Lib, b: u64, save: bool): Throw<void, FfiErro
 
 pub fun collect_gvars(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     cache: Map<str, u64>, mods: List<ModuleAst>, runtime: bool): Throw<void, FfiError> {
-    restricted_globals = runtime
     gvar_n = 0
     gvar_keys = List.empty<str>()
     compiler_slots = List.empty<u64>()
@@ -96,23 +95,7 @@ pub fun collect_gvars(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
         }
         mi = mi + 1
     }
-    if runtime {
-        val keys = s.import_alias_targets.keys()
-        var i: usize = 0
-        while i < keys.len() {
-            val key = keys[i]
-            val owner = s.import_alias_targets.get(key) ?? ""
-            if gvar_slots.has(owner) {
-                gvar_slots.set(key, gvar_slots.get(owner) ?? 0u64)
-                gvar_tys.set(key, gvar_tys.get(owner) ?? 0u32)
-                if heap_state_field_indices.has(owner) {
-                    heap_state_field_indices.set(key, heap_state_field_indices.get(owner) ?? 0u64)
-                }
-            }
-            i = i + 1
-        }
-        finish_heap_state(lib, ctx, module)?
-    }
+    if runtime { finish_heap_state(lib, ctx, module)? }
     Ok(void)
 }
 
@@ -216,7 +199,13 @@ fun collect_one_gvar(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
     var th = 0u32
     match ta {
         null => {}
-        t0 => { th = type_repr_h(a, s, m.arena, t0 ?? 0) }
+        t0 => {
+            // An annotation can use aliases local to the declaring module.
+            val previous = s.current_module_name
+            s.current_module_name = m.name
+            th = type_repr_h(a, s, m.arena, t0 ?? 0)
+            s.current_module_name = previous
+        }
     }
     val key = "{m.name}\u{0}{name}"
     if gvar_slots.get(key) == null {
@@ -259,30 +248,19 @@ fun collect_one_gvar(lib: Lib, ctx: u64, module: u64, a: TypeArena, s: SemaRes,
         if th != 0 {
             gvar_tys.set(key, th)
         }
-        if !runtime && gvar_slots.get(name) == null {
-            gvar_slots.set(name, g)
-            if th != 0 {
-                gvar_tys.set(name, th)
-            }
-        }
     }
     Ok(void)
 }
 
-pub fun find_gvar(mname: str, name: str): bool {
-    gv_key = "{mname}\u{0}{name}"
+// Aliases must resolve to the declaration's slot and inferred type together.
+// A matching spelling in another module does not create a binding here.
+pub fun find_gvar(s: SemaRes, mname: str, name: str): bool {
+    val local = "{mname}\u{0}{name}"
+    gv_key = s.import_alias_targets.get(local) ?? local
     match gvar_slots.get(gv_key) {
-        null => {
-            if restricted_globals { return false }
-            gv_key = name
-            match gvar_slots.get(name) {
-                null => { return false }
-                g1 => { gv_ptr = g1 ?? 0 }
-            }
-        }
-        g0 => { gv_ptr = g0 ?? 0 }
+        null => false,
+        slot => { gv_ptr = slot ?? 0; true }
     }
-    true
 }
 
 pub fun global_slot(key: str): u64? { gvar_slots.get(key) }

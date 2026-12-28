@@ -1,8 +1,8 @@
-import builtin.socket.Raw.{raw_os_setsockopt}
-import builtin.socket.Raw.{raw_os_errno_location, raw_os_poll, raw_os_getsockopt}
-import builtin.process.Raw.{raw_os_close, raw_os_fcntl}
-import builtin.address.Raw.{raw_load, raw_load32, raw_store, raw_store32}
-import builtin.thread.Raw.{raw_darwin}
+import runtime.abi.target.Platform.Raw.{raw_os_setsockopt}
+import runtime.abi.target.Platform.Raw.{raw_os_errno_location, raw_os_poll, raw_os_getsockopt}
+import runtime.abi.target.Platform.Raw.{raw_os_close, raw_os_fcntl}
+import runtime.abi.target.Core.Raw.{raw_load, raw_load32, raw_store, raw_store32}
+import runtime.abi.target.Platform.Raw.{raw_darwin}
 
 fun net_start(): bool { true }
 fun net_end(): void {}

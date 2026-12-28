@@ -4,8 +4,16 @@
 
 import std.collections.List
 import std.core.hash.Hash
-import types.Ty.{is_atomic_unit, ty_eq, ty_name}
-import types.Ty.{from_type_name, kind_eq}
+import types.Ty as Module
+import types.Ty.{
+    FT, TMS, Ty, Detail, SemKind, TV, UnifyErr, U2, U2O, U2B, FU, SU, SM, SB, TBool, TChar, TI8,
+    TI16, TI32, TI64, TI128, TU8, TU16, TU32, TU64, TU128, TIsize, TUsize, TF16, TF32, TF64, TF128,
+    TStr, TNull, TVoid, TLib, TThrow, TChannel, TAsync, TLazy, TAtomic, TSender, TReceiver,
+    TForeignFn, TTimer, TFn, TTrait, TTraitObject, TModuleRef, TNever, TTypeVar, TUnknown, DThrow,
+    DChannel, DAsync, DLazy, DAtomic, DSender, DReceiver, DForeignFn, DArray, DRef, DFn, DNullable,
+    DAdt, DRecord, DTrait, DTraitObject, DModuleRef, DGeneric, SKStar, SKArrow, SKVar, TypeMismatch,
+    OccursCheckFailed, kind_eq, ty_name, is_atomic_unit, ty_eq, from_type_name
+}
 
 pub type TypeArena = TypeArena(
     pub types: List<Ty>,
@@ -133,17 +141,17 @@ pub fun make_foreign_fn(a: TypeArena, ret: u32): u32 {
 
 pub fun make_array(a: TypeArena, elem: u32, size: i64?): u32 {
     val id = make_detail(a, DArray(elem, size, false))
-    make(a, TArray(id))
+    make(a, Module.TArray(id))
 }
 
 pub fun make_fixed_array(a: TypeArena, elem: u32, size: i64?): u32 {
     val id = make_detail(a, DArray(elem, size, size != null))
-    make(a, TArray(id))
+    make(a, Module.TArray(id))
 }
 
 pub fun make_ref(a: TypeArena, inner: u32, is_raw: bool): u32 {
     val id = make_detail(a, DRef(inner, is_raw))
-    make(a, TRef(id))
+    make(a, Module.TRef(id))
 }
 
 pub fun make_fn(a: TypeArena, params: u32[], return_type: u32): u32 {
@@ -155,10 +163,10 @@ pub fun make_fn(a: TypeArena, params: u32[], return_type: u32): u32 {
 pub fun make_nullable(a: TypeArena, inner: u32): u32 {
     val resolved = resolve(a, inner)
     match get(a, resolved) {
-        TNullable(_) => resolved
+        Module.TNullable(_) => resolved
         _ => {
             val id = make_detail(a, DNullable(resolved))
-            make(a, TNullable(id))
+            make(a, Module.TNullable(id))
         }
     }
 }
@@ -219,9 +227,9 @@ fun make_named(a: TypeArena, name: str, args: u32[], generic: bool): u32 {
         }
     }
     val h = if generic {
-        append_type(a, TGeneric(make_detail(a, DGeneric(name, args))))
+        append_type(a, Module.TGeneric(make_detail(a, DGeneric(name, args))))
     } else {
-        append_type(a, TAdt(make_detail(a, DAdt(name, args))))
+        append_type(a, Module.TAdt(make_detail(a, DAdt(name, args))))
     }
     if a.named_types.len() > 0 && h != 0 {
         a.named_types[pos] = (hash << 32u64) | (h as u64)
@@ -237,7 +245,7 @@ pub fun make_adt(a: TypeArena, name: str, type_args: u32[]): u32 {
 
 pub fun make_record(a: TypeArena, fields: FT[], name: str?): u32 {
     val id = make_detail(a, DRecord(fields, name))
-    make(a, TRecord(id))
+    make(a, Module.TRecord(id))
 }
 
 pub fun make_trait(a: TypeArena, name: str, type_args: u32[]): u32 {
@@ -275,16 +283,16 @@ fun detail_id_of(t: Ty): u32 {
         TSender(id) => id
         TReceiver(id) => id
         TForeignFn(id) => id
-        TArray(id) => id
-        TRef(id) => id
+        Module.TArray(id) => id
+        Module.TRef(id) => id
         TFn(id) => id
-        TNullable(id) => id
-        TAdt(id) => id
-        TRecord(id) => id
+        Module.TNullable(id) => id
+        Module.TAdt(id) => id
+        Module.TRecord(id) => id
         TTrait(id) => id
         TTraitObject(id) => id
         TModuleRef(id) => id
-        TGeneric(id) => id
+        Module.TGeneric(id) => id
         _ => 0
     }
 }
@@ -668,7 +676,7 @@ pub fun occurs(a: TypeArena, var_idx: u32, ty: u32): bool {
             }
             found || occurs(a, var_idx, ps.ret)
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fs = record_fields(a, ty)
             var found = false
             var i: usize = 0
@@ -680,12 +688,12 @@ pub fun occurs(a: TypeArena, var_idx: u32, ty: u32): bool {
             }
             found
         },
-        TNullable(_) => occurs(a, var_idx, nullable_inner(a, ty))
-        TRef(_) => {
+        Module.TNullable(_) => occurs(a, var_idx, nullable_inner(a, ty))
+        Module.TRef(_) => {
             val p = ref_parts(a, ty)
             occurs(a, var_idx, p.a)
         },
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val p = adt_parts(a, ty)
             var found = false
             var i: usize = 0
@@ -708,7 +716,7 @@ pub fun occurs(a: TypeArena, var_idx: u32, ty: u32): bool {
         TSender(_) => occurs(a, var_idx, sender_elem(a, ty))
         TReceiver(_) => occurs(a, var_idx, receiver_elem(a, ty))
         TForeignFn(_) => occurs(a, var_idx, foreign_fn_ret(a, ty))
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             val p = generic_parts(a, ty)
             var found = false
             var i: usize = 0
@@ -732,7 +740,7 @@ pub fun occurs(a: TypeArena, var_idx: u32, ty: u32): bool {
             }
             found
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             val p = array_parts(a, ty)
             occurs(a, var_idx, p.a)
         },
@@ -858,9 +866,9 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
                 _ => throw TypeMismatch
             }
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             match b_ty {
-                TRecord(_) => {
+                Module.TRecord(_) => {
                     val fa = record_fields(a, x)
                     val fb = record_fields(a, y)
                     if fa.len() != fb.len() {
@@ -876,15 +884,15 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
                 _ => throw TypeMismatch
             }
         },
-        TNullable(_) => {
+        Module.TNullable(_) => {
             match b_ty {
-                TNullable(_) => unify(a, nullable_inner(a, x), nullable_inner(a, y))
+                Module.TNullable(_) => unify(a, nullable_inner(a, x), nullable_inner(a, y))
                 _ => throw TypeMismatch
             }
         },
-        TRef(_) => {
+        Module.TRef(_) => {
             match b_ty {
-                TRef(_) => {
+                Module.TRef(_) => {
                     val ia = ref_parts(a, x)
                     val ib = ref_parts(a, y)
                     if ia.b != ib.b {
@@ -895,8 +903,8 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
                 _ => throw TypeMismatch
             }
         },
-        TAdt(_) => unify_named_args(a, x, y, "adt"),
-        TGeneric(_) => unify_named_args(a, x, y, "generic"),
+        Module.TAdt(_) => unify_named_args(a, x, y, "adt"),
+        Module.TGeneric(_) => unify_named_args(a, x, y, "generic"),
         TTrait(_) => {
             match b_ty {
                 TTrait(_) => unify_named_args(a, x, y, "trait"),
@@ -942,9 +950,9 @@ pub fun unify(a: TypeArena, t1: u32, t2: u32): Throw<void, UnifyErr> {
                 _ => throw TypeMismatch
             }
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             match b_ty {
-                TArray(_) => {
+                Module.TArray(_) => {
                     val ea = array_parts(a, x).a
                     val eb = array_parts(a, y).a
                     unify(a, ea, eb)
@@ -1053,7 +1061,7 @@ pub fun display(a: TypeArena, h: u32): str {
             val p = fn_parts(a, resolved)
             "(" + join_display(a, p.ps, ", ") + ") -> " + display(a, p.ret)
         },
-        TRecord(_) => {
+        Module.TRecord(_) => {
             val fs = record_fields(a, resolved)
             var out = "("
             var i: usize = 0
@@ -1070,12 +1078,12 @@ pub fun display(a: TypeArena, h: u32): str {
             }
             out + ")"
         },
-        TAdt(_) => {
+        Module.TAdt(_) => {
             val p = adt_parts(a, resolved)
             p.a + fmt_type_args(a, p.b)
         },
-        TNullable(_) => display(a, nullable_inner(a, resolved)) + "?"
-        TRef(_) => {
+        Module.TNullable(_) => display(a, nullable_inner(a, resolved)) + "?"
+        Module.TRef(_) => {
             val p = ref_parts(a, resolved)
             val prefix = if p.b {
                 "*"
@@ -1084,11 +1092,11 @@ pub fun display(a: TypeArena, h: u32): str {
             }
             prefix + display(a, p.a)
         },
-        TGeneric(_) => {
+        Module.TGeneric(_) => {
             val p = generic_parts(a, resolved)
             p.a + fmt_type_args(a, p.b)
         },
-        TArray(_) => {
+        Module.TArray(_) => {
             val p = array_parts(a, resolved)
             var out = display(a, p.a) + "["
             match p.b {

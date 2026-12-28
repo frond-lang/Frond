@@ -5,7 +5,7 @@
 // Round-trip guarantee: decode(encode(data)) == data.
 //
 // The inner loops are the C kernel __hex_encode/__hex_decode
-// (builtin/encoding/Raw.frond); this facade sizes the output and maps the
+// (runtime/abi/host/Kernel/Raw.frond); this facade sizes the output and maps the
 // kernel's -1 to null. decode passes the str straight to the kernel (the
 // FFI marshals it as a zero-copy view) -- no bytes() materialization.
 

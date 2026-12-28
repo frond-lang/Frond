@@ -90,37 +90,41 @@ impl<'a> InferContext<'a> {
     /// otherwise type constraints from different calls would clash (after the first call permanently binds a var, subsequent calls cannot unify).
     /// Non-polymorphic functions (signatures with no TypeVar) are returned as-is.
     pub(super) fn instantiate_fn_type(&mut self, fn_ty: TypeHandle) -> TypeHandle {
-    let resolved = self.arena.resolve(fn_ty);
-    // Collect all unbound TypeVar idxs in the function signature (collect_type_vars follows resolve;
-    // already-bound TypeVars are not collected).
-    let mut subst: FxHashMap<u32, TypeHandle> = FxHashMap::default();
-    if !matches!(self.arena.get(resolved), Type::Fn(_)) {
-        return resolved;
-    }
-    {
-        let (params, return_type) = self.arena.fn_parts(resolved);
-        for &p in params.iter() {
-            self.collect_type_vars(p, &mut subst);
+        let resolved = self.arena.resolve(fn_ty);
+        // Collect all unbound TypeVar idxs in the function signature (collect_type_vars follows resolve;
+        // already-bound TypeVars are not collected).
+        let mut subst: FxHashMap<u32, TypeHandle> = FxHashMap::default();
+        if !matches!(self.arena.get(resolved), Type::Fn(_)) {
+            return resolved;
         }
-        self.collect_type_vars(return_type, &mut subst);
+        {
+            let (params, return_type) = self.arena.fn_parts(resolved);
+            for &p in params.iter() {
+                self.collect_type_vars(p, &mut subst);
+            }
+            self.collect_type_vars(return_type, &mut subst);
+        }
+        if subst.is_empty() {
+            return resolved;
+        }
+        // Create a fresh non-rigid var for each idx (the collect_type_vars borrow has been released, so a mutable borrow is safe).
+        let indices: Vec<u32> = subst.keys().copied().collect();
+        for idx in indices {
+            let fresh = self.arena.fresh_type_var();
+            subst.insert(idx, fresh);
+        }
+        self.substitute_type(resolved, &subst)
     }
-    if subst.is_empty() {
-        return resolved;
-    }
-    // Create a fresh non-rigid var for each idx (the collect_type_vars borrow has been released, so a mutable borrow is safe).
-    let indices: Vec<u32> = subst.keys().copied().collect();
-    for idx in indices {
-        let fresh = self.arena.fresh_type_var();
-        subst.insert(idx, fresh);
-    }
-    self.substitute_type(resolved, &subst)
-}
 
     /// Type substitution: replaces the specified TypeVars (by idx) in a type with the bindings from the substitution table.
     ///
     /// Recursively traverses compound types, replacing matching TypeVars. Used to replace a formal parameter's rigid var
     /// with a fresh non-rigid var at the call site, so it can be bound by unification.
-    pub(super) fn substitute_type(&mut self, ty: TypeHandle, subst: &FxHashMap<u32, TypeHandle>) -> TypeHandle {
+    pub(super) fn substitute_type(
+        &mut self,
+        ty: TypeHandle,
+        subst: &FxHashMap<u32, TypeHandle>,
+    ) -> TypeHandle {
         let resolved = self.arena.resolve(ty);
         match self.arena.get(resolved) {
             Type::TypeVar(idx) => {
@@ -202,7 +206,8 @@ impl<'a> InferContext<'a> {
             }
             Type::TraitObject(_) => {
                 let (trait_name, method_sigs) = self.arena.trait_object_parts(resolved);
-                self.arena.make_trait_object(trait_name.into(), method_sigs.to_vec().into_boxed_slice())
+                self.arena
+                    .make_trait_object(trait_name.into(), method_sigs.to_vec().into_boxed_slice())
             }
             Type::Ref(_) => {
                 let (inner, is_raw) = self.arena.ref_parts(resolved);
@@ -452,5 +457,4 @@ impl<'a> InferContext<'a> {
     }
 
     // ── types_structurally_equal ──
-
 }

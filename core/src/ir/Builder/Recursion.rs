@@ -123,7 +123,8 @@ impl<'a> IrBuilder<'a> {
         //    v1 supports a single base_case: directly compile the return-value expression.
         //    For multiple base_cases, take the first one with a condition (`cond` guarantees
         //    only one holds).
-        let exit_expr = info.base_cases
+        let exit_expr = info
+            .base_cases
             .iter()
             .find(|(c, _)| c.is_some())
             .or_else(|| info.base_cases.first())
@@ -148,10 +149,7 @@ impl<'a> IrBuilder<'a> {
             GateBranches {
                 capture: false,
                 condition_input: cond_node,
-                branches: vec![
-                    (true, body_sg, Vec::new()),
-                    (false, exit_sg, exit_inputs),
-                ],
+                branches: vec![(true, body_sg, Vec::new()), (false, exit_sg, exit_inputs)],
             },
         );
 
@@ -383,10 +381,7 @@ impl<'a> IrBuilder<'a> {
             GateBranches {
                 capture: false,
                 condition_input: cond_root,
-                branches: vec![
-                    (true, body_sg, Vec::new()),
-                    (false, exit_sg, exit_inputs),
-                ],
+                branches: vec![(true, body_sg, Vec::new()), (false, exit_sg, exit_inputs)],
             },
         );
 
@@ -464,7 +459,7 @@ impl<'a> IrBuilder<'a> {
                     return_node: wrap,
                     has_suspend: false,
                     cancel_on_no_waiters: false,
-            arithmetic_error_return: false,
+                    arithmetic_error_return: false,
                     event_source_decls: Vec::new(),
                     defer_table: Vec::new(),
                     loop_kind: LoopKind::None,
@@ -491,12 +486,13 @@ impl<'a> IrBuilder<'a> {
     pub(super) fn build_tail_rec_cond(
         &mut self,
         base_cases: &[(Option<crate::ast::Ast::ExprId>, crate::ast::Ast::ExprId)],
-        rec_branches: &[(Option<crate::ast::Ast::ExprId>, Vec<crate::ast::Ast::ExprId>)],
+        rec_branches: &[(
+            Option<crate::ast::Ast::ExprId>,
+            Vec<crate::ast::Ast::ExprId>,
+        )],
     ) -> NodeId {
-        let base_conds: Vec<crate::ast::Ast::ExprId> = base_cases
-            .iter()
-            .filter_map(|(c, _)| *c)
-            .collect();
+        let base_conds: Vec<crate::ast::Ast::ExprId> =
+            base_cases.iter().filter_map(|(c, _)| *c).collect();
 
         if !base_conds.is_empty() {
             // cond = AND(NOT(base_cond_i)).
@@ -528,10 +524,8 @@ impl<'a> IrBuilder<'a> {
             // then some rec path always executes, so `cond` should be `Const(true)`, and the
             // rec/base split is dispatched by body_sg's internal Gate + Continue signal.
             let has_none_rec = rec_branches.iter().any(|(c, _)| c.is_none());
-            let rec_conds: Vec<crate::ast::Ast::ExprId> = rec_branches
-                .iter()
-                .filter_map(|(c, _)| *c)
-                .collect();
+            let rec_conds: Vec<crate::ast::Ast::ExprId> =
+                rec_branches.iter().filter_map(|(c, _)| *c).collect();
             if rec_conds.is_empty() || has_none_rec {
                 // No synthesizable ExprId condition, or a fallback rec branch exists
                 // (match/if-else tail recursion).
@@ -807,7 +801,7 @@ impl<'a> IrBuilder<'a> {
                 return_node: passthrough,
                 has_suspend: false,
                 cancel_on_no_waiters: false,
-            arithmetic_error_return: false,
+                arithmetic_error_return: false,
                 event_source_decls: Vec::new(),
                 defer_table: Vec::new(),
                 loop_kind: LoopKind::None,
@@ -817,8 +811,8 @@ impl<'a> IrBuilder<'a> {
                 iter_next_node: None,
                 upvalue_count: 0,
                 upvalue_outer_nodes: Vec::new(),
-            nested_ranges: Vec::new(),
-            reset_plan: None,
+                nested_ranges: Vec::new(),
+                reset_plan: None,
             });
             sg_id
         };
@@ -836,10 +830,7 @@ impl<'a> IrBuilder<'a> {
             GateBranches {
                 capture: false,
                 condition_input: cond_node,
-                branches: vec![
-                    (true, body_sg, Vec::new()),
-                    (false, result_sg, Vec::new()),
-                ],
+                branches: vec![(true, body_sg, Vec::new()), (false, result_sg, Vec::new())],
             },
         );
 
@@ -1044,7 +1035,7 @@ impl<'a> IrBuilder<'a> {
                 return_node: NodeId(sg_node_start),
                 has_suspend: false,
                 cancel_on_no_waiters: false,
-            arithmetic_error_return: false,
+                arithmetic_error_return: false,
                 event_source_decls: Vec::new(),
                 defer_table: Vec::new(),
                 loop_kind: LoopKind::None,
@@ -1056,7 +1047,7 @@ impl<'a> IrBuilder<'a> {
                 upvalue_outer_nodes: Vec::new(),
                 nested_ranges: Vec::new(),
                 reset_plan: None,
-                    });
+            });
             let prev_branch_sg = self.current_branch_sg;
             self.current_branch_sg = Some(state_sg);
 
@@ -1133,7 +1124,7 @@ impl<'a> IrBuilder<'a> {
             self.graph.set_gate_branches(
                 gate_node,
                 GateBranches {
-                capture: false,
+                    capture: false,
                     condition_input: cmp_eff,
                     branches: vec![
                         (true, state_sgs[i], Vec::new()),
@@ -1158,7 +1149,7 @@ impl<'a> IrBuilder<'a> {
                     return_node: gate_node,
                     has_suspend: false,
                     cancel_on_no_waiters: false,
-            arithmetic_error_return: false,
+                    arithmetic_error_return: false,
                     event_source_decls: Vec::new(),
                     defer_table: Vec::new(),
                     loop_kind: LoopKind::None,
@@ -1168,9 +1159,9 @@ impl<'a> IrBuilder<'a> {
                     iter_next_node: None,
                     upvalue_count: 0,
                     upvalue_outer_nodes: Vec::new(),
-                nested_ranges: Vec::new(),
-            reset_plan: None,
-            });
+                    nested_ranges: Vec::new(),
+                    reset_plan: None,
+                });
                 false_sg = wrap_sg;
             }
         }
@@ -1251,10 +1242,7 @@ impl<'a> IrBuilder<'a> {
             GateBranches {
                 capture: false,
                 condition_input: cond_node,
-                branches: vec![
-                    (true, body_sg, vec![]),
-                    (false, void_sg, vec![]),
-                ],
+                branches: vec![(true, body_sg, vec![]), (false, void_sg, vec![])],
             },
         );
 
@@ -1368,7 +1356,6 @@ impl<'a> IrBuilder<'a> {
         }
         sg_id
     }
-
 }
 
 /// L3' eligibility walker: the expr is pure and its free identifiers are all

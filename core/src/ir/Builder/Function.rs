@@ -11,12 +11,18 @@ impl<'a> IrBuilder<'a> {
         ) -> String {
             let mut current = sema.resolve_type_key_in(module_name, name);
             for _ in 0..32 {
-                let Some(index) = sema.type_def_idx(&current) else { break };
-                let Some(def) = sema.type_defs.get(&index) else { break };
+                let Some(index) = sema.type_def_idx(&current) else {
+                    break;
+                };
+                let Some(def) = sema.type_defs.get(&index) else {
+                    break;
+                };
                 if !matches!(def.kind, crate::sema::Sema::TypeDefKind::Alias) {
                     break;
                 }
-                let Some(next) = def.target_type_name.as_deref() else { break };
+                let Some(next) = def.target_type_name.as_deref() else {
+                    break;
+                };
                 if next == current {
                     break;
                 }
@@ -36,8 +42,12 @@ impl<'a> IrBuilder<'a> {
             if !visited.insert(current.clone()) {
                 continue;
             }
-            let Some(index) = self.sema.type_def_idx(&current) else { continue };
-            let Some(def) = self.sema.type_defs.get(&index) else { continue };
+            let Some(index) = self.sema.type_def_idx(&current) else {
+                continue;
+            };
+            let Some(def) = self.sema.type_defs.get(&index) else {
+                continue;
+            };
             pending.extend(def.bases.iter().map(|base| base.to_string()));
         }
         false
@@ -87,8 +97,7 @@ impl<'a> IrBuilder<'a> {
         match self.type_arena.get(self.type_arena.resolve(error_type)) {
             crate::sema::Sema::Type::Adt(_) => {
                 let (name, args) = self.type_arena.adt_parts(error_type);
-                args.is_empty()
-                    && self.arithmetic_error_target_is_compatible(name, module_name)
+                args.is_empty() && self.arithmetic_error_target_is_compatible(name, module_name)
             }
             _ => false,
         }
@@ -104,7 +113,9 @@ impl<'a> IrBuilder<'a> {
             // Strip exactly one async callable wrapper. A nested Async result
             // remains a task value and cannot carry this function's error.
             TypeRepr::Generic(name, args) if name.as_ref() == "Async" => {
-                let Some(inner) = args.first() else { return false };
+                let Some(inner) = args.first() else {
+                    return false;
+                };
                 inner
             }
             other => other,
@@ -125,11 +136,11 @@ impl<'a> IrBuilder<'a> {
         module: &crate::ast::Ast::Module<'_>,
         return_type: Option<crate::ast::Ast::TypeRef>,
     ) -> bool {
-        let Some(return_type) = return_type else { return false };
-        let repr = crate::sema::Sema::type_node_to_repr(
-            &module.arena.ty(return_type).node,
-            &module.arena,
-        );
+        let Some(return_type) = return_type else {
+            return false;
+        };
+        let repr =
+            crate::sema::Sema::type_node_to_repr(&module.arena.ty(return_type).node, &module.arena);
         self.type_repr_accepts_arithmetic_error(&repr, module.name)
     }
 
@@ -144,30 +155,32 @@ impl<'a> IrBuilder<'a> {
     /// (`"Type.method"`).
     /// `memo_pass` already makes the unique decision; a function has at most one strategy.
 
-/// AST-level check: does this return type node denote Throw (unfolding one Async layer)?
-/// Used for method/lambda bodies whose sema FuncSigInfo is not registered under a plain name.
-pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: Option<crate::ast::Ast::TypeRef>) -> bool {
-    let mut t = match rt {
-        Some(t) => t,
-        None => return false,
-    };
-    for _ in 0..2 {
-        match &arena.ty(t).node {
-            crate::ast::Ast::TypeNode::Generic { name, args }
-                if &**name == "Async" =>
-            {
-                match args.first() {
-                    Some(inner) => t = *inner,
-                    None => return false,
+    /// AST-level check: does this return type node denote Throw (unfolding one Async layer)?
+    /// Used for method/lambda bodies whose sema FuncSigInfo is not registered under a plain name.
+    pub(super) fn type_ref_returns_throw(
+        arena: &crate::ast::Ast::AstArena<'_>,
+        rt: Option<crate::ast::Ast::TypeRef>,
+    ) -> bool {
+        let mut t = match rt {
+            Some(t) => t,
+            None => return false,
+        };
+        for _ in 0..2 {
+            match &arena.ty(t).node {
+                crate::ast::Ast::TypeNode::Generic { name, args } if &**name == "Async" => {
+                    match args.first() {
+                        Some(inner) => t = *inner,
+                        None => return false,
+                    }
                 }
+                crate::ast::Ast::TypeNode::Generic { name, .. } if &**name == "Throw" => {
+                    return true
+                }
+                _ => return false,
             }
-            crate::ast::Ast::TypeNode::Generic { name, .. }
-                if &**name == "Throw" => return true,
-            _ => return false,
         }
+        false
     }
-    false
-}
 
     pub(super) fn lookup_memo_strategy(
         &self,
@@ -180,7 +193,10 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             None => name.to_string(),
         };
         let func_id = *report.call_graph.name_to_func.get(&mangled)?;
-        report.memo.candidates.iter()
+        report
+            .memo
+            .candidates
+            .iter()
             .find(|c| c.func == func_id)
             .map(|c| c.strategy.clone())
     }
@@ -346,9 +362,7 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 self.graph.converter_scope = prev;
                 r
             }
-            _ => {
-                self.compile_expr(body_expr)
-            }
+            _ => self.compile_expr(body_expr),
         };
         self.in_tail_position = prev_tail;
         self.fn_returns_throw = prev_fn_throw;
@@ -391,7 +405,9 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         // `cache_key.param_indices`).
         // The parameter nodes are the first `param_count` nodes of the subgraph
         // (`current_sg_start` is the start of the function subgraph).
-        let param_nodes: Vec<NodeId> = cache_key.param_indices.iter()
+        let param_nodes: Vec<NodeId> = cache_key
+            .param_indices
+            .iter()
             .map(|&idx| {
                 let node_id = self.current_sg_start + idx;
                 NodeId(node_id)
@@ -407,10 +423,13 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             inputs_offset: check_inputs,
             compute_fn: CF_MEMO_CHECK,
         });
-        self.graph.set_memo_info(memo_check_node, crate::ir::Ir::MemoInfo {
-            table_index,
-            param_count: memo_param_count,
-        });
+        self.graph.set_memo_info(
+            memo_check_node,
+            crate::ir::Ir::MemoInfo {
+                table_index,
+                param_count: memo_param_count,
+            },
+        );
 
         // 2. Extract the `hit` field from the record returned by `memo_check` (used as the Gate
         //    condition).
@@ -439,7 +458,8 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 inputs_offset: v_inputs,
                 compute_fn: CF_RECORD_FIELD_GET,
             });
-            self.graph.set_field_set_name(value_node, "value".to_string());
+            self.graph
+                .set_field_set_name(value_node, "value".to_string());
             self.current_sg_start = prev_sg_start;
             self.exit_scope();
             let node_end = self.graph.nodes.len() as u32;
@@ -464,7 +484,7 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 upvalue_count: 0,
                 upvalue_outer_nodes: Vec::new(),
                 nested_ranges: Vec::new(),
-            reset_plan: None,
+                reset_plan: None,
             });
             sg_id
         };
@@ -500,10 +520,13 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 inputs_offset: store_off,
                 compute_fn: CF_MEMO_STORE,
             });
-            self.graph.set_memo_info(store_node, crate::ir::Ir::MemoInfo {
-                table_index,
-                param_count: memo_param_count,
-            });
+            self.graph.set_memo_info(
+                store_node,
+                crate::ir::Ir::MemoInfo {
+                    table_index,
+                    param_count: memo_param_count,
+                },
+            );
             self.current_effect = prev_effect;
             self.current_sg_start = prev_sg_start;
             self.exit_scope();
@@ -518,7 +541,7 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 return_node: store_node,
                 has_suspend: false,
                 cancel_on_no_waiters: false,
-            arithmetic_error_return: false,
+                arithmetic_error_return: false,
                 event_source_decls: Vec::new(),
                 defer_table: Vec::new(),
                 loop_kind: crate::ir::Ir::LoopKind::None,
@@ -529,7 +552,7 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 upvalue_count: 0,
                 upvalue_outer_nodes: Vec::new(),
                 nested_ranges: Vec::new(),
-            reset_plan: None,
+                reset_plan: None,
             });
             sg_id
         };
@@ -550,10 +573,7 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             crate::ir::Ir::GateBranches {
                 capture: false,
                 condition_input: hit_node,
-                branches: vec![
-                    (true, hit_sg, vec![]),
-                    (false, miss_sg, vec![]),
-                ],
+                branches: vec![(true, hit_sg, vec![]), (false, miss_sg, vec![])],
             },
         );
         self.current_effect = prev_effect;
@@ -603,7 +623,10 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             Some(i) => self.builtin_modules[i],
         };
         let is_async = module.find_function(name).is_some_and(|d| {
-            matches!(&d.node, crate::ast::Ast::Decl::FunDecl { is_async: true, .. })
+            matches!(
+                &d.node,
+                crate::ast::Ast::Decl::FunDecl { is_async: true, .. }
+            )
         });
         self.compile_function_in_mode(location, name, is_async)
     }
@@ -662,7 +685,11 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         // pointing at the never-compiled placeholder: an empty-sg call target
         // and, worse, a silently re-introduced bare key.
         let paired = self.sema.has_function_pair(module.name, name);
-        let mode_suffix = if paired && selected_async { "$async" } else { "" };
+        let mode_suffix = if paired && selected_async {
+            "$async"
+        } else {
+            ""
+        };
         let own_mangled = crate::sema::Sema::module_logical_path(module.name)
             .map(|mp| format!("{}.{}{}", mp, name, mode_suffix));
         let lookup_key = own_mangled.as_deref().unwrap_or(name);
@@ -706,7 +733,8 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         // Global variables are written to the shared storage via global_store; all functions read via global_load
         // Switch compiling_builtin per module so compile_subexpr accesses the correct AST arena
         if is_entry && !self.top_level_var_decls.is_empty() {
-            let decls: Vec<(Option<usize>, crate::ast::Ast::StmtId)> = std::mem::take(&mut self.top_level_var_decls);
+            let decls: Vec<(Option<usize>, crate::ast::Ast::StmtId)> =
+                std::mem::take(&mut self.top_level_var_decls);
             for (mod_idx, stmt_id) in &decls {
                 let prev_builtin = self.compiling_builtin;
                 self.compiling_builtin = match mod_idx {
@@ -718,10 +746,14 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 let (name, value_expr) = match stmt {
                     crate::ast::Ast::Stmt::VarDecl { name, value, .. } => (*name, *value),
                     crate::ast::Ast::Stmt::ValDecl { name, value, .. } => (*name, *value),
-                    _ => { self.compiling_builtin = prev_builtin; continue; }
+                    _ => {
+                        self.compiling_builtin = prev_builtin;
+                        continue;
+                    }
                 };
                 let init_node = self.compile_subexpr(value_expr);
-                let slot = self.lookup_global_var(name)
+                let slot = self
+                    .lookup_global_var(name)
                     .expect("global var slot must exist after collection");
                 let store_node = self.compile_global_store(init_node, slot);
                 self.current_effect = Some(store_node);
@@ -749,18 +781,34 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 }
             });
         // Compute is_async before compile_function_body so async bodies are scheduled correctly.
-        let fn_is_async = self.sema.get_func_sig_in_mode(sig_module_name, name, selected_async)
+        let fn_is_async = self
+            .sema
+            .get_func_sig_in_mode(sig_module_name, name, selected_async)
             .map(|sig| sig.is_async)
             .unwrap_or(is_async);
         // Bug #97: tail `expr?` must re-wrap into Ok when the function returns Throw.
-        let fn_returns_throw = self.sema.get_func_sig_in_mode(sig_module_name, name, selected_async)
+        let fn_returns_throw = self
+            .sema
+            .get_func_sig_in_mode(sig_module_name, name, selected_async)
             .map(|sig| self.handle_returns_throw(sig.return_type))
             .unwrap_or_else(|| Self::type_ref_returns_throw(&module.arena, return_type));
         let arithmetic_error_return = !is_entry
-            && self.sema.get_func_sig_in_mode(sig_module_name, name, selected_async)
-                .map(|sig| self.type_handle_accepts_arithmetic_error(sig.return_type, sig_module_name))
+            && self
+                .sema
+                .get_func_sig_in_mode(sig_module_name, name, selected_async)
+                .map(|sig| {
+                    self.type_handle_accepts_arithmetic_error(sig.return_type, sig_module_name)
+                })
                 .unwrap_or_else(|| self.type_ref_accepts_arithmetic_error(module, return_type));
-        let return_node = self.compile_function_body(name, None, body_expr, &params, is_void_fn, fn_is_async, fn_returns_throw);
+        let return_node = self.compile_function_body(
+            name,
+            None,
+            body_expr,
+            &params,
+            is_void_fn,
+            fn_is_async,
+            fn_returns_throw,
+        );
         self.exit_scope();
         self.current_effect = prev_effect;
         self.current_sg_start = prev_sg_start;
@@ -807,7 +855,10 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
     /// - Clears `current_type_args` after compilation
     ///
     /// Called only for generic instances with type_args (non-generic instances are handled by compile_function).
-    pub(super) fn compile_monomorph_instance(&mut self, instance: &crate::sema::Sema::MonomorphInstance) {
+    pub(super) fn compile_monomorph_instance(
+        &mut self,
+        instance: &crate::sema::Sema::MonomorphInstance,
+    ) {
         let func_name = instance.func_name.as_ref();
 
         // Resolve the declaring module from the instance's module_name —
@@ -848,7 +899,12 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         let (body_expr, is_async, params, return_type, type_param_names) = match selected_decl {
             Some(d) => match &d.node {
                 crate::ast::Ast::Decl::FunDecl {
-                    body, is_async, params, return_type, type_params, ..
+                    body,
+                    is_async,
+                    params,
+                    return_type,
+                    type_params,
+                    ..
                 } => (
                     *body,
                     *is_async,
@@ -857,7 +913,10 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                     // Type-param names come from the DECL (the func_sig table
                     // is bare-name keyed and collision-prone across modules);
                     // declaration order matches instance.type_args order.
-                    type_params.iter().map(|tp| tp.name.to_string()).collect::<Vec<_>>(),
+                    type_params
+                        .iter()
+                        .map(|tp| tp.name.to_string())
+                        .collect::<Vec<_>>(),
                 ),
                 _ => {
                     self.errors.push(format!("{} is not a function", func_name));
@@ -877,18 +936,21 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         let param_count = params.len();
 
         let prev_type_args = std::mem::take(&mut self.current_type_args);
-        self.current_type_args = type_param_names.iter().zip(instance.type_args.iter())
+        self.current_type_args = type_param_names
+            .iter()
+            .zip(instance.type_args.iter())
             .map(|(name, &h)| (name.clone(), h))
             .collect();
         let prev_instance_id = self.current_instance_id;
         self.current_instance_id = Some(instance.instance_id);
 
         // Pair mode is part of the internal key so both specializations coexist.
-        let mode_suffix = if self.sema.has_function_pair(module.name, func_name) && instance.is_async {
-            "$async"
-        } else {
-            ""
-        };
+        let mode_suffix =
+            if self.sema.has_function_pair(module.name, func_name) && instance.is_async {
+                "$async"
+            } else {
+                ""
+            };
         let mangled = format!("{}{}#{}", func_name, mode_suffix, instance.instance_id);
 
         // Pre-register the subgraph (reusing the placeholder mechanism)
@@ -938,18 +1000,24 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 }
             });
         // Compute is_async before compile_function_body so async bodies are scheduled correctly.
-        let fn_is_async = self.sema.get_func_sig_in_mode(module.name, func_name, is_async)
+        let fn_is_async = self
+            .sema
+            .get_func_sig_in_mode(module.name, func_name, is_async)
             .map(|sig| sig.is_async)
             .unwrap_or(is_async);
-        let fn_returns_throw = self.sema.get_func_sig_in_mode(module.name, func_name, is_async)
+        let fn_returns_throw = self
+            .sema
+            .get_func_sig_in_mode(module.name, func_name, is_async)
             .map(|sig| self.handle_returns_throw(sig.return_type))
             .unwrap_or_else(|| Self::type_ref_returns_throw(&module.arena, return_type));
-        let arithmetic_error_return = self
-            .type_handle_accepts_arithmetic_error(instance.return_type, module.name);
+        let arithmetic_error_return =
+            self.type_handle_accepts_arithmetic_error(instance.return_type, module.name);
         // The host stores scalar arrays as contiguous typed columns. Specialize
         // this one standard declaration without exposing an extra user primitive.
-        let return_node = if module.name == "std/core/sort/Sort.frond" && func_name == "sort"
-            && params.len() == 1 && instance.type_args.len() == 1
+        let return_node = if module.name == "std/core/sort/Sort.frond"
+            && func_name == "sort"
+            && params.len() == 1
+            && instance.type_args.len() == 1
             && self.type_arena.get(instance.type_args[0]).is_scalar()
         {
             let offset = self.graph.inputs_pool.push(&[NodeId(node_start)]);
@@ -960,7 +1028,15 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 compute_fn: CF_SORT_SCALARS,
             })
         } else {
-            self.compile_function_body(func_name, None, body_expr, &params, is_void_fn, fn_is_async, fn_returns_throw)
+            self.compile_function_body(
+                func_name,
+                None,
+                body_expr,
+                &params,
+                is_void_fn,
+                fn_is_async,
+                fn_returns_throw,
+            )
         };
         self.exit_scope();
         self.current_effect = prev_effect;
@@ -987,34 +1063,43 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
     /// Module-qualified variant: `only_mod` restricts the scan to one module
     /// index (the caller's own), so same-named types in earlier modules
     /// (std `Parser` vs a user dep `Parser`) can't steal the compile.
-    pub(super) fn compile_builtin_method_in(&mut self, only_mod: Option<usize>, type_name: &str, method_idx: usize) {
+    pub(super) fn compile_builtin_method_in(
+        &mut self,
+        only_mod: Option<usize>,
+        type_name: &str,
+        method_idx: usize,
+    ) {
         // Look up the method data in builtin modules (indexed directly by method_idx)
-        let found = self.builtin_modules.iter().enumerate().find_map(|(mod_i, m)| {
-            if let Some(only) = only_mod {
-                if mod_i != only {
-                    return None;
+        let found = self
+            .builtin_modules
+            .iter()
+            .enumerate()
+            .find_map(|(mod_i, m)| {
+                if let Some(only) = only_mod {
+                    if mod_i != only {
+                        return None;
+                    }
                 }
-            }
-            for d in &m.declarations {
-                if let crate::ast::Ast::Decl::TypeDecl { name, methods, .. } = &d.node {
-                    if *name == type_name {
-                        if let Some(method) = methods.get(method_idx) {
-                            if method.body.is_some() {
-                                return Some((
-                                    mod_i,
-                                    method.name,
-                                    method.body.unwrap(),
-                                    method.is_async,
-                                    method.params.clone(),
-                                    method.return_type,
-                                ));
+                for d in &m.declarations {
+                    if let crate::ast::Ast::Decl::TypeDecl { name, methods, .. } = &d.node {
+                        if *name == type_name {
+                            if let Some(method) = methods.get(method_idx) {
+                                if method.body.is_some() {
+                                    return Some((
+                                        mod_i,
+                                        method.name,
+                                        method.body.unwrap(),
+                                        method.is_async,
+                                        method.params.clone(),
+                                        method.return_type,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-            }
-            None
-        });
+                None
+            });
 
         let (mod_i, method_name, body_expr, is_async, params, return_type) = match found {
             Some(x) => x,
@@ -1071,7 +1156,15 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         };
         let fn_returns_throw = Self::type_ref_returns_throw(&m.arena, return_type);
         let arithmetic_error_return = self.type_ref_accepts_arithmetic_error(m, return_type);
-        let return_node = self.compile_function_body(method_name, Some(type_name), body_expr, &params, is_void_fn, is_async, fn_returns_throw);
+        let return_node = self.compile_function_body(
+            method_name,
+            Some(type_name),
+            body_expr,
+            &params,
+            is_void_fn,
+            is_async,
+            fn_returns_throw,
+        );
         self.exit_scope();
         self.current_effect = prev_effect;
         self.current_sg_start = prev_sg_start;
@@ -1172,8 +1265,17 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             }
         };
         let fn_returns_throw = Self::type_ref_returns_throw(&self.module.arena, return_type);
-        let arithmetic_error_return = self.type_ref_accepts_arithmetic_error(self.module, return_type);
-        let return_node = self.compile_function_body(method_name, Some(type_name), body_expr, &params, is_void_fn, is_async, fn_returns_throw);
+        let arithmetic_error_return =
+            self.type_ref_accepts_arithmetic_error(self.module, return_type);
+        let return_node = self.compile_function_body(
+            method_name,
+            Some(type_name),
+            body_expr,
+            &params,
+            is_void_fn,
+            is_async,
+            fn_returns_throw,
+        );
         self.exit_scope();
         self.current_effect = prev_effect;
         self.current_sg_start = prev_sg_start;
@@ -1197,7 +1299,13 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
     /// implementing the trait, a specialized subgraph is generated so that self in the body has
     /// concrete type information, allowing self.method() calls to statically bind to the correct
     /// method subgraph via path 2 (the type's own methods).
-    pub(super) fn compile_trait_default_method(&mut self, trait_name: &str, method_idx: usize, impl_type_name: &str, instance_idx: usize) {
+    pub(super) fn compile_trait_default_method(
+        &mut self,
+        trait_name: &str,
+        method_idx: usize,
+        impl_type_name: &str,
+        instance_idx: usize,
+    ) {
         // Look up the TraitDecl method with a body, searching builtin modules AND
         // the current module (the trait may live in an embedded stdlib module).
         // Returns (body, is_async, params, module) — the module is needed to
@@ -1244,7 +1352,10 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             Some(idx) => crate::types::dynamic_type_id(idx),
             None => return,
         };
-        let sg_id = match self.trait_default_subgraphs.get(&(type_id, trait_idx, method_idx as u16)) {
+        let sg_id = match self
+            .trait_default_subgraphs
+            .get(&(type_id, trait_idx, method_idx as u16))
+        {
             Some(&sg) => sg,
             None => return,
         };
@@ -1295,7 +1406,8 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             }
         };
         let fn_returns_throw = Self::type_ref_returns_throw(&decl_module.arena, return_type);
-        let arithmetic_error_return = self.type_ref_accepts_arithmetic_error(decl_module, return_type);
+        let arithmetic_error_return =
+            self.type_ref_accepts_arithmetic_error(decl_module, return_type);
         let return_node = self.compile_function_body(
             &method_name,
             None,
@@ -1417,7 +1529,8 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             }
         };
         let fn_returns_throw = Self::type_ref_returns_throw(&decl_module.arena, return_type);
-        let arithmetic_error_return = self.type_ref_accepts_arithmetic_error(decl_module, return_type);
+        let arithmetic_error_return =
+            self.type_ref_accepts_arithmetic_error(decl_module, return_type);
         let return_node = self.compile_function_body(
             &method_name,
             Some(inst.type_name.as_ref()),
@@ -1465,11 +1578,11 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                     if let Some(method) = methods.get(method_idx) {
                         if method.body.is_some() {
                             return Some((
-                            // SAFETY: method.name is &'a str tied to module lifetime; leak to 'static
-                            // (acceptable: the module outlives the entire build).
-                            Box::leak(method.name.to_string().into_boxed_str()),
-                            method.params.len() as u8,
-                            method.is_async,
+                                // SAFETY: method.name is &'a str tied to module lifetime; leak to 'static
+                                // (acceptable: the module outlives the entire build).
+                                Box::leak(method.name.to_string().into_boxed_str()),
+                                method.params.len() as u8,
+                                method.is_async,
                             ));
                         }
                     }
@@ -1481,7 +1594,9 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         for decl in &module.declarations {
             match &decl.node {
                 crate::ast::Ast::Decl::FunDecl { body, .. } => {
-                    if self.find_type_method_in_expr(*body, arena, type_name, method_idx, &mut found) {
+                    if self
+                        .find_type_method_in_expr(*body, arena, type_name, method_idx, &mut found)
+                    {
                         return found;
                     }
                 }
@@ -1489,7 +1604,9 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 | crate::ast::Ast::Decl::TraitDecl { methods, .. } => {
                     for m in methods.iter() {
                         if let Some(body) = m.body {
-                            if self.find_type_method_in_expr(body, arena, type_name, method_idx, &mut found) {
+                            if self.find_type_method_in_expr(
+                                body, arena, type_name, method_idx, &mut found,
+                            ) {
                                 return found;
                             }
                         }
@@ -1552,7 +1669,8 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 // Recurse into the type's method bodies
                 for m in methods.iter() {
                     if let Some(body) = m.body {
-                        if self.find_type_method_in_expr(body, arena, type_name, method_idx, found) {
+                        if self.find_type_method_in_expr(body, arena, type_name, method_idx, found)
+                        {
                             return true;
                         }
                     }
@@ -1572,27 +1690,53 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         &self,
         type_name: &str,
         method_idx: usize,
-    ) -> Option<(&'static str, crate::ast::Ast::ExprId, bool, Vec<crate::ast::Ast::Param<'static>>, Option<crate::ast::Ast::TypeId>)> {
+    ) -> Option<(
+        &'static str,
+        crate::ast::Ast::ExprId,
+        bool,
+        Vec<crate::ast::Ast::Param<'static>>,
+        Option<crate::ast::Ast::TypeId>,
+    )> {
         let module = self.module;
         let arena = &module.arena;
         // Collect from a local helper that returns full method data
-        let mut result: Option<(&'static str, crate::ast::Ast::ExprId, bool, Vec<crate::ast::Ast::Param<'static>>, Option<crate::ast::Ast::TypeId>)> = None;
+        let mut result: Option<(
+            &'static str,
+            crate::ast::Ast::ExprId,
+            bool,
+            Vec<crate::ast::Ast::Param<'static>>,
+            Option<crate::ast::Ast::TypeId>,
+        )> = None;
         for decl in &module.declarations {
             match &decl.node {
                 crate::ast::Ast::Decl::FunDecl { body, .. } => {
-                    self.find_type_method_full_in_expr(*body, arena, type_name, method_idx, &mut result);
+                    self.find_type_method_full_in_expr(
+                        *body,
+                        arena,
+                        type_name,
+                        method_idx,
+                        &mut result,
+                    );
                 }
                 crate::ast::Ast::Decl::TypeDecl { methods, .. }
                 | crate::ast::Ast::Decl::TraitDecl { methods, .. } => {
                     for m in methods.iter() {
                         if let Some(body) = m.body {
-                            self.find_type_method_full_in_expr(body, arena, type_name, method_idx, &mut result);
+                            self.find_type_method_full_in_expr(
+                                body,
+                                arena,
+                                type_name,
+                                method_idx,
+                                &mut result,
+                            );
                         }
                     }
                 }
                 _ => {}
             }
-            if result.is_some() { return result; }
+            if result.is_some() {
+                return result;
+            }
         }
         result
     }
@@ -1603,7 +1747,13 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
         arena: &crate::ast::Ast::AstArena<'_>,
         type_name: &str,
         method_idx: usize,
-        found: &mut Option<(&'static str, crate::ast::Ast::ExprId, bool, Vec<crate::ast::Ast::Param<'static>>, Option<crate::ast::Ast::TypeId>)>,
+        found: &mut Option<(
+            &'static str,
+            crate::ast::Ast::ExprId,
+            bool,
+            Vec<crate::ast::Ast::Param<'static>>,
+            Option<crate::ast::Ast::TypeId>,
+        )>,
     ) {
         let expr = &arena.expr(expr_id).node;
         if let crate::ast::Ast::Expr::Block { stmts, .. } = expr {
@@ -1615,14 +1765,23 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                             if let Some(method) = methods.get(method_idx) {
                                 if method.body.is_some() {
                                     // SAFETY: leak method fields to 'static (module outlives build)
-                                    let m_name: &'static str = Box::leak(method.name.to_string().into_boxed_str());
-                                    let m_params: Vec<crate::ast::Ast::Param<'static>> = method.params.iter()
+                                    let m_name: &'static str =
+                                        Box::leak(method.name.to_string().into_boxed_str());
+                                    let m_params: Vec<crate::ast::Ast::Param<'static>> = method
+                                        .params
+                                        .iter()
                                         .map(|p| crate::ast::Ast::Param {
                                             name: Box::leak(p.name.to_string().into_boxed_str()),
                                             type_annotation: p.type_annotation,
                                         })
                                         .collect();
-                                    *found = Some((m_name, method.body.unwrap(), method.is_async, m_params, method.return_type));
+                                    *found = Some((
+                                        m_name,
+                                        method.body.unwrap(),
+                                        method.is_async,
+                                        m_params,
+                                        method.return_type,
+                                    ));
                                     return;
                                 }
                             }
@@ -1630,14 +1789,22 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                         // Recurse into method bodies
                         for m in methods.iter() {
                             if let Some(body) = m.body {
-                                self.find_type_method_full_in_expr(body, arena, type_name, method_idx, found);
-                                if found.is_some() { return; }
+                                self.find_type_method_full_in_expr(
+                                    body, arena, type_name, method_idx, found,
+                                );
+                                if found.is_some() {
+                                    return;
+                                }
                             }
                         }
                     }
                     if let crate::ast::Ast::Decl::FunDecl { body, .. } = decl.as_ref() {
-                        self.find_type_method_full_in_expr(*body, arena, type_name, method_idx, found);
-                        if found.is_some() { return; }
+                        self.find_type_method_full_in_expr(
+                            *body, arena, type_name, method_idx, found,
+                        );
+                        if found.is_some() {
+                            return;
+                        }
                     }
                 }
             }
@@ -1714,7 +1881,9 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             crate::ast::Ast::Stmt::ValDecl { value, .. }
             | crate::ast::Ast::Stmt::VarDecl { value, .. }
             | crate::ast::Ast::Stmt::Expression { expr: value, .. }
-            | crate::ast::Ast::Stmt::Return { value: Some(value), .. }
+            | crate::ast::Ast::Stmt::Return {
+                value: Some(value), ..
+            }
             | crate::ast::Ast::Stmt::Throw { expr: value, .. }
             | crate::ast::Ast::Stmt::Defer { expr: value, .. } => {
                 self.collect_local_types_from_expr(*value, arena, out);
@@ -1753,7 +1922,11 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                     self.collect_local_types_from_expr(*t, arena, out);
                 }
             }
-            crate::ast::Ast::Expr::If { cond, then_branch, else_branch } => {
+            crate::ast::Ast::Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
                 self.collect_local_types_from_expr(*cond, arena, out);
                 self.collect_local_types_from_expr(*then_branch, arena, out);
                 if let Some(e) = else_branch {
@@ -1770,7 +1943,8 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 }
             }
             crate::ast::Ast::Expr::Lambda { body, .. } => match body {
-                crate::ast::Ast::LambdaBody::Block(e) | crate::ast::Ast::LambdaBody::Expression(e) => {
+                crate::ast::Ast::LambdaBody::Block(e)
+                | crate::ast::Ast::LambdaBody::Expression(e) => {
                     self.collect_local_types_from_expr(*e, arena, out);
                 }
             },
@@ -1789,7 +1963,10 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
                 }
             }
             crate::ast::Ast::Expr::Binary { lhs, rhs, .. }
-            | crate::ast::Ast::Expr::Assign { target: lhs, value: rhs }
+            | crate::ast::Ast::Expr::Assign {
+                target: lhs,
+                value: rhs,
+            }
             | crate::ast::Ast::Expr::Elvis { lhs, rhs } => {
                 self.collect_local_types_from_expr(*lhs, arena, out);
                 self.collect_local_types_from_expr(*rhs, arena, out);
@@ -1804,5 +1981,4 @@ pub(super) fn type_ref_returns_throw(arena: &crate::ast::Ast::AstArena<'_>, rt: 
             _ => {}
         }
     }
-
 }

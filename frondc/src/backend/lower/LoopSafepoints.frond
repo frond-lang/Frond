@@ -1,7 +1,11 @@
 import syntax.Ast
+import syntax.Ast.{AstArena, BOp, ExprN, StmtN}
 import sema.Semares
+import sema.Semares.{SemaRes}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty}
+import types.Ty as SemTy
 
 fun numeric_type(a: TypeArena, h: u32): bool {
     match Arena.get(a, Arena.resolve(a, h)) {
@@ -43,7 +47,7 @@ fun numeric_array(a: TypeArena, s: SemaRes, module: str, ast: AstArena, eid: i64
         h => {
             val resolved = Arena.resolve(a, h ?? 0u32)
             match Arena.get(a, resolved) {
-                TArray(_) => numeric_type(a, (Arena.array_parts(a, resolved)).a)
+                SemTy.TArray(_) => numeric_type(a, (Arena.array_parts(a, resolved)).a)
                 _ => false
             }
         }
@@ -59,8 +63,8 @@ fun scalar_loop_expr(a: TypeArena, s: SemaRes, module: str, ast: AstArena, eid: 
             && scalar_loop_expr(a, s, module, ast, inner)
         BinaryE(op, left, right) => {
             val scalar_op = match op {
-                Add | Sub | Mul | Div | Mod | Eq | Neq | RefEq | RefNeq
-                | Lt | Gt | LtEq | GtEq | And | Or | BitAnd | BitOr | BitXor
+                Add | Sub | Mul | Div | Mod | Ast.Eq | Ast.Neq | Ast.RefEq | Ast.RefNeq
+                | Ast.Lt | Ast.Gt | Ast.LtEq | Ast.GtEq | And | Or | BitAnd | BitOr | BitXor
                 | Shl | Shr => true
                 _ => false
             }

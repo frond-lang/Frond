@@ -17,28 +17,18 @@
 //! (`Type` / `TypeArena` / `TypeOps` / `DynamicOpsRegistry`) and `crate::Ast`
 //! (`TypeRef`, referenced only by the GADT backtrack field of `CtorDefInfo`).
 
-use crate::ast::Ast::{
-    AstArena, Decl, TypeNode, TypeRef as AstTypeRef, Span,
-};
-use crate::types::{
-    FIRST_DYNAMIC_TYPE_ID, type_def_index_of,
-};
+use crate::ast::Ast::{AstArena, Decl, Span, TypeNode, TypeRef as AstTypeRef};
+use crate::types::{type_def_index_of, FIRST_DYNAMIC_TYPE_ID};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 // Re-export all type-system symbols from the Type module (breaks the Type↔sema
 // circular dependency). sema submodules (Inference.rs / Relations.rs /
 // Monomorph.rs) obtain these symbols via `use crate::sema::Sema::*;` glob import.
 pub use crate::types::{
-    TypeHandle, Type, TypeFamily, DetailId, EnvId, FieldType, TraitMethodSig,
-    SemKind, TypeVar, UnifyError,
-    TypeArena, TypeDetail, TypeDisplay,
-    TypeOps,
-    DynamicOpsRegistry,
-    RefOps, HeapRefOps,
-    STR_TYPE_ID, NULL_TYPE_ID, VOID_TYPE_ID,
-    FIRST_INT_TYPE_ID, LAST_INT_TYPE_ID,
-    FIRST_FLOAT_TYPE_ID, LAST_FLOAT_TYPE_ID,
-    dynamic_type_id,
+    dynamic_type_id, DetailId, DynamicOpsRegistry, EnvId, FieldType, HeapRefOps, RefOps, SemKind,
+    TraitMethodSig, Type, TypeArena, TypeDetail, TypeDisplay, TypeFamily, TypeHandle, TypeOps,
+    TypeVar, UnifyError, FIRST_FLOAT_TYPE_ID, FIRST_INT_TYPE_ID, LAST_FLOAT_TYPE_ID,
+    LAST_INT_TYPE_ID, NULL_TYPE_ID, STR_TYPE_ID, VOID_TYPE_ID,
 };
 
 // =========================================================================
@@ -72,7 +62,10 @@ impl Default for EnvArena {
 
 impl EnvArena {
     pub fn new() -> Self {
-        EnvArena { envs: Vec::new(), root_id: None }
+        EnvArena {
+            envs: Vec::new(),
+            root_id: None,
+        }
     }
 
     /// The top-level environment (no parent) — get-or-create, so every
@@ -103,11 +96,7 @@ impl EnvArena {
     /// Names currently defined in `env` (local only, no parent traversal) —
     /// used for predeclare origin manifests.
     pub fn snapshot_names(&self, env: EnvId) -> std::collections::HashSet<String> {
-        self.envs[env.0 as usize]
-            .bindings
-            .keys()
-            .cloned()
-            .collect()
+        self.envs[env.0 as usize].bindings.keys().cloned().collect()
     }
 
     /// Define a binding in `env`; returns `false` if a binding with the same name
@@ -181,7 +170,11 @@ impl EnvArena {
         loop {
             let node = &self.envs[env.0 as usize];
             if let Some(&ty) = node.bindings.get(name) {
-                return if node.parent.is_none() { Some(ty) } else { None };
+                return if node.parent.is_none() {
+                    Some(ty)
+                } else {
+                    None
+                };
             }
             env = node.parent?;
         }
@@ -534,7 +527,10 @@ pub enum MethodBinding {
     /// delegate `= A.m`, or implicitly because it is the unique provider).
     /// `overridden`: the type declares its own method (with a body) on top of
     /// the default.
-    Bound { trait_name: Box<str>, overridden: bool },
+    Bound {
+        trait_name: Box<str>,
+        overridden: bool,
+    },
     /// No implemented trait provides a default for this method.
     Unbound,
     /// Multiple traits provide a default and no delegate disambiguates.
@@ -784,6 +780,22 @@ pub struct SemaResult {
     /// excluded — the bare-key fallback covers them). Filled by
     /// process_import_decls.
     pub module_imports: FxHashMap<String, Vec<String>>,
+    /// Explicit module aliases, keyed by importing module and local binding.
+    pub module_aliases: FxHashMap<String, FxHashMap<String, String>>,
+    /// Public standard/user package paths derived from `pub pack` declarations.
+    pub public_package_paths: FxHashSet<String>,
+    /// Public child-module paths derived from `pub pack` declarations.
+    pub public_module_paths: FxHashSet<String>,
+    /// Per-`pack.frond` source of truth used to rebuild public package edges incrementally.
+    pub public_pack_members: FxHashMap<String, FxHashSet<String>>,
+    /// Public value names, including constructors. A public value must never
+    /// make a same-named private type or trait accessible (or vice versa).
+    pub public_module_members: FxHashMap<String, FxHashSet<String>>,
+    pub public_module_types: FxHashMap<String, FxHashSet<String>>,
+    pub public_module_traits: FxHashMap<String, FxHashSet<String>>,
+    /// Explicitly imported type and trait names, keyed by importing module and local name.
+    pub explicit_type_aliases: FxHashMap<String, FxHashMap<String, String>>,
+    pub explicit_trait_aliases: FxHashMap<String, FxHashMap<String, String>>,
     /// Logical paths of all user (non-std/builtin) modules in the compile,
     /// used to map import spellings to module paths.
     pub user_module_paths: Vec<String>,
@@ -847,8 +859,12 @@ pub struct SemaResult {
     pub symbols: crate::sema::Symbols::Symbols,
 
     pub ctor_def_index: FxHashMap<crate::sema::Symbols::Sym, Vec<u32>>,
-    /// Import alias table: short name → alias target.
-    pub import_aliases: FxHashMap<String, AliasTarget>,
+    /// Import aliases by importing module and local binding.
+    ///
+    /// A local alias belongs to the module that declares its import. Keeping
+    /// aliases in one flat map makes unrelated modules that both write
+    /// `import x.{value as v}` conflict during a multi-module check.
+    pub import_aliases: FxHashMap<String, FxHashMap<String, AliasTarget>>,
     /// Monomorphization instance table.
     pub monomorph_instances: Vec<MonomorphInstance>,
     /// Monomorphization instance name → index into `monomorph_instances`.
@@ -968,7 +984,6 @@ impl Default for SemaResult {
     }
 }
 
-
 impl SemaResult {
     pub fn new() -> Self {
         SemaResult {
@@ -985,6 +1000,15 @@ impl SemaResult {
             type_id_to_name: FxHashMap::default(),
             current_module_name: String::new(),
             module_imports: FxHashMap::default(),
+            module_aliases: FxHashMap::default(),
+            public_package_paths: FxHashSet::default(),
+            public_module_paths: FxHashSet::default(),
+            public_pack_members: FxHashMap::default(),
+            public_module_members: FxHashMap::default(),
+            public_module_types: FxHashMap::default(),
+            public_module_traits: FxHashMap::default(),
+            explicit_type_aliases: FxHashMap::default(),
+            explicit_trait_aliases: FxHashMap::default(),
             user_module_paths: Vec::new(),
             pending_own_types: std::collections::HashSet::new(),
             pending_own_traits: std::collections::HashSet::new(),
@@ -1044,9 +1068,13 @@ impl SemaResult {
 
     pub(super) fn backfill_expr_names(&mut self, arena: &TypeArena) {
         self.pending_expr_names.retain(|key| {
-            let Some(info) = self.expr_types.get_mut(key) else { return false };
+            let Some(info) = self.expr_types.get_mut(key) else {
+                return false;
+            };
             if info.type_name.is_none() {
-                info.type_name = arena.type_name_concrete(arena.resolve(info.ty)).map(String::into_boxed_str);
+                info.type_name = arena
+                    .type_name_concrete(arena.resolve(info.ty))
+                    .map(String::into_boxed_str);
             }
             info.type_name.is_none()
         });
@@ -1057,7 +1085,8 @@ impl SemaResult {
     /// expression; `module_name` is the owning module (for incremental purge).
     pub fn put_captures(&mut self, scope_key: u64, module_name: &str, captures: Vec<CaptureInfo>) {
         self.captures.insert(scope_key, captures);
-        self.module_ownership.capture_keys
+        self.module_ownership
+            .capture_keys
             .entry(module_name.to_string())
             .or_default()
             .insert(scope_key);
@@ -1066,7 +1095,10 @@ impl SemaResult {
     /// Look up the capture list for a nested scope. Returns an empty slice if
     /// none recorded (the scope captures nothing).
     pub fn get_captures(&self, scope_key: u64) -> &[CaptureInfo] {
-        self.captures.get(&scope_key).map(|v| v.as_slice()).unwrap_or(&[])
+        self.captures
+            .get(&scope_key)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Look up the type of an expression.
@@ -1076,14 +1108,22 @@ impl SemaResult {
 
     // ── Import aliases ──
 
-    /// Register an import alias; returns `false` on a duplicate short name.
-    pub fn put_import_alias(&mut self, short_name: &str, target: AliasTarget, module_name: &str) -> bool {
-        if self.import_aliases.contains_key(short_name) {
+    /// Register an import alias in the importing module. Returns `false` when
+    /// that module already uses the local name for a different target.
+    pub fn put_import_alias(
+        &mut self,
+        module_name: &str,
+        short_name: &str,
+        target: AliasTarget,
+    ) -> bool {
+        let aliases = self.import_aliases.entry(module_name.to_string()).or_default();
+        if aliases.contains_key(short_name) {
             return false;
         }
-        self.import_aliases.insert(short_name.to_string(), target);
+        aliases.insert(short_name.to_string(), target);
         // Record module ownership for incremental purge (import_aliases key).
-        self.module_ownership.alias_keys
+        self.module_ownership
+            .alias_keys
             .entry(module_name.to_string())
             .or_default()
             .insert(short_name.to_string());
@@ -1091,8 +1131,10 @@ impl SemaResult {
     }
 
     /// Look up an import alias.
-    pub fn get_import_alias(&self, short_name: &str) -> Option<&AliasTarget> {
-        self.import_aliases.get(short_name)
+    pub fn get_import_alias(&self, module_name: &str, short_name: &str) -> Option<&AliasTarget> {
+        self.import_aliases
+            .get(module_name)
+            .and_then(|aliases| aliases.get(short_name))
     }
 
     // ── Errors ──
@@ -1130,7 +1172,10 @@ impl SemaResult {
         // declaring the same bare type) or a same-module re-registration
         // (the populate pipeline runs twice per module — idempotent no-op).
         if let Some(existing_idx) = self.type_def_idx(def.name.as_ref()) {
-            if self.module_ownership.type_def_indices.get(module_name)
+            if self
+                .module_ownership
+                .type_def_indices
+                .get(module_name)
                 .is_some_and(|indices| indices.contains(&existing_idx))
             {
                 return false;
@@ -1157,7 +1202,9 @@ impl SemaResult {
                 if !seen.insert(name.as_ref()) && reported.insert(name.as_ref()) {
                     self.add_error(SemaError::new_with_path(
                         &format!("duplicate field '{}' in constructor {}", name, ctor.name),
-                        module_name, 0, 0,
+                        module_name,
+                        0,
+                        0,
                     ));
                 }
             }
@@ -1171,7 +1218,8 @@ impl SemaResult {
         }
         self.type_def_set(def.name.as_ref(), idx);
         // Record module ownership for incremental purge (type_def index).
-        self.module_ownership.type_def_indices
+        self.module_ownership
+            .type_def_indices
             .entry(module_name.to_string())
             .or_default()
             .insert(idx);
@@ -1201,7 +1249,12 @@ impl SemaResult {
                 self.put_field_id(&def.name, "__tag", 0, module_name);
             }
             TypeDefKind::Newtype => {
-                for (fi, fname) in def.constructors.iter().flat_map(|c| c.field_names.iter()).enumerate() {
+                for (fi, fname) in def
+                    .constructors
+                    .iter()
+                    .flat_map(|c| c.field_names.iter())
+                    .enumerate()
+                {
                     let field_id = (fi + 1) as u16;
                     match fname {
                         Some(name) => self.put_field_id(&def.name, name, field_id, module_name),
@@ -1233,12 +1286,19 @@ impl SemaResult {
     }
 
     /// Build the `field_id_map` key and insert it (overwrites if already present).
-    fn put_field_id(&mut self, type_name: &str, field_name: &str, field_id: u16, module_name: &str) {
+    fn put_field_id(
+        &mut self,
+        type_name: &str,
+        field_name: &str,
+        field_id: u16,
+        module_name: &str,
+    ) {
         let key = Self::make_field_key(type_name, field_name);
         let ks = self.symbols.intern(&key);
         self.field_id_map.insert(ks, field_id);
         // Record module ownership for incremental purge (field_id_map key).
-        self.module_ownership.field_id_keys
+        self.module_ownership
+            .field_id_keys
             .entry(module_name.to_string())
             .or_default()
             .insert(key);
@@ -1248,7 +1308,9 @@ impl SemaResult {
     /// Key = "type_name\x00field_name".
     pub fn lookup_field_id(&self, type_name: &str, field_name: &str) -> Option<u16> {
         let key = Self::make_field_key(type_name, field_name);
-        self.symbols.find(&key).and_then(|s| self.field_id_map.get(&s).copied())
+        self.symbols
+            .find(&key)
+            .and_then(|s| self.field_id_map.get(&s).copied())
     }
 
     /// Look up a type definition by name (concrete array names map to the
@@ -1299,11 +1361,22 @@ impl SemaResult {
     }
 
     /// lookup_method_idx with an explicit module context (IR-time safe).
-    pub fn lookup_method_idx_in(&self, module: &str, type_name: &str, method_name: &str) -> Option<u16> {
+    pub fn lookup_method_idx_in(
+        &self,
+        module: &str,
+        type_name: &str,
+        method_name: &str,
+    ) -> Option<u16> {
         self.lookup_method_idx_in_mode(module, type_name, method_name, false)
     }
 
-    pub fn lookup_method_idx_in_mode(&self, module: &str, type_name: &str, method_name: &str, is_async: bool) -> Option<u16> {
+    pub fn lookup_method_idx_in_mode(
+        &self,
+        module: &str,
+        type_name: &str,
+        method_name: &str,
+        is_async: bool,
+    ) -> Option<u16> {
         let key = Self::canonical_type_name(type_name);
         let idx = match self
             .type_def_idx(&self.resolve_type_key_in(module, key))
@@ -1330,19 +1403,44 @@ impl SemaResult {
     /// Record sema's method-dispatch resolution (S4). Key mirrors
     /// expr_types/ctor_resolutions (instantiation replays key by the
     /// instance's declaring module).
-    pub fn record_dispatch_target(&mut self, module_name: &str, expr_id: u64, type_idx: u16, method_idx: u16) {
-        self.dispatch_targets
-            .insert(crate::sema::Sema::module_expr_key(module_name, expr_id), (type_idx, method_idx));
+    pub fn record_dispatch_target(
+        &mut self,
+        module_name: &str,
+        expr_id: u64,
+        type_idx: u16,
+        method_idx: u16,
+    ) {
+        self.dispatch_targets.insert(
+            crate::sema::Sema::module_expr_key(module_name, expr_id),
+            (type_idx, method_idx),
+        );
     }
 
-    pub fn record_ctor_resolution(&mut self, module_name: &str, expr_id: u64, canonical_type: &str) {
+    pub fn record_ctor_resolution(
+        &mut self,
+        module_name: &str,
+        expr_id: u64,
+        canonical_type: &str,
+    ) {
         let sym = self.symbols.intern(canonical_type);
-        self.ctor_resolutions
-            .insert(crate::sema::Sema::module_expr_key(module_name, expr_id), sym);
+        self.ctor_resolutions.insert(
+            crate::sema::Sema::module_expr_key(module_name, expr_id),
+            sym,
+        );
     }
 
     pub fn type_def_idx(&self, name: &str) -> Option<u16> {
-        self.symbols.find(name).and_then(|s| self.type_def_index.get(&s).copied())
+        self.symbols
+            .find(name)
+            .and_then(|s| self.type_def_index.get(&s).copied())
+    }
+    /// Return the module that registered a canonical type definition.
+    pub fn type_def_owner(&self, name: &str) -> Option<&str> {
+        let idx = self.type_def_idx(name)?;
+        self.module_ownership
+            .type_def_indices
+            .iter()
+            .find_map(|(module, indices)| indices.contains(&idx).then_some(module.as_str()))
     }
     pub fn type_def_has(&self, name: &str) -> bool {
         self.type_def_idx(name).is_some()
@@ -1357,30 +1455,53 @@ impl SemaResult {
         }
     }
     pub fn trait_def_has(&self, name: &str) -> bool {
-        self.symbols.find(name).map(|s| self.trait_def_index.contains_key(&s)).unwrap_or(false)
+        self.symbols
+            .find(name)
+            .map(|s| self.trait_def_index.contains_key(&s))
+            .unwrap_or(false)
+    }
+    /// Return the module that registered a canonical trait definition.
+    pub fn trait_def_owner(&self, name: &str) -> Option<&str> {
+        let idx = self.trait_def_idx(name)?;
+        self.module_ownership
+            .trait_def_indices
+            .iter()
+            .find_map(|(module, indices)| indices.contains(&idx).then_some(module.as_str()))
     }
     pub fn trait_def_idx(&self, name: &str) -> Option<u16> {
-        self.symbols.find(name).and_then(|s| self.trait_def_index.get(&s).copied())
+        self.symbols
+            .find(name)
+            .and_then(|s| self.trait_def_index.get(&s).copied())
     }
     pub fn trait_def_set(&mut self, name: &str, idx: u16) {
         let s = self.symbols.intern(name);
         self.trait_def_index.insert(s, idx);
     }
     pub fn func_sig_has(&self, key: &str) -> bool {
-        self.symbols.find(key).map(|s| self.func_sig_index.contains_key(&s)).unwrap_or(false)
+        self.symbols
+            .find(key)
+            .map(|s| self.func_sig_index.contains_key(&s))
+            .unwrap_or(false)
     }
     pub fn func_sig_idx(&self, key: &str) -> Option<u16> {
-        self.symbols.find(key).and_then(|s| self.func_sig_index.get(&s).copied())
+        self.symbols
+            .find(key)
+            .and_then(|s| self.func_sig_index.get(&s).copied())
     }
     pub fn func_sig_set(&mut self, key: &str, idx: u16) {
         let s = self.symbols.intern(key);
         self.func_sig_index.insert(s, idx);
     }
     pub fn ctor_def_has(&self, name: &str) -> bool {
-        self.symbols.find(name).map(|s| self.ctor_def_index.contains_key(&s)).unwrap_or(false)
+        self.symbols
+            .find(name)
+            .map(|s| self.ctor_def_index.contains_key(&s))
+            .unwrap_or(false)
     }
     pub fn ctor_def_list(&self, name: &str) -> Option<&Vec<u32>> {
-        self.symbols.find(name).and_then(|s| self.ctor_def_index.get(&s))
+        self.symbols
+            .find(name)
+            .and_then(|s| self.ctor_def_index.get(&s))
     }
     pub fn ctor_def_push(&mut self, name: &str, packed: u32) {
         let s = self.symbols.intern(name);
@@ -1389,7 +1510,9 @@ impl SemaResult {
     /// field_id_map 键是 "type<NUL>field" 复合串;构造与查询统一走此口。
     pub fn field_id_of(&self, type_name: &str, field: &str) -> Option<u16> {
         let key = format!("{}\u{0}{}", type_name, field);
-        self.symbols.find(&key).and_then(|s| self.field_id_map.get(&s).copied())
+        self.symbols
+            .find(&key)
+            .and_then(|s| self.field_id_map.get(&s).copied())
     }
     pub fn field_id_put(&mut self, type_name: &str, field: &str, id: u16) {
         let key = format!("{}\u{0}{}", type_name, field);
@@ -1417,42 +1540,40 @@ impl SemaResult {
         //    pending set covers forward references during populate (declared
         //    but not yet registered).
         let own = canonical_type_key(module_name, bare);
-        if self.type_def_has(&own)
-            || (own != bare && self.pending_own_types.contains(bare))
-        {
+        if self.type_def_has(&own) || (own != bare && self.pending_own_types.contains(bare)) {
             return own;
         }
-        // 2. Imported user modules (declaration order).
-        if let Some(imports) = self.module_imports.get(module_name) {
-            for path in imports {
-                let key = format!("{}.{}", path, bare);
+        // A module alias may also name a type in type position. For example,
+        // `import std.io.Path` binds the module as `Path`, while `Path` in a
+        // type annotation resolves to the module's exported `Path` type.
+        if let Some(aliases) = self.module_aliases.get(module_name) {
+            if let Some(path) = aliases.get(bare) {
+                let tail = path.rsplit('.').next().unwrap_or(path);
+                let key = if path.starts_with("std.") || path.starts_with("builtin.") {
+                    tail.to_string()
+                } else {
+                    format!("{}.{}", path, tail)
+                };
                 if self.type_def_has(&key) {
                     return key;
                 }
             }
         }
-        // 3. std/builtin bare key — one std tree occupies bare names.
-        if self.type_def_has(bare) {
-            return bare.to_string();
-        }
-        // 4. A globally unique user type with this bare name (dep-module
-        //    references written bare — the legacy flat-table visibility).
-        //    Contested names fall through to the bare fallback.
-        let mut unique: Option<String> = None;
-        for (&ksym, _) in self.type_def_index.iter() {
-            let key = self.symbols.resolve(ksym);
-            if key.contains('.') && key.rsplit('.').next() == Some(bare) {
-                if unique.is_some() {
-                    unique = None;
-                    break;
-                }
-                unique = Some(key.to_string());
+        if let Some(aliases) = self.explicit_type_aliases.get(module_name) {
+            if let Some(key) = aliases.get(bare) {
+                return key.clone();
             }
         }
-        if let Some(key) = unique {
-            return key.clone();
+        // Compiler and stdlib modules keep their internal short-name imports.
+        // User modules only gain imported types through a namespace path or an
+        // explicitly selected type import.
+        let is_std_context = module_name.starts_with("std/")
+            || module_name.starts_with("builtin/")
+            || module_name.starts_with("runtime/abi/");
+        if is_std_context && self.type_def_has(bare) {
+            return bare.to_string();
         }
-        // 5. Unknown/builtin-scalar bare fallback (error recovery paths).
+        // Unknown/builtin-scalar bare fallback (error recovery paths).
         bare.to_string()
     }
 
@@ -1468,16 +1589,49 @@ impl SemaResult {
     /// (whose types register under bare keys — `is_std = true`), then a
     /// globally unique user module tail match. `None` when the qualifier
     /// names no module (contested tail matches stay unresolved too).
-    pub(in crate::sema) fn resolve_module_qualifier(&self, module_name: &str, qual: &str) -> Option<(String, bool)> {
-        if let Some(imports) = self.module_imports.get(module_name) {
-            for path in imports {
-                if path == qual || path.ends_with(&format!(".{}", qual)) {
-                    return Some((anchored_logical_path(path).to_string(), false));
+    pub(in crate::sema) fn resolve_module_qualifier(
+        &self,
+        module_name: &str,
+        qual: &str,
+    ) -> Option<(String, bool)> {
+        if let Some(aliases) = self.module_aliases.get(module_name) {
+            for (alias, path) in aliases {
+                if qual == alias || qual.starts_with(&format!("{}.", alias)) {
+                    let suffix = &qual[alias.len()..];
+                    let mapped = format!("{}{}", path, suffix);
+                    if mapped == "std"
+                        || mapped.starts_with("std.")
+                        || mapped == "builtin"
+                        || mapped.starts_with("builtin.")
+                        || mapped == "runtime.abi"
+                        || mapped.starts_with("runtime.abi.")
+                    {
+                        return Some((String::new(), true));
+                    }
+                    return Some((mapped, false));
                 }
             }
         }
-        if qual == "std" || qual.starts_with("std.")
-            || qual == "builtin" || qual.starts_with("builtin.")
+        if let Some(imports) = self.module_imports.get(module_name) {
+            if imports.iter().any(|path| path == qual) {
+                if qual == "std"
+                    || qual.starts_with("std.")
+                    || qual == "builtin"
+                    || qual.starts_with("builtin.")
+                    || qual == "runtime.abi"
+                    || qual.starts_with("runtime.abi.")
+                {
+                    return Some((String::new(), true));
+                }
+                return Some((qual.to_string(), false));
+            }
+        }
+        if qual == "std"
+            || qual.starts_with("std.")
+            || qual == "builtin"
+            || qual.starts_with("builtin.")
+            || qual == "runtime.abi"
+            || qual.starts_with("runtime.abi.")
         {
             return Some((String::new(), true));
         }
@@ -1490,7 +1644,7 @@ impl SemaResult {
                 unique = Some(lp);
             }
         }
-        unique.map(|lp| (anchored_logical_path(lp).to_string(), false))
+        unique.map(|lp| (lp.clone(), false))
     }
 
     /// Map a source-qualified key (`A.Point`, `std.collections.List`) to its
@@ -1501,7 +1655,16 @@ impl SemaResult {
         let (qual, tail) = (&dotted[..pos], &dotted[pos + 1..]);
         match self.resolve_module_qualifier(module_name, qual)? {
             (_, true) => Some(tail.to_string()),
-            (anchor, false) => Some(format!("{}.{}", anchor, tail)),
+            (anchor, false) => {
+                let direct = format!("{anchor}.{tail}");
+                if !self.type_def_has(&direct) && self.module_envs.contains_key(&direct) {
+                    let nested = format!("{direct}.{tail}");
+                    if self.type_def_has(&nested) {
+                        return Some(nested);
+                    }
+                }
+                Some(direct)
+            }
         }
     }
 
@@ -1521,35 +1684,19 @@ impl SemaResult {
             return bare.to_string();
         }
         let own = canonical_type_key(module_name, bare);
-        if self.trait_def_has(&own)
-            || (own != bare && self.pending_own_traits.contains(bare))
-        {
+        if self.trait_def_has(&own) || (own != bare && self.pending_own_traits.contains(bare)) {
             return own;
         }
-        if let Some(imports) = self.module_imports.get(module_name) {
-            for path in imports {
-                let key = format!("{}.{}", path, bare);
-                if self.trait_def_has(&key) {
-                    return key;
-                }
+        if let Some(aliases) = self.explicit_trait_aliases.get(module_name) {
+            if let Some(key) = aliases.get(bare) {
+                return key.clone();
             }
         }
-        if self.trait_def_has(bare) {
+        let is_std_context = module_name.starts_with("std/")
+            || module_name.starts_with("builtin/")
+            || module_name.starts_with("runtime/abi/");
+        if is_std_context && self.trait_def_has(bare) {
             return bare.to_string();
-        }
-        let mut unique: Option<String> = None;
-        for (&ksym, _) in self.trait_def_index.iter() {
-            let key = self.symbols.resolve(ksym);
-            if key.contains('.') && key.rsplit('.').next() == Some(bare) {
-                if unique.is_some() {
-                    unique = None;
-                    break;
-                }
-                unique = Some(key.to_string());
-            }
-        }
-        if let Some(key) = unique {
-            return key;
         }
         bare.to_string()
     }
@@ -1613,7 +1760,10 @@ impl SemaResult {
         for p in self.trait_parent_closure(trait_name) {
             if let Some(td) = self.get_trait_def(p.as_ref()) {
                 for m in td.methods.iter() {
-                    if !out.iter().any(|(_, om)| om.name == m.name && om.is_async == m.is_async) {
+                    if !out
+                        .iter()
+                        .any(|(_, om)| om.name == m.name && om.is_async == m.is_async)
+                    {
                         out.push((p.clone(), m));
                     }
                 }
@@ -1694,11 +1844,7 @@ impl SemaResult {
     /// Distinguishes Record (field_id starts at 0) from ADT (field_id starts at
     /// 1) based on `TypeDefKind`.
     /// Returns `(field_id, field_type_desc)`, or `None` if not found.
-    pub fn resolve_field_td(
-        &self,
-        type_name: &str,
-        field: &str,
-    ) -> Option<(u16, TypeHandle)> {
+    pub fn resolve_field_td(&self, type_name: &str, field: &str) -> Option<(u16, TypeHandle)> {
         let field_id = self.lookup_field_id(type_name, field)?;
         let ctor = self.get_ctor_def(type_name)?;
         let idx = match self.get_type_def(type_name) {
@@ -1774,7 +1920,10 @@ impl SemaResult {
         );
         let idx = self.next_func_sig_id;
         self.next_func_sig_id += 1;
-        let owners = self.func_sig_owners.entry(sig.name.to_string()).or_default();
+        let owners = self
+            .func_sig_owners
+            .entry(sig.name.to_string())
+            .or_default();
         if !owners.iter().any(|owner| owner == sig.module_name.as_ref()) {
             owners.push(sig.module_name.to_string());
         }
@@ -1799,7 +1948,12 @@ impl SemaResult {
     }
 
     /// Module-qualified lookup for an explicitly selected execution mode.
-    pub fn get_func_sig_in_mode(&self, module: &str, name: &str, is_async: bool) -> Option<&FuncSigInfo> {
+    pub fn get_func_sig_in_mode(
+        &self,
+        module: &str,
+        name: &str,
+        is_async: bool,
+    ) -> Option<&FuncSigInfo> {
         let idx = self.func_sig_idx(&Self::func_sig_qualified_key(module, name, is_async))?;
         self.func_sigs.get(&idx)
     }
@@ -1838,8 +1992,11 @@ impl SemaResult {
     /// Record that a func_sig belongs to a module (for incremental purge).
     /// Looks up the current index by (module, name); call after a successful `put_func_sig`.
     pub fn record_func_sig_owner(&mut self, name: &str, module_name: &str, is_async: bool) {
-        if let Some(idx) = self.func_sig_idx(&Self::func_sig_qualified_key(module_name, name, is_async)) {
-            self.module_ownership.func_sig_indices
+        if let Some(idx) =
+            self.func_sig_idx(&Self::func_sig_qualified_key(module_name, name, is_async))
+        {
+            self.module_ownership
+                .func_sig_indices
                 .entry(module_name.to_string())
                 .or_default()
                 .insert(idx);
@@ -1850,7 +2007,8 @@ impl SemaResult {
     /// Looks up the current index by name; call after a successful `put_trait_def`.
     pub fn record_trait_def_owner(&mut self, name: &str, module_name: &str) {
         if let Some(idx) = self.trait_def_idx(name) {
-            self.module_ownership.trait_def_indices
+            self.module_ownership
+                .trait_def_indices
                 .entry(module_name.to_string())
                 .or_default()
                 .insert(idx);
@@ -1873,7 +2031,12 @@ impl SemaResult {
         self.lookup_method_idx_by_type_id_mode(type_id, method_name, false)
     }
 
-    pub fn lookup_method_idx_by_type_id_mode(&self, type_id: u16, method_name: &str, is_async: bool) -> Option<u16> {
+    pub fn lookup_method_idx_by_type_id_mode(
+        &self,
+        type_id: u16,
+        method_name: &str,
+        is_async: bool,
+    ) -> Option<u16> {
         if type_id < FIRST_DYNAMIC_TYPE_ID {
             return None;
         }
@@ -1890,7 +2053,12 @@ impl SemaResult {
         self.lookup_method_idx_mode(type_name, method_name, false)
     }
 
-    pub fn lookup_method_idx_mode(&self, type_name: &str, method_name: &str, is_async: bool) -> Option<u16> {
+    pub fn lookup_method_idx_mode(
+        &self,
+        type_name: &str,
+        method_name: &str,
+        is_async: bool,
+    ) -> Option<u16> {
         // Module-scoped: bare AST names resolve to their canonical key.
         // Resolve FIRST (own module → imports → std bare → unique user): a
         // bare key held by a STD type (e.g. std.json's `Parser`) used to win
@@ -1954,15 +2122,19 @@ impl SemaResult {
         let declared = self
             .type_def_idx(type_name)
             .and_then(|idx| self.type_defs.get(&idx))
-            .and_then(|td| td.methods.iter().find(|m| m.name.as_ref() == method_name && m.is_async == is_async));
+            .and_then(|td| {
+                td.methods
+                    .iter()
+                    .find(|m| m.name.as_ref() == method_name && m.is_async == is_async)
+            });
         let mut providers: Vec<Box<str>> = Vec::new();
         for t in implemented_traits {
             let has_default = self
                 .get_trait_def(t)
                 .map(|td| {
-                    td.methods
-                        .iter()
-                        .any(|m| m.name.as_ref() == method_name && m.is_async == is_async && m.has_body)
+                    td.methods.iter().any(|m| {
+                        m.name.as_ref() == method_name && m.is_async == is_async && m.has_body
+                    })
                 })
                 .unwrap_or(false);
             if has_default {
@@ -1971,7 +2143,10 @@ impl SemaResult {
         }
         if let Some(m) = declared {
             if let Some(ref t) = m.delegate_trait {
-                return MethodBinding::Bound { trait_name: t.clone(), overridden: m.has_body };
+                return MethodBinding::Bound {
+                    trait_name: t.clone(),
+                    overridden: m.has_body,
+                };
             }
         }
         let overridden = declared.map(|m| m.has_body).unwrap_or(false);
@@ -1984,7 +2159,8 @@ impl SemaResult {
             for (i, c) in providers.iter().enumerate() {
                 if providers.iter().all(|o| {
                     o.as_ref() == c.as_ref()
-                        || self.trait_parent_closure(c.as_ref())
+                        || self
+                            .trait_parent_closure(c.as_ref())
                             .iter()
                             .any(|a| a.as_ref() == o.as_ref())
                 }) {
@@ -1994,12 +2170,18 @@ impl SemaResult {
             }
             if let Some(i) = winner {
                 let t = providers.remove(i);
-                return MethodBinding::Bound { trait_name: t, overridden };
+                return MethodBinding::Bound {
+                    trait_name: t,
+                    overridden,
+                };
             }
         }
         match providers.len() {
             0 => MethodBinding::Unbound,
-            1 => MethodBinding::Bound { trait_name: providers.remove(0), overridden },
+            1 => MethodBinding::Bound {
+                trait_name: providers.remove(0),
+                overridden,
+            },
             _ => MethodBinding::Ambiguous(providers),
         }
     }
@@ -2024,6 +2206,16 @@ impl SemaResult {
     /// type_defs/func_sigs/trait_defs are truly removed from their HashMaps (the
     /// u16 index allocator never recycles, so freed indices are simply never reused).
     pub fn purge_module(&mut self, module_name: &str) {
+        if let Some(path) = module_logical_path(module_name) {
+            let path = canonical_import_path(self, &path);
+            self.public_module_members.remove(&path);
+            self.public_module_types.remove(&path);
+            self.public_module_traits.remove(&path);
+        }
+        self.module_imports.remove(module_name);
+        self.module_aliases.remove(module_name);
+        self.explicit_type_aliases.remove(module_name);
+        self.explicit_trait_aliases.remove(module_name);
         // === Category A: u64-key tables ===
         // Use expr_type_keys reverse map to find which keys to remove
         if let Some(keys) = self.module_ownership.expr_type_keys.remove(module_name) {
@@ -2046,7 +2238,8 @@ impl SemaResult {
             }
         }
         // pattern_ctor_types: key is (String, u32), filter by module name
-        self.pattern_ctor_types.retain(|(m, _), _| m.as_str() != module_name);
+        self.pattern_ctor_types
+            .retain(|(m, _), _| m.as_str() != module_name);
 
         // captures: u64-key table (nested-scope entry expr keys), tracked via
         // the dedicated capture_keys reverse map.
@@ -2088,10 +2281,11 @@ impl SemaResult {
             for idx in indices {
                 if let Some(sig) = self.func_sigs.remove(&idx) {
                     // Qualified key + owner-list cleanup (see put_func_sig).
-                    if let Some(sym) = self
-                        .symbols
-                        .find(&Self::func_sig_qualified_key(&sig.module_name, &sig.name, sig.is_async))
-                    {
+                    if let Some(sym) = self.symbols.find(&Self::func_sig_qualified_key(
+                        &sig.module_name,
+                        &sig.name,
+                        sig.is_async,
+                    )) {
                         self.func_sig_index.remove(&sym);
                     }
                     if let Some(owners) = self.func_sig_owners.get_mut(sig.name.as_ref()) {
@@ -2133,8 +2327,13 @@ impl SemaResult {
         }
         // import_aliases
         if let Some(keys) = self.module_ownership.alias_keys.remove(module_name) {
-            for k in keys {
-                self.import_aliases.remove(&k);
+            if let Some(aliases) = self.import_aliases.get_mut(module_name) {
+                for k in keys {
+                    aliases.remove(&k);
+                }
+                if aliases.is_empty() {
+                    self.import_aliases.remove(module_name);
+                }
             }
         }
         // monomorph_instances: leave stale entries (Vec, indexed by hash, won't be looked up)
@@ -2453,7 +2652,9 @@ fn resolve_named_type_resolved(
         match sema_result.get_type_def(&canonical) {
             Some(td) => (
                 td.target_type,
-                td.target_type_name.as_deref().map(|n| sema_result.resolve_type_key(n)),
+                td.target_type_name
+                    .as_deref()
+                    .map(|n| sema_result.resolve_type_key(n)),
             ),
             None => (None, None),
         };
@@ -2493,11 +2694,14 @@ pub fn resolve_type_node_resolved<'a>(
     let tn = &ast.ty(type_ref).node;
     let mut visiting: FxHashSet<String> = FxHashSet::default();
     Some(match tn {
-        TypeNode::Named { name } => resolve_named_type_resolved(arena, name, type_args, sema_result, &mut visiting),
+        TypeNode::Named { name } => {
+            resolve_named_type_resolved(arena, name, type_args, sema_result, &mut visiting)
+        }
         TypeNode::Generic { name, args } => {
             // Lazy<T>: recursively resolve the inner type.
             if Type::from_type_name(name).is_some_and(|t| t.family() == TypeFamily::Lazy)
-                && !args.is_empty() {
+                && !args.is_empty()
+            {
                 if let Some(inner_ty) =
                     resolve_type_node_resolved(arena, Some(args[0]), type_args, ast, sema_result)
                 {
@@ -2519,7 +2723,9 @@ pub fn resolve_type_node_resolved<'a>(
             let canonical = sema_result.resolve_type_key(inner_name);
             arena.make_adt(canonical.into(), Box::new([]))
         }
-        TypeNode::Record { .. } => arena.make_record(Vec::<FieldType>::new().into_boxed_slice(), None),
+        TypeNode::Record { .. } => {
+            arena.make_record(Vec::<FieldType>::new().into_boxed_slice(), None)
+        }
         TypeNode::Function { .. } => {
             let ret = arena.make(Type::Unknown);
             arena.make_fn(Vec::<TypeHandle>::new().into_boxed_slice(), ret)
@@ -2695,9 +2901,7 @@ impl ThisBindingStack {
 // the existing SemaResult put methods.
 // =========================================================================
 
-use crate::ast::Ast::{
-    ConstructorDef, RecordFieldType, TypeDef as AstTypeDef,
-};
+use crate::ast::Ast::{ConstructorDef, RecordFieldType, TypeDef as AstTypeDef};
 
 /// populate main entry: walk a module's declarations and fill SemaResult's
 /// definition tables.
@@ -2718,16 +2922,50 @@ pub fn populate_sema_result_from_ast<'a>(
     module_name: &str,
 ) -> bool {
     match &decl.node {
-        Decl::FunDecl { name, type_params, params, return_type, is_async, .. } => {
-            if ast_fun_decl_to_func_sig(arena, sema_result, name, type_params, params, *return_type, *is_async, ast, module_name) {
+        Decl::FunDecl {
+            name,
+            type_params,
+            params,
+            return_type,
+            is_async,
+            ..
+        } => {
+            if ast_fun_decl_to_func_sig(
+                arena,
+                sema_result,
+                name,
+                type_params,
+                params,
+                *return_type,
+                *is_async,
+                ast,
+                module_name,
+            ) {
                 sema_result.record_func_sig_owner(name, module_name, *is_async);
                 true
             } else {
                 false
             }
         }
-        Decl::TypeDecl { name, type_params, base_types, def, methods, .. } => {
-            ast_type_decl_to_type_def(arena, sema_result, name, type_params, base_types, def, ast, decl.span, module_name);
+        Decl::TypeDecl {
+            name,
+            type_params,
+            base_types,
+            def,
+            methods,
+            ..
+        } => {
+            ast_type_decl_to_type_def(
+                arena,
+                sema_result,
+                name,
+                type_params,
+                base_types,
+                def,
+                ast,
+                decl.span,
+                module_name,
+            );
             // Register methods inside the type block into
             // TypeDefInfo.methods (indexed by method_idx).
             for method in methods.iter() {
@@ -2735,8 +2973,21 @@ pub fn populate_sema_result_from_ast<'a>(
             }
             true
         }
-        Decl::TraitDecl { name, parents, methods, .. } => {
-            if ast_trait_decl_to_trait_def(arena, sema_result, name, parents, methods, ast, module_name) {
+        Decl::TraitDecl {
+            name,
+            parents,
+            methods,
+            ..
+        } => {
+            if ast_trait_decl_to_trait_def(
+                arena,
+                sema_result,
+                name,
+                parents,
+                methods,
+                ast,
+                module_name,
+            ) {
                 sema_result.record_trait_def_owner(
                     &sema_result.resolve_trait_key_in(module_name, name),
                     module_name,
@@ -2773,9 +3024,31 @@ pub fn populate_module<'a>(
     // targets, ctor fields) resolves against the module's imports, which the
     // check-time process_import_decls pass would otherwise record too late.
     for decl in &module.declarations {
-        if let crate::ast::Ast::Decl::ImportDecl { module_path, .. } = &decl.node {
+        if let crate::ast::Ast::Decl::ImportDecl {
+            module_path,
+            items,
+            alias,
+            ..
+        } = &decl.node
+        {
             if !module_path.is_empty() {
-                record_module_import(sema_result, module.name, &module_path.join("."));
+                let full_path = module_path.join(".");
+                record_module_import(sema_result, module.name, &full_path);
+                let local = (*alias).unwrap_or_else(|| *module_path.last().unwrap());
+                if items.is_none() {
+                    record_module_alias(sema_result, module.name, &full_path, local);
+                } else if let Some(items) = items {
+                    for item in items {
+                        let local_item = item.alias.unwrap_or(item.name);
+                        record_selective_type_alias(
+                            sema_result,
+                            module.name,
+                            &full_path,
+                            item.name,
+                            local_item,
+                        );
+                    }
+                }
             }
         }
     }
@@ -2863,29 +3136,194 @@ pub fn collect_module_trait_names(
 /// BOTH populate_module (early — bases/alias targets resolve against imports
 /// during populate, before check-time processing) and process_import_decls
 /// (idempotent).
-pub fn record_module_import(
-    sema_result: &mut SemaResult,
-    module_name: &str,
-    full_path: &str,
-) {
-    if full_path.starts_with("std.") || full_path.starts_with("builtin.") {
+pub fn record_module_import(sema_result: &mut SemaResult, module_name: &str, full_path: &str) {
+    if full_path.starts_with("std.")
+        || full_path.starts_with("builtin.")
+        || full_path == "runtime.abi"
+        || full_path.starts_with("runtime.abi.")
+    {
         return;
     }
-    let matches: Vec<String> = sema_result
-        .user_module_paths
-        .iter()
-        .filter(|lp| lp.as_str() == full_path || lp.ends_with(&format!(".{}", full_path)))
-        .cloned()
-        .collect();
+    let canonical = canonical_import_path(sema_result, full_path);
     let entry = sema_result
         .module_imports
         .entry(module_name.to_string())
         .or_default();
-    for m in matches {
-        if !entry.contains(&m) {
-            entry.push(m);
-        }
+    if !entry.contains(&canonical) {
+        entry.push(canonical);
     }
+}
+
+/// Resolve an import spelling to the unique loaded logical module path.
+/// Preserve every package segment, including user namespaces named `src`.
+pub fn canonical_import_path(sema_result: &SemaResult, full_path: &str) -> String {
+    if full_path == "std"
+        || full_path.starts_with("std.")
+        || full_path == "builtin"
+        || full_path.starts_with("builtin.")
+        || full_path == "runtime.abi"
+        || full_path.starts_with("runtime.abi.")
+    {
+        return full_path.to_string();
+    }
+    let matches: Vec<&String> = sema_result
+        .user_module_paths
+        .iter()
+        .filter(|path| path.as_str() == full_path || path.ends_with(&format!(".{full_path}")))
+        .collect();
+    if matches.len() == 1 {
+        matches[0].clone()
+    } else {
+        full_path.to_string()
+    }
+}
+
+/// Check every exported package/module edge in a logical import path.
+/// A nested `pack.frond` can declare its own public children, but that does
+/// not make the nested package reachable when one of its parent edges is
+/// private.
+pub fn module_path_is_public(sema_result: &SemaResult, path: &str) -> bool {
+    if path == "std" || path == "builtin" || path == "runtime.abi" {
+        return true;
+    }
+    let parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+
+    let (mut prefix, mut next) = if parts[0] == "std" {
+        ("std".to_string(), 1)
+    } else if parts[0] == "runtime" && parts.get(1) == Some(&"abi") {
+        ("runtime.abi".to_string(), 2)
+    } else {
+        (parts[0].to_string(), 1)
+    };
+
+    // A standalone source file has no enclosing pack to declare its edge.
+    // Never use this exception for a descendant of a package.
+    if next == parts.len() && sema_result.user_module_paths.contains(&prefix) {
+        return true;
+    }
+    let root_is_public = if prefix == "std" || prefix == "runtime.abi" {
+        true
+    } else {
+        sema_result.public_package_paths.contains(&prefix)
+            || sema_result.public_module_paths.contains(&prefix)
+    };
+    if !root_is_public {
+        return false;
+    }
+
+    while next < parts.len() {
+        prefix.push('.');
+        prefix.push_str(parts[next]);
+        let public_edge = sema_result.public_module_paths.contains(&prefix)
+            || (prefix.starts_with("std.")
+                && prefix.matches('.').count() == 1
+                && sema_result.public_package_paths.contains(&prefix));
+        if !public_edge {
+            return false;
+        }
+        next += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod module_path_tests {
+    use super::*;
+
+    #[test]
+    fn source_directories_still_require_public_package_edges() {
+        let mut sema = SemaResult::new();
+        sema.user_module_paths = vec!["Secret.src.Leaf".into(), "src.Leaf".into()];
+        sema.public_package_paths
+            .extend(["Secret".into(), "Secret.src".into(), "src".into()]);
+        sema.public_module_paths.insert("Secret.src.Leaf".into());
+        assert_eq!(
+            canonical_import_path(&sema, "Secret.src.Leaf"),
+            "Secret.src.Leaf"
+        );
+        assert!(!module_path_is_public(&sema, "Secret.src.Leaf"));
+        assert!(!module_path_is_public(&sema, "src.Leaf"));
+
+        sema.public_module_paths.insert("Secret.src".into());
+        assert!(module_path_is_public(&sema, "Secret.src.Leaf"));
+        assert!(!module_path_is_public(&sema, "src.Leaf"));
+    }
+
+    #[test]
+    fn absolute_entry_type_keys_do_not_shorten_imported_module_names() {
+        assert_eq!(
+            canonical_type_key("/work/src/Main.frond", "X"),
+            "src.Main.X"
+        );
+        assert_eq!(
+            canonical_type_key(r"C:\work\src\Main.frond", "X"),
+            "src.Main.X"
+        );
+        assert_eq!(
+            canonical_type_key("Public/src/Leaf.frond", "X"),
+            "Public.src.Leaf.X"
+        );
+        assert_eq!(
+            module_logical_path("stdlib/std/io.frond").as_deref(),
+            Some("stdlib.std.io")
+        );
+    }
+}
+
+/// Record the namespace binding introduced by an ordinary module import.
+pub fn record_module_alias(
+    sema_result: &mut SemaResult,
+    module_name: &str,
+    full_path: &str,
+    alias: &str,
+) {
+    let canonical = canonical_import_path(sema_result, full_path);
+    sema_result
+        .module_aliases
+        .entry(module_name.to_string())
+        .or_default()
+        .entry(alias.to_string())
+        .or_insert(canonical);
+}
+
+/// Record names from a selective import for type/trait-position resolution.
+/// The value namespace is bound by process_import_decls separately.
+pub fn record_selective_type_alias(
+    sema_result: &mut SemaResult,
+    module_name: &str,
+    full_path: &str,
+    imported_name: &str,
+    local_name: &str,
+) {
+    let is_std = full_path.starts_with("std.")
+        || full_path.starts_with("builtin.")
+        || full_path == "runtime.abi"
+        || full_path.starts_with("runtime.abi.");
+    let canonical = canonical_import_path(sema_result, full_path);
+    let child = format!("{canonical}.{imported_name}");
+    if sema_result.module_envs.contains_key(&child) {
+        record_module_alias(sema_result, module_name, &child, local_name);
+    }
+    let target = if is_std {
+        imported_name.to_string()
+    } else {
+        child
+    };
+    sema_result
+        .explicit_type_aliases
+        .entry(module_name.to_string())
+        .or_default()
+        .entry(local_name.to_string())
+        .or_insert_with(|| target.clone());
+    sema_result
+        .explicit_trait_aliases
+        .entry(module_name.to_string())
+        .or_default()
+        .entry(local_name.to_string())
+        .or_insert(target);
 }
 
 /// Every type name declared anywhere in the module — top-level `TypeDecl`s
@@ -2966,13 +3404,17 @@ fn substitute_type_repr(ty: TypeRepr, pairs: &[(Box<str>, TypeRepr)]) -> TypeRep
         TypeRepr::ThisType => TypeRepr::ThisType,
         TypeRepr::Generic(g, args) => TypeRepr::Generic(
             g,
-            args.iter().map(|a| substitute_type_repr(a.clone(), pairs)).collect(),
+            args.iter()
+                .map(|a| substitute_type_repr(a.clone(), pairs))
+                .collect(),
         ),
         TypeRepr::Nullable(i) => TypeRepr::Nullable(Box::new(substitute_type_repr(*i, pairs))),
         TypeRepr::Ref(i) => TypeRepr::Ref(Box::new(substitute_type_repr(*i, pairs))),
         TypeRepr::RawPtr(i) => TypeRepr::RawPtr(Box::new(substitute_type_repr(*i, pairs))),
         TypeRepr::Function(ps, r) => TypeRepr::Function(
-            ps.iter().map(|a| substitute_type_repr(a.clone(), pairs)).collect(),
+            ps.iter()
+                .map(|a| substitute_type_repr(a.clone(), pairs))
+                .collect(),
             Box::new(substitute_type_repr(*r, pairs)),
         ),
         TypeRepr::Array(e, sz) => TypeRepr::Array(Box::new(substitute_type_repr(*e, pairs)), sz),
@@ -2986,7 +3428,12 @@ fn expand_inherited_methods<'a>(
     sema_result: &mut SemaResult,
 ) {
     for decl in &module.declarations {
-        let crate::ast::Ast::Decl::TypeDecl { name, base_types, methods, .. } = &decl.node
+        let crate::ast::Ast::Decl::TypeDecl {
+            name,
+            base_types,
+            methods,
+            ..
+        } = &decl.node
         else {
             continue;
         };
@@ -3018,23 +3465,27 @@ fn expand_inherited_methods<'a>(
             .declarations
             .iter()
             .find_map(|d| match &d.node {
-                crate::ast::Ast::Decl::TypeDecl { name: n, methods, .. } if *n == *name => {
-                    Some(methods.iter().filter(|m| m.body.is_some()).count())
-                }
+                crate::ast::Ast::Decl::TypeDecl {
+                    name: n, methods, ..
+                } if *n == *name => Some(methods.iter().filter(|m| m.body.is_some()).count()),
                 _ => None,
             })
             .unwrap_or(0);
         let mut present: Vec<(Box<str>, bool, Option<Box<str>>)> = sema_result
             .get_type_def(canonical_name.as_ref())
             .map(|d| {
-                    d.methods
+                d.methods
                     .iter()
                     .enumerate()
                     .map(|(i, m)| {
                         (
                             m.name.clone(),
                             m.is_async,
-                            if i < own_method_count { None } else { Some(Box::from("__pending__")) },
+                            if i < own_method_count {
+                                None
+                            } else {
+                                Some(Box::from("__pending__"))
+                            },
                         )
                     })
                     .collect()
@@ -3043,20 +3494,21 @@ fn expand_inherited_methods<'a>(
         for b in base_types {
             // Locate the base's method AST: same module first, then any
             // module (cross-module bases, e.g. std collections children).
-            let base_lookup = |mods: &[&'a crate::ast::Ast::Module<'a>]| -> Option<(&'a [crate::ast::Ast::MethodDecl<'a>], &'a crate::ast::Ast::Module<'a>)> {
+            let base_lookup = |mods: &[&'a crate::ast::Ast::Module<'a>]| -> Option<(
+                &'a [crate::ast::Ast::MethodDecl<'a>],
+                &'a crate::ast::Ast::Module<'a>,
+            )> {
                 mods.iter().find_map(|m| {
                     m.declarations.iter().find_map(|d| match &d.node {
-                        crate::ast::Ast::Decl::TypeDecl { name: bn, methods, .. }
-                            if *bn == b.trait_name =>
-                        {
-                            Some((methods.as_slice(), *m))
-                        }
+                        crate::ast::Ast::Decl::TypeDecl {
+                            name: bn, methods, ..
+                        } if *bn == b.trait_name => Some((methods.as_slice(), *m)),
                         _ => None,
                     })
                 })
             };
-            let Some((base_methods, base_mod)) = base_lookup(&[module])
-                .or_else(|| base_lookup(all_modules))
+            let Some((base_methods, base_mod)) =
+                base_lookup(&[module]).or_else(|| base_lookup(all_modules))
             else {
                 continue;
             };
@@ -3072,7 +3524,11 @@ fn expand_inherited_methods<'a>(
             for table_idx in 0..base_table_len {
                 let (m_name, method_async): (Box<str>, bool) = sema_result
                     .get_type_def(bname.as_ref())
-                    .and_then(|d| d.methods.get(table_idx).map(|m| (m.name.clone(), m.is_async)))
+                    .and_then(|d| {
+                        d.methods
+                            .get(table_idx)
+                            .map(|m| (m.name.clone(), m.is_async))
+                    })
                     .unwrap_or_default();
                 if m_name.is_empty() {
                     continue;
@@ -3085,17 +3541,22 @@ fn expand_inherited_methods<'a>(
                     if base_methods[table_idx].body.is_some() {
                         src = Some((base_mod.name.into(), bname.clone(), table_idx as u16));
                     }
-                } else if let Some(inst) = sema_result
-                    .inherited_method_instances
-                    .iter()
-                    .find(|i| i.type_name.as_ref() == bname.as_ref() && i.method_idx as usize == table_idx)
-                {
-                    src = Some((inst.base_module.clone(), inst.base_type_name.clone(), inst.base_method_idx));
+                } else if let Some(inst) = sema_result.inherited_method_instances.iter().find(|i| {
+                    i.type_name.as_ref() == bname.as_ref() && i.method_idx as usize == table_idx
+                }) {
+                    src = Some((
+                        inst.base_module.clone(),
+                        inst.base_type_name.clone(),
+                        inst.base_method_idx,
+                    ));
                 }
                 let Some((src_module, src_type, src_idx)) = src else {
                     continue; // abstract/body-less or unresolvable — nothing to inherit
                 };
-                if let Some((_, _, psrc)) = present.iter().find(|(n, mode, _)| n.as_ref() == m_name.as_ref() && *mode == method_async) {
+                if let Some((_, _, psrc)) = present
+                    .iter()
+                    .find(|(n, mode, _)| n.as_ref() == m_name.as_ref() && *mode == method_async)
+                {
                     if let Some(prev) = psrc {
                         if prev.as_ref() != "__pending__" && prev.as_ref() != bname.as_ref() {
                             sema_result.add_error(SemaError::new_with_path(
@@ -3112,20 +3573,24 @@ fn expand_inherited_methods<'a>(
                 // body (the ORIGINAL type, which may be the base's base in
                 // another module). `src_type` is a canonical key — match the
                 // AST declaration by bare name (tail segment).
-                let find_decl = |mods: &[&'a crate::ast::Ast::Module<'a>]| -> Option<(&'a crate::ast::Ast::MethodDecl<'a>, &'a crate::ast::Ast::Module<'a>)> {
-                    mods.iter().filter(|m| m.name == src_module.as_ref()).find_map(|m| {
-                        m.declarations.iter().find_map(|d| match &d.node {
-                            crate::ast::Ast::Decl::TypeDecl { name: bn, methods, .. }
-                                if src_type.as_ref().rsplit('.').next() == Some(bn.as_ref()) =>
-                            {
-                                methods.get(src_idx as usize).map(|bm| (bm, *m))
-                            }
-                            _ => None,
+                let find_decl = |mods: &[&'a crate::ast::Ast::Module<'a>]| -> Option<(
+                    &'a crate::ast::Ast::MethodDecl<'a>,
+                    &'a crate::ast::Ast::Module<'a>,
+                )> {
+                    mods.iter()
+                        .filter(|m| m.name == src_module.as_ref())
+                        .find_map(|m| {
+                            m.declarations.iter().find_map(|d| match &d.node {
+                                crate::ast::Ast::Decl::TypeDecl {
+                                    name: bn, methods, ..
+                                } if src_type.as_ref().rsplit('.').next() == Some(bn.as_ref()) => {
+                                    methods.get(src_idx as usize).map(|bm| (bm, *m))
+                                }
+                                _ => None,
+                            })
                         })
-                    })
                 };
-                let Some((bm, decl_mod)) = find_decl(&[module])
-                    .or_else(|| find_decl(all_modules))
+                let Some((bm, decl_mod)) = find_decl(&[module]).or_else(|| find_decl(all_modules))
                 else {
                     continue;
                 };
@@ -3147,7 +3612,8 @@ fn expand_inherited_methods<'a>(
                         .unwrap_or_default();
                     let pairs = inheritance_bound_repr_pairs(b, &base_sig_params, &module.arena);
                     if !pairs.is_empty() {
-                        if let Some(child_idx2) = sema_result.type_def_idx(canonical_name.as_ref()) {
+                        if let Some(child_idx2) = sema_result.type_def_idx(canonical_name.as_ref())
+                        {
                             if let Some(d) = sema_result.type_defs.get_mut(&child_idx2) {
                                 if let Some(sig) = d.methods.last_mut() {
                                     let pt: Vec<TypeRepr> = sig
@@ -3157,8 +3623,10 @@ fn expand_inherited_methods<'a>(
                                         .map(|t| substitute_type_repr(t, &pairs))
                                         .collect();
                                     sig.param_type_reprs = pt.into_boxed_slice();
-                                    sig.return_type_repr =
-                                        sig.return_type_repr.take().map(|t| substitute_type_repr(t, &pairs));
+                                    sig.return_type_repr = sig
+                                        .return_type_repr
+                                        .take()
+                                        .map(|t| substitute_type_repr(t, &pairs));
                                 }
                             }
                         }
@@ -3175,7 +3643,9 @@ fn expand_inherited_methods<'a>(
                     if other.param_type_reprs != sig.param_type_reprs
                         || other.generic_signature != sig.generic_signature
                     {
-                        let span = methods.iter().find(|m| m.name == m_name.as_ref())
+                        let span = methods
+                            .iter()
+                            .find(|m| m.name == m_name.as_ref())
                             .map_or(decl.span, |m| m.span);
                         sema_result.add_error(SemaError::new_with_path(
                             &format!("sync and async overloads of method '{m_name}' must have matching parameter and generic signatures"),
@@ -3183,14 +3653,16 @@ fn expand_inherited_methods<'a>(
                         ));
                     }
                 }
-                sema_result.inherited_method_instances.push(InheritedMethodInstance {
-                    type_id: child_type_id,
-                    type_name: canonical_name.clone().into(),
-                    method_idx,
-                    base_module: decl_mod.name.into(),
-                    base_type_name: src_type,
-                    base_method_idx: src_idx,
-                });
+                sema_result
+                    .inherited_method_instances
+                    .push(InheritedMethodInstance {
+                        type_id: child_type_id,
+                        type_name: canonical_name.clone().into(),
+                        method_idx,
+                        base_module: decl_mod.name.into(),
+                        base_type_name: src_type,
+                        base_method_idx: src_idx,
+                    });
             }
         }
     }
@@ -3201,22 +3673,23 @@ fn expand_inherited_methods<'a>(
 /// Convert a module file path to a logical module path.
 ///
 /// `std/io/Path.frond` → `std.io.Path`
-/// `stdlib/std/io/Path.frond` → `std.io.Path` (strips the stdlib/ prefix)
+/// `stdlib/std/io/Path.frond` → `stdlib.std.io.Path`
 /// `std/core/error/Err.frond` → `std.core.error.Err`
 /// Returns `None` if there is no `.frond` suffix or the path is empty.
 pub fn module_logical_path(name: &str) -> Option<String> {
     let path = name.strip_suffix(".frond")?;
-    // Strip the stdlib/ prefix if present.
-    let path = path.strip_prefix("stdlib/").unwrap_or(path);
     if path.is_empty() {
         return None;
     }
-    Some(path.replace('/', "."))
+    Some(path.replace(['/', '\\'], "."))
 }
 
-/// Anchor a module logical path at its last `src` segment
-/// (`F:/…/pkg/src.Main` → `src.Main`); already-anchored paths pass through.
-fn anchored_logical_path(lp: &str) -> &str {
+/// Only an entry filename may contain an absolute filesystem prefix.
+/// Never shorten a loaded module's logical name for a type or access check.
+fn type_module_path(lp: &str) -> &str {
+    if !lp.starts_with('.') && lp.as_bytes().get(1) != Some(&b':') {
+        return lp;
+    }
     match lp.rfind(".src.") {
         Some(pos) => &lp[pos + 1..],
         None => lp,
@@ -3236,12 +3709,13 @@ fn anchored_logical_path(lp: &str) -> &str {
 pub fn canonical_type_key(module_name: &str, bare: &str) -> String {
     let is_std = module_name.is_empty()
         || module_name.starts_with("std/")
-        || module_name.starts_with("builtin/");
+        || module_name.starts_with("builtin/")
+        || module_name.starts_with("runtime/abi/");
     if is_std {
         return bare.to_string();
     }
     match module_logical_path(module_name) {
-        Some(mp) => format!("{}.{}", anchored_logical_path(&mp), bare),
+        Some(mp) => format!("{}.{}", type_module_path(&mp), bare),
         None => bare.to_string(),
     }
 }
@@ -3332,7 +3806,17 @@ fn ast_fun_decl_to_func_sig<'a>(
     module_name: &str,
 ) -> bool {
     let name: Box<str> = name.into();
-    ast_fun_decl_to_func_sig_inner(arena, sema_result, name, type_params, params, return_type, is_async, ast, module_name)
+    ast_fun_decl_to_func_sig_inner(
+        arena,
+        sema_result,
+        name,
+        type_params,
+        params,
+        return_type,
+        is_async,
+        ast,
+        module_name,
+    )
 }
 
 /// Construct a `MethodSigInfo` from an AST `MethodDecl` (not registered into
@@ -3384,7 +3868,10 @@ fn build_method_sig_info<'a>(
             generic_signature.push_str(bound.trait_name);
             generic_signature.push('<');
             for arg in &bound.type_args {
-                generic_signature.push_str(&format!("{:?};", type_node_to_repr(&ast.ty(*arg).node, ast)));
+                generic_signature.push_str(&format!(
+                    "{:?};",
+                    type_node_to_repr(&ast.ty(*arg).node, ast)
+                ));
             }
             generic_signature.push('>');
         }
@@ -3452,7 +3939,11 @@ fn ast_method_to_func_sig<'a>(
             // and positions drifted off the AST method_idx alignment.
             // A sync/async pair occupies separate method slots. Repeated
             // module population remains idempotent for each execution mode.
-            if type_def.methods.iter().any(|m| m.name == sig.name && m.is_async == sig.is_async) {
+            if type_def
+                .methods
+                .iter()
+                .any(|m| m.name == sig.name && m.is_async == sig.is_async)
+            {
                 return true;
             }
             let mut methods_vec: Vec<MethodSigInfo> = type_def.methods.to_vec();
@@ -3465,7 +3956,6 @@ fn ast_method_to_func_sig<'a>(
     }
 }
 
-
 fn ast_fun_decl_to_func_sig_inner<'a>(
     arena: &mut TypeArena,
     sema_result: &mut SemaResult,
@@ -3477,7 +3967,6 @@ fn ast_fun_decl_to_func_sig_inner<'a>(
     ast: &AstArena<'a>,
     module_name: &str,
 ) -> bool {
-
     // type_params: take each TypeParam's name.
     let type_params: Box<[Box<str>]> = type_params.iter().map(|tp| tp.name.into()).collect();
 
@@ -3534,11 +4023,14 @@ pub(crate) fn ast_trait_decl_to_trait_def<'a>(
     // (directly or via a cycle of already-registered links) is rejected.
     let mut parent_names: Vec<Box<str>> = Vec::new();
     for p in parents {
-        let pn: Box<str> = sema_result.resolve_trait_key_in(def_module, p.trait_name).into();
+        let pn: Box<str> = sema_result
+            .resolve_trait_key_in(def_module, p.trait_name)
+            .into();
         if pn.as_ref() == name.as_ref() {
             sema_result.add_error(SemaError::new(
                 &format!("trait '{name}' cannot inherit from itself"),
-                0, 1,
+                0,
+                1,
             ));
             continue;
         }
@@ -3552,10 +4044,15 @@ pub(crate) fn ast_trait_decl_to_trait_def<'a>(
             ));
             continue;
         }
-        if sema_result.trait_parent_closure(pn.as_ref()).iter().any(|a| a.as_ref() == name.as_ref()) {
+        if sema_result
+            .trait_parent_closure(pn.as_ref())
+            .iter()
+            .any(|a| a.as_ref() == name.as_ref())
+        {
             sema_result.add_error(SemaError::new(
                 &format!("cyclic trait inheritance: '{pn}' already inherits from '{name}'"),
-                0, 1,
+                0,
+                1,
             ));
             continue;
         }
@@ -3622,20 +4119,21 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
     // Full substituted ctor sets per base (multi-ctor ADT inheritance).
     let mut base_ctor_sets: Vec<Vec<CtorDefInfo>> = Vec::new();
     let already_registered = sema_result.type_def_has(name.as_ref());
-    for b in base_types.iter().take(if already_registered { 0 } else { usize::MAX }) {
+    for b in base_types
+        .iter()
+        .take(if already_registered { 0 } else { usize::MAX })
+    {
         // Base names resolve module-scoped (own module → std → unique user),
         // so an inherited base with a std-colliding name still binds to the
         // local type when the child declares it locally.
-        let bname: Box<str> = sema_result.resolve_type_key_in(def_module, b.trait_name).into();
+        let bname: Box<str> = sema_result
+            .resolve_type_key_in(def_module, b.trait_name)
+            .into();
         // Snapshot the base's data (owned) so validation and substitution
         // below can freely re-borrow sema_result.
-        let base_snapshot = sema_result.get_type_def(bname.as_ref()).map(|d| {
-            (
-                d.kind,
-                d.type_params.to_vec(),
-                d.constructors.to_vec(),
-            )
-        });
+        let base_snapshot = sema_result
+            .get_type_def(bname.as_ref())
+            .map(|d| (d.kind, d.type_params.to_vec(), d.constructors.to_vec()));
         let (base_kind, base_params, base_all_ctors) = match base_snapshot {
             Some(x) => x,
             None => {
@@ -3645,8 +4143,7 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
             }
         };
         let base_is_admissible =
-            matches!(base_kind, TypeDefKind::Record)
-                || matches!(base_kind, TypeDefKind::Adt);
+            matches!(base_kind, TypeDefKind::Record) || matches!(base_kind, TypeDefKind::Adt);
         if !base_is_admissible {
             sema_result.add_error(SemaError::new_with_path(
                 &format!("inheritance base '{bname}' must be a record or ADT (newtype/alias bases are rejected)"), def_module, def_span.line, def_span.column));
@@ -3684,10 +4181,7 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
             if let Some(&h) = arg_handles.get(i) {
                 pairs.push((tp.clone(), h));
                 if let Some(&arg_node) = b.type_args.get(i) {
-                    repr_pairs.push((
-                        tp.clone(),
-                        type_node_to_repr(&ast.ty(arg_node).node, ast),
-                    ));
+                    repr_pairs.push((tp.clone(), type_node_to_repr(&ast.ty(arg_node).node, ast)));
                 }
             }
         }
@@ -3716,7 +4210,9 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
         base_ctor_sets.push(sub_ctors);
         let base_ctor = &base_all_ctors[0];
         for i in 0..base_ctor.field_names.len() {
-            let fname = base_ctor.field_names[i].clone().unwrap_or_else(|| "_".into());
+            let fname = base_ctor.field_names[i]
+                .clone()
+                .unwrap_or_else(|| "_".into());
             base_fields.push((
                 fname,
                 substitute_named_adts_free(arena, base_ctor.field_types[i], &pairs),
@@ -3726,15 +4222,27 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
         }
     }
 
-    let (kind, constructors, target_type_name, target_type) = match def {
-        AstTypeDef::Adt { constructors: ctor_defs } => {
+    let (kind, mut constructors, target_type_name, target_type) = match def {
+        AstTypeDef::Adt {
+            constructors: ctor_defs,
+        } => {
             if !base_names.is_empty() && ctor_defs.len() > 1 {
                 sema_result.add_error(SemaError::new_with_path(
                     "inheritance on a multi-constructor ADT is not supported (ADT children may not add constructors)", def_module, def_span.line, def_span.column));
             }
             let mut ctors: Vec<CtorDefInfo> = ctor_defs
                 .iter()
-                .map(|c| constructor_def_to_ctor_info(arena, c, name.as_ref(), ast, sema_result, def_span, def_module))
+                .map(|c| {
+                    constructor_def_to_ctor_info(
+                        arena,
+                        c,
+                        name.as_ref(),
+                        ast,
+                        sema_result,
+                        def_span,
+                        def_module,
+                    )
+                })
                 .collect();
             let multi_ctor_base = base_ctor_sets.iter().any(|cs| cs.len() > 1);
             if multi_ctor_base {
@@ -3742,7 +4250,10 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
                 // VERBATIM (children may not add constructors — an open sum
                 // would break match exhaustiveness). Requires the zero-field
                 // child form `= X()`.
-                if ctors.len() != 1 || !ctors[0].field_names.is_empty() || ctor_defs[0].fields.len() != 0 {
+                if ctors.len() != 1
+                    || !ctors[0].field_names.is_empty()
+                    || ctor_defs[0].fields.len() != 0
+                {
                     sema_result.add_error(SemaError::new_with_path(
                         "a multi-constructor ADT base requires the zero-field child form '= Child() { ... }' (no own fields, no added constructors)", def_module, def_span.line, def_span.column));
                 }
@@ -3750,14 +4261,34 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
             } else if ctors.len() == 1 && !base_fields.is_empty() {
                 // Single-ctor ADT children (= X(...) / = X()) merge base fields
                 // exactly like records — this is the stdlib container shape.
-                merge_base_fields_into_ctor(&mut ctors[0], base_fields, sema_result, def_span, def_module);
+                merge_base_fields_into_ctor(
+                    &mut ctors[0],
+                    base_fields,
+                    sema_result,
+                    def_span,
+                    def_module,
+                );
             }
             (TypeDefKind::Adt, ctors, None, None)
         }
         AstTypeDef::Record { fields } => {
-            let mut ctor = record_fields_to_ctor_info(arena, fields, name.as_ref(), ast, sema_result, def_span, def_module);
+            let mut ctor = record_fields_to_ctor_info(
+                arena,
+                fields,
+                name.as_ref(),
+                ast,
+                sema_result,
+                def_span,
+                def_module,
+            );
             if !base_fields.is_empty() {
-                merge_base_fields_into_ctor(&mut ctor, base_fields, sema_result, def_span, def_module);
+                merge_base_fields_into_ctor(
+                    &mut ctor,
+                    base_fields,
+                    sema_result,
+                    def_span,
+                    def_module,
+                );
             }
             (TypeDefKind::Record, vec![ctor], None, None)
         }
@@ -3781,7 +4312,10 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
                 Some(target_ty),
             )
         }
-        AstTypeDef::Newtype { name: nt_name, inner } => {
+        AstTypeDef::Newtype {
+            name: nt_name,
+            inner,
+        } => {
             let target_ty = concretize_type(arena, *inner, &[], ast, sema_result);
             let target_name = type_name_from_node(Some(*inner), ast)
                 .map(|n| sema_result.resolve_type_key_in(def_module, n));
@@ -3809,6 +4343,14 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
         }
     };
 
+    // Field signatures outlive the defining scope. Capture declaration-site
+    // names before a client traverses a field or destructures a constructor.
+    for ctor in &mut constructors {
+        for repr in &mut ctor.field_type_reprs {
+            qualify_field_type(repr, sema_result, def_module, &type_params);
+        }
+    }
+
     let type_def = TypeDefInfo {
         name,
         kind,
@@ -3821,6 +4363,37 @@ pub(crate) fn ast_type_decl_to_type_def<'a>(
     };
 
     sema_result.put_type_def(type_def, def_module)
+}
+
+fn qualify_field_type(
+    repr: &mut TypeRepr,
+    sema: &SemaResult,
+    module: &str,
+    params: &[Box<str>],
+) {
+    let qualify = |name: &mut Box<str>| {
+        if !params.contains(name) {
+            let key = sema.resolve_type_key_in(module, name);
+            if key != name.as_ref() {
+                *name = key.into();
+            }
+        }
+    };
+    let visit = |item: &mut TypeRepr| qualify_field_type(item, sema, module, params);
+    match repr {
+        TypeRepr::Named(name) => qualify(name),
+        TypeRepr::Generic(name, args) => {
+            qualify(name);
+            args.iter_mut().for_each(visit);
+        }
+        TypeRepr::Nullable(inner) | TypeRepr::Ref(inner)
+        | TypeRepr::RawPtr(inner) | TypeRepr::Array(inner, _) => visit(inner),
+        TypeRepr::Function(args, ret) => {
+            args.iter_mut().for_each(visit);
+            visit(ret);
+        }
+        TypeRepr::ThisType => {}
+    }
 }
 
 // ── Helper functions ──
@@ -3855,10 +4428,12 @@ fn merge_base_fields_into_ctor(
             ));
         }
     }
-    let mut names: Vec<Option<Box<str>>> = Vec::with_capacity(base_fields.len() + ctor.field_names.len());
+    let mut names: Vec<Option<Box<str>>> =
+        Vec::with_capacity(base_fields.len() + ctor.field_names.len());
     let mut types: Vec<TypeHandle> = Vec::with_capacity(base_fields.len() + ctor.field_types.len());
     let mut pubs: Vec<bool> = Vec::with_capacity(base_fields.len() + ctor.field_is_pub.len());
-    let mut reprs: Vec<TypeRepr> = Vec::with_capacity(base_fields.len() + ctor.field_type_reprs.len());
+    let mut reprs: Vec<TypeRepr> =
+        Vec::with_capacity(base_fields.len() + ctor.field_type_reprs.len());
     for (fname, fty, fpub, frepr) in base_fields {
         // Keep ONE copy per name (collisions were already reported above;
         // duplicating them here would trip the ctor duplicate-field check).
@@ -3884,7 +4459,9 @@ fn merge_base_fields_into_ctor(
 /// (direct + indirect; the type itself excluded). Cycle-safe via the
 /// seen-dedup on `out`.
 fn collect_ancestor_names(sema_result: &SemaResult, type_name: &str, out: &mut Vec<String>) {
-    let Some(def) = sema_result.get_type_def(type_name) else { return };
+    let Some(def) = sema_result.get_type_def(type_name) else {
+        return;
+    };
     for b in def.bases.iter() {
         if out.iter().any(|x| x == b.as_ref()) {
             continue;
@@ -4039,7 +4616,6 @@ fn substitute_named_adts_free_inner(
     }
 }
 
-
 /// Resolve a parameter type: returns (TypeHandle, is_ref, type_name, type_repr).
 fn resolve_param_type<'a>(
     arena: &mut TypeArena,
@@ -4109,7 +4685,8 @@ pub(crate) fn concretize_type<'a>(
             // Async<Throw<…>> and skips the re-wrap; the raw payload leaks
             // out and `match f().await() { Ok/Err }` hits the fallback
             // panic). Construction mirrors InferContext::make_builtin_generic.
-            let resolved: Vec<TypeHandle> = args.iter()
+            let resolved: Vec<TypeHandle> = args
+                .iter()
                 .map(|&a| concretize_type(arena, a, type_args, ast, sema_result))
                 .collect();
             match (*name, resolved.as_slice()) {
@@ -4130,7 +4707,8 @@ pub(crate) fn concretize_type<'a>(
                         // definitions have not been registered yet.
                         let key = sema_result.resolve_type_key(name);
                         if sema_result.get_type_def(&key).is_some_and(|def| {
-                            def.type_params.len() == resolved.len() && def.kind != TypeDefKind::Alias
+                            def.type_params.len() == resolved.len()
+                                && def.kind != TypeDefKind::Alias
                         }) {
                             arena.make_adt(key.into(), resolved.into_boxed_slice())
                         } else {
@@ -4152,8 +4730,13 @@ pub(crate) fn concretize_type<'a>(
             let inner = concretize_type(arena, *inner, type_args, ast, sema_result);
             arena.make_ref(inner, true)
         }
-        TypeNode::Record { .. } => arena.make_record(Vec::<FieldType>::new().into_boxed_slice(), None),
-        TypeNode::Function { params, return_type } => {
+        TypeNode::Record { .. } => {
+            arena.make_record(Vec::<FieldType>::new().into_boxed_slice(), None)
+        }
+        TypeNode::Function {
+            params,
+            return_type,
+        } => {
             // Recursively concretize the parameter and return types so a function
             // type used as an alias target (e.g. `type IntToInt = (i32) -> i32`)
             // preserves its arity and signature. Previously this discarded both,
@@ -4232,16 +4815,11 @@ pub(crate) fn type_node_to_repr<'a>(tn: &TypeNode<'a>, ast: &AstArena<'a>) -> Ty
             TypeRepr::Function(p.into_boxed_slice(), Box::new(r))
         }
         TypeNode::Record { .. } => TypeRepr::Named("record".into()),
-        TypeNode::Array {
-            element_type,
-            size,
-        } => TypeRepr::Array(
+        TypeNode::Array { element_type, size } => TypeRepr::Array(
             Box::new(type_node_to_repr(&ast.ty(*element_type).node, ast)),
             *size,
         ),
-        TypeNode::KindAnnotated { inner, .. } => {
-            type_node_to_repr(&ast.ty(*inner).node, ast)
-        }
+        TypeNode::KindAnnotated { inner, .. } => type_node_to_repr(&ast.ty(*inner).node, ast),
     }
 }
 
@@ -4308,7 +4886,8 @@ fn record_fields_to_ctor_info<'a>(
     }
 
     CtorDefInfo {
-        name: type_name.into(), // record constructor name == type name
+        // The symbol table indexes constructors by their declared spelling.
+        name: type_name.rsplit('.').next().unwrap_or(type_name).into(),
         type_name: type_name.into(),
         field_names: field_names.into_boxed_slice(),
         field_types: field_types.into_boxed_slice(),
@@ -4363,8 +4942,8 @@ pub struct WitnessEntry {
 
 /// Witness table: an index over all trait implementations.
 ///
-    /// Indexed by (trait_name, type_id) to reach a `WitnessEntry`, then by
-    /// method name and execution mode to reach a method slot.
+/// Indexed by (trait_name, type_id) to reach a `WitnessEntry`, then by
+/// method name and execution mode to reach a method slot.
 ///
 /// Uses `FxHashMap<u32, WitnessEntry>` with a never-recycling u32 allocator
 /// (consistent with `type_defs`/`func_sigs`/`trait_defs`). `remove` performs a
@@ -4400,21 +4979,27 @@ impl WitnessTable {
         let key = (trait_name.into(), type_id);
         if let Some(&id) = self.index.get(&key) {
             // Overwrite the existing implementation at the same entry_id.
-            self.entries.insert(id, WitnessEntry {
-                trait_name: trait_name.into(),
-                type_id,
-                method_slots,
-                type_name: type_name.into(),
-            });
+            self.entries.insert(
+                id,
+                WitnessEntry {
+                    trait_name: trait_name.into(),
+                    type_id,
+                    method_slots,
+                    type_name: type_name.into(),
+                },
+            );
         } else {
             let id = self.next_entry_id;
             self.next_entry_id += 1;
-            self.entries.insert(id, WitnessEntry {
-                trait_name: trait_name.into(),
-                type_id,
-                method_slots,
-                type_name: type_name.into(),
-            });
+            self.entries.insert(
+                id,
+                WitnessEntry {
+                    trait_name: trait_name.into(),
+                    type_id,
+                    method_slots,
+                    type_name: type_name.into(),
+                },
+            );
             self.index.insert(key, id);
         }
     }
@@ -4430,12 +5015,7 @@ impl WitnessTable {
     /// Returns the method's position index in `TypeDefInfo.methods`.
     /// The IR layer uses (type_id, method_idx) to look up the subgraph in
     /// `method_subgraphs`.
-    pub fn resolve_method(
-        &self,
-        trait_name: &str,
-        type_id: u16,
-        method_name: &str,
-    ) -> Option<u16> {
+    pub fn resolve_method(&self, trait_name: &str, type_id: u16, method_name: &str) -> Option<u16> {
         self.resolve_method_mode(trait_name, type_id, method_name, false)
     }
 
@@ -4450,18 +5030,30 @@ impl WitnessTable {
         let &id = self.index.get(&key)?;
         let entry = self.entries.get(&id)?;
         let mode = if is_async { "async" } else { "sync" };
-        entry.method_slots.get(format!("{method_name}\0{mode}").as_str()).copied()
+        entry
+            .method_slots
+            .get(format!("{method_name}\0{mode}").as_str())
+            .copied()
     }
 
     /// Get all method names of a trait implementation.
     pub fn trait_methods(&self, trait_name: &str, type_id: u16) -> Vec<&str> {
         let key = (trait_name.into(), type_id);
         match self.index.get(&key) {
-            Some(&id) => self.entries.get(&id).map(|e| {
-                e.method_slots.keys().map(|key| {
-                    key.split_once('\0').map(|(name, _)| name).unwrap_or(key.as_ref())
-                }).collect()
-            }).unwrap_or_default(),
+            Some(&id) => self
+                .entries
+                .get(&id)
+                .map(|e| {
+                    e.method_slots
+                        .keys()
+                        .map(|key| {
+                            key.split_once('\0')
+                                .map(|(name, _)| name)
+                                .unwrap_or(key.as_ref())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             None => Vec::new(),
         }
     }

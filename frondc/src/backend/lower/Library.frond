@@ -1,8 +1,10 @@
 import backend.Llvm
-import syntax.Ast
 import sema.Semares
+import sema.Semares.{SemaRes}
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TI32, TI64, TI8, TU8}
+import types.Ty as SemTy
 import std.collections.Map
 import std.core.types.Str
 import std.io.Fs
@@ -19,6 +21,7 @@ import backend.runtime.Tracing.{tracing}
 import backend.runtime.Alloc.{alloc_buffer, alloc_variant, call_alloc, release_buffer}
 import backend.runtime.Externals.{external_fn, runtime_fn}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Frond strings store their bytes inline at offset 8. OS loader calls need
 // a trailing NUL and keep neither the path nor the symbol name after return.
@@ -92,7 +95,7 @@ pub fun set_library_sources(key: str, file: str, std_root: str): void {
 
 fun library_source(owner: str): str {
     if owner == entry_key { return entry_file }
-    if Str.starts_with(owner, "std/") { return join_path(std_dir, Str.substring(owner, 4, owner.len())) }
+    if Str.starts_with(owner, "std/") { return join_path(std_dir, owner[4..owner.len()]) }
     join_path(parent_dir_of(entry_file), owner)
 }
 
@@ -309,12 +312,12 @@ pub fun ffi_error_throw(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
     Llvm.build_call2_0(lib, builder, ft, helper, tmp())
 }
 
-// Native ForeignFn values retain both the symbol and shared library cell.
+// Native ForeignFn values retain the symbol, shared library cell and signature.
 pub fun foreign_fn_layout(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<u64, FfiError> {
     match cache.get("foreign_fn.native") {
         null => {
             val ptr = opaque_ptr(lib, ctx, cache)?
-            val layout = Llvm.struct_type(lib, ctx, [ptr, ptr])?
+            val layout = Llvm.struct_type(lib, ctx, [ptr, ptr, ptr])?
             cache.set("foreign_fn.native", layout)
             Ok(layout)
         }
@@ -323,20 +326,38 @@ pub fun foreign_fn_layout(lib: Lib, ctx: u64, cache: Map<str, u64>): Throw<u64, 
 }
 
 pub fun foreign_fn_box(lib: Lib, ctx: u64, builder: u64, cache: Map<str, u64>,
-    symbol: u64, library_cell: u64): Throw<u64, FfiError> {
+    symbol: u64, library_cell: u64, signature: u64): Throw<u64, FfiError> {
     val layout = foreign_fn_layout(lib, ctx, cache)?
     val size = Llvm.abi_size_of_type(lib, target_data(), layout)?
     if tracing() {
         val p = opaque_ptr(lib, ctx, cache)?
-        val ft = Llvm.function_type(lib, p, [p, p], false)?
+        val word = Llvm.i64_type(lib, ctx)?
+        val desc = match cache.get("foreign_fn.layout") {
+            null => {
+                val ty = Llvm.struct_type(lib, ctx, [word, word, word])?
+                val global = Llvm.add_global(lib, current_module(), ty, ".ffi.layout")?
+                Llvm.set_linkage_private(lib, global)?
+                Llvm.set_global_constant(lib, global, true)?
+                Llvm.set_initializer(lib, global, Llvm.const_struct(lib, ctx, [
+                    Llvm.const_int(lib, word, 1u64, false)?,
+                    Llvm.const_int(lib, word, 16u64, false)?,
+                    Llvm.const_int(lib, word, 0u64, false)?])?)?
+                cache.set("foreign_fn.layout", global)
+                global
+            },
+            found => found ?? 0u64,
+        }
+        val ft = Llvm.function_type(lib, p, [p, p, p, p], false)?
         val retain = runtime_fn(lib, current_module(), "__frond_gc_symbol", ft)?
-        return Llvm.build_call2(lib, builder, ft, retain, [symbol, library_cell], "lib.fn")
+        return Llvm.build_call2(lib, builder, ft, retain, [symbol, library_cell, signature, desc], "lib.fn")
     }
     val value = call_alloc(lib, ctx, cache, builder, size)?
     val symbol_slot = Llvm.build_struct_gep(lib, builder, layout, value, 0u32, tmp())?
     val library_slot = Llvm.build_struct_gep(lib, builder, layout, value, 1u32, tmp())?
+    val signature_slot = Llvm.build_struct_gep(lib, builder, layout, value, 2u32, tmp())?
     Llvm.build_store(lib, builder, symbol, symbol_slot)?
     Llvm.build_store(lib, builder, library_cell, library_slot)?
+    Llvm.build_store(lib, builder, signature, signature_slot)?
     Ok(value)
 }
 
@@ -350,7 +371,7 @@ pub fun ffi_value_llvm_type(lib: Lib, ctx: u64, cache: Map<str, u64>,
     if ty_kind(raw) == 2 {
         return llty_for(lib, ctx, cache, TU8)
     }
-    val is_ref = match raw { TRef(_) => true, _ => false }
+    val is_ref = match raw { SemTy.TRef(_) => true, _ => false }
     if is_agg_kind(agg_kind(a, s, rh)) || is_ref {
         return opaque_ptr(lib, ctx, cache)
     }

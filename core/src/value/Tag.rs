@@ -46,26 +46,45 @@ impl ValueTag {
     /// Byte width (derived from `BUILTIN_TABLE`; returns 0 for non-scalars).
     #[inline]
     pub fn byte_width(self) -> usize {
-        builtin_info_by_tag(self).map(|i| i.byte_width as usize).unwrap_or(0)
+        builtin_info_by_tag(self)
+            .map(|i| i.byte_width as usize)
+            .unwrap_or(0)
     }
 
     pub fn is_int(self) -> bool {
         matches!(
             self,
-            ValueTag::I8 | ValueTag::I16 | ValueTag::I32 | ValueTag::I64 | ValueTag::I128
-                | ValueTag::U8 | ValueTag::U16 | ValueTag::U32 | ValueTag::U64 | ValueTag::U128
-                | ValueTag::Isize | ValueTag::Usize
+            ValueTag::I8
+                | ValueTag::I16
+                | ValueTag::I32
+                | ValueTag::I64
+                | ValueTag::I128
+                | ValueTag::U8
+                | ValueTag::U16
+                | ValueTag::U32
+                | ValueTag::U64
+                | ValueTag::U128
+                | ValueTag::Isize
+                | ValueTag::Usize
         )
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, ValueTag::F16 | ValueTag::F32 | ValueTag::F64 | ValueTag::F128)
+        matches!(
+            self,
+            ValueTag::F16 | ValueTag::F32 | ValueTag::F64 | ValueTag::F128
+        )
     }
 
     pub fn is_signed(self) -> bool {
         matches!(
             self,
-            ValueTag::I8 | ValueTag::I16 | ValueTag::I32 | ValueTag::I64 | ValueTag::I128 | ValueTag::Isize
+            ValueTag::I8
+                | ValueTag::I16
+                | ValueTag::I32
+                | ValueTag::I64
+                | ValueTag::I128
+                | ValueTag::Isize
         )
     }
 
@@ -106,17 +125,32 @@ impl ValueTag {
     /// Type name (derived from `BUILTIN_TABLE`; returns "unknown" for non-scalars).
     #[inline]
     pub fn name(self) -> &'static str {
-        builtin_info_by_tag(self).map(|i| i.name).unwrap_or("unknown")
+        builtin_info_by_tag(self)
+            .map(|i| i.name)
+            .unwrap_or("unknown")
     }
 
     /// All 18 scalar ValueTags (derived from `BUILTIN_TABLE`, excluding Null/Void/Ref).
     pub fn all() -> &'static [ValueTag] {
         const SCALAR_TAGS: &[ValueTag] = &[
-            ValueTag::I8, ValueTag::I16, ValueTag::I32, ValueTag::I64, ValueTag::I128,
-            ValueTag::U8, ValueTag::U16, ValueTag::U32, ValueTag::U64, ValueTag::U128,
-            ValueTag::Isize, ValueTag::Usize,
-            ValueTag::F16, ValueTag::F32, ValueTag::F64, ValueTag::F128,
-            ValueTag::Bool, ValueTag::Char,
+            ValueTag::I8,
+            ValueTag::I16,
+            ValueTag::I32,
+            ValueTag::I64,
+            ValueTag::I128,
+            ValueTag::U8,
+            ValueTag::U16,
+            ValueTag::U32,
+            ValueTag::U64,
+            ValueTag::U128,
+            ValueTag::Isize,
+            ValueTag::Usize,
+            ValueTag::F16,
+            ValueTag::F32,
+            ValueTag::F64,
+            ValueTag::F128,
+            ValueTag::Bool,
+            ValueTag::Char,
         ];
         SCALAR_TAGS
     }
@@ -173,7 +207,9 @@ pub enum TypeFamily {
     Char,
 
     // -- Non-scalar builtins --
-    Str, Null, Void,
+    Str,
+    Null,
+    Void,
     /// `Lib` — opaque builtin handle over a dynamically loaded native library.
     Lib,
 
@@ -198,13 +234,23 @@ pub enum TypeFamily {
     Timer,
 
     // -- Composite --
-    Array, Ref, Fn, Nullable, Trait,
+    Array,
+    Ref,
+    Fn,
+    Nullable,
+    Trait,
 
     // -- User types --
-    Adt, Record, TraitObject, ModuleRef, Generic,
+    Adt,
+    Record,
+    TraitObject,
+    ModuleRef,
+    Generic,
 
     // -- Special --
-    Never, TypeVar, Unknown,
+    Never,
+    TypeVar,
+    Unknown,
 }
 
 // =========================================================================
@@ -234,30 +280,135 @@ pub struct BuiltinInfo {
 /// - `Sema::int_kind_from_name` / `float_kind_from_name`
 pub const BUILTIN_TABLE: &[BuiltinInfo] = &[
     // ---- Integers (1..=12) ----
-    BuiltinInfo { name: "i8",    value_tag: ValueTag::I8,    type_id: 1,  byte_width: 1  },
-    BuiltinInfo { name: "i16",   value_tag: ValueTag::I16,   type_id: 2,  byte_width: 2  },
-    BuiltinInfo { name: "i32",   value_tag: ValueTag::I32,   type_id: 3,  byte_width: 4  },
-    BuiltinInfo { name: "i64",   value_tag: ValueTag::I64,   type_id: 4,  byte_width: 8  },
-    BuiltinInfo { name: "i128",  value_tag: ValueTag::I128,  type_id: 5,  byte_width: 16 },
-    BuiltinInfo { name: "u8",    value_tag: ValueTag::U8,    type_id: 6,  byte_width: 1  },
-    BuiltinInfo { name: "u16",   value_tag: ValueTag::U16,   type_id: 7,  byte_width: 2  },
-    BuiltinInfo { name: "u32",   value_tag: ValueTag::U32,   type_id: 8,  byte_width: 4  },
-    BuiltinInfo { name: "u64",   value_tag: ValueTag::U64,   type_id: 9,  byte_width: 8  },
-    BuiltinInfo { name: "u128",  value_tag: ValueTag::U128,  type_id: 10, byte_width: 16 },
-    BuiltinInfo { name: "isize", value_tag: ValueTag::Isize, type_id: 11, byte_width: 8  },
-    BuiltinInfo { name: "usize", value_tag: ValueTag::Usize, type_id: 12, byte_width: 8  },
+    BuiltinInfo {
+        name: "i8",
+        value_tag: ValueTag::I8,
+        type_id: 1,
+        byte_width: 1,
+    },
+    BuiltinInfo {
+        name: "i16",
+        value_tag: ValueTag::I16,
+        type_id: 2,
+        byte_width: 2,
+    },
+    BuiltinInfo {
+        name: "i32",
+        value_tag: ValueTag::I32,
+        type_id: 3,
+        byte_width: 4,
+    },
+    BuiltinInfo {
+        name: "i64",
+        value_tag: ValueTag::I64,
+        type_id: 4,
+        byte_width: 8,
+    },
+    BuiltinInfo {
+        name: "i128",
+        value_tag: ValueTag::I128,
+        type_id: 5,
+        byte_width: 16,
+    },
+    BuiltinInfo {
+        name: "u8",
+        value_tag: ValueTag::U8,
+        type_id: 6,
+        byte_width: 1,
+    },
+    BuiltinInfo {
+        name: "u16",
+        value_tag: ValueTag::U16,
+        type_id: 7,
+        byte_width: 2,
+    },
+    BuiltinInfo {
+        name: "u32",
+        value_tag: ValueTag::U32,
+        type_id: 8,
+        byte_width: 4,
+    },
+    BuiltinInfo {
+        name: "u64",
+        value_tag: ValueTag::U64,
+        type_id: 9,
+        byte_width: 8,
+    },
+    BuiltinInfo {
+        name: "u128",
+        value_tag: ValueTag::U128,
+        type_id: 10,
+        byte_width: 16,
+    },
+    BuiltinInfo {
+        name: "isize",
+        value_tag: ValueTag::Isize,
+        type_id: 11,
+        byte_width: 8,
+    },
+    BuiltinInfo {
+        name: "usize",
+        value_tag: ValueTag::Usize,
+        type_id: 12,
+        byte_width: 8,
+    },
     // ---- Floats (13..=16) ----
-    BuiltinInfo { name: "f16",   value_tag: ValueTag::F16,   type_id: 13, byte_width: 2  },
-    BuiltinInfo { name: "f32",   value_tag: ValueTag::F32,   type_id: 14, byte_width: 4  },
-    BuiltinInfo { name: "f64",   value_tag: ValueTag::F64,   type_id: 15, byte_width: 8  },
-    BuiltinInfo { name: "f128",  value_tag: ValueTag::F128,  type_id: 16, byte_width: 16 },
+    BuiltinInfo {
+        name: "f16",
+        value_tag: ValueTag::F16,
+        type_id: 13,
+        byte_width: 2,
+    },
+    BuiltinInfo {
+        name: "f32",
+        value_tag: ValueTag::F32,
+        type_id: 14,
+        byte_width: 4,
+    },
+    BuiltinInfo {
+        name: "f64",
+        value_tag: ValueTag::F64,
+        type_id: 15,
+        byte_width: 8,
+    },
+    BuiltinInfo {
+        name: "f128",
+        value_tag: ValueTag::F128,
+        type_id: 16,
+        byte_width: 16,
+    },
     // ---- Non-arithmetic scalars (17..=18) ----
-    BuiltinInfo { name: "bool",  value_tag: ValueTag::Bool,  type_id: 17, byte_width: 1  },
-    BuiltinInfo { name: "char",  value_tag: ValueTag::Char,  type_id: 18, byte_width: 4  },
+    BuiltinInfo {
+        name: "bool",
+        value_tag: ValueTag::Bool,
+        type_id: 17,
+        byte_width: 1,
+    },
+    BuiltinInfo {
+        name: "char",
+        value_tag: ValueTag::Char,
+        type_id: 18,
+        byte_width: 4,
+    },
     // ---- Non-scalar builtins (19..=21) ----
-    BuiltinInfo { name: "str",   value_tag: ValueTag::Ref,   type_id: 19, byte_width: 8  },
-    BuiltinInfo { name: "null",  value_tag: ValueTag::Null,  type_id: 20, byte_width: 0  },
-    BuiltinInfo { name: "void",  value_tag: ValueTag::Void,  type_id: 21, byte_width: 0  },
+    BuiltinInfo {
+        name: "str",
+        value_tag: ValueTag::Ref,
+        type_id: 19,
+        byte_width: 8,
+    },
+    BuiltinInfo {
+        name: "null",
+        value_tag: ValueTag::Null,
+        type_id: 20,
+        byte_width: 0,
+    },
+    BuiltinInfo {
+        name: "void",
+        value_tag: ValueTag::Void,
+        type_id: 21,
+        byte_width: 0,
+    },
 ];
 
 // =========================================================================
@@ -287,7 +438,10 @@ pub fn builtin_info_by_type_id(type_id: u16) -> Option<&'static BuiltinInfo> {
 // =========================================================================
 
 const _: () = {
-    assert!(BUILTIN_TABLE.len() == 21, "BUILTIN_TABLE must have 21 entries");
+    assert!(
+        BUILTIN_TABLE.len() == 21,
+        "BUILTIN_TABLE must have 21 entries"
+    );
     // type_id uniqueness check
     let mut seen = [false; 22];
     let mut i = 0;

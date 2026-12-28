@@ -8,6 +8,7 @@ pub pack Externals
 pub pack FileSystem
 pub pack FloatText
 pub pack IntegerText
+pub pack Memory
 pub pack Primitives
 pub pack Regions
 pub pack Sources

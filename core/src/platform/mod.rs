@@ -10,7 +10,7 @@
 
 // Attributes for the include!'d generated table (inner attributes cannot
 // appear in an include! fragment).
+pub mod Dylib;
 #[allow(non_snake_case, unused_parens, clippy::all)]
 pub mod Invoke;
-pub mod Dylib;
 pub mod ResolveSelfSymbol;

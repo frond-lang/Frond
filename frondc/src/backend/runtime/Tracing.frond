@@ -4,11 +4,12 @@ import backend.Llvm
 import backend.Target.{current_module, set_managed_arrays, target_data}
 import backend.runtime.Externals.{runtime_fn}
 import backend.layout.Scalar.{llty_for, opaque_ptr}
-import types.Ty
+import types.Ty.{Ty, TI64}
 import std.collections.List
 import std.collections.Map
 import std.os.Env
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 var enabled: bool = false
 var concurrent: bool = false

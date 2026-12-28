@@ -1,92 +1,82 @@
-# Stage 4c Rust 宿主退役评估
+# Stage 4c Rust host retirement assessment
 
-## 评估结论
+## Decision
 
-Stage 4c 已进入评估阶段，当前不能标记为完成。`v0.3.0-beta` 已发布，六个平台的原生发行包、常规功能回归、原生后端回归和 clean-room 冒烟均已通过。发布工作流也已经完全使用上一版原生 `fronc`，没有安装或调用 Rust。
+Stage 4c remains open for this runtime ABI migration. The published `v0.3.0-beta` native seed cannot compile the current ABI-manifest source. A green run for the earlier `1cd9e42` revision therefore does not validate this change. Its [CI run](https://github.com/frond-lang/Frond/actions/runs/51797929450) is useful baseline evidence only.
 
-Rust 宿主路径已集中到 Linux 维护 job，承担单元测试、负向 parity、差分 oracle 和自举算术对照。`.fndo` 兼容性和 Linux musl 已移到独立的手动维护 workflow。六平台 native CI 已完成远端复验并全绿。Stage 4c 仍受 macOS 工具链资产回退和正式发布分支复验约束，因此尚不满足最终退役条件。
+The migration CI has an explicit transition bootstrap. The Rust host creates a temporary current-format `.fndo` artifact, then `native_selfhost.py` uses it to produce the first native compiler. The fixed-point, self-check, startup, negative, backend, memory/LXR and functional gates run on native compiler generations. Each platform job exports its final native compiler as a seed, calls `build-native-release.py --seed-fronc`, and extracts, verifies and clean-room tests that platform's archive. Rust differential-oracle and current-format `.fndo` maintenance remain separate from those native gates.
 
-## 已有证据
+For the first compatible release, manually dispatch Release with `transition_host=true` at the reviewed commit. Once published, set `FROND_NATIVE_SEED_TAG` to that release tag. CI then skips the Rust bootstrap and uses the verified package to start generation one. Ordinary releases use the same setting or a manually selected `seed_tag`.
 
-| 证据 | 状态 | 说明 |
+## Verification history
+
+Read the [current PR checks](https://github.com/frond-lang/Frond/pull/15/checks)
+and the verification table in [PR #15](https://github.com/frond-lang/Frond/pull/15)
+for the candidate compiler SHA, companion tests SHA and per-target job links.
+The following results apply only to the revisions named here.
+
+| Check | Status | Scope |
 | --- | --- | --- |
-| `v0.3.0-beta` 原生发行包 | 已通过 | 六个平台归档和 `.sha256` sidecar 已发布，sidecar 与 GitHub digest 一致 |
-| 常规平台 CI | 已通过 | 从匹配平台的原生发行包启动 `fronc`，覆盖功能、后端回归和固定点 |
-| clean-room 冒烟 | 已通过 | 解包后清除 `FRONDC_*` 变量，完成编译、链接和运行 |
-| 发布工作流 | 已通过 | 从上一版原生发行包自举，不安装 Rust |
-| `.fndo` 当前及拒绝 fixture | 本地已通过 | 当前 schema/ABI 可运行，旧 schema 和旧 ABI 被拒绝，诊断文本受门禁保护 |
-| native 负向 runner | 本地已通过 | 使用当前提交重建的 Windows 原生包执行 86/86 用例，Rust runner parity 同样 86/86 |
-| native-only fixed point | 本地已通过 | 使用 `v0.3.0-beta` Windows 原生包完成三代自举，第二、三代 `Main.o` SHA-256 一致 |
-| native functional suite | 本地已通过 | 使用当前 native compiler 完成 106 个功能项目，0 编译失败、0 运行失败、0 跳过 |
+| Rust release tests at `8a21f01` | Passed locally, 57/57 with wide 1.7 and 1.8 | Windows x64, two documentation tests ignored |
+| Native self-hosting at `8a21f01` with tests `43201dd` | Passed locally | Windows x64, matching generation 2 and 3 object files, zero self-check errors, Unicode startup arguments at O0 and O2 |
+| Native suites at `8a21f01` with tests `43201dd` | Passed locally | Windows x64, 107 projects, 87 negative cases, 8 backend suites, 8 LXR configurations, worker and fallback contracts, multiheap checks |
+| Native package at `8a21f01` | Passed locally | Windows x64, archive and per-file SHA-256, isolated compile, link and execution, native bootstrap and all 107 projects from the extracted package |
+| Six-platform CI and archive checks | Passed in [run 52184723095](https://github.com/frond-lang/Frond/actions/runs/52184723095) at `2bffdaf` with tests `c094532` | Linux, macOS and Windows, x64 and arm64 |
+| Minimum-version OS verification | Incomplete | Hosted macOS and Windows runners do not exercise the declared minimum OS versions |
 
-相关记录见 [Stage 4 自举计划](BOOTSTRAP_PLAN.md)、[`.fndo` 兼容政策](FNDO_COMPATIBILITY.md)、[PR #8](https://github.com/frond-lang/Frond/pull/8)、[PR #9](https://github.com/frond-lang/Frond/pull/9) 和 [v0.3.0-beta 发布](https://github.com/frond-lang/Frond/releases/tag/v0.3.0-beta)。
+The Windows x64 source and package builds at `8a21f01` reached object SHA-256
+`d86b4f7772eb2e1b474c137d2411653b19610d0a2cd74d762eca804501c367e1`.
+At `3836485`, the Windows x64 source build, native-seed package build and
+Rust-host transition package all reached `d3a6de1e72547dd31b2090e5aa8c5a993f0a29f47c4b3400b3852923b557c748`.
+Both candidate revisions also passed the Unicode-project and archive checks.
+The earlier six-platform run at `2bffdaf` predates extracted-seed testing and
+the O0 tail-recursion gate.
 
-## Rust 使用清单
+## Candidate checks
 
-| 用途 | 当前入口 | 评估分类 | Stage 4c 要求 |
-| --- | --- | --- | --- |
-| Rust 编译器单元测试 | `cargo test --release` | 保留为宿主维护测试 | 已从六平台默认验收矩阵拆到 `differential-heavy` 维护作业 |
-| 负向测试 | `tests/negative/run.sh` | native 为默认验收，Rust 保留 parity | native runner 在发行包和六平台固定点中执行，Rust runner 仅在维护作业对照 |
-| 词法、语法、模块加载、类型和语义差分 | `diff_lex.sh`、`diff_ast.sh`、`diff_load.sh`、`diff_tyops.sh`、`diff_sema.sh` | 保留为差分 oracle | 已集中到 `differential-heavy` 维护作业，结果不能替代 native 功能验收 |
-| `.fndo` 兼容性 | `maintenance-fndo.yml` / `fndo_compatibility.py` | 保留为手动维护作业 | 继续验证当前 artifact 和旧 schema/ABI 拒绝，已从默认 CI 移出 |
-| 自举算术和 `Throw` 对照 | `native_selfhost.py --native-only`、`native_arithmetic.py` | 已拆分 | 默认固定点、负向和源码自检走 native-only，Rust 对照已移动到维护作业 |
-| macOS LLVM 工具链缺失的 compiler builtins | 匹配 `v0.3.0-beta` native seed 中的 `libcompiler_builtins.a` | 已迁移到原生资产 | 发行包包含静态库和许可证，六平台 CI 从已校验的 seed 复制资产，不再安装 Rust |
-| Linux musl 功能和负向测试 | `.github/workflows/maintenance-musl.yml` 手动 workflow | 已从默认 CI 移出 | 保留 Rust 宿主覆盖，native musl 发行包发布后再迁回默认 native 验收 |
-| PR 发行包构建检查 | `native-distribution` job 的 `build-native-release.py --seed-fronc` | 已迁移到 native seed | PR 发行包验收不再构建或调用 Rust 宿主 |
+Each runner starts a fresh three-generation bootstrap with the extracted compiler, standard library and toolchain. CI requires the source build, package build and extracted seed to reach the same object SHA-256 on that target. The extracted-seed gate runs without a Rust host argument and includes the negative and startup checks. The extracted compiler runs the complete functional suite using the package's own standard library. On non-Windows hosts the `llvm_smoke` project reports its Windows COFF check as a platform exclusion. The published-seed rollout still requires a compatible release tag.
 
-## `.fndo` 兼容期裁决
+Both self-host checks build an absolute Unicode entry path from outside its project, verify manifest and sibling-module lookup, check the qualified type name and run the correctly named program. The clean-room archive check also compiles an ASCII entry filename under a Unicode directory with spaces.
 
-原政策把兼容窗口写成 `v0.2.0-beta` 到 `v0.3.0-beta` 发布前。该时间点已经过去。评估采用以下口径。
+The map stress gate keeps all 20,000 insert/get/remove cycles. Its O2 stress execution has a longer time limit on Windows and macOS. The 12,291-row `69_record_pages` O2 stress execution also gets a longer macOS limit after a hosted Intel run exceeded 300 seconds. All other fixture executions and compilation keep their original guards.
 
-- 兼容窗口在 `v0.3.0-beta` 发布时结束，不再对新版本承诺跨版本 `.fndo` 运行。
-- 当前 schema 8、ABI v1、357 项 compute function table 的 fixture 继续保留，作为迁移维护门禁。
-- Rust 宿主继续接受与当前 schema 和 ABI 完全匹配的 `.fndo`，旧 schema、旧 ABI 和没有迁移链的文件继续拒绝。
-- `.fndo` 不进入原生发行包，也不作为发布格式。源码重建仍是唯一受支持的迁移方式。
-- 兼容门禁已移到手动 Rust 维护 workflow。发现回归时可以临时恢复默认门禁，但这不重新打开跨版本兼容承诺。
+The ABI generator normalizes embedded source line endings. Its regression gate regenerates the provider and bootstrap manifest from both LF and CRLF source trees and compares each output with the checked-in files. This covers the generation-one consistency failure reported by Linux CI for `f402c9c`.
 
-## 退出准入标准
+The compiler also embeds runtime and standard-library source text outside the ABI provider. Its bundle writer normalizes that text before hashing and storing it. The full native gate rebuilds the compiler object using the other checkout line ending and compares its SHA-256 with generation 3.
 
-Stage 4c 只有在以下条件全部满足后才能标记完成。
+The archive check inspects the packaged compiler, LLVM library, lld and linked smoke program. It enforces the Linux glibc and libstdc++ symbol limits, the macOS deployment target and the Windows PE architecture. Each Linux archive must also compile, link and run a program in a UBI 8.10 container with glibc 2.28. Minimum-version macOS and Windows systems still require separate execution tests.
 
-1. 六个平台的默认 CI 不再用 Rust 宿主执行常规功能、原生后端、clean-room、自举固定点或负向验收。
-2. 负向测试已经有 native runner，并且退出码、关键诊断和拒绝范围有稳定 fixture。
-3. CI 和 Release 默认使用最新已发布的 native seed；`native-distribution` 使用上一版 native seed，PR 发行包构建不再通过 `--host` 拉入 Rust。
-4. 自举固定点在 native-only 模式通过，Rust 算术和 `.fndo` 对照单独记录，不阻塞 native 发布路径。
-5. Linux musl 已有 native 发行包覆盖，或明确从默认平台矩阵移除并记录为宿主维护作业。仅保留一个默认 Rust musl job 不满足退役条件。
-6. `.fndo` 兼容政策、README 和 CI job 名称都明确说明兼容期已结束以及维护范围。
-7. 发行工作流继续在无 Rust 环境下完成六个平台打包和发布，并有至少一个 clean-room 解包验收。
+## CI responsibilities
 
-## 建议的实施顺序
+| Responsibility | Workflow |
+| --- | --- |
+| Native fixed point, source self-check, startup, functional, negative, backend and memory/LXR gates | `.github/workflows/ci.yml`, six-platform matrix |
+| Current native distribution, archive extraction and clean-room check on all six targets | Each platform job in `.github/workflows/ci.yml` |
+| Rust unit tests and differential oracle | `.github/workflows/rust-maintenance.yml`, scheduled and manual |
+| Current `.fndo` schema/ABI checks and Rust source/artifact arithmetic at O0 and O2 | `.github/workflows/maintenance-fndo.yml`, manual |
+| Linux musl Rust-host coverage | `.github/workflows/maintenance-musl.yml`, manual |
+| Published native releases | `.github/workflows/release.yml`; native seed by default, explicit host-transition input for the ABI migration release |
 
-### 4c-0 更新 native seed 并移除 PR 发行验收中的 Rust（已落地）
+The host-built `.fndo` is temporary bootstrap transport. It is not packaged, published, or considered a supported release artifact. All native release gates after generation one run through `fronc`.
 
-当前 CI 和 Release workflow 仍把 seed 固定为 `v0.2.0-beta`，而 `v0.3.0-beta` 已发布。将跨平台 CI 的 `SEED_TAG` 和 Release workflow 的默认 `seed_tag` 更新到 `v0.3.0-beta`。PR 的 `native-distribution` 作业下载 Linux x64 的 `v0.3.0-beta` 发行包，并把 `build-native-release.py --host` 改为 `--seed-fronc`。这样既验证当前发行物，也移除 PR 发行包验收中的 Rust 构建依赖。
+## `.fndo` compatibility decision
 
-### 4c-1 迁移 native 负向测试（已落地）
+The cross-release compatibility window ended with publication of `v0.3.0-beta` on 2026-12-25. The Rust host continues to check only current schema 8 / ABI v1 artifacts in manual maintenance. It rejects unsupported schemas and ABIs. This is current-format maintenance, not a cross-release compatibility promise. See [`FNDO_COMPATIBILITY.md`](FNDO_COMPATIBILITY.md).
 
-新增 native 负向 runner，调用 `fronc check --std` 检查用例，断言失败状态和 `// EXPECT:` 诊断子串。当前提交重建的 Windows 原生包已覆盖 86/86 用例，Rust runner 仍保留作 parity 对照。CI 在 `native-distribution` 中针对当前提交构建的发行包运行该 runner，并在六平台固定点中对最终自举编译器运行；Rust runner 留在维护作业。
+## Release facts
 
-### 4c-2 处理 musl（已落地）
+- The repository source license is MIT. LLVM/lld and separately distributed runtime assets keep their own licenses.
+- Supported release targets remain Linux x86_64/aarch64, macOS x86_64/arm64 and Windows x86_64/arm64. Declared runtime floors and link requirements are listed in [`SUPPORTED_PLATFORMS.md`](../SUPPORTED_PLATFORMS.md).
+- The declared minimum OS versions have not yet been exercised on every minimum-version system.
+- Changelog and compatibility-window status are documented in [`CHANGELOG.md`](../CHANGELOG.md) and [`FNDO_COMPATIBILITY.md`](FNDO_COMPATIBILITY.md).
 
-当前已把 Rust musl 功能和负向测试移到手动触发的 `maintenance-musl.yml`，并从默认 CI 删除。若本阶段不扩展 musl 发行目标，就继续将其作为 Rust 宿主维护作业，直到 native musl 包和对应验收就绪。
+## Exit criteria
 
-### 4c-3 收缩 Rust 默认矩阵
+1. Run the candidate commit through all six native CI targets and check the archived compiler as a native seed.
+2. Extract each target archive, verify its checksum and `MANIFEST.sha256`, and compile, link and run a clean-room program with `FRONDC_*` lookup variables unset.
+3. Verify target-specific link-view assets, including Windows ARM64 startup/runtime archives and macOS compiler builtins.
+4. Record the compiler and tests commit IDs, job links and object hashes in the candidate PR. Recheck them after a change to either repository.
+5. After publishing the first compatible native transition release, set `FROND_NATIVE_SEED_TAG` and recheck all six platforms with the native-only bootstrap.
+6. Keep the Rust oracle and `.fndo` maintenance jobs available without making them substitutes for native release checks.
 
-Rust 单测和差分 oracle 已集中到 `differential-heavy`，`.fndo` 兼容性已移到 `maintenance-fndo.yml`，默认平台矩阵只保留 native compiler 验收。保留手动入口，便于宿主变更时重新生成 `.fndo` 并运行完整对照。
-
-### 4c-4 复验并关闭阶段
-
-在开发分支和主分支各完成一次完整 CI，核对六个平台、发行包、clean-room、native 负向套件和 native-only fixed point。将结果和失败回滚点记录到本文件后，再把 Stage 4c 标为完成。
-
-## 风险和回滚
-
-- native 负向诊断可能和 Rust 宿主存在文案或位置差异。迁移前应固定语义类别、退出码和关键片段，避免把完整文案误当成兼容协议。
-- 移除 Rust musl job 可能降低静态链接覆盖。只有在 native musl 覆盖或明确的维护作业记录就位后才可移除默认门禁。
-- native seed 与当前提交不一致时，固定点可能把 seed 差异误报为编译器回归。每个 seed 都必须记录来源 tag、目标三元组和 manifest 校验结果。
-- 发现 `.fndo` 兼容回归时，可以临时恢复兼容 job 阻塞发布。恢复不等于重新打开跨版本兼容承诺，必须同时更新政策和 fixture 记录。
-
-## 当前判定
-
-**Stage 4c 评估中，退役未获准。**
-
-已满足原生发行、clean-room、native 负向和 native-only fixed point 基础条件。当前工作区已把 CI/Release seed 更新到 `v0.3.0-beta`，移除 PR 发行包的 `--host` 构建路径，并让默认固定点走 `--native-only --negative`。六平台 native CI 已远端全绿，standalone distribution、Rust differential maintenance 和 `.fndo` 兼容维护也已通过复验。六平台平台作业已关闭 Rust host 构建，macOS compiler builtins 改为从匹配的 native seed 复制，Linux musl 和 `.fndo` 已移到手动维护 workflow。剩余阻塞项是正式发布分支仍需一次完整复验，以及在 `main` 完成合入后的复验。Stage 4c 仍未关闭。
+Do not declare Stage 4c complete or a stable release ready until the six-platform checks pass for this source revision and the minimum-system support statement has a reviewed validation basis.

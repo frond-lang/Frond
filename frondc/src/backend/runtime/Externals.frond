@@ -1,6 +1,7 @@
 import backend.Llvm
 import std.collections.Map
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 var extern_llvm: Map<str, u64> = Map.empty<str, u64>()
 var extern_fts: Map<str, u64> = Map.empty<str, u64>()

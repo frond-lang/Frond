@@ -1,6 +1,7 @@
 import backend.Llvm
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TBool, TI16, TI32, TI64, TI8}
 import std.collections.Map
 import backend.Target.{current_module, target_aarch64, target_macos, target_windows}
 import backend.layout.Scalar.{llty_for, opaque_ptr}
@@ -384,7 +385,7 @@ pub fun emit_rt_file_stat(lib: Lib, ctx: u64, module: u64, cache: Map<str, u64>,
         Llvm.get_param(lib, fnref, 0u32)?, Llvm.get_param(lib, fnref, 1u32)?, failed)?
     val out = Llvm.get_param(lib, fnref, 2u32)?
     // The cache compares these bytes across runs. Use the same CRT calls
-    // and timestamp precision as builtin/io/Raw on each supported 64-bit ABI.
+    // and timestamp precision as runtime/abi/host/Platform/Raw on each supported 64-bit ABI.
     val symbol = if target_windows() { "_wstat64" } else if target_macos() && !target_aarch64() {
         "stat$INODE64"
     } else { "stat" }

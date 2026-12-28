@@ -5,13 +5,11 @@
 //! Depends on crate::Ast (AST data model + AstArena + node enums).
 
 use crate::ast::Ast::{
-    AstArena, AssociatedType, Attribute, BinaryOp, CompoundAssignOp, ConstructorDef,
-    ConstructorField, Decl, DelegateInfo, Expr, ExprRef, ImportItem,
-    InterpolationPart, Kind, LambdaBody, MatchArm, MethodDecl, Module, Param,
-    Pattern, PatternLiteral, PatternRecordField, PatternRef,
-    RecordFieldExpr, RecordFieldType, SelectArm, Span, Spanned, Stmt,
-    StmtRef, TraitBound, TypeDef, TypeNode, TypeParam,
-    TypeRef, UnaryOp, Visibility,
+    AssociatedType, AstArena, Attribute, BinaryOp, CompoundAssignOp, ConstructorDef,
+    ConstructorField, Decl, DelegateInfo, Expr, ExprRef, ImportItem, InterpolationPart, Kind,
+    LambdaBody, MatchArm, MethodDecl, Module, Param, Pattern, PatternLiteral, PatternRecordField,
+    PatternRef, RecordFieldExpr, RecordFieldType, SelectArm, Span, Spanned, Stmt, StmtRef,
+    TraitBound, TypeDef, TypeNode, TypeParam, TypeRef, UnaryOp, Visibility,
 };
 // BinaryOp precedence table
 //
@@ -20,7 +18,6 @@ use crate::ast::Ast::{
 // Equality/Comparison/Range/Addition/Multiplication).
 //
 // Adding a new binary operator only requires appending an entry to BINARY_OPS; the parser needs no changes.
-
 
 /// A single operator mapping: token kind -> BinaryOp + precedence
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,8 +362,8 @@ pub enum TokenKind {
     Pipe,
 
     // --- Attributes and raw blocks ---
-    At,        // @
-    RawBlock,  // #{ ... }# raw block (lexeme is the inner content, excluding #{ and }#)
+    At,       // @
+    RawBlock, // #{ ... }# raw block (lexeme is the inner content, excluding #{ and }#)
 
     // --- Special (2) ---
     Eof,
@@ -486,21 +483,27 @@ impl<'a> Lexer<'a> {
                 Ok(None) => {}
                 Err(_) => {
                     // Emit an error Token covering the consumed range, then continue scanning
-                    emit(Token {
-                        kind: TokenKind::Err,
-                        lexeme: &self.source[start..self.pos],
-                        line: start_line,
-                        column: start_col,
-                    }, start..self.pos);
+                    emit(
+                        Token {
+                            kind: TokenKind::Err,
+                            lexeme: &self.source[start..self.pos],
+                            line: start_line,
+                            column: start_col,
+                        },
+                        start..self.pos,
+                    );
                 }
             }
         }
-        emit(Token {
-            kind: TokenKind::Eof,
-            lexeme: "",
-            line: self.line,
-            column: self.column,
-        }, self.pos..self.pos);
+        emit(
+            Token {
+                kind: TokenKind::Eof,
+                lexeme: "",
+                line: self.line,
+                column: self.column,
+            },
+            self.pos..self.pos,
+        );
     }
 
     // --- Basic character operations ---
@@ -537,7 +540,13 @@ impl<'a> Lexer<'a> {
     }
 
     /// Build a Token from start/end positions and line/column (lexeme is a zero-copy reference into source)
-    fn make_token(&self, kind: TokenKind, start: usize, start_line: u32, start_col: u32) -> Token<'a> {
+    fn make_token(
+        &self,
+        kind: TokenKind,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Token<'a> {
         Token {
             kind,
             lexeme: &self.source[start..self.pos],
@@ -569,164 +578,434 @@ impl<'a> Lexer<'a> {
                     self.skip_block_comment()?;
                     Ok(None)
                 } else if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::SlashEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::SlashEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Slash, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Slash,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
-            b'(' => Ok(Some(self.make_token(TokenKind::LParen, start, start_line, start_col))),
-            b')' => Ok(Some(self.make_token(TokenKind::RParen, start, start_line, start_col))),
-            b'[' => Ok(Some(self.make_token(TokenKind::LBracket, start, start_line, start_col))),
-            b']' => Ok(Some(self.make_token(TokenKind::RBracket, start, start_line, start_col))),
-            b'{' => Ok(Some(self.make_token(TokenKind::LBrace, start, start_line, start_col))),
-            b'}' => Ok(Some(self.make_token(TokenKind::RBrace, start, start_line, start_col))),
-            b',' => Ok(Some(self.make_token(TokenKind::Comma, start, start_line, start_col))),
+            b'(' => Ok(Some(self.make_token(
+                TokenKind::LParen,
+                start,
+                start_line,
+                start_col,
+            ))),
+            b')' => Ok(Some(self.make_token(
+                TokenKind::RParen,
+                start,
+                start_line,
+                start_col,
+            ))),
+            b'[' => Ok(Some(self.make_token(
+                TokenKind::LBracket,
+                start,
+                start_line,
+                start_col,
+            ))),
+            b']' => Ok(Some(self.make_token(
+                TokenKind::RBracket,
+                start,
+                start_line,
+                start_col,
+            ))),
+            b'{' => Ok(Some(self.make_token(
+                TokenKind::LBrace,
+                start,
+                start_line,
+                start_col,
+            ))),
+            b'}' => Ok(Some(self.make_token(
+                TokenKind::RBrace,
+                start,
+                start_line,
+                start_col,
+            ))),
+            b',' => Ok(Some(self.make_token(
+                TokenKind::Comma,
+                start,
+                start_line,
+                start_col,
+            ))),
             // Semicolons are treated as whitespace and skipped
             b';' => Ok(None),
-            b':' => Ok(Some(self.make_token(TokenKind::Colon, start, start_line, start_col))),
+            b':' => Ok(Some(self.make_token(
+                TokenKind::Colon,
+                start,
+                start_line,
+                start_col,
+            ))),
             b'%' => {
                 if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::PercentEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::PercentEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Percent, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Percent,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'+' => {
                 if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::PlusEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::PlusEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else if self.match_char(b'+') {
-                    Ok(Some(self.make_token(TokenKind::PlusPlus, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::PlusPlus,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Plus, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Plus,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'*' => {
                 if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::StarEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::StarEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Star, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Star,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'|' => {
                 if self.match_char(b'|') {
-                    Ok(Some(self.make_token(TokenKind::PipePipe, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::PipePipe,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::PipeEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::PipeEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Pipe, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Pipe,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'=' => {
                 if self.match_char(b'=') {
                     if self.match_char(b'=') {
-                        Ok(Some(self.make_token(TokenKind::RefEq, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::RefEq,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     } else {
-                        Ok(Some(self.make_token(TokenKind::EqEq, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::EqEq,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     }
                 } else if self.match_char(b'>') {
-                    Ok(Some(self.make_token(TokenKind::EqGt, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::EqGt,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Eq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Eq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'!' => {
                 if self.match_char(b'=') {
                     if self.match_char(b'=') {
-                        Ok(Some(self.make_token(TokenKind::RefNeq, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::RefNeq,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     } else {
-                        Ok(Some(self.make_token(TokenKind::BangEq, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::BangEq,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     }
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Bang, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Bang,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'<' => {
                 if self.match_char(b'<') {
                     if self.match_char(b'=') {
-                        Ok(Some(self.make_token(TokenKind::LtLtEq, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::LtLtEq,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     } else {
-                        Ok(Some(self.make_token(TokenKind::LtLt, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::LtLt,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     }
                 } else if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::LtEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::LtEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else if self.match_char(b'-') {
-                    Ok(Some(self.make_token(TokenKind::LtMinus, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::LtMinus,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Lt, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Lt,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'>' => {
                 if self.match_char(b'>') {
                     if self.match_char(b'=') {
-                        Ok(Some(self.make_token(TokenKind::GtGtEq, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::GtGtEq,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     } else {
-                        Ok(Some(self.make_token(TokenKind::GtGt, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::GtGt,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     }
                 } else if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::GtEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::GtEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Gt, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Gt,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'-' => {
                 if self.match_char(b'>') {
-                    Ok(Some(self.make_token(TokenKind::MinusGt, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::MinusGt,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::MinusEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::MinusEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Minus, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Minus,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'.' => {
                 if self.match_char(b'.') {
                     if self.match_char(b'=') {
-                        Ok(Some(self.make_token(TokenKind::DotDotEq, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::DotDotEq,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     } else if self.match_char(b'.') {
-                        Ok(Some(self.make_token(TokenKind::Ellipsis, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::Ellipsis,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     } else {
-                        Ok(Some(self.make_token(TokenKind::DotDot, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::DotDot,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     }
                 } else {
                     // A lone dot followed by a digit is treated as a .float (e.g. .5)
                     if self.pos < self.bytes.len() && is_digit(self.bytes[self.pos]) {
                         self.scan_dot_float(start, start_line, start_col)
                     } else {
-                        Ok(Some(self.make_token(TokenKind::Dot, start, start_line, start_col)))
+                        Ok(Some(self.make_token(
+                            TokenKind::Dot,
+                            start,
+                            start_line,
+                            start_col,
+                        )))
                     }
                 }
             }
             b'?' => {
                 if self.match_char(b'.') {
-                    Ok(Some(self.make_token(TokenKind::QuestionDot, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::QuestionDot,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else if self.match_char(b'?') {
-                    Ok(Some(self.make_token(TokenKind::QuestionQuestion, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::QuestionQuestion,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Question, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Question,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'&' => {
                 if self.match_char(b'&') {
-                    Ok(Some(self.make_token(TokenKind::AmpAmp, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::AmpAmp,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::AmpEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::AmpEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Ampersand, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Ampersand,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'^' => {
                 if self.match_char(b'=') {
-                    Ok(Some(self.make_token(TokenKind::CaretEq, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::CaretEq,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Caret, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Caret,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
-            b'~' => Ok(Some(self.make_token(TokenKind::Tilde, start, start_line, start_col))),
-            b'@' => Ok(Some(self.make_token(TokenKind::At, start, start_line, start_col))),
+            b'~' => Ok(Some(self.make_token(
+                TokenKind::Tilde,
+                start,
+                start_line,
+                start_col,
+            ))),
+            b'@' => Ok(Some(self.make_token(
+                TokenKind::At,
+                start,
+                start_line,
+                start_col,
+            ))),
             b'#' => {
                 if self.match_char(b'{') {
                     self.scan_raw_block(start, start_line, start_col)
                 } else {
-                    Ok(Some(self.make_token(TokenKind::Err, start, start_line, start_col)))
+                    Ok(Some(self.make_token(
+                        TokenKind::Err,
+                        start,
+                        start_line,
+                        start_col,
+                    )))
                 }
             }
             b'\'' => self.scan_char(start, start_line, start_col),
@@ -750,7 +1029,12 @@ impl<'a> Lexer<'a> {
                     let end = std::cmp::min(start + utf8_len, self.bytes.len());
                     self.pos = end;
                 }
-                Ok(Some(self.make_token(TokenKind::Err, start, start_line, start_col)))
+                Ok(Some(self.make_token(
+                    TokenKind::Err,
+                    start,
+                    start_line,
+                    start_col,
+                )))
             }
         }
     }
@@ -777,7 +1061,10 @@ impl<'a> Lexer<'a> {
                 depth += 1;
                 self.pos += 2;
                 self.column += 2;
-            } else if ch == b'*' && self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'/' {
+            } else if ch == b'*'
+                && self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos + 1] == b'/'
+            {
                 depth -= 1;
                 self.pos += 2;
                 self.column += 2;
@@ -799,7 +1086,12 @@ impl<'a> Lexer<'a> {
     // --- Numbers ---
 
     /// Scan a numeric literal, auto-detecting binary/octal/hexadecimal prefixes, decimal points, exponents, and type suffixes
-    fn scan_number(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_number(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         if self.bytes[start] == b'0' && self.pos < self.bytes.len() {
             let prefix = self.bytes[self.pos];
             if prefix == b'x' || prefix == b'X' {
@@ -823,8 +1115,10 @@ impl<'a> Lexer<'a> {
         self.skip_underscore_digits(false);
         let mut is_float = false;
         // Fractional part
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.'
-            && self.pos + 1 < self.bytes.len() && is_digit(self.bytes[self.pos + 1])
+        if self.pos < self.bytes.len()
+            && self.bytes[self.pos] == b'.'
+            && self.pos + 1 < self.bytes.len()
+            && is_digit(self.bytes[self.pos + 1])
         {
             is_float = true;
             self.pos += 1;
@@ -836,11 +1130,15 @@ impl<'a> Lexer<'a> {
             self.skip_underscore_digits(false);
         }
         // Exponent part
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E') {
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
             is_float = true;
             self.pos += 1;
             self.column += 1;
-            if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') {
+            if self.pos < self.bytes.len()
+                && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+            {
                 self.pos += 1;
                 self.column += 1;
             }
@@ -860,7 +1158,11 @@ impl<'a> Lexer<'a> {
                 self.column += 1;
             }
         }
-        let kind = if is_float { TokenKind::FloatLiteral } else { TokenKind::IntLiteral };
+        let kind = if is_float {
+            TokenKind::FloatLiteral
+        } else {
+            TokenKind::IntLiteral
+        };
         Ok(Some(self.make_token(kind, start, start_line, start_col)))
     }
 
@@ -869,7 +1171,11 @@ impl<'a> Lexer<'a> {
         while self.pos < self.bytes.len() {
             if self.bytes[self.pos] == b'_' && self.pos + 1 < self.bytes.len() {
                 let next = self.bytes[self.pos + 1];
-                let valid = if hex { is_hex_digit(next) } else { is_digit(next) };
+                let valid = if hex {
+                    is_hex_digit(next)
+                } else {
+                    is_digit(next)
+                };
                 if valid {
                     self.pos += 1;
                     self.column += 1;
@@ -894,16 +1200,25 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scan a float literal that starts with a dot (e.g. .5)
-    fn scan_dot_float(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_dot_float(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         while self.pos < self.bytes.len() && is_digit(self.bytes[self.pos]) {
             self.pos += 1;
             self.column += 1;
         }
         self.skip_underscore_digits(false);
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E') {
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
             self.pos += 1;
             self.column += 1;
-            if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') {
+            if self.pos < self.bytes.len()
+                && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+            {
                 self.pos += 1;
                 self.column += 1;
             }
@@ -923,11 +1238,21 @@ impl<'a> Lexer<'a> {
                 self.column += 1;
             }
         }
-        Ok(Some(self.make_token(TokenKind::FloatLiteral, start, start_line, start_col)))
+        Ok(Some(self.make_token(
+            TokenKind::FloatLiteral,
+            start,
+            start_line,
+            start_col,
+        )))
     }
 
     /// Scan a hexadecimal numeric literal (0x prefix), supporting hexadecimal fractions and p exponents
-    fn scan_hex_number(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_hex_number(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         let mut has_digits = false;
         while self.pos < self.bytes.len() && is_hex_digit(self.bytes[self.pos]) {
             has_digits = true;
@@ -936,7 +1261,8 @@ impl<'a> Lexer<'a> {
         }
         self.skip_underscore_digits(true);
         let mut is_float = false;
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.'
+        if self.pos < self.bytes.len()
+            && self.bytes[self.pos] == b'.'
             && self.pos + 1 < self.bytes.len()
             && (is_hex_digit(self.bytes[self.pos + 1])
                 || self.bytes[self.pos + 1] == b'p'
@@ -951,11 +1277,15 @@ impl<'a> Lexer<'a> {
             }
             self.skip_underscore_digits(true);
         }
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'p' || self.bytes[self.pos] == b'P') {
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'p' || self.bytes[self.pos] == b'P')
+        {
             is_float = true;
             self.pos += 1;
             self.column += 1;
-            if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') {
+            if self.pos < self.bytes.len()
+                && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+            {
                 self.pos += 1;
                 self.column += 1;
             }
@@ -978,12 +1308,21 @@ impl<'a> Lexer<'a> {
                 self.column += 1;
             }
         }
-        let kind = if is_float { TokenKind::FloatLiteral } else { TokenKind::IntLiteral };
+        let kind = if is_float {
+            TokenKind::FloatLiteral
+        } else {
+            TokenKind::IntLiteral
+        };
         Ok(Some(self.make_token(kind, start, start_line, start_col)))
     }
 
     /// Scan an octal numeric literal (0o prefix)
-    fn scan_octal_number(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_octal_number(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         let mut has_digits = false;
         while self.pos < self.bytes.len() && is_octal_digit(self.bytes[self.pos]) {
             has_digits = true;
@@ -1018,11 +1357,21 @@ impl<'a> Lexer<'a> {
                 self.column += 1;
             }
         }
-        Ok(Some(self.make_token(TokenKind::IntLiteral, start, start_line, start_col)))
+        Ok(Some(self.make_token(
+            TokenKind::IntLiteral,
+            start,
+            start_line,
+            start_col,
+        )))
     }
 
     /// Scan a binary numeric literal (0b prefix)
-    fn scan_binary_number(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_binary_number(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         let mut has_digits = false;
         while self.pos < self.bytes.len() && is_binary_digit(self.bytes[self.pos]) {
             has_digits = true;
@@ -1056,13 +1405,23 @@ impl<'a> Lexer<'a> {
                 self.column += 1;
             }
         }
-        Ok(Some(self.make_token(TokenKind::IntLiteral, start, start_line, start_col)))
+        Ok(Some(self.make_token(
+            TokenKind::IntLiteral,
+            start,
+            start_line,
+            start_col,
+        )))
     }
 
     // --- Characters ---
 
     /// Scan a character literal ('x'), supporting escapes and Unicode escapes \u{...}
-    fn scan_char(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_char(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         if self.pos >= self.bytes.len() {
             return Err(LexerError::UnterminatedChar);
         }
@@ -1095,8 +1454,9 @@ impl<'a> Lexer<'a> {
                             if !is_hex_digit(self.bytes[self.pos]) {
                                 return Err(LexerError::InvalidUnicodeEscape);
                             }
-                            value = value.wrapping_mul(16)
-                                .wrapping_add((self.bytes[self.pos] as char).to_digit(16).unwrap_or(0));
+                            value = value.wrapping_mul(16).wrapping_add(
+                                (self.bytes[self.pos] as char).to_digit(16).unwrap_or(0),
+                            );
                             self.pos += 1;
                             self.column += 1;
                             digit_count += 1;
@@ -1116,7 +1476,8 @@ impl<'a> Lexer<'a> {
                             if self.pos >= self.bytes.len() || !is_hex_digit(self.bytes[self.pos]) {
                                 return Err(LexerError::InvalidUnicodeEscape);
                             }
-                            value = value * 16 + (self.bytes[self.pos] as char).to_digit(16).unwrap_or(0);
+                            value = value * 16
+                                + (self.bytes[self.pos] as char).to_digit(16).unwrap_or(0);
                             self.pos += 1;
                             self.column += 1;
                         }
@@ -1166,7 +1527,12 @@ impl<'a> Lexer<'a> {
         }
         self.pos += 1;
         self.column += 1;
-        Ok(Some(self.make_token(TokenKind::CharLiteral, start, start_line, start_col)))
+        Ok(Some(self.make_token(
+            TokenKind::CharLiteral,
+            start,
+            start_line,
+            start_col,
+        )))
     }
 
     // --- Strings ---
@@ -1175,13 +1541,23 @@ impl<'a> Lexer<'a> {
     ///
     /// The entire string literal (including interpolation parts) is emitted as a single `StringLiteral` Token;
     /// the lexeme contains the raw text. Bare newlines are not allowed inside strings.
-    fn scan_string(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_string(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         while self.pos < self.bytes.len() {
             let ch = self.bytes[self.pos];
             if ch == b'"' {
                 self.pos += 1;
                 self.column += 1;
-                return Ok(Some(self.make_token(TokenKind::StringLiteral, start, start_line, start_col)));
+                return Ok(Some(self.make_token(
+                    TokenKind::StringLiteral,
+                    start,
+                    start_line,
+                    start_col,
+                )));
             }
             if ch == b'\\' {
                 self.pos += 1;
@@ -1212,8 +1588,9 @@ impl<'a> Lexer<'a> {
                                 if !is_hex_digit(self.bytes[self.pos]) {
                                     return Err(LexerError::InvalidUnicodeEscape);
                                 }
-                                value = value.wrapping_mul(16)
-                                    .wrapping_add((self.bytes[self.pos] as char).to_digit(16).unwrap_or(0));
+                                value = value.wrapping_mul(16).wrapping_add(
+                                    (self.bytes[self.pos] as char).to_digit(16).unwrap_or(0),
+                                );
                                 self.pos += 1;
                                 self.column += 1;
                                 digit_count += 1;
@@ -1233,10 +1610,13 @@ impl<'a> Lexer<'a> {
                             // \uXXXX without braces: exactly 4 hex digits + range check
                             let mut value: u32 = 0;
                             for _ in 0..4 {
-                                if self.pos >= self.bytes.len() || !is_hex_digit(self.bytes[self.pos]) {
+                                if self.pos >= self.bytes.len()
+                                    || !is_hex_digit(self.bytes[self.pos])
+                                {
                                     return Err(LexerError::InvalidUnicodeEscape);
                                 }
-                                value = value * 16 + (self.bytes[self.pos] as char).to_digit(16).unwrap_or(0);
+                                value = value * 16
+                                    + (self.bytes[self.pos] as char).to_digit(16).unwrap_or(0);
                                 self.pos += 1;
                                 self.column += 1;
                             }
@@ -1346,7 +1726,12 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scan a raw block #{ ... }#: scan character-by-character until a matching }# is found; the lexeme is the inner content (excluding #{ and }#).
-    fn scan_raw_block(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_raw_block(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         let content_start = self.pos;
         while self.pos < self.bytes.len() {
             let ch = self.bytes[self.pos];
@@ -1379,7 +1764,12 @@ impl<'a> Lexer<'a> {
     // --- Identifiers ---
 
     /// Scan an identifier or keyword; the keyword table determines the final Token kind
-    fn scan_identifier(&mut self, start: usize, start_line: u32, start_col: u32) -> Result<Option<Token<'a>>, LexerError> {
+    fn scan_identifier(
+        &mut self,
+        start: usize,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token<'a>>, LexerError> {
         while self.pos < self.bytes.len() && is_identifier_continue(self.bytes[self.pos]) {
             self.pos += 1;
             self.column += 1;
@@ -1463,7 +1853,6 @@ fn keyword_type(text: &str) -> TokenKind {
     }
 }
 
-
 // Recursive-descent parser
 //
 // Parses a Token sequence into an AST. Core features:
@@ -1475,7 +1864,6 @@ fn keyword_type(text: &str) -> TokenKind {
 // - Three-way backtracking: record literal vs record extend vs grouping
 // - String interpolation (reuses Parser state to parse sub-expressions)
 // - Error recovery (synchronize skips to a declaration boundary)
-
 
 use bumpalo::Bump;
 
@@ -1629,15 +2017,30 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     fn peek(&self) -> Token<'a> {
         if self.pending_eq {
             let base = self.base_token();
-            return Token { kind: TokenKind::Eq, lexeme: "=", line: base.line, column: base.column + 1 };
+            return Token {
+                kind: TokenKind::Eq,
+                lexeme: "=",
+                line: base.line,
+                column: base.column + 1,
+            };
         }
         if self.pending_gt {
             let base = self.base_token();
-            return Token { kind: TokenKind::Gt, lexeme: ">", line: base.line, column: base.column + 1 };
+            return Token {
+                kind: TokenKind::Gt,
+                lexeme: ">",
+                line: base.line,
+                column: base.column + 1,
+            };
         }
         if self.pending_gt_eq {
             let base = self.base_token();
-            return Token { kind: TokenKind::GtEq, lexeme: ">=", line: base.line, column: base.column + 1 };
+            return Token {
+                kind: TokenKind::GtEq,
+                lexeme: ">=",
+                line: base.line,
+                column: base.column + 1,
+            };
         }
         if self.current >= self.tokens.len() {
             return self.tokens[self.tokens.len() - 1];
@@ -1669,17 +2072,32 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         if self.pending_eq {
             self.pending_eq = false;
             let base = self.base_token();
-            return Token { kind: TokenKind::Eq, lexeme: "=", line: base.line, column: base.column + 1 };
+            return Token {
+                kind: TokenKind::Eq,
+                lexeme: "=",
+                line: base.line,
+                column: base.column + 1,
+            };
         }
         if self.pending_gt {
             self.pending_gt = false;
             let base = self.base_token();
-            return Token { kind: TokenKind::Gt, lexeme: ">", line: base.line, column: base.column + 1 };
+            return Token {
+                kind: TokenKind::Gt,
+                lexeme: ">",
+                line: base.line,
+                column: base.column + 1,
+            };
         }
         if self.pending_gt_eq {
             self.pending_gt_eq = false;
             let base = self.base_token();
-            return Token { kind: TokenKind::GtEq, lexeme: ">=", line: base.line, column: base.column + 1 };
+            return Token {
+                kind: TokenKind::GtEq,
+                lexeme: ">=",
+                line: base.line,
+                column: base.column + 1,
+            };
         }
         if !self.is_at_end() {
             self.current += 1;
@@ -1790,7 +2208,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     /// sub-expression grouping, not a redundant condition wrapper.
     fn reject_paren_condition(&mut self, kw_name: &str) -> ParseResult<()> {
         if self.check(TokenKind::LParen) && self.paren_wraps_full_condition() {
-            let msg = format!("parentheses are not allowed around the {} condition", kw_name);
+            let msg = format!(
+                "parentheses are not allowed around the {} condition",
+                kw_name
+            );
             self.report_error(&msg)?;
             unreachable!()
         }
@@ -1825,7 +2246,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                         // `)` followed by a POSTFIX continuation (field/method
                         // access, indexing, cast) → the group is a receiver
                         // (`if (a ?? b).expr == c`), not a condition wrapper.
-                        return !matches!(nk, TokenKind::Dot | TokenKind::LBracket | TokenKind::KwAs);
+                        return !matches!(
+                            nk,
+                            TokenKind::Dot | TokenKind::LBracket | TokenKind::KwAs
+                        );
                     }
                 }
                 TokenKind::Eof => return false,
@@ -1955,13 +2379,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     },
                 ));
             } else {
-                declarations.push(self.spanned_decl(
-                    span,
-                    Decl::ExprDecl {
-                        expr,
-                        stmt: None,
-                    },
-                ));
+                declarations.push(self.spanned_decl(span, Decl::ExprDecl { expr, stmt: None }));
             }
         }
         if !self.handler.errors().is_empty() {
@@ -2016,7 +2434,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     args.push(lex);
                 }
             }
-            attrs.push(Attribute { name: name_tok.lexeme, args });
+            attrs.push(Attribute {
+                name: name_tok.lexeme,
+                args,
+            });
         }
         attrs
     }
@@ -2025,7 +2446,11 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     fn try_parse_decl(&mut self) -> Option<Spanned<Decl<'a>>> {
         let saved = self.current;
         let attributes = self.parse_attributes();
-        if !attributes.is_empty() && !self.check(TokenKind::KwPub) && !self.check(TokenKind::KwAsync) && !self.check(TokenKind::KwFun) {
+        if !attributes.is_empty()
+            && !self.check(TokenKind::KwPub)
+            && !self.check(TokenKind::KwAsync)
+            && !self.check(TokenKind::KwFun)
+        {
             // Attributes must be followed by pub/async/fun
             self.current = saved;
             return None;
@@ -2057,7 +2482,9 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             return self.parse_pack_decl(visibility).ok();
         }
         // pub val / pub var
-        if visibility == Visibility::Public && (self.check(TokenKind::KwVal) || self.check(TokenKind::KwVar)) {
+        if visibility == Visibility::Public
+            && (self.check(TokenKind::KwVal) || self.check(TokenKind::KwVar))
+        {
             if let Ok(stmt) = self.parse_stmt() {
                 let stmt_spanned = self.ast.stmt(stmt);
                 let mut s = stmt_spanned.node.clone();
@@ -2115,7 +2542,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     // =====================================================================
 
     /// Parse a function declaration: `fun name<TParams>(params): ReturnType { body }`
-    fn parse_fun_decl(&mut self, visibility: Visibility, is_async: bool, attributes: Vec<Attribute<'a>>) -> ParseResult<Spanned<Decl<'a>>> {
+    fn parse_fun_decl(
+        &mut self,
+        visibility: Visibility,
+        is_async: bool,
+        attributes: Vec<Attribute<'a>>,
+    ) -> ParseResult<Spanned<Decl<'a>>> {
         let fun_tok = self.advance(); // 'fun'
         let name_tok = self.expect(TokenKind::Identifier, "expected function name")?;
         let mut type_params = Vec::new();
@@ -2307,7 +2739,11 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             });
         }
         // Named fields (an optional  visibility prefix precedes the name)
-        let name_idx = if self.check(TokenKind::KwPub) { self.current + 1 } else { self.current };
+        let name_idx = if self.check(TokenKind::KwPub) {
+            self.current + 1
+        } else {
+            self.current
+        };
         if name_idx + 1 < self.tokens.len()
             && self.tokens[name_idx].kind == TokenKind::Identifier
             && self.tokens[name_idx + 1].kind == TokenKind::Colon
@@ -2346,7 +2782,11 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     Ok(t) => t,
                     Err(_) => return None,
                 };
-                fields.push(ConstructorField { name: None, ty, is_pub: false });
+                fields.push(ConstructorField {
+                    name: None,
+                    ty,
+                    is_pub: false,
+                });
             }
             if self.expect(TokenKind::RParen, "expected ')'").is_err() {
                 return None;
@@ -2371,10 +2811,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     /// Attempt to parse a record type definition
     fn try_parse_record_type_def(&mut self) -> Option<TypeDef<'a>> {
         self.advance(); // '('
-        // `()` — zero own fields. Meaningful for inheritance declarations
-        // (`type Child(Base) = Child() { ... }` = all fields inherited) and
-        // harmless as a plain empty record otherwise. Yields to the function
-        // type form when an arrow follows (`type IntFn = () -> i32`).
+                        // `()` — zero own fields. Meaningful for inheritance declarations
+                        // (`type Child(Base) = Child() { ... }` = all fields inherited) and
+                        // harmless as a plain empty record otherwise. Yields to the function
+                        // type form when an arrow follows (`type IntFn = () -> i32`).
         if self.check(TokenKind::RParen) {
             let next_is_arrow = self
                 .tokens
@@ -2403,7 +2843,9 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                         break;
                     }
                     let f_pub = self.match_token(TokenKind::KwPub);
-                    let field_name = self.expect(TokenKind::Identifier, "expected field name").ok()?;
+                    let field_name = self
+                        .expect(TokenKind::Identifier, "expected field name")
+                        .ok()?;
                     let _ = self.expect(TokenKind::Colon, "expected ':'");
                     let field_ty = self.parse_type().ok()?;
                     fields.push(RecordFieldType {
@@ -2437,7 +2879,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             if !self.check(TokenKind::RParen) {
                 self.parse_constructor_field_list(&mut fields)?;
             }
-            let _ = self.expect(TokenKind::RParen, "expected ')' to close constructor fields");
+            let _ = self.expect(
+                TokenKind::RParen,
+                "expected ')' to close constructor fields",
+            );
         }
         let return_type = if self.match_token(TokenKind::Colon) {
             Some(self.parse_type()?)
@@ -2452,7 +2897,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     }
 
     // Parse a constructor field list
-    impl_parse_comma_list!(parse_constructor_field_list, ConstructorField<'a>, parse_constructor_field, check(TokenKind::RParen));
+    impl_parse_comma_list!(
+        parse_constructor_field_list,
+        ConstructorField<'a>,
+        parse_constructor_field,
+        check(TokenKind::RParen)
+    );
 
     /// Parse a single constructor field
     fn parse_constructor_field(&mut self) -> ParseResult<ConstructorField<'a>> {
@@ -2471,7 +2921,11 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             self.current = saved;
         }
         let ty = self.parse_type()?;
-        Ok(ConstructorField { name: None, ty, is_pub: false })
+        Ok(ConstructorField {
+            name: None,
+            ty,
+            is_pub: false,
+        })
     }
 
     /// Parse a trait declaration
@@ -2567,10 +3021,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         } else {
             self.alloc_type(token_span(&name_tok), TypeNode::ThisType)
         };
-        params.insert(0, Param {
-            name: "this",
-            type_annotation: Some(this_type),
-        });
+        params.insert(
+            0,
+            Param {
+                name: "this",
+                type_annotation: Some(this_type),
+            },
+        );
         let return_type = if self.match_token(TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
@@ -2651,11 +3108,18 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         } else {
             None
         };
+        let alias = if items.is_none() && self.match_token(TokenKind::KwAs) {
+            let alias_tok = self.expect(TokenKind::Identifier, "expected module alias")?;
+            Some(alias_tok.lexeme)
+        } else {
+            None
+        };
         Ok(self.spanned_decl(
             token_span(&use_tok),
             Decl::ImportDecl {
                 module_path,
                 items,
+                alias,
                 visibility,
             },
         ))
@@ -2693,7 +3157,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
     // Type parameters, kinds, parameters, constraints
     // =====================================================================
 
-    impl_parse_comma_list!(parse_type_param_list, TypeParam<'a>, parse_type_param, check_close_angle);
+    impl_parse_comma_list!(
+        parse_type_param_list,
+        TypeParam<'a>,
+        parse_type_param,
+        check_close_angle
+    );
 
     fn parse_type_param(&mut self) -> ParseResult<TypeParam<'a>> {
         let name_tok = self.expect(TokenKind::Identifier, "expected type parameter name")?;
@@ -2711,7 +3180,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     self.advance();
                 }
                 let trait_name_tok = self.expect(TokenKind::Identifier, "expected trait name")?;
-                let trait_name = self.parse_name_path_tail(trait_name_tok, "expected trait name after '.'")?;
+                let trait_name =
+                    self.parse_name_path_tail(trait_name_tok, "expected trait name after '.'")?;
                 bounds.push(TraitBound {
                     trait_name,
                     type_args: Vec::new(),
@@ -2721,8 +3191,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                         if self.check(TokenKind::RParen) {
                             break;
                         }
-                        let next_trait = self.expect(TokenKind::Identifier, "expected trait name")?;
-                        let next_name = self.parse_name_path_tail(next_trait, "expected trait name after '.'")?;
+                        let next_trait =
+                            self.expect(TokenKind::Identifier, "expected trait name")?;
+                        let next_name =
+                            self.parse_name_path_tail(next_trait, "expected trait name after '.'")?;
                         bounds.push(TraitBound {
                             trait_name: next_name,
                             type_args: Vec::new(),
@@ -2771,7 +3243,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         unreachable!()
     }
 
-    impl_parse_comma_list!(parse_param_list, Param<'a>, parse_param, check(TokenKind::RParen));
+    impl_parse_comma_list!(
+        parse_param_list,
+        Param<'a>,
+        parse_param,
+        check(TokenKind::RParen)
+    );
 
     fn parse_param(&mut self) -> ParseResult<Param<'a>> {
         let name_tok = self.expect(TokenKind::Identifier, "expected parameter name")?;
@@ -2790,7 +3267,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         self.parse_trait_bound_list_inner(bounds)
     }
 
-    impl_parse_comma_list!(parse_trait_bound_list_inner, TraitBound<'a>, parse_trait_bound, check(TokenKind::RParen));
+    impl_parse_comma_list!(
+        parse_trait_bound_list_inner,
+        TraitBound<'a>,
+        parse_trait_bound,
+        check(TokenKind::RParen)
+    );
 
     fn parse_trait_bound(&mut self) -> ParseResult<TraitBound<'a>> {
         let name_tok = self.expect(TokenKind::Identifier, "expected trait name")?;
@@ -2896,7 +3378,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     depth -= 1;
                     if depth == 0 {
                         let next = i + 1;
-                        return next < self.tokens.len() && self.tokens[next].kind == TokenKind::MinusGt;
+                        return next < self.tokens.len()
+                            && self.tokens[next].kind == TokenKind::MinusGt;
                     }
                 }
                 TokenKind::Eof => return false,
@@ -2940,12 +3423,22 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         if !self.check(TokenKind::RBracket) {
             let size_tok = self.expect(TokenKind::IntLiteral, "expected array size")?;
             size = Some(parse_u64(size_tok.lexeme).ok_or_else(|| {
-                self.report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")
+                self.report_error_at(
+                    size_tok.line,
+                    size_tok.column,
+                    "array size must be a positive integer",
+                )
             })?);
         }
         let _ = self.expect(TokenKind::RBracket, "expected ']'");
         let span = token_span(&bracket);
-        Ok(self.alloc_type(span, TypeNode::Array { element_type: ty, size }))
+        Ok(self.alloc_type(
+            span,
+            TypeNode::Array {
+                element_type: ty,
+                size,
+            },
+        ))
     }
 
     /// Parse a primary type: named/generic, with suffix array `[N]`
@@ -2987,14 +3480,21 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 if !self.check(TokenKind::RBracket) {
                     let size_tok = self.expect(TokenKind::IntLiteral, "expected array size")?;
                     size = Some(parse_u64(size_tok.lexeme).ok_or_else(|| {
-                        self.report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")
+                        self.report_error_at(
+                            size_tok.line,
+                            size_tok.column,
+                            "array size must be a positive integer",
+                        )
                     })?);
                 }
                 let _ = self.expect(TokenKind::RBracket, "expected ']'");
-                ty = self.alloc_type(span, TypeNode::Array {
-                    element_type: ty,
-                    size,
-                });
+                ty = self.alloc_type(
+                    span,
+                    TypeNode::Array {
+                        element_type: ty,
+                        size,
+                    },
+                );
             }
             return Ok(ty);
         }
@@ -3018,14 +3518,21 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 if !self.check(TokenKind::RBracket) {
                     let size_tok = self.expect(TokenKind::IntLiteral, "expected array size")?;
                     size = Some(parse_u64(size_tok.lexeme).ok_or_else(|| {
-                        self.report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")
+                        self.report_error_at(
+                            size_tok.line,
+                            size_tok.column,
+                            "array size must be a positive integer",
+                        )
                     })?);
                 }
                 let _ = self.expect(TokenKind::RBracket, "expected ']'");
-                ty = self.alloc_type(span, TypeNode::Array {
-                    element_type: ty,
-                    size,
-                });
+                ty = self.alloc_type(
+                    span,
+                    TypeNode::Array {
+                        element_type: ty,
+                        size,
+                    },
+                );
             }
             return Ok(ty);
         }
@@ -3041,13 +3548,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 args.push(self.parse_type()?);
             }
             let _ = self.expect_close_angle("expected '>' to close type parameters");
-            self.alloc_type(
-                span,
-                TypeNode::Generic {
-                    name,
-                    args,
-                },
-            )
+            self.alloc_type(span, TypeNode::Generic { name, args })
         } else {
             self.alloc_type(span, TypeNode::Named { name })
         };
@@ -3057,14 +3558,21 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             if !self.check(TokenKind::RBracket) {
                 let size_tok = self.expect(TokenKind::IntLiteral, "expected array size")?;
                 size = Some(parse_u64(size_tok.lexeme).ok_or_else(|| {
-                    self.report_error_at(size_tok.line, size_tok.column, "array size must be a positive integer")
+                    self.report_error_at(
+                        size_tok.line,
+                        size_tok.column,
+                        "array size must be a positive integer",
+                    )
                 })?);
             }
             let _ = self.expect(TokenKind::RBracket, "expected ']'");
-            ty = self.alloc_type(span, TypeNode::Array {
-                element_type: ty,
-                size,
-            });
+            ty = self.alloc_type(
+                span,
+                TypeNode::Array {
+                    element_type: ty,
+                    size,
+                },
+            );
         }
         Ok(ty)
     }
@@ -3077,7 +3585,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             return false;
         }
         i += 1; // skip '('
-        // Empty parentheses `()` are not a record type (they are an empty record or empty type)
+                // Empty parentheses `()` are not a record type (they are an empty record or empty type)
         if i >= self.tokens.len() || self.tokens[i].kind == TokenKind::RParen {
             return false;
         }
@@ -3154,7 +3662,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         if matches!(
             &self.ast.expr(left).node,
             Expr::Block { .. } | Expr::If { .. } | Expr::Match { .. }
-        ) && matches!(self.peek().kind, TokenKind::Minus | TokenKind::Ampersand) {
+        ) && matches!(self.peek().kind, TokenKind::Minus | TokenKind::Ampersand)
+        {
             return Ok(left);
         }
         while let Some(mapping) = lookup_binary_op(self.peek().kind) {
@@ -3209,10 +3718,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         while self.match_token(TokenKind::KwAs) {
             let as_tok = self.previous();
             let target = self.parse_cast_type()?;
-            left = self.alloc_expr(
-                token_span(&as_tok),
-                Expr::As { expr: left, target },
-            );
+            left = self.alloc_expr(token_span(&as_tok), Expr::As { expr: left, target });
         }
         Ok(left)
     }
@@ -3279,18 +3785,24 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         if self.match_token(TokenKind::Bang) {
             let op_tok = self.previous();
             let operand = self.parse_unary()?;
-            return Ok(self.alloc_expr(token_span(&op_tok), Expr::Unary {
-                op: UnaryOp::Not,
-                operand,
-            }));
+            return Ok(self.alloc_expr(
+                token_span(&op_tok),
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    operand,
+                },
+            ));
         }
         if self.match_token(TokenKind::Tilde) {
             let op_tok = self.previous();
             let operand = self.parse_unary()?;
-            return Ok(self.alloc_expr(token_span(&op_tok), Expr::Unary {
-                op: UnaryOp::BitNot,
-                operand,
-            }));
+            return Ok(self.alloc_expr(
+                token_span(&op_tok),
+                Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    operand,
+                },
+            ));
         }
         if self.match_token(TokenKind::Ampersand) {
             let op_tok = self.previous();
@@ -3320,10 +3832,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 return self.parse_negative_float_literal(lit_tok);
             }
             let operand = self.parse_unary()?;
-            return Ok(self.alloc_expr(token_span(&op_tok), Expr::Unary {
-                op: UnaryOp::Neg,
-                operand,
-            }));
+            return Ok(self.alloc_expr(
+                token_span(&op_tok),
+                Expr::Unary {
+                    op: UnaryOp::Neg,
+                    operand,
+                },
+            ));
         }
         self.parse_postfix()
     }
@@ -3349,24 +3864,32 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 expr = self.alloc_expr(token_span(&op_tok), Expr::NonNullAssert(expr));
             } else if self.match_token(TokenKind::QuestionDot) {
                 let op_tok = self.previous();
-                let field_tok = self.expect(TokenKind::Identifier, "expected field or method name")?;
+                let field_tok =
+                    self.expect(TokenKind::Identifier, "expected field or method name")?;
                 if self.check(TokenKind::LParen) {
                     let (args, type_args) = self.parse_call_args()?;
-                    expr = self.alloc_expr(token_span(&op_tok), Expr::SafeMethodCall {
-                        recv: expr,
-                        method: field_tok.lexeme,
-                        args,
-                        type_args,
-                    });
+                    expr = self.alloc_expr(
+                        token_span(&op_tok),
+                        Expr::SafeMethodCall {
+                            recv: expr,
+                            method: field_tok.lexeme,
+                            args,
+                            type_args,
+                        },
+                    );
                 } else {
-                    expr = self.alloc_expr(token_span(&op_tok), Expr::SafeAccess {
-                        recv: expr,
-                        field: field_tok.lexeme,
-                    });
+                    expr = self.alloc_expr(
+                        token_span(&op_tok),
+                        Expr::SafeAccess {
+                            recv: expr,
+                            field: field_tok.lexeme,
+                        },
+                    );
                 }
             } else if self.match_token(TokenKind::Dot) {
                 let op_tok = self.previous();
-                let field_tok = self.expect(TokenKind::Identifier, "expected field or method name")?;
+                let field_tok =
+                    self.expect(TokenKind::Identifier, "expected field or method name")?;
                 // Method call: `(...)` directly, or an explicit type-argument
                 // list first — `recv.method<T>(args)` (parse_call_args handles
                 // both shapes). Without the turbofish arm, `.m<T>(...)` parses
@@ -3375,17 +3898,23 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     || (self.check(TokenKind::Lt) && self.is_turbofish_call())
                 {
                     let (args, type_args) = self.parse_call_args()?;
-                    expr = self.alloc_expr(token_span(&op_tok), Expr::MethodCall {
-                        recv: expr,
-                        method: field_tok.lexeme,
-                        args,
-                        type_args,
-                    });
+                    expr = self.alloc_expr(
+                        token_span(&op_tok),
+                        Expr::MethodCall {
+                            recv: expr,
+                            method: field_tok.lexeme,
+                            args,
+                            type_args,
+                        },
+                    );
                 } else {
-                    expr = self.alloc_expr(token_span(&op_tok), Expr::FieldAccess {
-                        recv: expr,
-                        field: field_tok.lexeme,
-                    });
+                    expr = self.alloc_expr(
+                        token_span(&op_tok),
+                        Expr::FieldAccess {
+                            recv: expr,
+                            field: field_tok.lexeme,
+                        },
+                    );
                 }
             } else if self.check(TokenKind::LParen) && !self.postfix_opens_new_statement() {
                 // Function call f(args)
@@ -3401,11 +3930,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 }
                 let call_tok = self.peek();
                 let (args, type_args) = self.parse_call_args()?;
-                expr = self.alloc_expr(token_span(&call_tok), Expr::Call {
-                    callee: expr,
-                    args,
-                    type_args,
-                });
+                expr = self.alloc_expr(
+                    token_span(&call_tok),
+                    Expr::Call {
+                        callee: expr,
+                        args,
+                        type_args,
+                    },
+                );
             } else if self.check(TokenKind::Lt) && self.is_turbofish_call() {
                 // turbofish call f<T>(args)
                 self.advance(); // '<'
@@ -3431,11 +3963,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     }
                 }
                 let _ = self.expect(TokenKind::RParen, "expected ')'");
-                expr = self.alloc_expr(token_span(&call_tok), Expr::Call {
-                    callee: expr,
-                    args,
-                    type_args: Some(type_args),
-                });
+                expr = self.alloc_expr(
+                    token_span(&call_tok),
+                    Expr::Call {
+                        callee: expr,
+                        args,
+                        type_args: Some(type_args),
+                    },
+                );
             } else if self.check(TokenKind::LBracket) && !self.postfix_opens_new_statement() {
                 // Index or slice
                 // Like `(` above: a `[` at the start of a new line is an array
@@ -3447,18 +3982,24 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     let inclusive = self.previous().kind == TokenKind::DotDotEq;
                     let end = self.parse_binary(ADDITION_PREC)?;
                     let _ = self.expect(TokenKind::RBracket, "expected ']' after slice end");
-                    expr = self.alloc_expr(token_span(&bracket_tok), Expr::Slice {
-                        recv: expr,
-                        start,
-                        end,
-                        inclusive,
-                    });
+                    expr = self.alloc_expr(
+                        token_span(&bracket_tok),
+                        Expr::Slice {
+                            recv: expr,
+                            start,
+                            end,
+                            inclusive,
+                        },
+                    );
                 } else {
                     let _ = self.expect(TokenKind::RBracket, "expected ']'");
-                    expr = self.alloc_expr(token_span(&bracket_tok), Expr::Index {
-                        recv: expr,
-                        index: start,
-                    });
+                    expr = self.alloc_expr(
+                        token_span(&bracket_tok),
+                        Expr::Index {
+                            recv: expr,
+                            index: start,
+                        },
+                    );
                 }
             } else {
                 break;
@@ -3514,14 +4055,16 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 TokenKind::Gt => {
                     depth -= 1;
                     if depth == 0 {
-                        return i + 1 < self.tokens.len() && self.tokens[i + 1].kind == TokenKind::LParen;
+                        return i + 1 < self.tokens.len()
+                            && self.tokens[i + 1].kind == TokenKind::LParen;
                     }
                 }
                 TokenKind::GtGt => {
                     // Virtual split `>>`: two closings in one token.
                     depth -= 2;
                     if depth <= 0 {
-                        return i + 1 < self.tokens.len() && self.tokens[i + 1].kind == TokenKind::LParen;
+                        return i + 1 < self.tokens.len()
+                            && self.tokens[i + 1].kind == TokenKind::LParen;
                     }
                 }
                 TokenKind::GtEq => {
@@ -3536,9 +4079,11 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                         return false;
                     }
                 }
-                TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eq | TokenKind::EqGt | TokenKind::Eof => {
-                    return false
-                }
+                TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Eq
+                | TokenKind::EqGt
+                | TokenKind::Eof => return false,
                 _ => {}
             }
             i += 1;
@@ -3567,7 +4112,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         }
         if self.match_token(TokenKind::CharLiteral) {
             let tok = self.previous();
-            return Ok(self.alloc_expr(token_span(&tok), Expr::CharLit(parse_char_value(tok.lexeme))));
+            return Ok(self.alloc_expr(
+                token_span(&tok),
+                Expr::CharLit(parse_char_value(tok.lexeme)),
+            ));
         }
         if self.match_token(TokenKind::StringLiteral) {
             let tok = self.previous();
@@ -3663,7 +4211,11 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             self.report_error(&format!("unexpected character '{}'", shown))?;
         }
         if matches!(self.peek().kind, TokenKind::KwVal | TokenKind::KwVar) {
-            let what = if self.check(TokenKind::KwVal) { "val" } else { "var" };
+            let what = if self.check(TokenKind::KwVal) {
+                "val"
+            } else {
+                "var"
+            };
             self.report_error(&format!(
                 "expected expression; '{what}' starts a declaration, wrap the body in {{ ... }}"
             ))?;
@@ -3698,10 +4250,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             }
         }
         let suffix = if i < raw.len() { Some(&raw[i..]) } else { None };
-        self.alloc_expr(token_span(&tok), Expr::IntLit {
-            raw: &raw[..i],
-            suffix,
-        })
+        self.alloc_expr(
+            token_span(&tok),
+            Expr::IntLit {
+                raw: &raw[..i],
+                suffix,
+            },
+        )
     }
 
     /// Parse a negative integer literal, folding the minus sign into raw
@@ -3731,19 +4286,25 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         s.push('-');
         s.push_str(&raw[..i]);
         let neg_raw: &'a str = s.into_bump_str();
-        Ok(self.alloc_expr(token_span(&lit_tok), Expr::IntLit {
-            raw: neg_raw,
-            suffix,
-        }))
+        Ok(self.alloc_expr(
+            token_span(&lit_tok),
+            Expr::IntLit {
+                raw: neg_raw,
+                suffix,
+            },
+        ))
     }
 
     /// Parse a float literal, separating the numeric part from the type suffix
     fn parse_float_literal(&mut self, tok: Token<'a>) -> ExprRef {
         let (num_part, suffix) = split_float_suffix(tok.lexeme);
-        self.alloc_expr(token_span(&tok), Expr::FloatLit {
-            raw: num_part,
-            suffix,
-        })
+        self.alloc_expr(
+            token_span(&tok),
+            Expr::FloatLit {
+                raw: num_part,
+                suffix,
+            },
+        )
     }
 
     /// Parse a negative float literal
@@ -3753,10 +4314,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         s.push('-');
         s.push_str(num_part);
         let neg_raw: &'a str = s.into_bump_str();
-        Ok(self.alloc_expr(token_span(&lit_tok), Expr::FloatLit {
-            raw: neg_raw,
-            suffix,
-        }))
+        Ok(self.alloc_expr(
+            token_span(&lit_tok),
+            Expr::FloatLit {
+                raw: neg_raw,
+                suffix,
+            },
+        ))
     }
 
     /// Parse a string literal (including interpolation handling)
@@ -3984,8 +4548,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                             u32::from_str_radix(hex_str, 16)
                                 .expect("scan_string validated hex digits")
                         };
-                        let c = char::from_u32(code)
-                            .expect("scan_string validated codepoint range");
+                        let c =
+                            char::from_u32(code).expect("scan_string validated codepoint range");
                         result.push(c);
                     }
                     b'x' => {
@@ -4042,15 +4606,21 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         }
         let _ = self.expect(TokenKind::RParen, "expected ')'");
         // Lambda requires an explicit return type annotation: fun(params): T { body }
-        let _ = self.expect(TokenKind::Colon, "expected ':' followed by return type in lambda");
+        let _ = self.expect(
+            TokenKind::Colon,
+            "expected ':' followed by return type in lambda",
+        );
         let return_type = self.parse_type()?;
         let body_expr = self.parse_expr()?;
-        Ok(self.alloc_expr(span, Expr::Lambda {
-            params,
-            body: LambdaBody::Block(body_expr),
-            is_async,
-            return_type: Some(return_type),
-        }))
+        Ok(self.alloc_expr(
+            span,
+            Expr::Lambda {
+                params,
+                body: LambdaBody::Block(body_expr),
+                is_async,
+                return_type: Some(return_type),
+            },
+        ))
     }
 
     /// Parse a parenthesized expression: unit value, lambda, record literal, record extend, or grouping
@@ -4079,10 +4649,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 });
             }
             let _ = self.expect(TokenKind::RParen, "expected ')'");
-            return Ok(self.alloc_expr(span, Expr::RecordExtend {
-                base: base_expr,
-                updates,
-            }));
+            return Ok(self.alloc_expr(
+                span,
+                Expr::RecordExtend {
+                    base: base_expr,
+                    updates,
+                },
+            ));
         }
         // Record literal: (field: value, ...)
         if self.peek().kind == TokenKind::Identifier {
@@ -4107,7 +4680,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                             if self.check(TokenKind::RParen) {
                                 break;
                             }
-                            let field_name = self.expect(TokenKind::Identifier, "expected field name")?;
+                            let field_name =
+                                self.expect(TokenKind::Identifier, "expected field name")?;
                             let _ = self.expect(TokenKind::Colon, "expected ':'");
                             let field_value = self.parse_expr()?;
                             updates.push(RecordFieldExpr {
@@ -4116,10 +4690,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                             });
                         }
                         let _ = self.expect(TokenKind::RParen, "expected ')'");
-                        return Ok(self.alloc_expr(span, Expr::RecordExtend {
-                            base: base_expr,
-                            updates,
-                        }));
+                        return Ok(self.alloc_expr(
+                            span,
+                            Expr::RecordExtend {
+                                base: base_expr,
+                                updates,
+                            },
+                        ));
                     }
                     let field_name = self.expect(TokenKind::Identifier, "expected field name")?;
                     let _ = self.expect(TokenKind::Colon, "expected ':'");
@@ -4166,11 +4743,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         } else {
             None
         };
-        Ok(self.alloc_expr(span, Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        }))
+        Ok(self.alloc_expr(
+            span,
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            },
+        ))
     }
 
     /// Parse a match expression
@@ -4185,7 +4765,10 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             let arm = match self.parse_match_arm() {
                 Ok(a) => a,
                 Err(_) => {
-                    while !self.check(TokenKind::Comma) && !self.check(TokenKind::RBrace) && !self.is_at_end() {
+                    while !self.check(TokenKind::Comma)
+                        && !self.check(TokenKind::RBrace)
+                        && !self.is_at_end()
+                    {
                         self.advance();
                     }
                     if self.match_token(TokenKind::Comma) {
@@ -4219,10 +4802,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             let stmt_tok = self.peek();
             let stmt = self.parse_stmt()?;
             let span = token_span(&stmt_tok);
-            self.alloc_expr(span, Expr::Block {
-                stmts: vec![stmt],
-                trailing: None,
-            })
+            self.alloc_expr(
+                span,
+                Expr::Block {
+                    stmts: vec![stmt],
+                    trailing: None,
+                },
+            )
         } else {
             self.parse_expr()?
         };
@@ -4313,10 +4899,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     let count = self.parse_expr()?;
                     let _ = self.expect(TokenKind::RBracket, "expected ']' after array fill count");
                     let value = elements[0];
-                    return Ok(self.alloc_expr(span, Expr::ArrayLit {
-                        elements,
-                        fill: Some((value, count)),
-                    }));
+                    return Ok(self.alloc_expr(
+                        span,
+                        Expr::ArrayLit {
+                            elements,
+                            fill: Some((value, count)),
+                        },
+                    ));
                 }
                 // Regular multi-element
                 if !self.check(TokenKind::RBracket) {
@@ -4331,10 +4920,13 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             }
         }
         let _ = self.expect(TokenKind::RBracket, "expected ']'");
-        Ok(self.alloc_expr(span, Expr::ArrayLit {
-            elements,
-            fill: None,
-        }))
+        Ok(self.alloc_expr(
+            span,
+            Expr::ArrayLit {
+                elements,
+                fill: None,
+            },
+        ))
     }
 
     /// Parse a block expression
@@ -4346,7 +4938,9 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         while !self.check(TokenKind::RBrace) && !self.is_at_end() {
             if self.is_stmt_start() {
                 let stmt = self.parse_stmt()?;
-                if matches!(self.ast.stmt(stmt).node, Stmt::Expression { .. }) && self.check(TokenKind::RBrace) {
+                if matches!(self.ast.stmt(stmt).node, Stmt::Expression { .. })
+                    && self.check(TokenKind::RBrace)
+                {
                     if let Stmt::Expression { expr } = &self.ast.stmt(stmt).node {
                         trailing = Some(*expr);
                         break;
@@ -4355,7 +4949,9 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 stmts.push(stmt);
             } else {
                 let stmt = self.parse_expr_or_assignment_stmt()?;
-                if matches!(self.ast.stmt(stmt).node, Stmt::Expression { .. }) && self.check(TokenKind::RBrace) {
+                if matches!(self.ast.stmt(stmt).node, Stmt::Expression { .. })
+                    && self.check(TokenKind::RBrace)
+                {
                     if let Stmt::Expression { expr } = &self.ast.stmt(stmt).node {
                         trailing = Some(*expr);
                         break;
@@ -4404,11 +5000,21 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         }
         if self.check(TokenKind::KwType) {
             let decl = self.parse_type_decl(Visibility::Private)?;
-            return Ok(self.alloc_stmt(decl.span, Stmt::LocalDecl { decl: Box::new(decl.node) }));
+            return Ok(self.alloc_stmt(
+                decl.span,
+                Stmt::LocalDecl {
+                    decl: Box::new(decl.node),
+                },
+            ));
         }
         if self.check(TokenKind::KwTrait) {
             let decl = self.parse_trait_decl(Visibility::Private)?;
-            return Ok(self.alloc_stmt(decl.span, Stmt::LocalDecl { decl: Box::new(decl.node) }));
+            return Ok(self.alloc_stmt(
+                decl.span,
+                Stmt::LocalDecl {
+                    decl: Box::new(decl.node),
+                },
+            ));
         }
         if self.match_token(TokenKind::KwReturn) {
             return self.parse_return_stmt();
@@ -4476,7 +5082,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 attributes: Vec::new(),
                 extern_c_body: None,
             };
-            return Ok(self.alloc_stmt(span, Stmt::LocalDecl { decl: Box::new(decl) }));
+            return Ok(self.alloc_stmt(
+                span,
+                Stmt::LocalDecl {
+                    decl: Box::new(decl),
+                },
+            ));
         }
         // Anonymous lambda
         let mut params = Vec::new();
@@ -4486,15 +5097,21 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         }
         let _ = self.expect(TokenKind::RParen, "expected ')'");
         // Lambda requires an explicit return type annotation: fun(params): T { body }
-        let _ = self.expect(TokenKind::Colon, "expected ':' followed by return type in lambda");
+        let _ = self.expect(
+            TokenKind::Colon,
+            "expected ':' followed by return type in lambda",
+        );
         let return_type = self.parse_type()?;
         let body_expr = self.parse_expr()?;
-        let lambda = self.alloc_expr(span, Expr::Lambda {
-            params,
-            body: LambdaBody::Block(body_expr),
-            is_async: false,
-            return_type: Some(return_type),
-        });
+        let lambda = self.alloc_expr(
+            span,
+            Expr::Lambda {
+                params,
+                body: LambdaBody::Block(body_expr),
+                is_async: false,
+                return_type: Some(return_type),
+            },
+        );
         Ok(self.alloc_stmt(span, Stmt::Expression { expr: lambda }))
     }
 
@@ -4508,12 +5125,15 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         };
         let _ = self.expect(TokenKind::Eq, "expected '='");
         let value = self.parse_expr()?;
-        Ok(self.alloc_stmt(token_span(&val_tok), Stmt::ValDecl {
-            name: name_tok.lexeme,
-            type_annotation,
-            value,
-            visibility: Visibility::Private,
-        }))
+        Ok(self.alloc_stmt(
+            token_span(&val_tok),
+            Stmt::ValDecl {
+                name: name_tok.lexeme,
+                type_annotation,
+                value,
+                visibility: Visibility::Private,
+            },
+        ))
     }
 
     fn parse_var_decl(&mut self) -> ParseResult<StmtRef> {
@@ -4526,17 +5146,21 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         };
         let _ = self.expect(TokenKind::Eq, "expected '='");
         let value = self.parse_expr()?;
-        Ok(self.alloc_stmt(token_span(&var_tok), Stmt::VarDecl {
-            name: name_tok.lexeme,
-            type_annotation,
-            value,
-            visibility: Visibility::Private,
-        }))
+        Ok(self.alloc_stmt(
+            token_span(&var_tok),
+            Stmt::VarDecl {
+                name: name_tok.lexeme,
+                type_annotation,
+                value,
+                visibility: Visibility::Private,
+            },
+        ))
     }
 
     fn parse_return_stmt(&mut self) -> ParseResult<StmtRef> {
         let return_tok = self.previous();
-        let value = if !self.check(TokenKind::RBrace) && !self.is_stmt_start() && !self.is_at_end() {
+        let value = if !self.check(TokenKind::RBrace) && !self.is_stmt_start() && !self.is_at_end()
+        {
             Some(self.parse_expr()?)
         } else {
             None
@@ -4551,13 +5175,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         if self.match_token(TokenKind::Eq) {
             let value = self.parse_expr()?;
             let expr_span = self.ast.expr(expr).span;
-            let assign_expr = self.alloc_expr(expr_span, Expr::Assign {
-                target: expr,
-                value,
-            });
-            return Ok(self.alloc_stmt(span, Stmt::Defer {
-                expr: assign_expr,
-            }));
+            let assign_expr = self.alloc_expr(
+                expr_span,
+                Expr::Assign {
+                    target: expr,
+                    value,
+                },
+            );
+            return Ok(self.alloc_stmt(span, Stmt::Defer { expr: assign_expr }));
         }
         Ok(self.alloc_stmt(span, Stmt::Defer { expr }))
     }
@@ -4577,11 +5202,14 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         let iterable = self.parse_expr()?;
         // Use parse_unary for the body (same as parse_while_stmt, to avoid greedily consuming subsequent binary operators)
         let body = self.parse_unary()?;
-        Ok(self.alloc_stmt(span, Stmt::For {
-            name: name_tok.lexeme,
-            iterable,
-            body,
-        }))
+        Ok(self.alloc_stmt(
+            span,
+            Stmt::For {
+                name: name_tok.lexeme,
+                iterable,
+                body,
+            },
+        ))
     }
 
     fn parse_while_stmt(&mut self) -> ParseResult<StmtRef> {
@@ -4619,32 +5247,44 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                     _ => (false, None),
                 };
             return Ok(if is_ident {
-                self.alloc_stmt(expr_span, Stmt::Assignment {
-                    target: expr,
-                    value,
-                })
+                self.alloc_stmt(
+                    expr_span,
+                    Stmt::Assignment {
+                        target: expr,
+                        value,
+                    },
+                )
             } else if let Some((recv, field)) = field_info {
-                self.alloc_stmt(token_span(&eq_tok), Stmt::FieldAssignment {
-                    object: recv,
-                    field,
-                    value,
-                })
+                self.alloc_stmt(
+                    token_span(&eq_tok),
+                    Stmt::FieldAssignment {
+                        object: recv,
+                        field,
+                        value,
+                    },
+                )
             } else {
-                self.alloc_stmt(token_span(&eq_tok), Stmt::Assignment {
-                    target: expr,
-                    value,
-                })
+                self.alloc_stmt(
+                    token_span(&eq_tok),
+                    Stmt::Assignment {
+                        target: expr,
+                        value,
+                    },
+                )
             });
         }
         if let Some(op) = self.peek_compound_assign() {
             self.advance();
             let op_tok = self.previous();
             let value = self.parse_expr()?;
-            return Ok(self.alloc_stmt(token_span(&op_tok), Stmt::CompoundAssignment {
-                target: expr,
-                op,
-                value,
-            }));
+            return Ok(self.alloc_stmt(
+                token_span(&op_tok),
+                Stmt::CompoundAssignment {
+                    target: expr,
+                    op,
+                    value,
+                },
+            ));
         }
         let expr_span = self.ast.expr(expr).span;
         Ok(self.alloc_stmt(expr_span, Stmt::Expression { expr }))
@@ -4679,10 +5319,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         while self.match_token(TokenKind::Pipe) {
             let pipe_tok = self.previous();
             let right = self.parse_primary_pattern()?;
-            left = self.alloc_pattern(token_span(&pipe_tok), Pattern::OrPattern {
-                left,
-                right,
-            });
+            left = self.alloc_pattern(token_span(&pipe_tok), Pattern::OrPattern { left, right });
         }
         Ok(left)
     }
@@ -4698,28 +5335,46 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
         }
         if self.match_token(TokenKind::TrueLiteral) {
             let tok = self.previous();
-            return Ok(self.alloc_pattern(token_span(&tok), Pattern::Literal(PatternLiteral::Bool(true))));
+            return Ok(self.alloc_pattern(
+                token_span(&tok),
+                Pattern::Literal(PatternLiteral::Bool(true)),
+            ));
         }
         if self.match_token(TokenKind::FalseLiteral) {
             let tok = self.previous();
-            return Ok(self.alloc_pattern(token_span(&tok), Pattern::Literal(PatternLiteral::Bool(false))));
+            return Ok(self.alloc_pattern(
+                token_span(&tok),
+                Pattern::Literal(PatternLiteral::Bool(false)),
+            ));
         }
         if self.match_token(TokenKind::IntLiteral) {
             let tok = self.previous();
-            return Ok(self.alloc_pattern(token_span(&tok), Pattern::Literal(PatternLiteral::Int(tok.lexeme))));
+            return Ok(self.alloc_pattern(
+                token_span(&tok),
+                Pattern::Literal(PatternLiteral::Int(tok.lexeme)),
+            ));
         }
         if self.match_token(TokenKind::FloatLiteral) {
             let tok = self.previous();
-            return Ok(self.alloc_pattern(token_span(&tok), Pattern::Literal(PatternLiteral::Float(tok.lexeme))));
+            return Ok(self.alloc_pattern(
+                token_span(&tok),
+                Pattern::Literal(PatternLiteral::Float(tok.lexeme)),
+            ));
         }
         if self.match_token(TokenKind::CharLiteral) {
             let tok = self.previous();
-            return Ok(self.alloc_pattern(token_span(&tok), Pattern::Literal(PatternLiteral::Char(parse_char_value(tok.lexeme)))));
+            return Ok(self.alloc_pattern(
+                token_span(&tok),
+                Pattern::Literal(PatternLiteral::Char(parse_char_value(tok.lexeme))),
+            ));
         }
         if self.match_token(TokenKind::StringLiteral) {
             let tok = self.previous();
             let value = &tok.lexeme[1..tok.lexeme.len() - 1];
-            return Ok(self.alloc_pattern(token_span(&tok), Pattern::Literal(PatternLiteral::String(value))));
+            return Ok(self.alloc_pattern(
+                token_span(&tok),
+                Pattern::Literal(PatternLiteral::String(value)),
+            ));
         }
         if self.match_token(TokenKind::LParen) {
             return self.parse_record_pattern();
@@ -4729,9 +5384,12 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             if self.check(TokenKind::LParen) {
                 return self.parse_constructor_pattern(name_tok);
             }
-            return Ok(self.alloc_pattern(token_span(&name_tok), Pattern::Variable {
-                name: name_tok.lexeme,
-            }));
+            return Ok(self.alloc_pattern(
+                token_span(&name_tok),
+                Pattern::Variable {
+                    name: name_tok.lexeme,
+                },
+            ));
         }
         if self.check(TokenKind::Identifier) {
             let name_tok = self.advance();
@@ -4740,21 +5398,28 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                 // Qualified constructor path `A.TEf(...)`: a dotted chain can
                 // only name a constructor (variables never carry dots) — with
                 // arguments when followed by '(', else the nullary form.
-                let name = self.parse_name_path_tail(name_tok, "expected pattern name after '.'")?;
+                let name =
+                    self.parse_name_path_tail(name_tok, "expected pattern name after '.'")?;
                 if self.check(TokenKind::LParen) {
                     return self.parse_constructor_pattern_at(name, span);
                 }
-                return Ok(self.alloc_pattern(span, Pattern::Constructor {
-                    name,
-                    patterns: Vec::new(),
-                }));
+                return Ok(self.alloc_pattern(
+                    span,
+                    Pattern::Constructor {
+                        name,
+                        patterns: Vec::new(),
+                    },
+                ));
             }
             if self.check(TokenKind::LParen) {
                 return self.parse_constructor_pattern(name_tok);
             }
-            return Ok(self.alloc_pattern(span, Pattern::Variable {
-                name: name_tok.lexeme,
-            }));
+            return Ok(self.alloc_pattern(
+                span,
+                Pattern::Variable {
+                    name: name_tok.lexeme,
+                },
+            ));
         }
         self.report_error("expected pattern")?;
         unreachable!()
@@ -4767,7 +5432,11 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
 
     /// Parse a constructor pattern whose (possibly qualified) name and span
     /// are already resolved.
-    fn parse_constructor_pattern_at(&mut self, name: &'a str, span: Span) -> ParseResult<PatternRef> {
+    fn parse_constructor_pattern_at(
+        &mut self,
+        name: &'a str,
+        span: Span,
+    ) -> ParseResult<PatternRef> {
         self.advance(); // '('
         let mut patterns = Vec::new();
         if !self.check(TokenKind::RParen) {
@@ -4780,10 +5449,7 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
             }
         }
         let _ = self.expect(TokenKind::RParen, "expected ')'");
-        Ok(self.alloc_pattern(span, Pattern::Constructor {
-            name,
-            patterns,
-        }))
+        Ok(self.alloc_pattern(span, Pattern::Constructor { name, patterns }))
     }
 
     /// Parse a record pattern
@@ -4807,7 +5473,8 @@ impl<'a, H: ParseErrorHandler> Parser<'a, H> {
                         if self.check(TokenKind::RParen) {
                             break;
                         }
-                        let field_name = self.expect(TokenKind::Identifier, "expected field name")?;
+                        let field_name =
+                            self.expect(TokenKind::Identifier, "expected field name")?;
                         let _ = self.expect(TokenKind::Colon, "expected ':'");
                         let field_pattern = self.parse_pattern()?;
                         fields.push(PatternRecordField {
@@ -4878,7 +5545,9 @@ fn parse_char_value(lexeme: &str) -> u32 {
                 // use expect here to assert the invariant.
                 if content.len() > 2 && bytes[2] == b'{' {
                     // \u{XXXX} brace form
-                    let close = content.find('}').expect("scan_char validated closing brace");
+                    let close = content
+                        .find('}')
+                        .expect("scan_char validated closing brace");
                     if close > 3 {
                         let hex_str = &content[3..close];
                         u32::from_str_radix(hex_str, 16).expect("scan_char validated hex digits")

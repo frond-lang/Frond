@@ -1,4 +1,4 @@
-import builtin.address.Raw.{raw_copy, raw_fill, raw_load, raw_store}
+import runtime.abi.target.Core.Raw.{raw_copy, raw_fill, raw_load, raw_store}
 import memory.target.heap.Immix.{account, allocators, blocks, bump, cancel_evacuation, copied_mature, copied_young, copy_limit, data_of, extent, generation, large, mature, owner, previous_roots, remove_runs, touch}
 import memory.target.lxr.Lxr.{drain_decrements, drain_decrements_step}
 import std.core.atomics.internal.Word.{load_acquire}
@@ -53,8 +53,9 @@ fun enqueue_trace(block: u64, obj: u64, index: u64): void {
     raw_store(row + 16, index)
 }
 
-fun shade(obj: u64): void {
-    val block = owner(obj)
+fun shade(obj: u64): void { shade_in_block(owner(obj), obj) }
+
+fun shade_in_block(block: u64, obj: u64): void {
     if !mature(block, obj) || marked(obj) { return }
     raw_store(obj - 8, raw_load(obj - 8) | 4)
     if raw_load(obj - 16) != 0 { enqueue_trace(block, obj, 0) }
@@ -64,6 +65,11 @@ fun remember(source: u64, slot: u64, target: u64): void {
     if target_bytes == 0 || cancel_evacuation { return }
     val block = owner(target)
     if block == 0 || raw_load(block + 48) == 0 { return }
+    remember_slot(source, slot, generation(owner(source), source))
+}
+
+fun remember_slot(source: u64, slot: u64, version: u64): void {
+    if cancel_evacuation { return }
     if buffer_len(incoming) >= 196608 {
         cancel_evacuation = true
         return
@@ -71,7 +77,7 @@ fun remember(source: u64, slot: u64, target: u64): void {
     val row = buffer_append(incoming, 3)
     raw_store(row, source)
     raw_store(row + 8, slot)
-    raw_store(row + 16, generation(owner(source), source))
+    raw_store(row + 16, version)
 }
 
 fun trace_slice(limit: u64): void {
@@ -90,11 +96,22 @@ fun trace_slice(limit: u64): void {
         val start = i
         val end = if count - i > 256 { i + 256 } else { count }
         if end < count { enqueue_trace(block, obj, end) }
+        // A filled array can repeat the same child for thousands of slots.
+        // Block membership and marks are stable within this trace chunk.
+        // Read every edge and record every alias that may need relocation.
+        var previous = 0u64
+        var relocating = false
+        val moving = target_bytes != 0 && !cancel_evacuation
         while i < end {
             val slot = edge(obj, i)
             val child = load_acquire(slot)
-            shade(child)
-            remember(obj, slot, child)
+            if child != previous {
+                val child_block = owner(child)
+                shade_in_block(child_block, child)
+                relocating = moving && child_block != 0 && raw_load(child_block + 48) != 0
+                previous = child
+            }
+            if relocating { remember_slot(obj, slot, version) }
             i = i + 1
         }
         val cost = end - start + 1

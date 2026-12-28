@@ -1,9 +1,11 @@
 import std.collections.List
+import types.Arena
 import types.Arena.{TypeArena, bind_var, make_nullable, nullable_inner, resolve, unify}
-import sema.Data
+import sema.Data.{CEq, CErr}
 import sema.Semares.{parse_i64_dec}
 import sema.Ictx.{ICtx}
 import sema.Relate.{resolve_has_typevar, types_equal}
+import types.Ty as Module
 
 pub fun unify_ok(a: TypeArena, x: u32, y: u32): bool {
     match unify(a, x, y) {
@@ -177,7 +179,7 @@ fun is_nullish(a: TypeArena, h: u32): bool {
     val r = resolve(a, h)
     match Arena.get(a, r) {
         TNull => { true }
-        TNullable(_) => {
+        Module.TNullable(_) => {
             match Arena.get(a, resolve(a, nullable_inner(a, r))) {
                 TTypeVar(_) => { true }
                 _ => { false }

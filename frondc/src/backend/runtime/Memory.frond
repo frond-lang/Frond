@@ -7,8 +7,10 @@ import backend.runtime.Externals.{external_handle, external_type, has_external, 
 import std.collections.Map
 import std.core.types.Str
 import types.Arena
-import types.Ty
+import types.Arena.{TypeArena}
+import types.Ty.{from_type_name, Ty, TU128, TI32, TUsize}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Emit only the scalar operations selected by the generic std.core.mem facade.
 pub fun emit_memory(lib: Lib, ctx: u64, cache: Map<str, u64>, a: TypeArena, name: str): Throw<void, FfiError> {

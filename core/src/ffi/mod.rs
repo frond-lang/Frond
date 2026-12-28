@@ -22,6 +22,6 @@ pub mod Symbols;
 pub const ATTR_EXTERN: &str = "extern";
 pub const ATTR_C_INCLUDE: &str = "c_include";
 /// `@internal` is a reserved attribute marking "language-implementation internal
-/// modules". Writing it in user code raises an error; stdlib modules under the
-/// `builtin/` path are authorized by path and need no explicit annotation.
+/// modules". Writing it in user code raises an error; language builtin and
+/// compiler runtime ABI modules are authorized by their embedded source paths.
 pub const ATTR_INTERNAL: &str = "internal";

@@ -1,5 +1,7 @@
 import sema.Semares
-import sema.Data
+import module.Strings.{strip_frond}
+import sema.Semares.{SemaRes}
+import sema.Data.{FSig}
 import std.core.types.Str
 
 pub fun mangle(name: str): str {
@@ -30,10 +32,7 @@ pub fun mangled_mod_fn(entry_name: str, mod_name: str, fname: str): str {
     if mod_name == entry_name {
         return mangle(fname)
     }
-    var mp = mod_name
-    if Str.ends_with(mp, ".frond") {
-        mp = Str.substring(mp, 0, mp.len() - (6 as usize))
-    }
+    var mp = strip_frond(mod_name)
     mp = Str.replace(mp, "/", "_")
     mp = Str.replace(mp, ".", "_")
     "frond_u_" + mp + "_" + fname
@@ -47,7 +46,26 @@ pub fun fn_key(mod_name: str, fname: str): str {
 // The current module’s functions have already been queried at the call site. Selective imports resolve duplicate names and aliases explicitly.
 pub fun resolve_cross_module(s: SemaRes, cur_mod: str, name: str): FSig? {
     match Semares.imported_func_sig(s, cur_mod, name) {
-        null => if s.restricted { null } else { Semares.get_func_sig(s, name) }
+        null => {
+            // A callable module alias selects the declaration named after
+            // the original module. A constructor is handled by lower_ctor.
+            val path = Semares.module_alias_path(s, cur_mod, name)
+            if path != null {
+                val member = Semares.cached_tail_seg(s, path!)
+                if !Semares.module_value_is_accessible(s, path!, member) { return null }
+                return Semares.get_func_sig_in(s, Str.replace(path!, ".", "/") + ".frond", member)
+            }
+            val prelude = s.prelude_owners.get(name)
+            if prelude != null { return Semares.get_func_sig_in(s, prelude!, name) }
+            // Only standard library code has implicit access to the runtime ABI.
+            if s.restricted || !Str.starts_with(cur_mod, "std/") { return null }
+            val candidate = Semares.get_func_sig(s, name)
+            if candidate == null { return null }
+            val owner = candidate!.module_name
+            if Str.starts_with(owner, "std/") || Str.starts_with(owner, "runtime/abi/") {
+                candidate
+            } else { null }
+        }
         target => target
     }
 }

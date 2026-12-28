@@ -14,7 +14,11 @@ impl<'a> IrBuilder<'a> {
 
         for arm in arms {
             let (event_kind, event_source_node, body_expr, binding) = match arm {
-                crate::ast::Ast::SelectArm::Receive { channel_expr, body, binding } => {
+                crate::ast::Ast::SelectArm::Receive {
+                    channel_expr,
+                    body,
+                    binding,
+                } => {
                     // `channel_expr` is of the form `ch.recv()`: at compile time we must take the
                     // receiver of `recv` (the channel value), not the entire method call
                     // (`recv()` returns the received value, not the channel itself).
@@ -26,9 +30,14 @@ impl<'a> IrBuilder<'a> {
                                 self.expr_key_module(),
                                 channel_expr.0 as u64,
                             );
-                            let is_recv = self.sema.method_dispatches.get(&key)
+                            let is_recv = self
+                                .sema
+                                .method_dispatches
+                                .get(&key)
                                 .and_then(|d| d.intrinsic)
-                                .is_some_and(|i| i == crate::sema::Sema::IntrinsicKind::ChannelAwait);
+                                .is_some_and(|i| {
+                                    i == crate::sema::Sema::IntrinsicKind::ChannelAwait
+                                });
                             if is_recv {
                                 self.compile_subexpr(*recv)
                             } else {
@@ -126,7 +135,8 @@ impl<'a> IrBuilder<'a> {
             inputs_offset: gate_off,
             compute_fn: CF_SELECT_GATE, // compute_select_gate
         });
-        self.graph.set_select_info(gate_node, SelectInfo { branches });
+        self.graph
+            .set_select_info(gate_node, SelectInfo { branches });
 
         gate_node
     }
@@ -159,8 +169,7 @@ impl<'a> IrBuilder<'a> {
         //    chain (unchanged): the Sema table is the single source of truth for
         //    *which* variables are captured and *how*, but the NodeId is an IR
         //    concept that only the builder can resolve.
-        let param_names: rustc_hash::FxHashSet<&str> =
-            params.iter().map(|p| p.name).collect();
+        let param_names: rustc_hash::FxHashSet<&str> = params.iter().map(|p| p.name).collect();
         // Lookup Sema's capture table. For Lambda expressions the key is the
         // Lambda's own ExprId; for nested function declarations (Stmt::LocalDecl)
         // there is no Lambda expr, so Sema records captures under the *body*
@@ -287,17 +296,16 @@ impl<'a> IrBuilder<'a> {
         // Both cases require allocating an independent `function_id` and taking the cross-function
         // Cell path to persist the upvalue.
         let escapes = lambda_expr_id.is_some_and(|id| {
-            self.current_analysis()
-                .map_or(false, |r| {
-                    r.escape.lookup(id).is_some_and(|info| {
-                        matches!(
-                            info,
-                            crate::pass::Analyzer::EscapeInfo::Escapes(
-                                crate::pass::Analyzer::EscapeKind::Lambda { .. }
-                            )
+            self.current_analysis().map_or(false, |r| {
+                r.escape.lookup(id).is_some_and(|info| {
+                    matches!(
+                        info,
+                        crate::pass::Analyzer::EscapeInfo::Escapes(
+                            crate::pass::Analyzer::EscapeKind::Lambda { .. }
                         )
-                    })
+                    )
                 })
+            })
         });
 
         let prev_sg_start = self.current_sg_start;
@@ -351,7 +359,15 @@ impl<'a> IrBuilder<'a> {
             .is_some_and(|t| {
                 self.function_type_accepts_arithmetic_error(t, self.current_module().name)
             });
-        let return_node = self.compile_function_body(lambda_name, None, body_expr, params, false, is_async, fn_returns_throw);
+        let return_node = self.compile_function_body(
+            lambda_name,
+            None,
+            body_expr,
+            params,
+            false,
+            is_async,
+            fn_returns_throw,
+        );
 
         self.current_sg_start = prev_sg_start;
         self.current_effect = prev_effect;
@@ -416,19 +432,30 @@ impl<'a> IrBuilder<'a> {
     /// placeholder subgraph -> enter scope (params + upvalues) -> compile body -> fill
     /// `node_range`.
     /// The upvalues of all methods are concatenated in order as the construct node's inputs.
-    pub(super) fn compile_inline_trait(&mut self, expr_id: crate::ast::Ast::ExprId, methods: &[crate::ast::Ast::MethodDecl<'_>]) -> NodeId {
+    pub(super) fn compile_inline_trait(
+        &mut self,
+        expr_id: crate::ast::Ast::ExprId,
+        methods: &[crate::ast::Ast::MethodDecl<'_>],
+    ) -> NodeId {
         // Infer the trait name (from `sema.expr_types` as `Type::TraitObject`).
-        let trait_name = self.expr_type_name(expr_id)
+        let trait_name = self
+            .expr_type_name(expr_id)
             .map(|s| s.to_string())
             .unwrap_or_else(|| "Unknown".to_string());
 
         // Reorder the `inline_trait` methods by the declaration order in `trait_def.methods`,
         // ensuring `method_values[i]` corresponds to `trait_def.methods[i]`, so the vtable can
         // dispatch by `method_idx` positional index (Task 10).
-        let method_order: Vec<usize> = if let Some(trait_def) = self.sema.get_trait_def(&trait_name) {
+        let method_order: Vec<usize> = if let Some(trait_def) = self.sema.get_trait_def(&trait_name)
+        {
             let mut order: Vec<usize> = (0..methods.len()).collect();
             order.sort_by_key(|&i| {
-                trait_def.methods.iter().position(|tm| tm.name.as_ref() == methods[i].name && tm.is_async == methods[i].is_async)
+                trait_def
+                    .methods
+                    .iter()
+                    .position(|tm| {
+                        tm.name.as_ref() == methods[i].name && tm.is_async == methods[i].is_async
+                    })
                     .unwrap_or(usize::MAX)
             });
             order
@@ -503,10 +530,7 @@ impl<'a> IrBuilder<'a> {
                 self.bind_var(name, upvalue_node);
                 if is_cell_capture {
                     if let Some(scope) = self.cell_bound.last_mut() {
-                        scope.insert(
-                            name.clone(),
-                            (upvalue_node, self.current_function_id),
-                        );
+                        scope.insert(name.clone(), (upvalue_node, self.current_function_id));
                     }
                 }
             }
@@ -587,10 +611,14 @@ impl<'a> IrBuilder<'a> {
     /// The thunk subgraph captures outer free variables (the same capture mechanism as for
     /// lambdas). On the first force it launches the subgraph to compute the value; the result is
     /// cached for reuse by subsequent forces.
-    pub(super) fn compile_lazy(&mut self, expr_id: crate::ast::Ast::ExprId, operand: crate::ast::Ast::ExprId) -> NodeId {
+    pub(super) fn compile_lazy(
+        &mut self,
+        expr_id: crate::ast::Ast::ExprId,
+        operand: crate::ast::Ast::ExprId,
+    ) -> NodeId {
         let _ = expr_id; // trait_name inference is not yet needed; the parameter is retained for
                          // future force semantics.
-        // 1. Free-variable analysis.
+                         // 1. Free-variable analysis.
         let mut ident_names: Vec<String> = Vec::new();
         self.collect_free_idents_expr(operand, &mut ident_names);
         let mut captured: Vec<(String, NodeId)> = Vec::new();
@@ -672,11 +700,8 @@ impl<'a> IrBuilder<'a> {
             inputs_offset,
             compute_fn: CF_LAZY_CONSTRUCT, // compute_lazy_construct
         });
-        self.graph.set_lazy_construct_info(
-            construct_node,
-            LazyConstructInfo { thunk_sg: sg_id },
-        );
+        self.graph
+            .set_lazy_construct_info(construct_node, LazyConstructInfo { thunk_sg: sg_id });
         construct_node
     }
-
 }

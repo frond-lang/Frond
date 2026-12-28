@@ -7,7 +7,6 @@
 // registerBuiltins / checkModuleWithName.
 // =========================================================================
 
-
 use super::*;
 
 impl<'a> InferContext<'a> {
@@ -57,7 +56,11 @@ impl<'a> InferContext<'a> {
                 .and_then(|prev| prev.type_name.as_ref())
                 .is_some();
         let info = ExprInfo {
-            ty: if keep_prev { self.sema_result.expr_types[&key].ty } else { resolved },
+            ty: if keep_prev {
+                self.sema_result.expr_types[&key].ty
+            } else {
+                resolved
+            },
             const_val: None,
             expr_id: expr.0 as u64,
             type_name: if keep_prev {
@@ -90,7 +93,9 @@ impl<'a> InferContext<'a> {
             self.sema_result.put_expr(key, info);
             // Record module ownership for incremental purge (expr_types key).
             let mod_name = self.current_module_name.clone();
-            self.sema_result.module_ownership.expr_type_keys
+            self.sema_result
+                .module_ownership
+                .expr_type_keys
                 .entry(mod_name)
                 .or_default()
                 .insert(key);
@@ -189,7 +194,9 @@ impl<'a> InferContext<'a> {
                     self.collect_free_idents_scoped(ast, a, bound, out);
                 }
             }
-            Ast::Expr::Slice { recv, start, end, .. } => {
+            Ast::Expr::Slice {
+                recv, start, end, ..
+            } => {
                 self.collect_free_idents_scoped(ast, *recv, bound, out);
                 self.collect_free_idents_scoped(ast, *start, bound, out);
                 self.collect_free_idents_scoped(ast, *end, bound, out);
@@ -198,7 +205,11 @@ impl<'a> InferContext<'a> {
                 self.collect_free_idents_scoped(ast, *lhs, bound, out);
                 self.collect_free_idents_scoped(ast, *rhs, bound, out);
             }
-            Ast::Expr::If { cond, then_branch, else_branch } => {
+            Ast::Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
                 self.collect_free_idents_scoped(ast, *cond, bound, out);
                 self.collect_free_idents_scoped(ast, *then_branch, bound, out);
                 if let Some(eb) = else_branch {
@@ -237,8 +248,12 @@ impl<'a> InferContext<'a> {
                     bound.insert(p.name.to_string());
                 }
                 match body {
-                    Ast::LambdaBody::Block(b) => self.collect_free_idents_scoped(ast, *b, bound, out),
-                    Ast::LambdaBody::Expression(e) => self.collect_free_idents_scoped(ast, *e, bound, out),
+                    Ast::LambdaBody::Block(b) => {
+                        self.collect_free_idents_scoped(ast, *b, bound, out)
+                    }
+                    Ast::LambdaBody::Expression(e) => {
+                        self.collect_free_idents_scoped(ast, *e, bound, out)
+                    }
                 }
                 *bound = snapshot;
             }
@@ -272,7 +287,11 @@ impl<'a> InferContext<'a> {
             Ast::Expr::Select(arms) => {
                 for arm in arms {
                     match arm {
-                        Ast::SelectArm::Receive { channel_expr, binding, body } => {
+                        Ast::SelectArm::Receive {
+                            channel_expr,
+                            binding,
+                            body,
+                        } => {
                             self.collect_free_idents_scoped(ast, *channel_expr, bound, out);
                             // The `binding` name is local to the arm body.
                             let snapshot = bound.clone();
@@ -316,8 +335,7 @@ impl<'a> InferContext<'a> {
         use crate::ast::Ast;
         let node = &ast.stmt(stmt).node;
         match node {
-            Ast::Stmt::ValDecl { name, value, .. }
-            | Ast::Stmt::VarDecl { name, value, .. } => {
+            Ast::Stmt::ValDecl { name, value, .. } | Ast::Stmt::VarDecl { name, value, .. } => {
                 self.collect_free_idents_scoped(ast, *value, bound, out);
                 bound.insert(name.to_string());
             }
@@ -344,7 +362,11 @@ impl<'a> InferContext<'a> {
             Ast::Stmt::Throw { expr } => {
                 self.collect_free_idents_scoped(ast, *expr, bound, out);
             }
-            Ast::Stmt::For { name, iterable, body } => {
+            Ast::Stmt::For {
+                name,
+                iterable,
+                body,
+            } => {
                 self.collect_free_idents_scoped(ast, *iterable, bound, out);
                 let snapshot = bound.clone();
                 bound.insert(name.to_string());
@@ -363,7 +385,9 @@ impl<'a> InferContext<'a> {
             }
             Ast::Stmt::Break | Ast::Stmt::Continue => {}
             Ast::Stmt::LocalDecl { decl } => match decl.as_ref() {
-                Ast::Decl::FunDecl { name, params, body, .. } => {
+                Ast::Decl::FunDecl {
+                    name, params, body, ..
+                } => {
                     // A nested function declaration binds its own name in the
                     // current scope. Its params belong to it. References inside
                     // its body that resolve to the *current* scope are captures
@@ -430,7 +454,8 @@ impl<'a> InferContext<'a> {
     ) -> Vec<crate::sema::Sema::CaptureInfo> {
         use crate::sema::Sema::{CaptureInfo, CaptureMode};
 
-        let mut bound: rustc_hash::FxHashSet<String> = param_names.iter().map(|s| s.to_string()).collect();
+        let mut bound: rustc_hash::FxHashSet<String> =
+            param_names.iter().map(|s| s.to_string()).collect();
         let mut free: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
         self.collect_free_idents_scoped(ast, body_expr, &mut bound, &mut free);
 
@@ -441,7 +466,10 @@ impl<'a> InferContext<'a> {
         if self.current_this_type().is_some() && !free.contains("this") {
             let any_implicit = free.iter().any(|name| {
                 name.as_str() != "this"
-                    && !self.local_mutability.iter().any(|((_, n), _)| n.as_str() == name.as_str())
+                    && !self
+                        .local_mutability
+                        .iter()
+                        .any(|((_, n), _)| n.as_str() == name.as_str())
             });
             if any_implicit {
                 free.insert("this".to_string());
@@ -492,5 +520,4 @@ impl<'a> InferContext<'a> {
     }
 
     // ── infer_expr ──
-
 }

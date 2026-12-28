@@ -4,7 +4,11 @@
 
 # Frond
 
-Frond is a statically typed programming language. The self-hosted [native compiler](frondc/README.md) emits an object file and an executable from a `.frond` entry point. The Rust host builds and runs `.fndo` artifacts and remains in a Linux maintenance job for unit tests and differential checks. `.fndo` compatibility checks and Linux musl coverage run in manual maintenance workflows. Native functional and release checks run from the matching native compiler package. Native releases bootstrap from the previous native release.
+Frond is a statically typed programming language. The self-hosted [native compiler](frondc/README.md) emits an object file and an executable from a `.frond` entry point. Native functional, backend, memory/LXR, negative, fixed-point and package checks run against `fronc`. Rust unit tests and differential-oracle checks run in a scheduled/manual maintenance workflow. Current-format `.fndo` checks and Linux musl tests have separate manual maintenance workflows.
+
+The cross-release `.fndo` compatibility window ended when `v0.3.0-beta` was published on 2026-12-25. `.fndo` remains a Rust-host maintenance artifact and is not a native release format. During the current runtime ABI migration, CI uses a temporary Rust-host-built `.fndo` only to create the first native compiler for each target. All subsequent fixed-point and release checks use native `fronc`.
+
+The source repository is licensed under [MIT](LICENSE). See the [changelog](CHANGELOG.md) and [supported platform requirements](SUPPORTED_PLATFORMS.md).
 
 ## Native compiler
 
@@ -25,9 +29,10 @@ hashes for all other packaged files. The packaged compiler is the self-hosted
 native compiler and does not need Rust at runtime. Add `bin` to `PATH` and
 invoke it from any directory.
 
-Linux needs glibc 2.28 or newer and a system C++ runtime providing
-`GLIBCXX_3.4.22`. macOS uses the system `libSystem`. Windows archives include
-the native link-view files used by lld.
+Linux needs glibc 2.28 or newer, `libgcc_s.so.1`, and a system C++ runtime
+providing `GLIBCXX_3.4.22` and `CXXABI_1.3.11`. macOS archives include a
+checksummed `libSystem` link interface for lld and use the system runtime.
+Windows archives include the native link-view files used by lld.
 
 ```bash
 fronc native path/to/Main.frond
@@ -35,8 +40,7 @@ fronc native path/to/Main.frond
 
 The compiler finds the bundled standard library and link view beside its own
 executable. `--std`, `FRONDC_STD_ROOT` and `FRONDC_TOOLCHAIN` remain available
-for development and cross-target builds. The Rust `frond` binary remains available for legacy `.fndo` artifacts and
-interpreter-compatible development. New native releases bootstrap from the previous native release and do not require Rust.
+for development and cross-target builds. The Rust `frond` binary remains available for current-format `.fndo` maintenance and interpreter-compatible development. After the ABI transition release, subsequent native releases will bootstrap from the preceding compatible native release.
 
 ## Branch policy
 
@@ -51,7 +55,11 @@ cargo build --release --manifest-path core/Cargo.toml
 # Binary: core/target/release/frond
 ```
 
-Rebuild older `.fndo` artifacts with this host. Thread support increased the compute function table from 352 to 357 entries.
+The Rust host remains available for interpreter-compatible development and
+current-format `.fndo` maintenance. Cross-release `.fndo` compatibility is not
+guaranteed. Rebuild artifacts from source when a format or runtime ABI change
+requires it. Thread support increased the compute function table from 352 to
+357 entries.
 
 ## Quick Start
 

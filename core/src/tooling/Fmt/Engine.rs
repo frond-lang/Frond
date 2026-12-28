@@ -1,7 +1,7 @@
 //! Formatter engine: trivia-preserving lexer + token-stream reformatting.
 
+use super::Rules::{decide_spacing, Action};
 use crate::ast::Parser::{Lexer, TokenKind};
-use super::Rules::{Action, decide_spacing};
 
 /// Trivia: comments, blank lines, whitespace between significant tokens.
 #[derive(Debug, Clone)]

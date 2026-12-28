@@ -8,13 +8,14 @@ import backend.instance.Generics.{args_resolvable, inst_param_ty}
 import backend.layout.Types.{llty_for_h}
 import backend.lower.Concurrent.{make_closure, managed_pack, unbox_value}
 import backend.runtime.Tracing.{emit_write, root_scoped_slot, root_value}
-import syntax.Ast
+import syntax.Ast.{Span, Prm, Sd, AstArena, Decl, StmtN}
 import types.Arena
-import types.Ty
-import sema.Semares
+import types.Arena.{TypeArena}
+import sema.Semares.{SemaRes}
 import sema.Mono
 import std.collections.Map
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 type Capture = Capture(pub name: str, pub ty: u32, pub cell: bool, pub template: i64)
 type LocalTemplate = LocalTemplate(pub body: i64, pub rt: i64?, pub params: Prm[], pub names: str[],

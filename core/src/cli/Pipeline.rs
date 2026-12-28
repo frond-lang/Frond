@@ -35,7 +35,11 @@ pub fn read_source(path: &str) -> String {
 ///
 /// Returns the compiled `DataFlowGraph` (optimized). When `debug` is true, prints per-stage summaries.
 /// Any stage failure (type errors, IR errors, no entry point) is printed and exits with exit(1).
-pub fn compile_graph(entry_path: &str, opt_level: crate::pass::Optimizer::OptLevel, debug: bool) -> crate::ir::Ir::DataFlowGraph {
+pub fn compile_graph(
+    entry_path: &str,
+    opt_level: crate::pass::Optimizer::OptLevel,
+    debug: bool,
+) -> crate::ir::Ir::DataFlowGraph {
     // This catches panics from compile stages (including optimizer invariants)
     // and converts them into a clean internal-error exit for CLI callers.
     let args = (entry_path, opt_level, debug);
@@ -55,7 +59,11 @@ pub fn compile_graph(entry_path: &str, opt_level: crate::pass::Optimizer::OptLev
     }
 }
 
-fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptLevel, debug: bool) -> crate::ir::Ir::DataFlowGraph {
+fn compile_graph_inner(
+    entry_path: &str,
+    opt_level: crate::pass::Optimizer::OptLevel,
+    debug: bool,
+) -> crate::ir::Ir::DataFlowGraph {
     let source = read_source(entry_path);
 
     if debug {
@@ -73,7 +81,8 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
     }
 
     // 2. Module loading
-    let (loader, std_keys, dep_keys) = Pipeline::load_all_modules_or_exit(&entry_module, entry_path);
+    let (loader, std_keys, dep_keys) =
+        Pipeline::load_all_modules_or_exit(&entry_module, entry_path);
     // Closure scoping (frondc loaddeps parity): the full std preload keeps
     // the resolution env complete, but SEMA CHECK + IR BUILD only see the
     // entry's transitive import closure — the mirror compiler loads deps
@@ -86,14 +95,23 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
 
     if debug {
         let builtin_count = loader.builtin_modules().count();
-        eprintln!("  Loaded: {} builtin + {} std + {} deps",
-            builtin_count, std_keys.len(), dep_keys.len());
+        eprintln!(
+            "  Loaded: {} builtin + {} std + {} deps",
+            builtin_count,
+            std_keys.len(),
+            dep_keys.len()
+        );
         eprintln!("[3/5] Type checking ...");
     }
 
     // 3. Sema check (shared pipeline; any module type error is printed and exits)
-    let (type_arena, sema_result) =
-        Pipeline::run_sema_pipeline_or_exit(&loader, &std_keys, &dep_keys, &entry_module, entry_path);
+    let (type_arena, sema_result) = Pipeline::run_sema_pipeline_or_exit(
+        &loader,
+        &std_keys,
+        &dep_keys,
+        &entry_module,
+        entry_path,
+    );
 
     if debug {
         eprintln!("  Sema: OK (no type errors)");
@@ -127,9 +145,7 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
     let mut seen_module_ptrs: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut non_entry_modules: Vec<&_> = loader
         .builtin_modules()
-        .filter_map(|(_, m)| {
-            (seen_module_ptrs.insert(m as *const _ as usize)).then_some(m)
-        })
+        .filter_map(|(_, m)| (seen_module_ptrs.insert(m as *const _ as usize)).then_some(m))
         .collect();
     // NOTE: IR build keeps the FULL std preload — std modules reference
     // each other WITHOUT imports (legacy cross-module bare-call compat,
@@ -189,21 +205,30 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
 
     // Check the entry subgraph: report gracefully when there is no main function, to avoid an Engine panic.
     if graph.entry_subgraph.is_none() {
-        eprintln!("error: no entry point found in {} (expected a `main` function)", entry_path);
+        eprintln!(
+            "error: no entry point found in {} (expected a `main` function)",
+            entry_path
+        );
         process::exit(1);
     }
 
     if debug {
-        eprintln!("  IR (before opt): {} nodes, {} subgraphs, {} compute_fns",
-            graph.nodes.len(), graph.subgraphs.len(), graph.compute_fns.len());
+        eprintln!(
+            "  IR (before opt): {} nodes, {} subgraphs, {} compute_fns",
+            graph.nodes.len(),
+            graph.subgraphs.len(),
+            graph.compute_fns.len()
+        );
     }
 
     // Loop analysis (after IR): identify invariants + unrollable loops, populating analysis_report.loop_analysis.
     if debug {
         analysis_report.loop_analysis = crate::pass::Analyzer::analyze_loops(&graph);
-        eprintln!("  LoopAnalysis: invariants={} unrollable={}",
+        eprintln!(
+            "  LoopAnalysis: invariants={} unrollable={}",
             analysis_report.loop_analysis.invariants.len(),
-            analysis_report.loop_analysis.unrollable.len());
+            analysis_report.loop_analysis.unrollable.len()
+        );
     }
 
     // TEMP (stmt-drop hunt): --dump-pre dumps the pre-optimizer graph so
@@ -211,7 +236,11 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
 
     // Post-IR optimization: LICM/Unroll/Inline + ConstFold/CSE/CopyProp/DCE fixed-point iteration.
     // Driven by opt_level: O0 skips, O1 fixed-point only, O2 full, O3 full + wider stall window.
-    crate::pass::Optimizer::optimize_compiled_graph(&mut graph, debug.then_some(&analysis_report.loop_analysis), opt_level);
+    crate::pass::Optimizer::optimize_compiled_graph(
+        &mut graph,
+        debug.then_some(&analysis_report.loop_analysis),
+        opt_level,
+    );
     drop(analysis_report);
 
     // W5: optimization compaction (rebuild) invalidates the build-time
@@ -220,8 +249,12 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
     graph.precompute_reset_plans();
 
     if debug {
-        eprintln!("  IR (after opt):  {} nodes, {} subgraphs, {} compute_fns",
-            graph.nodes.len(), graph.subgraphs.len(), graph.compute_fns.len());
+        eprintln!(
+            "  IR (after opt):  {} nodes, {} subgraphs, {} compute_fns",
+            graph.nodes.len(),
+            graph.subgraphs.len(),
+            graph.compute_fns.len()
+        );
         if let Some(entry) = graph.entry_subgraph {
             eprintln!("  Entry subgraph: {:?}", entry);
         }
@@ -229,7 +262,6 @@ fn compile_graph_inner(entry_path: &str, opt_level: crate::pass::Optimizer::OptL
 
     graph
 }
-
 
 /// Compile + execute within a project (also reused by debug full).
 pub fn run_from_project(opt_level: crate::pass::Optimizer::OptLevel, debug: bool) {
@@ -254,9 +286,7 @@ pub fn run_from_project(opt_level: crate::pass::Optimizer::OptLevel, debug: bool
     // The graph Arc is kept for the panic path so execution-coverage
     // instrumentation still reports what ran before the crash.
     let engine = EngineRef::new(graph);
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        engine.run()
-    })) {
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run())) {
         Ok(result) => result,
         Err(payload) => {
             eprintln!(

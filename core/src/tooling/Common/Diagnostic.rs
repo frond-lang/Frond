@@ -1,6 +1,6 @@
 //! Shared diagnostic model: Severity, Range, Diagnostic — used by LSP, lint, and fmt (degraded).
 
-use crate::ast::Ast::{Span, ExprId, StmtId, AstArena};
+use crate::ast::Ast::{AstArena, ExprId, Span, StmtId};
 
 /// Diagnostic severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,16 +39,32 @@ impl Range {
     /// Phase 1: AstArena Span has no end; Phase 2 will extend Span.
     pub fn from_span(span: Span) -> Self {
         Self {
-            start: Pos { line: span.line, col: span.column, offset: 0 },
-            end: Pos { line: span.line, col: span.column, offset: 0 },
+            start: Pos {
+                line: span.line,
+                col: span.column,
+                offset: 0,
+            },
+            end: Pos {
+                line: span.line,
+                col: span.column,
+                offset: 0,
+            },
         }
     }
 
     /// Construct from two Spans.
     pub fn new(start: Span, end: Span) -> Self {
         Self {
-            start: Pos { line: start.line, col: start.column, offset: 0 },
-            end: Pos { line: end.line, col: end.column, offset: 0 },
+            start: Pos {
+                line: start.line,
+                col: start.column,
+                offset: 0,
+            },
+            end: Pos {
+                line: end.line,
+                col: end.column,
+                offset: 0,
+            },
         }
     }
 }

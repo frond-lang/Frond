@@ -1,8 +1,8 @@
 // One process-wide control block holds the graph lock, the notification
 // generation and a list of sleeping schedulers. All heap roots remain local.
-import builtin.address.Raw.{raw_load, raw_os_free, raw_store}
-import builtin.atomics.Raw.{raw_cas, raw_fetch_add, raw_load_atomic, raw_store_atomic}
-import builtin.thread.Raw.{raw_shared_guard}
+import runtime.abi.target.Core.Raw.{raw_load, raw_os_free, raw_store}
+import runtime.abi.target.Core.Raw.{raw_cas, raw_fetch_add, raw_load_atomic, raw_store_atomic}
+import runtime.abi.target.Platform.Raw.{raw_shared_guard}
 import std.core.mem.internal.Storage.{zeroed}
 import std.os.internal.thread.Platform.{signal_free, signal_new, signal_send, signal_timeout, signal_wait, pause_thread, yield_thread}
 

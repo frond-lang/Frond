@@ -15,10 +15,12 @@ import backend.runtime.Alloc.{alloc_record}
 import backend.runtime.Tracing.{gc_tagged, tracing, root_value}
 import memory.Escape.{has_result_slot}
 import types.Arena
-import types.Ty
-import sema.Semares
+import types.Arena.{TypeArena}
+import types.Ty.{Ty, TI64}
+import sema.Semares.{SemaRes}
 import std.collections.Map
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 pub fun runtime_call(lib: Lib, ctx: u64, b: u64, name: str, signature: str, args: u64[]): Throw<u64, FfiError> {
     if !tracing() { throw FfiError(Other, "native concurrency requires managed object layouts") }

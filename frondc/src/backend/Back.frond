@@ -15,9 +15,11 @@
 import std.io.Console.{eprintln, println}
 import backend.Llvm
 import backend.Toolchain
-import syntax.Ast
-import sema.Semares
-import types.Arena
+import syntax.Ast.{AstArena, Decl, ExprN, Ii, ItemsK, ModuleAst}
+import sema.Semares.{SemaRes, imported_func_sig, module_alias_path}
+import sema.Data.{FSig}
+import backend.instance.Generics.{recv_segs}
+import types.Arena.{TypeArena}
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
@@ -38,6 +40,7 @@ import backend.runtime.Sources.{load_runtime, lower_runtime, package_runtime}
 import backend.runtime.Externals.{begin_module, has_pending_runtime}
 import backend.runtime.System.{reset_process_runtime, uses_process_runtime}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 pub type NativeOptions = NativeOptions(pub triple: str, pub cpu: str, pub opt: str,
     pub object_only: bool, pub linkview: str)
@@ -133,7 +136,7 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
     val ftab = register_declarations(lib, ctx, module, a, s, cache, entry, dep_mods, root_env, declarations, false)?
     select_regions(a, entry.name)
     if uses_regions() { package_runtime(entry_path, std_root, triple, target_windows()).await()? }
-    val concurrent = !uses_regions() && (has_concurrency(entry) || concurrent_dependency(dep_mods, entry))
+    val concurrent = !uses_regions() && (has_concurrency(s, entry) || concurrent_dependency(s, dep_mods, entry))
     val layouts = !uses_regions() && Env.get("FRONDC_GC") == "off" && needs_clone_layouts(entry, dep_mods)
     prepare_gc(lib, ctx, module, cache, uses_regions(), concurrent, layouts)?
     emit_runtime(lib, ctx, module, cache, a, triple)?
@@ -171,7 +174,13 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
             Error(_) => {}
         }
     }
-    val optimization = "default<O" + options.opt + ">"
+    // A tail-recursive scalar function must also run with a bounded stack
+    // at O0. Promote parameter slots and expose tail returns before lowering.
+    val optimization = if options.opt == "0" {
+        "default<O0>,function(mem2reg,simplifycfg,tailcallelim)"
+    } else {
+        "default<O" + options.opt + ">"
+    }
     stage = backend_stage_start("optimize LLVM module at " + optimization)
     Llvm.run_passes(lib, module, optimization, tm)?
     backend_stage_finish("optimize LLVM module", stage)
@@ -192,7 +201,8 @@ fun needs_clone_layouts(entry: ModuleAst, mods: List<ModuleAst>): bool {
     var i: usize = 0
     while i <= mods.len() {
         val m = mods.get(i) ?? entry
-        if !Str.starts_with(m.name, "std/") && !Str.starts_with(m.name, "builtin/") {
+        if !Str.starts_with(m.name, "std/") && !Str.starts_with(m.name, "builtin/") &&
+            !Str.starts_with(m.name, "runtime/abi/") {
             var j: usize = 0
             while j < m.arena.exprs.len() {
                 match m.arena.expr(j as i64).node {
@@ -209,17 +219,18 @@ fun needs_clone_layouts(entry: ModuleAst, mods: List<ModuleAst>): bool {
     false
 }
 
-fun concurrent_dependency(mods: List<ModuleAst>, entry: ModuleAst): bool {
+fun concurrent_dependency(s: SemaRes, mods: List<ModuleAst>, entry: ModuleAst): bool {
     var i: usize = 0
     while i < mods.len() {
         val m = mods.get(i) ?? entry
-        if !Str.starts_with(m.name, "std/") && !Str.starts_with(m.name, "builtin/") && has_concurrency(m) { return true }
+        if !Str.starts_with(m.name, "std/") && !Str.starts_with(m.name, "builtin/") &&
+            !Str.starts_with(m.name, "runtime/abi/") && has_concurrency(s, m) { return true }
         i = i + 1
     }
     false
 }
 
-fun has_concurrency(m: ModuleAst): bool {
+fun has_concurrency(s: SemaRes, m: ModuleAst): bool {
     var i: usize = 0
     while i < m.decls.len() {
         match m.decls[i].decl {
@@ -232,12 +243,12 @@ fun has_concurrency(m: ModuleAst): bool {
     i = 0
     while i < m.arena.exprs.len() {
         match m.arena.expr(i as i64).node {
-            CallE(callee, _, _) => { if imports_thread_function(m, callee) { return true } }
+            CallE(callee, _, _) => { if imports_thread_function(s, m, callee) { return true } }
             MethodCallE(recv, name, _, _) | SafeMethodCallE(recv, name, _, _) => {
                 if name == "await" || name == "cancel" ||
                     (thread_imported && name == "join") ||
                     ((name == "spawn" || name == "current_id" || name == "yield_now") &&
-                        is_thread_namespace(m, recv)) {
+                        is_thread_namespace(s, m, recv)) {
                     return true
                 }
             }
@@ -249,7 +260,10 @@ fun has_concurrency(m: ModuleAst): bool {
                     j = j + 1
                 }
             }
-            LambdaE(_, _, _, _) | SelectE(_) | AtomicE(_) => { return true }
+            // A synchronous closure alone does not start a task. Adding a
+            // cancellation check after every call blocks tail recursion.
+            LambdaE(_, _, asynchronous, _) => { if asynchronous { return true } }
+            SelectE(_) | AtomicE(_) => { return true }
             _ => {}
         }
         i = i + 1
@@ -261,37 +275,20 @@ fun imports_thread_module(m: ModuleAst): bool {
     var i: usize = 0
     while i < m.decls.len() {
         match m.decls[i].decl {
-            ImportDeclD(path, _, _) => {
+            ImportDeclD(path, items, _, _) => {
                 if path.len() == 3 && path[0] == "std" && path[1] == "os" && path[2] == "Thread" {
                     return true
                 }
-            }
-            _ => {}
-        }
-        i = i + 1
-    }
-    false
-}
-
-fun imports_thread_function(m: ModuleAst, expr: i64): bool {
-    val name = match m.arena.expr(expr).node {
-        Ident(id) => id,
-        _ => return false
-    }
-    var i: usize = 0
-    while i < m.decls.len() {
-        match m.decls[i].decl {
-            ImportDeclD(path, Items(items), _) => {
-                if path.len() == 3 && path[0] == "std" && path[1] == "os" && path[2] == "Thread" {
-                    var j: usize = 0
-                    while j < items.len() {
-                        val item = items[j]
-                        val local = item.alias ?? item.name
-                        if local == name && (item.name == "spawn" || item.name == "current_id" ||
-                            item.name == "yield_now") {
-                            return true
+                if path.len() == 2 && path[0] == "std" && path[1] == "os" {
+                    match items {
+                        NoItems => { return true }
+                        Items(names) => {
+                            var j: usize = 0
+                            while j < names.len() {
+                                if names[j].name == "Thread" { return true }
+                                j = j + 1
+                            }
                         }
-                        j = j + 1
                     }
                 }
             }
@@ -302,9 +299,25 @@ fun imports_thread_function(m: ModuleAst, expr: i64): bool {
     false
 }
 
-fun is_thread_namespace(m: ModuleAst, expr: i64): bool {
-    match m.arena.expr(expr).node {
-        Ident(name) => name == "Thread",
-        _ => false
+fun imports_thread_function(s: SemaRes, m: ModuleAst, expr: i64): bool {
+    val name = match m.arena.expr(expr).node {
+        Ident(id) => id,
+        _ => return false
     }
+    val target = imported_func_sig(s, m.name, name)
+    if target == null || target.module_name != "std/os/Thread.frond" { return false }
+    target!.name == "spawn" || target!.name == "current_id" || target!.name == "yield_now"
+}
+
+// Resolve the imported namespace before testing the runtime module identity.
+fun is_thread_namespace(s: SemaRes, m: ModuleAst, expr: i64): bool {
+    val parts = recv_segs(m.arena, expr)
+    if parts == null || parts.len() == 0 { return false }
+    var path = module_alias_path(s, m.name, parts![0]) ?? ""
+    var i: usize = 1
+    while i < parts!.len() {
+        path = path + "." + parts![i]
+        i = i + 1
+    }
+    path == "std.os.Thread"
 }

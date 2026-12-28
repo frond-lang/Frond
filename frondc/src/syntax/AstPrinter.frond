@@ -7,8 +7,24 @@
 
 import std.collections.List
 import std.core.types.Str
-import syntax.Ast
 import syntax.AstEscape.{escape_default_str, escape_str}
+import syntax.Ast
+import syntax.Ast.{
+    Span, Vis, Kind, Ip, LBody, BOp, UOp, COp, ExprN, Rfe, Marm, SelArm, StmtN, Rft, TypeN, Plit,
+    Prf, PatN, Attr, Prm, Tp, Tb, Cfl, Cd, Del, Atd, Ii, Md, TypeD, ItemsK, Decl, Sd, Se, Ss, St,
+    Spn, AstArena, ModuleAst, Priv, Pub, KStar, KArrow, IpLit, IpExpr, LBlock, LExpr, Add, Sub, Mul,
+    Div, Mod, Neq, And, Or, BitAnd, BitOr, BitXor, Shl, Shr, ConcatList, Range, RangeIncl, ElvisOp,
+    Not, Neg, BitNot, AddA, SubA, MulA, DivA, ModA, BitAndA, BitOrA, BitXorA, ShlA, ShrA, IntLit,
+    FloatLit, BoolLit, CharLit, StrLit, StrInterp, NullLit, VoidLit, Ident, AssignE, CompAssignE,
+    BinaryE, UnaryE, AsCast, RefOfE, DerefE, CallE, MethodCallE, FieldAccessE, IndexE, SliceE,
+    SafeAccessE, SafeMethodCallE, PropagateE, NonNullAssertE, ElvisE, ArrayLitE, RecordLitE,
+    RecordExtendE, LambdaE, IfE, BlockE, MatchE, AtomicE, LazyE, SelectE, InlineTraitE, SelRecv,
+    SelTimeout, ValDeclS, VarDeclS, AssignS, FieldAssignS, CompAssignS, ExprS, ReturnS, DeferS,
+    ThrowS, BreakS, ContinueS, ForS, WhileS, LoopS, LocalDeclS, TNamed, TThis, TRawPtr, TFunction,
+    TKindAnn, PLInt, PLFloat, PLBool, PLChar, PLStr, PLNull, PWild, PLit, PVar, PCtor, PRecord, POr,
+    PGuard, AdtD, RecordD, AliasD, NewtypeD, NoItems, Items, FunDeclD, TypeDeclD, TraitDeclD,
+    ImportDeclD, PackDeclD, ExprDeclD
+}
 
 // ── Canonical operator names ──
 
@@ -19,14 +35,14 @@ fun bop_str(op: BOp): str {
         Mul => "mul"
         Div => "div"
         Mod => "mod"
-        Eq => "eq"
+        Ast.Eq => "eq"
         Neq => "neq"
-        RefEq => "ref_eq"
-        RefNeq => "ref_neq"
-        Lt => "lt"
-        Gt => "gt"
-        LtEq => "lt_eq"
-        GtEq => "gt_eq"
+        Ast.RefEq => "ref_eq"
+        Ast.RefNeq => "ref_neq"
+        Ast.Lt => "lt"
+        Ast.Gt => "gt"
+        Ast.LtEq => "lt_eq"
+        Ast.GtEq => "gt_eq"
         And => "and"
         Or => "or"
         BitAnd => "bit_and"
@@ -238,7 +254,7 @@ type AstPrinter = AstPrinter(pub line_chunks: List<str>, pub indent: i64, arena:
                 ded()
                 wl(")")
             }
-            ImportDeclD(path, items, vis) => {
+            ImportDeclD(path, items, alias, vis) => {
                 var ps: str = ""
                 var i: i64 = 0
                 while i < path.len() as i64 {
@@ -246,7 +262,12 @@ type AstPrinter = AstPrinter(pub line_chunks: List<str>, pub indent: i64, arena:
                     ps = ps + path[i as usize]
                     i = i + 1
                 }
-                wl("(import_decl \"" + ps + "\"")
+                var alias_text = ""
+                match alias {
+                    null => {}
+                    al => { alias_text = " (alias \"" + (al ?? "") + "\")" }
+                }
+                wl("(import_decl \"" + ps + "\"" + alias_text)
                 ind()
                 print_vis(vis)
                 match items {
@@ -398,21 +419,21 @@ type AstPrinter = AstPrinter(pub line_chunks: List<str>, pub indent: i64, arena:
         match arena.ty(id).node {
             TNamed(name) => { wl("(type_named \"" + name + "\")") }
             TThis => { wl("(type_self)") }
-            TGeneric(name, args) => {
+            Ast.TGeneric(name, args) => {
                 wl("(type_generic \"" + name + "\"")
                 ind()
                 type_list("type_args", args)
                 ded()
                 wl(")")
             }
-            TNullable(inner) => {
+            Ast.TNullable(inner) => {
                 wl("(type_nullable")
                 ind()
                 vt(inner)
                 ded()
                 wl(")")
             }
-            TRef(inner) => {
+            Ast.TRef(inner) => {
                 wl("(type_ref")
                 ind()
                 vt(inner)
@@ -438,7 +459,7 @@ type AstPrinter = AstPrinter(pub line_chunks: List<str>, pub indent: i64, arena:
                 ded()
                 wl(")")
             }
-            TRecord(fields) => {
+            Ast.TRecord(fields) => {
                 wl("(type_record")
                 ind()
                 if fields.len() == 0 {
@@ -462,7 +483,7 @@ type AstPrinter = AstPrinter(pub line_chunks: List<str>, pub indent: i64, arena:
                 ded()
                 wl(")")
             }
-            TArray(elem, size) => {
+            Ast.TArray(elem, size) => {
                 wl("(type_array")
                 ind()
                 wl("(element_type")

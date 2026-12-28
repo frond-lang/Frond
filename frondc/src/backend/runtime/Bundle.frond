@@ -6,6 +6,7 @@ import backend.instance.Registry.{row_module, row_name, row_params, row_type}
 import backend.lower.Strings.{str_lit_global}
 import std.collections.Map
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 var payload: str = ""
 

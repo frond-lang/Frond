@@ -1,6 +1,6 @@
 // SHA-256 uses the high halves of the SHA-512 constants and initial state.
 // Work in 64-bit slots and truncate after each 32-bit addition.
-import builtin.address.Raw.{raw_load, raw_load8, raw_store, raw_store8, raw_os_free}
+import runtime.abi.target.Core.Raw.{raw_load, raw_load8, raw_store, raw_store8, raw_os_free}
 import std.core.mem.internal.Storage.{reserve}
 
 fun constants(k: u64, state: u64, is384: bool): void {

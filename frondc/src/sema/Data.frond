@@ -4,8 +4,8 @@
 
 import std.collections.List
 import std.collections.Map
-import syntax.Ast
-import types.Ty
+import syntax.Ast.{Span}
+import types.Ty.{TMS}
 
 // ── Type definitions ────────────────────────────────────────────────────────
 

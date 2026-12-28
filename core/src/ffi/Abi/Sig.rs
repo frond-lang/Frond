@@ -16,7 +16,10 @@ pub enum AbiType {
     /// `bits` is the bit width (8/16/32/64); `signed` distinguishes signedness.
     /// From the invoker's perspective, all integers are zero- or sign-extended to
     /// `u64` for transport.
-    Int { bits: u8, signed: bool },
+    Int {
+        bits: u8,
+        signed: bool,
+    },
     Float32,
     Float64,
     /// Pointer (`*T` / opaque extern type), passed at the platform's pointer width.
@@ -39,7 +42,11 @@ pub struct AbiSig {
 
 impl AbiSig {
     pub fn new(params: Vec<AbiType>, ret: AbiType) -> Self {
-        Self { params, ret, raw_ptr_params: Vec::new() }
+        Self {
+            params,
+            ret,
+            raw_ptr_params: Vec::new(),
+        }
     }
 }
 
@@ -49,19 +56,49 @@ impl AbiSig {
 pub fn abi_type_from_name(ty_name: &str) -> AbiType {
     match ty_name {
         "void" => AbiType::Void,
-        "i8" => AbiType::Int { bits: 8, signed: true },
-        "i16" => AbiType::Int { bits: 16, signed: true },
-        "i32" => AbiType::Int { bits: 32, signed: true },
-        "i64" | "isize" => AbiType::Int { bits: 64, signed: true },
-        "u8" | "bool" => AbiType::Int { bits: 8, signed: false },
-        "char" => AbiType::Int { bits: 32, signed: false },
-        "u16" => AbiType::Int { bits: 16, signed: false },
-        "u32" => AbiType::Int { bits: 32, signed: false },
-        "u64" | "usize" => AbiType::Int { bits: 64, signed: false },
+        "i8" => AbiType::Int {
+            bits: 8,
+            signed: true,
+        },
+        "i16" => AbiType::Int {
+            bits: 16,
+            signed: true,
+        },
+        "i32" => AbiType::Int {
+            bits: 32,
+            signed: true,
+        },
+        "i64" | "isize" => AbiType::Int {
+            bits: 64,
+            signed: true,
+        },
+        "u8" | "bool" => AbiType::Int {
+            bits: 8,
+            signed: false,
+        },
+        "char" => AbiType::Int {
+            bits: 32,
+            signed: false,
+        },
+        "u16" => AbiType::Int {
+            bits: 16,
+            signed: false,
+        },
+        "u32" => AbiType::Int {
+            bits: 32,
+            signed: false,
+        },
+        "u64" | "usize" => AbiType::Int {
+            bits: 64,
+            signed: false,
+        },
         "f32" => AbiType::Float32,
         "f64" => AbiType::Float64,
         _ if ty_name.starts_with('*') => AbiType::Ptr,
-        _ => AbiType::Int { bits: 64, signed: true }, // fallback
+        _ => AbiType::Int {
+            bits: 64,
+            signed: true,
+        }, // fallback
     }
 }
 
@@ -75,9 +112,8 @@ pub fn abi_type_from_name(ty_name: &str) -> AbiType {
 /// pair views (no portable 128-bit C type; fill VALUES cross FFI through a
 /// single-element pattern array, not a scalar param).
 pub const SCALAR_ARRAY_TYPES: &[&str] = &[
-    "i8[]", "i16[]", "i32[]", "i64[]", "u16[]", "u32[]", "u64[]",
-    "isize[]", "usize[]", "f32[]", "f64[]", "bool[]", "char[]",
-    "i128[]", "u128[]", "f16[]", "f128[]",
+    "i8[]", "i16[]", "i32[]", "i64[]", "u16[]", "u32[]", "u64[]", "isize[]", "usize[]", "f32[]",
+    "f64[]", "bool[]", "char[]", "i128[]", "u128[]", "f16[]", "f128[]",
 ];
 
 /// Push `AbiType`(s) for a Frond type name. `str`, `u8[]`, and scalar arrays
@@ -88,7 +124,10 @@ pub const SCALAR_ARRAY_TYPES: &[&str] = &[
 pub fn push_abi_types_for_name(ty_name: &str, out: &mut Vec<AbiType>) {
     if ty_name == "str" || ty_name == "u8[]" || SCALAR_ARRAY_TYPES.contains(&ty_name) {
         out.push(AbiType::Ptr);
-        out.push(AbiType::Int { bits: 64, signed: false });
+        out.push(AbiType::Int {
+            bits: 64,
+            signed: false,
+        });
     } else {
         out.push(abi_type_from_name(ty_name));
     }
@@ -123,16 +162,34 @@ pub fn parse_arg_sig(args_csv: &str, ret: AbiType) -> Result<AbiSig, String> {
             }
         }
     }
-    Ok(AbiSig { params, ret, raw_ptr_params })
+    Ok(AbiSig {
+        params,
+        ret,
+        raw_ptr_params,
+    })
 }
 
 /// Whether `atom` is a type name the sig parser accepts (no silent i64 fallback).
 fn is_known_atom(atom: &str) -> bool {
     matches!(
         atom,
-        "i8" | "i16" | "i32" | "i64" | "isize"
-            | "u8" | "u16" | "u32" | "u64" | "usize"
-            | "f32" | "f64" | "bool" | "char" | "str" | "cstr" | "cbuf" | "u8[]"
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "str"
+            | "cstr"
+            | "cbuf"
+            | "u8[]"
     ) || SCALAR_ARRAY_TYPES.contains(&atom)
         || atom.starts_with('*')
 }

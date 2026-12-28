@@ -164,7 +164,9 @@ pub fn collect_cycles(roots: &[Value]) -> usize {
         if p & RECORD_TAG != 0 {
             // SAFETY: quiescent stop-the-world; every pushed record is held
             // alive by the edge/root that pushed it.
-            unsafe { crate::value::record_walk_tagged(p, &mut |v: &Value| push_value_edges(v, &mut work)) };
+            unsafe {
+                crate::value::record_walk_tagged(p, &mut |v: &Value| push_value_edges(v, &mut work))
+            };
         } else {
             // SAFETY: same argument as above for HeapObj pointers.
             let obj = unsafe { &*(p as *const HeapObj) };
@@ -173,7 +175,8 @@ pub fn collect_cycles(roots: &[Value]) -> usize {
     }
     // Sweep: dead HeapObjs = hash-set entries not marked; dead records =
     // intrusive-list members not marked (tagged pointers).
-    let mut dead: Vec<usize> = REGISTRY.with_borrow(|reg| reg.difference(&marked).copied().collect());
+    let mut dead: Vec<usize> =
+        REGISTRY.with_borrow(|reg| reg.difference(&marked).copied().collect());
     // SAFETY: stop-the-world quiescent point (the valve runs between frames;
     // no concurrent thread/unthread — see record_list_walk).
     unsafe {

@@ -77,8 +77,12 @@ impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ModuleNotFound { path } => write!(f, "module not found: {path}"),
-            Self::ParseFailed { path, line, column, message } =>
-                write!(f, "parse failed in {path} at {line}:{column}: {message}"),
+            Self::ParseFailed {
+                path,
+                line,
+                column,
+                message,
+            } => write!(f, "parse failed in {path} at {line}:{column}: {message}"),
             Self::CircularImport { path } => write!(f, "circular import detected: {path}"),
         }
     }

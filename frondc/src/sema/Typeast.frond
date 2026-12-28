@@ -3,13 +3,15 @@
 import std.collections.List
 import std.collections.Map
 import std.core.types.Str
+import module.Strings.{suffix_from_byte}
 import syntax.Ast
-import types.Arena.{make, make_adt, make_fixed_array, make_fn, make_generic, make_nullable, make_record, make_ref, make_trait}
-import types.Ty
-
-import sema.Data
-import sema.Semares.{find_last_sub, get_type_def, is_trait_annotation, list_has_str, list_remove_str, resolve_module_qualifier, resolve_trait_key, resolve_type_key}
-import sema.Ictx.{current_this_type, is_builtin_generic_type, lookup_type_binding, make_builtin_generic}
+import syntax.Ast.{AstArena}
+import types.Arena.{make, make_adt, make_fixed_array, make_fn, make_generic, make_nullable, make_record, make_ref, make_trait, TypeArena}
+import types.Ty.{FT, TVoid, TUnknown}
+import sema.Data.{new_err, TAlias}
+import sema.Semares
+import sema.Semares.{find_last_sub, get_type_def, is_trait_annotation, list_has_str, list_remove_str, resolve_module_qualifier, resolve_trait_key, resolve_type_key, source_type_is_visible, trait_name_is_accessible, type_name_is_accessible, SemaRes}
+import sema.Ictx.{current_this_type, is_builtin_generic_type, lookup_type_binding, make_builtin_generic, ICtx}
 import sema.Populate.{expand_type_alias, from_type_name_full}
 
 // Resolve a named type and expand aliases. Track visiting names to detect alias cycles.
@@ -33,9 +35,19 @@ pub fun resolve_name_to_type(ctx: ICtx, a: TypeArena, s: SemaRes, name: str,
     // Resolve trait names.
     if is_trait_annotation(s, name) {
         val canonical = resolve_trait_key(s, name)
+        if !trait_name_is_accessible(s, s.current_module_name, name) {
+            Semares.add_error(s, new_err("trait '{name}' is private or not exported", 0, 0))
+            return make(a, TUnknown)
+        }
         return make_trait(a, canonical, [])
     }
     val canonical = resolve_type_key(s, name)
+    if !type_name_is_accessible(s, s.current_module_name, name) {
+        Semares.add_error(s, new_err(
+            "type '{name}' is private or not exported", 0, 0))
+        list_remove_str(visiting, canonical)
+        return make(a, TUnknown)
+    }
     if list_has_str(visiting, canonical) {
         return make_adt(a, canonical, [])
     }
@@ -90,6 +102,33 @@ pub fun type_from_ast(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref: i64, ast: A
 pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref: i64,
     ast: AstArena, param_map: Map<str, u32>): u32 {
     val st = ast.ty(type_ref)
+    if ctx.inst == null && ctx.current_module_name == s.current_module_name {
+        match st.node {
+            TNamed(name) | TGeneric(name, _) => {
+                val qualified_known = {
+                    val dot = find_last_sub(name, ".")
+                    if dot < 0 {
+                        true
+                    } else {
+                        val tail = suffix_from_byte(name, (dot + 1) as usize)
+                        get_type_def(s, resolve_type_key(s, name)) != null ||
+                            is_trait_annotation(s, name) || is_builtin_generic_type(tail) ||
+                            from_type_name_full(tail) != null
+                    }
+                }
+                if qualified_known && !param_map.has(name) && lookup_type_binding(ctx, name) == null &&
+                    from_type_name_full(name) == null && !Semares.source_type_is_visible(s, s.current_module_name, name) {
+                    if !ctx.reported_hidden_types.has(type_ref) {
+                        ctx.reported_hidden_types.set(type_ref, true)
+                        Semares.add_error(s, new_err(
+                            "type or trait '{name}' is not imported or not publicly exported", st.span.line, st.span.column))
+                    }
+                    return make(a, TUnknown)
+                }
+            }
+            _ => {}
+        }
+    }
     match st.node {
         TNamed(name) => {
             val canonical = resolve_type_key(s, name)
@@ -145,9 +184,19 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
             // Convert a trait definition to Trait(canonical).
             if is_trait_annotation(s, name) {
                 val canonical = resolve_trait_key(s, name)
+                if !trait_name_is_accessible(s, s.current_module_name, name) {
+                    Semares.add_error(s, new_err(
+                        "trait '{name}' is private or not exported", st.span.line, st.span.column))
+                    return make(a, TUnknown)
+                }
                 return make_trait(a, canonical, new_args)
             }
             val canonical = resolve_type_key(s, name)
+            if !type_name_is_accessible(s, s.current_module_name, name) {
+                Semares.add_error(s, new_err(
+                    "type '{name}' is private or not exported", st.span.line, st.span.column))
+                return make(a, TUnknown)
+            }
             val td = Semares.declared_type(s, canonical)
             if td != null {
                 if td!.kind == TAlias && td!.target_type != null {
@@ -167,7 +216,7 @@ pub fun type_from_ast_with_params(ctx: ICtx, a: TypeArena, s: SemaRes, type_ref:
             // Reject a nested nullable spelling T??. This syntactic check is skipped during instantiation.
             if ctx.inst == null {
                 match ast.ty(inner).node {
-                    TNullable(_) => {
+                    Ast.TNullable(_) => {
                         Semares.add_error(s, new_err(
                             "double nullable 'T??' is not allowed: nullable has no Some-constructor, so nesting adds no meaning. Use a single '?', or an ADT for two-level absence (e.g. `type Hit<T> = | Missing | Found(T?)`)",
                             st.span.line, st.span.column))

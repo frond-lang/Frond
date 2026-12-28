@@ -1,6 +1,6 @@
 //! Style rules: STYLE001-003 (independent AST walks).
 
-use crate::ast::Ast::{Module, AstArena};
+use crate::ast::Ast::{AstArena, Module};
 use crate::sema::Sema::SemaResult;
 use crate::tooling::Common::Diagnostic::Diagnostic;
 

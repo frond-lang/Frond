@@ -1,11 +1,11 @@
 //! Value.rs — Frond unified value system (merges 14 submodules)
 
-use std::cmp::Ordering;
 use super::Shared::{AtomicValue, ChannelValue, ReceiverValue, SenderValue};
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, Weak};
 
 // Re-export the type discriminant tag from the Tag submodule
 pub use super::Tag::ValueTag;
@@ -56,9 +56,15 @@ impl F16 {
     // Subnormal mantissa = fraction, exponent = 1 - bias = -14
     // Same unpack/pack framework as F128; since mantissa is only 11 bits, u32 is sufficient
 
-    fn nan_val() -> Self { F16(0x7C00 | 1) }
-    fn inf_val(sign: bool) -> Self { F16(if sign { 0xFC00 } else { 0x7C00 }) }
-    fn zero_val(sign: bool) -> Self { F16(if sign { 0x8000 } else { 0 }) }
+    fn nan_val() -> Self {
+        F16(0x7C00 | 1)
+    }
+    fn inf_val(sign: bool) -> Self {
+        F16(if sign { 0xFC00 } else { 0x7C00 })
+    }
+    fn zero_val(sign: bool) -> Self {
+        F16(if sign { 0x8000 } else { 0 })
+    }
 
     /// Unpacks into (sign, unbiased_exp, mantissa).
     /// For normal numbers the mantissa includes the implicit 1 (bit 10 = 1); for subnormals/zero the mantissa = fraction.
@@ -112,7 +118,9 @@ impl F16 {
         if biased <= 0 {
             let extra = (1 - biased) as u32;
             if extra >= 32 {
-                if guard && stk { return Self::zero_val(false); }
+                if guard && stk {
+                    return Self::zero_val(false);
+                }
                 return Self::zero_val(sign);
             }
             if extra > 0 {
@@ -150,7 +158,9 @@ impl F16 {
     }
 
     pub fn add_f16(self, other: Self) -> Self {
-        if self.is_nan() || other.is_nan() { return Self::nan_val(); }
+        if self.is_nan() || other.is_nan() {
+            return Self::nan_val();
+        }
         if self.is_infinite() {
             if other.is_infinite() {
                 let (sa, _, _) = self.unpack();
@@ -159,13 +169,21 @@ impl F16 {
             }
             return self;
         }
-        if other.is_infinite() { return other; }
+        if other.is_infinite() {
+            return other;
+        }
 
         let (sa, ea, ma) = self.unpack();
         let (sb, eb, mb) = other.unpack();
-        if ma == 0 && mb == 0 { return Self::zero_val(sa && sb); }
-        if ma == 0 { return other; }
-        if mb == 0 { return self; }
+        if ma == 0 && mb == 0 {
+            return Self::zero_val(sa && sb);
+        }
+        if ma == 0 {
+            return other;
+        }
+        if mb == 0 {
+            return self;
+        }
 
         let ma_ext = ma << 2;
         let mb_ext = mb << 2;
@@ -173,16 +191,18 @@ impl F16 {
         let (aligned_a, aligned_b, stk) = if ea > eb {
             let diff = (ea - eb) as u32;
             result_exp = ea;
-            if diff >= 32 { (ma_ext, 0u32, mb_ext != 0) }
-            else {
+            if diff >= 32 {
+                (ma_ext, 0u32, mb_ext != 0)
+            } else {
                 let lost = mb_ext & ((1u32 << diff) - 1);
                 (ma_ext, mb_ext >> diff, lost != 0)
             }
         } else if eb > ea {
             let diff = (eb - ea) as u32;
             result_exp = eb;
-            if diff >= 32 { (0u32, mb_ext, ma_ext != 0) }
-            else {
+            if diff >= 32 {
+                (0u32, mb_ext, ma_ext != 0)
+            } else {
                 let lost = ma_ext & ((1u32 << diff) - 1);
                 (ma_ext >> diff, mb_ext, lost != 0)
             }
@@ -198,7 +218,9 @@ impl F16 {
         } else {
             (sb, aligned_b - aligned_a)
         };
-        if result_mant == 0 { return Self::zero_val(false); }
+        if result_mant == 0 {
+            return Self::zero_val(false);
+        }
         Self::pack(result_sign, result_exp - 2, result_mant, stk)
     }
 
@@ -207,14 +229,24 @@ impl F16 {
     }
 
     pub fn mul_f16(self, other: Self) -> Self {
-        if self.is_nan() || other.is_nan() { return Self::nan_val(); }
+        if self.is_nan() || other.is_nan() {
+            return Self::nan_val();
+        }
         let (sa, ea, ma) = self.unpack();
         let (sb, eb, mb) = other.unpack();
         let result_sign = sa ^ sb;
-        if self.is_infinite() && mb == 0 { return Self::nan_val(); }
-        if other.is_infinite() && ma == 0 { return Self::nan_val(); }
-        if self.is_infinite() || other.is_infinite() { return Self::inf_val(result_sign); }
-        if ma == 0 || mb == 0 { return Self::zero_val(result_sign); }
+        if self.is_infinite() && mb == 0 {
+            return Self::nan_val();
+        }
+        if other.is_infinite() && ma == 0 {
+            return Self::nan_val();
+        }
+        if self.is_infinite() || other.is_infinite() {
+            return Self::inf_val(result_sign);
+        }
+        if ma == 0 || mb == 0 {
+            return Self::zero_val(result_sign);
+        }
 
         let result_exp = ea + eb;
         // 11 × 11 = 22-bit product, u32 is sufficient
@@ -232,18 +264,30 @@ impl F16 {
     }
 
     pub fn div_f16(self, other: Self) -> Self {
-        if self.is_nan() || other.is_nan() { return Self::nan_val(); }
+        if self.is_nan() || other.is_nan() {
+            return Self::nan_val();
+        }
         let (sa, ea, ma) = self.unpack();
         let (sb, eb, mb) = other.unpack();
         let result_sign = sa ^ sb;
-        if self.is_infinite() && other.is_infinite() { return Self::nan_val(); }
-        if self.is_infinite() { return Self::inf_val(result_sign); }
-        if other.is_infinite() { return Self::zero_val(result_sign); }
-        if mb == 0 {
-            if ma == 0 { return Self::nan_val(); }
+        if self.is_infinite() && other.is_infinite() {
+            return Self::nan_val();
+        }
+        if self.is_infinite() {
             return Self::inf_val(result_sign);
         }
-        if ma == 0 { return Self::zero_val(result_sign); }
+        if other.is_infinite() {
+            return Self::zero_val(result_sign);
+        }
+        if mb == 0 {
+            if ma == 0 {
+                return Self::nan_val();
+            }
+            return Self::inf_val(result_sign);
+        }
+        if ma == 0 {
+            return Self::zero_val(result_sign);
+        }
 
         let result_exp = ea - eb;
         // (ma << 12) / mb, quotient ~12 bits, u32 is sufficient
@@ -257,13 +301,23 @@ impl F16 {
     }
 
     pub fn rem_f16(self, other: Self) -> Self {
-        if self.is_nan() || other.is_nan() { return Self::nan_val(); }
-        if other.is_infinite() { return self; }
-        if self.is_infinite() { return Self::nan_val(); }
+        if self.is_nan() || other.is_nan() {
+            return Self::nan_val();
+        }
+        if other.is_infinite() {
+            return self;
+        }
+        if self.is_infinite() {
+            return Self::nan_val();
+        }
         let (_, _, mb) = other.unpack();
-        if mb == 0 { return Self::nan_val(); }
+        if mb == 0 {
+            return Self::nan_val();
+        }
         let (_, _, ma) = self.unpack();
-        if ma == 0 { return self; }
+        if ma == 0 {
+            return self;
+        }
 
         let quot = self.div_f16(other);
         let q_bits = quot.0;
@@ -271,8 +325,14 @@ impl F16 {
         let q_int = if q_exp >= 0 {
             let shift = q_exp as u32;
             let q_mant = ((q_bits & 0x3FF) as u32) | (1u32 << 10);
-            if shift >= 11 { 0u32 } else { q_mant >> shift }
-        } else { 0u32 };
+            if shift >= 11 {
+                0u32
+            } else {
+                q_mant >> shift
+            }
+        } else {
+            0u32
+        };
         let q_val = Self::from_f64(q_int as f64);
         let prod = q_val.mul_f16(other);
         self.sub_f16(prod)
@@ -303,7 +363,9 @@ impl fmt::Display for F16 {
 
 // IEEE 754 totalOrder semantics: NaN is largest (sign bit distinguishes), -0 < +0, negatives reverse by magnitude
 impl PartialOrd for F16 {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 impl Ord for F16 {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -381,7 +443,11 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     }
 
     if exp == 0x1F {
-        let m = if mant != 0 { (mant << 13) | 0x400000 } else { 0 };
+        let m = if mant != 0 {
+            (mant << 13) | 0x400000
+        } else {
+            0
+        };
         return f32::from_bits(sign | 0x7F800000 | m);
     }
 
@@ -394,7 +460,6 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 /// IEEE 754 quadruple-precision float: stores its bit pattern in `[u8; 16]`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct F128(pub [u8; 16]);
-
 
 impl F128 {
     /// IEEE 754 numeric equality (the 2026-08-18 ruling aligning F128 with
@@ -409,8 +474,12 @@ impl F128 {
         let mag_b = b & !sign;
         let a_nan = (mag_a & expo) == expo && (mag_a & !expo) != 0;
         let b_nan = (mag_b & expo) == expo && (mag_b & !expo) != 0;
-        if a_nan || b_nan { return false; }
-        if mag_a == 0 && mag_b == 0 { return true; } // ±0.0
+        if a_nan || b_nan {
+            return false;
+        }
+        if mag_a == 0 && mag_b == 0 {
+            return true;
+        } // ±0.0
         a == b
     }
 }
@@ -426,7 +495,11 @@ impl F128 {
 
         let result: u128 = if exp == 0x7FF {
             let new_exp: u128 = 0x7FFF;
-            let new_mant: u128 = if mant != 0 { (mant << 60) | 0x8000000000000000 } else { 0 };
+            let new_mant: u128 = if mant != 0 {
+                (mant << 60) | 0x8000000000000000
+            } else {
+                0
+            };
             (sign << 127) | (new_exp << 112) | new_mant
         } else if exp == 0 {
             if mant == 0 {
@@ -459,7 +532,11 @@ impl F128 {
         // True exponent (normal: exp-16383, subnormal: -16382)
         let true_exp = if exp == 0 { -16382 } else { exp - 16383 };
         // Full 113-bit mantissa (normal numbers add the implicit 1)
-        let full_mant: u128 = if exp == 0 { mant } else { mant | (1u128 << 112) };
+        let full_mant: u128 = if exp == 0 {
+            mant
+        } else {
+            mant | (1u128 << 112)
+        };
 
         // f64 exponent (bias 1023)
         let f64_exp = true_exp + 1023;
@@ -534,13 +611,19 @@ impl F128 {
             return 0;
         }
         let val = f128_mant_to_i128(exp, mant);
-        if sign { -val } else { val }
+        if sign {
+            -val
+        } else {
+            val
+        }
     }
 
     /// Extracts the integer part of an F128 value as u128 (lossless for non-negative values within u128 range).
     pub fn to_u128(self) -> u128 {
         let (sign, exp, mant) = self.unpack();
-        if sign { return 0; }
+        if sign {
+            return 0;
+        }
         if exp > 16383 + 127 {
             return u128::MAX;
         }
@@ -850,11 +933,7 @@ impl F128 {
             (0u128, hi != 0 || lo != 0)
         } else if shift > 0 {
             let sh = shift as u32;
-            let lost = if sh > 0 {
-                lo & ((1u128 << sh) - 1)
-            } else {
-                0
-            };
+            let lost = if sh > 0 { lo & ((1u128 << sh) - 1) } else { 0 };
             let m = (hi << (128 - sh)) | (lo >> sh);
             (m, lost != 0)
         } else {
@@ -1029,7 +1108,9 @@ impl fmt::Display for F128 {
 
 // IEEE 754 totalOrder semantics
 impl PartialOrd for F128 {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 impl Ord for F128 {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -1039,8 +1120,16 @@ impl Ord for F128 {
         //   negatives (sign=1): flip all bits → maps to [0, 0x7FFF...FFF] (-Inf smallest, -0 largest)
         //   positives (sign=0): set sign bit → maps to [0x8000...000, 0xFFFF...FFF] (+0 smallest, +Inf largest)
         // This makes -0 < +0 (correct totalOrder semantics)
-        let ka = if (a >> 127) != 0 { !a } else { a | (1u128 << 127) };
-        let kb = if (b >> 127) != 0 { !b } else { b | (1u128 << 127) };
+        let ka = if (a >> 127) != 0 {
+            !a
+        } else {
+            a | (1u128 << 127)
+        };
+        let kb = if (b >> 127) != 0 {
+            !b
+        } else {
+            b | (1u128 << 127)
+        };
         ka.cmp(&kb)
     }
 }
@@ -1050,27 +1139,39 @@ macro_rules! impl_float_ops {
     ($t:ty, $add:ident, $sub:ident, $mul:ident, $div:ident, $rem:ident, $neg:ident) => {
         impl std::ops::Add for $t {
             type Output = $t;
-            fn add(self, rhs: $t) -> $t { self.$add(rhs) }
+            fn add(self, rhs: $t) -> $t {
+                self.$add(rhs)
+            }
         }
         impl std::ops::Sub for $t {
             type Output = $t;
-            fn sub(self, rhs: $t) -> $t { self.$sub(rhs) }
+            fn sub(self, rhs: $t) -> $t {
+                self.$sub(rhs)
+            }
         }
         impl std::ops::Mul for $t {
             type Output = $t;
-            fn mul(self, rhs: $t) -> $t { self.$mul(rhs) }
+            fn mul(self, rhs: $t) -> $t {
+                self.$mul(rhs)
+            }
         }
         impl std::ops::Div for $t {
             type Output = $t;
-            fn div(self, rhs: $t) -> $t { self.$div(rhs) }
+            fn div(self, rhs: $t) -> $t {
+                self.$div(rhs)
+            }
         }
         impl std::ops::Rem for $t {
             type Output = $t;
-            fn rem(self, rhs: $t) -> $t { self.$rem(rhs) }
+            fn rem(self, rhs: $t) -> $t {
+                self.$rem(rhs)
+            }
         }
         impl std::ops::Neg for $t {
             type Output = $t;
-            fn neg(self) -> $t { self.$neg() }
+            fn neg(self) -> $t {
+                self.$neg()
+            }
         }
     };
 }
@@ -1164,37 +1265,81 @@ impl Value {
     fn scalar(sv: ScalarValue, tag: ValueTag) -> Self {
         Value::Scalar(Scalar::new(sv, tag))
     }
-
 }
 
 impl Value {
     // ---- Scalar constructors ----
     // All constructors uniformly call Self::scalar(); the tag is correctly passed by each typed constructor.
-    pub fn i32(v: i32) -> Self { Self::scalar(ScalarValue { i32_val: v }, ValueTag::I32) }
-    pub fn i64(v: i64) -> Self { Self::scalar(ScalarValue { i64_val: v }, ValueTag::I64) }
-    pub fn f64(v: f64) -> Self { Self::scalar(ScalarValue { f64_val: v }, ValueTag::F64) }
-    pub fn f32(v: f32) -> Self { Self::scalar(ScalarValue { f32_val: v }, ValueTag::F32) }
-    pub fn bool_val(v: bool) -> Self { Self::scalar(ScalarValue { bool_val: v }, ValueTag::Bool) }
-    pub fn char_val(v: char) -> Self { Self::scalar(ScalarValue { char_val: v as u32 }, ValueTag::Char) }
-    pub fn i8(v: i8) -> Self { Self::scalar(ScalarValue { i8_val: v }, ValueTag::I8) }
-    pub fn i16(v: i16) -> Self { Self::scalar(ScalarValue { i16_val: v }, ValueTag::I16) }
-    pub fn u8(v: u8) -> Self { Self::scalar(ScalarValue { u8_val: v }, ValueTag::U8) }
-    pub fn u16(v: u16) -> Self { Self::scalar(ScalarValue { u16_val: v }, ValueTag::U16) }
-    pub fn u32(v: u32) -> Self { Self::scalar(ScalarValue { u32_val: v }, ValueTag::U32) }
-    pub fn u64(v: u64) -> Self { Self::scalar(ScalarValue { u64_val: v }, ValueTag::U64) }
-    pub fn isize_val(v: isize) -> Self { Self::scalar(ScalarValue { isize_val: v }, ValueTag::Isize) }
-    pub fn usize_val(v: usize) -> Self { Self::scalar(ScalarValue { usize_val: v }, ValueTag::Usize) }
-    pub fn f16(v: F16) -> Self { Self::scalar(ScalarValue { f16_val: v.0 }, ValueTag::F16) }
+    pub fn i32(v: i32) -> Self {
+        Self::scalar(ScalarValue { i32_val: v }, ValueTag::I32)
+    }
+    pub fn i64(v: i64) -> Self {
+        Self::scalar(ScalarValue { i64_val: v }, ValueTag::I64)
+    }
+    pub fn f64(v: f64) -> Self {
+        Self::scalar(ScalarValue { f64_val: v }, ValueTag::F64)
+    }
+    pub fn f32(v: f32) -> Self {
+        Self::scalar(ScalarValue { f32_val: v }, ValueTag::F32)
+    }
+    pub fn bool_val(v: bool) -> Self {
+        Self::scalar(ScalarValue { bool_val: v }, ValueTag::Bool)
+    }
+    pub fn char_val(v: char) -> Self {
+        Self::scalar(ScalarValue { char_val: v as u32 }, ValueTag::Char)
+    }
+    pub fn i8(v: i8) -> Self {
+        Self::scalar(ScalarValue { i8_val: v }, ValueTag::I8)
+    }
+    pub fn i16(v: i16) -> Self {
+        Self::scalar(ScalarValue { i16_val: v }, ValueTag::I16)
+    }
+    pub fn u8(v: u8) -> Self {
+        Self::scalar(ScalarValue { u8_val: v }, ValueTag::U8)
+    }
+    pub fn u16(v: u16) -> Self {
+        Self::scalar(ScalarValue { u16_val: v }, ValueTag::U16)
+    }
+    pub fn u32(v: u32) -> Self {
+        Self::scalar(ScalarValue { u32_val: v }, ValueTag::U32)
+    }
+    pub fn u64(v: u64) -> Self {
+        Self::scalar(ScalarValue { u64_val: v }, ValueTag::U64)
+    }
+    pub fn isize_val(v: isize) -> Self {
+        Self::scalar(ScalarValue { isize_val: v }, ValueTag::Isize)
+    }
+    pub fn usize_val(v: usize) -> Self {
+        Self::scalar(ScalarValue { usize_val: v }, ValueTag::Usize)
+    }
+    pub fn f16(v: F16) -> Self {
+        Self::scalar(ScalarValue { f16_val: v.0 }, ValueTag::F16)
+    }
     // 128-bit scalar constructors (bit pattern stored as [u64; 2])
     pub fn i128(v: i128) -> Self {
         let bits = v as u128;
-        Self::scalar(ScalarValue { i128_val: [(bits & 0xFFFF_FFFF_FFFF_FFFF) as u64, (bits >> 64) as u64] }, ValueTag::I128)
+        Self::scalar(
+            ScalarValue {
+                i128_val: [(bits & 0xFFFF_FFFF_FFFF_FFFF) as u64, (bits >> 64) as u64],
+            },
+            ValueTag::I128,
+        )
     }
     pub fn u128(v: u128) -> Self {
-        Self::scalar(ScalarValue { u128_val: [(v & 0xFFFF_FFFF_FFFF_FFFF) as u64, (v >> 64) as u64] }, ValueTag::U128)
+        Self::scalar(
+            ScalarValue {
+                u128_val: [(v & 0xFFFF_FFFF_FFFF_FFFF) as u64, (v >> 64) as u64],
+            },
+            ValueTag::U128,
+        )
     }
     pub fn f128(v: F128) -> Self {
-        Self::scalar(ScalarValue { f128_val: unsafe { std::mem::transmute(v.0) } }, ValueTag::F128)
+        Self::scalar(
+            ScalarValue {
+                f128_val: unsafe { std::mem::transmute(v.0) },
+            },
+            ValueTag::F128,
+        )
     }
 
     // ---- Str constructors/accessors (single-layer: Arc<str> held inline) ----
@@ -1213,14 +1358,17 @@ impl Value {
         total_len: usize,
     ) -> Self {
         let mut bytes = std::sync::Arc::<[u8]>::new_uninit_slice(total_len);
-        let mut destination = std::sync::Arc::get_mut(&mut bytes)
-            .expect("new string allocation must be unique");
+        let mut destination =
+            std::sync::Arc::get_mut(&mut bytes).expect("new string allocation must be unique");
         for part in parts {
             let (target, remaining) = destination.split_at_mut(part.len());
             target.write_copy_of_slice(part.as_bytes());
             destination = remaining;
         }
-        assert!(destination.is_empty(), "string parts changed between passes");
+        assert!(
+            destination.is_empty(),
+            "string parts changed between passes"
+        );
 
         // SAFETY: the loop initialized exactly `total_len` bytes. Concatenating
         // valid UTF-8 strings preserves UTF-8 validity.
@@ -1234,10 +1382,16 @@ impl Value {
         Value::Str(a)
     }
     pub fn str_arc(&self) -> Option<&std::sync::Arc<str>> {
-        match self { Value::Str(a) => Some(a), _ => None }
+        match self {
+            Value::Str(a) => Some(a),
+            _ => None,
+        }
     }
     pub fn as_str(&self) -> Option<&str> {
-        match self { Value::Str(s) => Some(s), _ => None }
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
     }
     pub fn is_str(&self) -> bool {
         matches!(self, Value::Str(_))
@@ -1245,10 +1399,16 @@ impl Value {
 
     // ---- Record accessors (single-block Record/Adt/Newtype) ----
     pub fn as_record(&self) -> Option<&RecordRef> {
-        match self { Value::Record(r) => Some(r), _ => None }
+        match self {
+            Value::Record(r) => Some(r),
+            _ => None,
+        }
     }
     pub fn as_record_mut(&mut self) -> Option<&mut RecordRef> {
-        match self { Value::Record(r) => Some(r), _ => None }
+        match self {
+            Value::Record(r) => Some(r),
+            _ => None,
+        }
     }
     pub fn is_record(&self) -> bool {
         matches!(self, Value::Record(_))
@@ -1262,7 +1422,9 @@ impl Value {
         if let Ok(index) = name.parse::<usize>() {
             return (index < r.field_count()).then(|| r.field(index));
         }
-        r.shape().field_names.cached_position(name)
+        r.shape()
+            .field_names
+            .cached_position(name)
             .map(|i| r.field(i))
     }
 
@@ -1301,7 +1463,9 @@ impl Value {
         }
         arc
     }
-    pub fn from_ref(r: HeapRef) -> Self { Value::Ref(r) }
+    pub fn from_ref(r: HeapRef) -> Self {
+        Value::Ref(r)
+    }
 
     pub const NULL: Value = Value::Null;
     pub const VOID: Value = Value::Void;
@@ -1326,7 +1490,13 @@ impl Value {
                     ValueTag::Isize => v.isize_val as i128,
                     ValueTag::Usize => v.usize_val as i128,
                     ValueTag::Char => v.char_val as i128,
-                    ValueTag::Bool => if v.u8_val != 0 { 1 } else { 0 },
+                    ValueTag::Bool => {
+                        if v.u8_val != 0 {
+                            1
+                        } else {
+                            0
+                        }
+                    }
                     _ => 0,
                 }
             },
@@ -1365,7 +1535,13 @@ impl Value {
                     ValueTag::Isize => v.isize_val as f64,
                     ValueTag::Usize => v.usize_val as f64,
                     ValueTag::Char => v.char_val as f64,
-                    ValueTag::Bool => if v.u8_val != 0 { 1.0 } else { 0.0 },
+                    ValueTag::Bool => {
+                        if v.u8_val != 0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
                     _ => 0.0,
                 }
             },
@@ -1451,9 +1627,15 @@ impl Value {
     }
     // ---- Float accessors: uniformly delegate to as_float_f64, supporting cross-reads between any float types ----
     // F16/F32 via f64 intermediate incur no extra precision loss (f64 has a 52-bit mantissa, sufficient to exactly represent all integers rounding to F16/F32)
-    pub fn as_f16(&self) -> F16 { F16::from_f64(self.as_float_f64()) }
-    pub fn as_f32(&self) -> f32 { self.as_float_f64() as f32 }
-    pub fn as_f64(&self) -> f64 { self.as_float_f64() }
+    pub fn as_f16(&self) -> F16 {
+        F16::from_f64(self.as_float_f64())
+    }
+    pub fn as_f32(&self) -> f32 {
+        self.as_float_f64() as f32
+    }
+    pub fn as_f64(&self) -> f64 {
+        self.as_float_f64()
+    }
     /// F128 accessor: for integer types, constructs directly without f64 intermediate (avoiding i128 precision loss).
     /// F128 has a 113-bit mantissa and can represent all i128/u128 values exactly.
     pub fn as_f128(&self) -> F128 {
@@ -1469,12 +1651,16 @@ impl Value {
                     ValueTag::I16 => F128::from_i128(v.i16_val as i128),
                     ValueTag::I32 => F128::from_i128(v.i32_val as i128),
                     ValueTag::I64 => F128::from_i128(v.i64_val as i128),
-                    ValueTag::I128 => F128::from_i128(i128::from_ne_bytes(std::mem::transmute(v.i128_val))),
+                    ValueTag::I128 => {
+                        F128::from_i128(i128::from_ne_bytes(std::mem::transmute(v.i128_val)))
+                    }
                     ValueTag::U8 => F128::from_u128(v.u8_val as u128),
                     ValueTag::U16 => F128::from_u128(v.u16_val as u128),
                     ValueTag::U32 => F128::from_u128(v.u32_val as u128),
                     ValueTag::U64 => F128::from_u128(v.u64_val as u128),
-                    ValueTag::U128 => F128::from_u128(u128::from_ne_bytes(std::mem::transmute(v.u128_val))),
+                    ValueTag::U128 => {
+                        F128::from_u128(u128::from_ne_bytes(std::mem::transmute(v.u128_val)))
+                    }
                     ValueTag::Isize => F128::from_i128(v.isize_val as i128),
                     ValueTag::Usize => F128::from_u128(v.usize_val as u128),
                     ValueTag::Char => F128::from_u128(v.char_val as u128),
@@ -1494,23 +1680,44 @@ impl Value {
     }
     pub fn as_char(&self) -> char {
         match self {
-            Value::Scalar(v) if v.tag() == ValueTag::Char => unsafe { char::from_u32(v.char_val).unwrap_or('\0') },
+            Value::Scalar(v) if v.tag() == ValueTag::Char => unsafe {
+                char::from_u32(v.char_val).unwrap_or('\0')
+            },
             _ => '\0',
         }
     }
 
     // ---- Heap object accessors ----
-    pub fn heap_obj(&self) -> Option<&HeapObj> { match self { Value::Ref(r) => Some(r.as_ref()), _ => None } }
-    pub fn heap_ref(&self) -> Option<HeapRef> { match self { Value::Ref(r) => Some(r.clone()), _ => None } }
+    pub fn heap_obj(&self) -> Option<&HeapObj> {
+        match self {
+            Value::Ref(r) => Some(r.as_ref()),
+            _ => None,
+        }
+    }
+    pub fn heap_ref(&self) -> Option<HeapRef> {
+        match self {
+            Value::Ref(r) => Some(r.clone()),
+            _ => None,
+        }
+    }
 
     // ---- Discriminants ----
-    pub fn is_null(&self) -> bool { matches!(self, Value::Null) }
-    pub fn is_void(&self) -> bool { matches!(self, Value::Void) }
-    pub fn is_ref(&self) -> bool { matches!(self, Value::Ref(_)) }
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+    pub fn is_void(&self) -> bool {
+        matches!(self, Value::Void)
+    }
+    pub fn is_ref(&self) -> bool {
+        matches!(self, Value::Ref(_))
+    }
 
     // ---- Scalar tag access (for Hash/Debug/reflection adaptation) ----
     pub fn scalar_tag(&self) -> Option<ValueTag> {
-        match self { Value::Scalar(v) => Some(v.tag()), _ => None }
+        match self {
+            Value::Scalar(v) => Some(v.tag()),
+            _ => None,
+        }
     }
 
     // ---- Weak reference infrastructure (used to break Cell reference cycles) ----
@@ -1518,7 +1725,10 @@ impl Value {
     /// Only meaningful for `Value::Ref`; scalars/Null/Void return None.
     /// Callers can store the Weak inside a Cell to break cycles formed by `a = Cell(b); b = Cell(a)`.
     pub fn make_weak(&self) -> Option<Weak<HeapObj>> {
-        match self { Value::Ref(r) => Some(Arc::downgrade(r)), _ => None }
+        match self {
+            Value::Ref(r) => Some(Arc::downgrade(r)),
+            _ => None,
+        }
     }
 
     /// Upgrades a Weak reference back into a Value. Returns None if the original object has been reclaimed.
@@ -1536,23 +1746,33 @@ impl fmt::Debug for Value {
                 // Reuse ValueHandle's scalar formatting logic: read the union field by tag
                 match v.tag() {
                     ValueTag::Bool => write!(f, "{}", unsafe { v.u8_val != 0 }),
-                    ValueTag::Char => write!(f, "'{}'", char::from_u32(unsafe { v.char_val }).unwrap_or('\0')),
+                    ValueTag::Char => write!(
+                        f,
+                        "'{}'",
+                        char::from_u32(unsafe { v.char_val }).unwrap_or('\0')
+                    ),
                     ValueTag::I8 => write!(f, "{}i8", unsafe { v.i8_val }),
                     ValueTag::I16 => write!(f, "{}i16", unsafe { v.i16_val }),
                     ValueTag::I32 => write!(f, "{}", unsafe { v.i32_val }),
                     ValueTag::I64 => write!(f, "{}i64", unsafe { v.i64_val }),
-                    ValueTag::I128 => write!(f, "{}i128", unsafe { i128::from_ne_bytes(std::mem::transmute(v.i128_val)) }),
+                    ValueTag::I128 => write!(f, "{}i128", unsafe {
+                        i128::from_ne_bytes(std::mem::transmute(v.i128_val))
+                    }),
                     ValueTag::U8 => write!(f, "{}u8", unsafe { v.u8_val }),
                     ValueTag::U16 => write!(f, "{}u16", unsafe { v.u16_val }),
                     ValueTag::U32 => write!(f, "{}u32", unsafe { v.u32_val }),
                     ValueTag::U64 => write!(f, "{}u64", unsafe { v.u64_val }),
-                    ValueTag::U128 => write!(f, "{}u128", unsafe { u128::from_ne_bytes(std::mem::transmute(v.u128_val)) }),
+                    ValueTag::U128 => write!(f, "{}u128", unsafe {
+                        u128::from_ne_bytes(std::mem::transmute(v.u128_val))
+                    }),
                     ValueTag::Isize => write!(f, "{}isize", unsafe { v.isize_val }),
                     ValueTag::Usize => write!(f, "{}usize", unsafe { v.usize_val }),
                     ValueTag::F16 => write!(f, "{:?}", F16(unsafe { v.f16_val })),
                     ValueTag::F32 => write!(f, "{}f32", unsafe { v.f32_val }),
                     ValueTag::F64 => write!(f, "{}", unsafe { v.f64_val }),
-                    ValueTag::F128 => write!(f, "{:?}", F128(unsafe { std::mem::transmute(v.f128_val) })),
+                    ValueTag::F128 => {
+                        write!(f, "{:?}", F128(unsafe { std::mem::transmute(v.f128_val) }))
+                    }
                     _ => unreachable!("non-scalar tag {:?} in ScalarValue", v.tag()),
                 }
             }
@@ -1617,7 +1837,10 @@ impl ValueHandle {
         // causing two distinct indices to produce the same ValueHandle → handle aliasing corruption. This is an
         // unrecoverable invariant violation; an explicit panic is preferable to silent corruption (an arena should
         // never allocate more than 16M values of the same type).
-        assert!(index < (1 << 24), "ValueHandle index overflow: {index} >= 2^24");
+        assert!(
+            index < (1 << 24),
+            "ValueHandle index overflow: {index} >= 2^24"
+        );
         Self(((tag as u8 as u32) << Self::TAG_SHIFT) | (index as u32 & Self::INDEX_MASK))
     }
 
@@ -1741,12 +1964,17 @@ impl Char {
     }
 
     pub fn is_whitespace(self) -> bool {
-        matches!(self.codepoint, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20 | 0x85 | 0xA0)
+        matches!(
+            self.codepoint,
+            0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20 | 0x85 | 0xA0
+        )
     }
 
     pub fn to_upper(self) -> Self {
         if (b'a' as u32..=b'z' as u32).contains(&self.codepoint) {
-            Char { codepoint: self.codepoint - 32 }
+            Char {
+                codepoint: self.codepoint - 32,
+            }
         } else {
             self
         }
@@ -1754,7 +1982,9 @@ impl Char {
 
     pub fn to_lower(self) -> Self {
         if (b'A' as u32..=b'Z' as u32).contains(&self.codepoint) {
-            Char { codepoint: self.codepoint + 32 }
+            Char {
+                codepoint: self.codepoint + 32,
+            }
         } else {
             self
         }
@@ -1801,7 +2031,9 @@ impl fmt::Display for Char {
 
 impl From<char> for Char {
     fn from(c: char) -> Self {
-        Char { codepoint: c as u32 }
+        Char {
+            codepoint: c as u32,
+        }
     }
 }
 
@@ -1829,7 +2061,12 @@ mod array_storage_tests {
 
     #[test]
     fn scalar_sort_preserves_mirrors_and_compact_storage() {
-        let mut boxed = ArrayValue::new(vec![Value::i32(3), Value::i32(-2), Value::i32(3), Value::i32(0)]);
+        let mut boxed = ArrayValue::new(vec![
+            Value::i32(3),
+            Value::i32(-2),
+            Value::i32(3),
+            Value::i32(0),
+        ]);
         boxed.sort_scalars();
         for (i, expected) in [-2, 0, 3, 3].into_iter().enumerate() {
             assert_eq!(boxed.get(i).unwrap().as_i32(), expected);
@@ -1847,7 +2084,10 @@ mod array_storage_tests {
     #[test]
     fn string_parts_preserve_utf8_empty_parts_and_shared_ownership() {
         for parts in [
-            vec![], vec![""], vec!["", "", ""], vec!["雪", "", "😀", "\0", "x"],
+            vec![],
+            vec![""],
+            vec!["", "", ""],
+            vec!["雪", "", "😀", "\0", "x"],
             vec!["first", ",", "", ",", "last"],
         ] {
             let expected = parts.concat();
@@ -1873,13 +2113,23 @@ mod array_storage_tests {
     #[test]
     fn scalar_fill_and_slice_preserve_all_tags_and_bits() {
         let values = [
-            Value::i8(-3), Value::i16(-300), Value::i32(-70000),
-            Value::i64(i64::MIN), Value::i128(i128::MIN),
-            Value::u8(255), Value::u16(65000), Value::u32(u32::MAX),
-            Value::u64(u64::MAX), Value::u128(u128::MAX),
-            Value::isize_val(isize::MIN), Value::usize_val(usize::MAX),
-            Value::bool_val(true), Value::char_val('雪'),
-            Value::f16(F16(0x7c01)), Value::f32(-0.0), Value::f64(-0.0),
+            Value::i8(-3),
+            Value::i16(-300),
+            Value::i32(-70000),
+            Value::i64(i64::MIN),
+            Value::i128(i128::MIN),
+            Value::u8(255),
+            Value::u16(65000),
+            Value::u32(u32::MAX),
+            Value::u64(u64::MAX),
+            Value::u128(u128::MAX),
+            Value::isize_val(isize::MIN),
+            Value::usize_val(usize::MAX),
+            Value::bool_val(true),
+            Value::char_val('雪'),
+            Value::f16(F16(0x7c01)),
+            Value::f32(-0.0),
+            Value::f64(-0.0),
             Value::f128(F128([0xff; 16])),
         ];
         for value in values {
@@ -1888,15 +2138,26 @@ mod array_storage_tests {
             assert_eq!(array.len(), 5);
             let singleton = ArrayValue::new(vec![value]);
             let (original, tag) = singleton.collect_scalar_bytes().unwrap();
-            assert_eq!(array.collect_scalar_bytes().unwrap(), (original.repeat(5), tag));
+            assert_eq!(
+                array.collect_scalar_bytes().unwrap(),
+                (original.repeat(5), tag)
+            );
             let expected = original.repeat(5);
-            assert_eq!(array.scalar_soa_bytes().unwrap(), (expected.as_slice(), tag));
+            assert_eq!(
+                array.scalar_soa_bytes().unwrap(),
+                (expected.as_slice(), tag)
+            );
             let sliced = array.scalar_soa.as_ref().unwrap().slice(1, 4);
             let slice = ArrayValue {
-                elements: Vec::new(), fixed_size: None,
-                elem_is_ref: false, scalar_soa: Some(sliced),
+                elements: Vec::new(),
+                fixed_size: None,
+                elem_is_ref: false,
+                scalar_soa: Some(sliced),
             };
-            assert_eq!(slice.collect_scalar_bytes().unwrap(), (original.repeat(3), tag));
+            assert_eq!(
+                slice.collect_scalar_bytes().unwrap(),
+                (original.repeat(3), tag)
+            );
         }
     }
 
@@ -1928,9 +2189,17 @@ mod array_storage_tests {
         let compact = HeapObj::Array(ArrayValue::filled(Value::i32(7), 3));
         let mut generic = ArrayValue::new(vec![Value::i32(7); 3]);
         generic.scalar_soa = None;
-        assert!(crate::value::heap_equals(&compact, &HeapObj::Array(generic.clone()), &arena));
+        assert!(crate::value::heap_equals(
+            &compact,
+            &HeapObj::Array(generic.clone()),
+            &arena
+        ));
         generic.elements[1] = Value::i32(8);
-        assert!(!crate::value::heap_equals(&compact, &HeapObj::Array(generic), &arena));
+        assert!(!crate::value::heap_equals(
+            &compact,
+            &HeapObj::Array(generic),
+            &arena
+        ));
         let short = HeapObj::Array(ArrayValue::filled(Value::i32(7), 2));
         assert!(!crate::value::heap_equals(&compact, &short, &arena));
     }
@@ -1964,18 +2233,33 @@ mod array_storage_tests {
         macro_rules! source {
             ($variant:ident, $ty:ty) => {
                 ScalarSoA::$variant(vec![
-                    <$ty>::MIN, <$ty>::MIN + 1, 0, 1, (-1i8) as $ty,
-                    127 as $ty, 128u8 as $ty, 255u8 as $ty, 256u16 as $ty,
-                    <$ty>::MAX - 1, <$ty>::MAX,
+                    <$ty>::MIN,
+                    <$ty>::MIN + 1,
+                    0,
+                    1,
+                    (-1i8) as $ty,
+                    127 as $ty,
+                    128u8 as $ty,
+                    255u8 as $ty,
+                    256u16 as $ty,
+                    <$ty>::MAX - 1,
+                    <$ty>::MAX,
                 ])
             };
         }
         let sources = [
-            source!(I8, i8), source!(I16, i16), source!(I32, i32),
-            source!(I64, i64), source!(I128, i128),
-            source!(U8, u8), source!(U16, u16), source!(U32, u32),
-            source!(U64, u64), source!(U128, u128),
-            source!(Isize, isize), source!(Usize, usize),
+            source!(I8, i8),
+            source!(I16, i16),
+            source!(I32, i32),
+            source!(I64, i64),
+            source!(I128, i128),
+            source!(U8, u8),
+            source!(U16, u16),
+            source!(U32, u32),
+            source!(U64, u64),
+            source!(U128, u128),
+            source!(Isize, isize),
+            source!(Usize, usize),
         ];
         for source in &sources {
             for target in sources.iter().map(ScalarSoA::tag) {
@@ -1989,7 +2273,8 @@ mod array_storage_tests {
                         assert_eq!(
                             converted.get_value(i).unwrap().as_int_i128(),
                             expected.as_int_i128(),
-                            "{:?} to {target:?} at {i}", input.tag(),
+                            "{:?} to {target:?} at {i}",
+                            input.tag(),
                         );
                     }
                 }
@@ -2006,7 +2291,9 @@ mod array_storage_tests {
         assert_eq!(converted.get_value(0).unwrap().as_u8(), 7);
         assert_eq!(converted.get_value(1).unwrap().as_u8(), 1);
         assert!(source.cast_integers(ValueTag::F64).is_none());
-        assert!(ScalarSoA::F64(vec![1.5]).cast_integers(ValueTag::I32).is_none());
+        assert!(ScalarSoA::F64(vec![1.5])
+            .cast_integers(ValueTag::I32)
+            .is_none());
     }
 }
 
@@ -2056,7 +2343,9 @@ impl ScalarSoA {
         }
         macro_rules! column {
             ($variant:ident, $ty:ty) => {
-                cast_to!($variant, $ty, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, Isize, Usize)
+                cast_to!(
+                    $variant, $ty, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, Isize, Usize
+                )
             };
         }
         Some(match target {
@@ -2098,7 +2387,10 @@ impl ScalarSoA {
             ValueTag::F16 => Self::F16(vec![unsafe { scalar.f16_val }; count]),
             ValueTag::F32 => Self::F32(vec![unsafe { scalar.f32_val }; count]),
             ValueTag::F64 => Self::F64(vec![unsafe { scalar.f64_val }; count]),
-            ValueTag::F128 => Self::F128(vec![F128(unsafe { std::mem::transmute(scalar.f128_val) }); count]),
+            ValueTag::F128 => Self::F128(vec![
+                F128(unsafe { std::mem::transmute(scalar.f128_val) });
+                count
+            ]),
             _ => return None,
         })
     }
@@ -2131,24 +2423,170 @@ impl ScalarSoA {
     /// Automatically grows (zero-filling) when the index is out of bounds.
     pub fn try_store(&mut self, idx: usize, val: &Value) -> bool {
         match (self, val) {
-            (ScalarSoA::I8(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I8 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i8_val; } true }
-            (ScalarSoA::I16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I16 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i16_val; } true }
-            (ScalarSoA::I32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I32 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i32_val; } true }
-            (ScalarSoA::I64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I64 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.i64_val; } true }
-            (ScalarSoA::U8(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U8 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u8_val; } true }
-            (ScalarSoA::U16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U16 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u16_val; } true }
-            (ScalarSoA::U32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U32 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u32_val; } true }
-            (ScalarSoA::U64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U64 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.u64_val; } true }
-            (ScalarSoA::Bool(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Bool => { if idx >= v.len() { v.resize(idx + 1, false); } v[idx] = val.as_bool(); true }
-            (ScalarSoA::Char(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Char => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.char_val; } true }
-            (ScalarSoA::F32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F32 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0.0); } v[idx] = sv.f32_val; } true }
-            (ScalarSoA::F64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F64 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0.0); } v[idx] = sv.f64_val; } true }
-            (ScalarSoA::I128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I128 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = i128::from_ne_bytes(std::mem::transmute(sv.i128_val)); } true }
-            (ScalarSoA::U128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U128 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = u128::from_ne_bytes(std::mem::transmute(sv.u128_val)); } true }
-            (ScalarSoA::Isize(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Isize => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.isize_val; } true }
-            (ScalarSoA::Usize(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Usize => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.usize_val; } true }
-            (ScalarSoA::F16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F16 => { unsafe { if idx >= v.len() { v.resize(idx + 1, 0); } v[idx] = sv.f16_val; } true }
-            (ScalarSoA::F128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F128 => { unsafe { if idx >= v.len() { v.resize(idx + 1, F128([0; 16])); } v[idx] = F128(std::mem::transmute(sv.f128_val)); } true }
+            (ScalarSoA::I8(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I8 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.i8_val;
+                }
+                true
+            }
+            (ScalarSoA::I16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I16 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.i16_val;
+                }
+                true
+            }
+            (ScalarSoA::I32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I32 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.i32_val;
+                }
+                true
+            }
+            (ScalarSoA::I64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I64 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.i64_val;
+                }
+                true
+            }
+            (ScalarSoA::U8(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U8 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.u8_val;
+                }
+                true
+            }
+            (ScalarSoA::U16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U16 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.u16_val;
+                }
+                true
+            }
+            (ScalarSoA::U32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U32 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.u32_val;
+                }
+                true
+            }
+            (ScalarSoA::U64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U64 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.u64_val;
+                }
+                true
+            }
+            (ScalarSoA::Bool(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Bool => {
+                if idx >= v.len() {
+                    v.resize(idx + 1, false);
+                }
+                v[idx] = val.as_bool();
+                true
+            }
+            (ScalarSoA::Char(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::Char => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.char_val;
+                }
+                true
+            }
+            (ScalarSoA::F32(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F32 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0.0);
+                    }
+                    v[idx] = sv.f32_val;
+                }
+                true
+            }
+            (ScalarSoA::F64(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F64 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0.0);
+                    }
+                    v[idx] = sv.f64_val;
+                }
+                true
+            }
+            (ScalarSoA::I128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::I128 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = i128::from_ne_bytes(std::mem::transmute(sv.i128_val));
+                }
+                true
+            }
+            (ScalarSoA::U128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::U128 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = u128::from_ne_bytes(std::mem::transmute(sv.u128_val));
+                }
+                true
+            }
+            (ScalarSoA::Isize(v), Value::Scalar(sv))
+                if sv.tag() == crate::value::ValueTag::Isize =>
+            {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.isize_val;
+                }
+                true
+            }
+            (ScalarSoA::Usize(v), Value::Scalar(sv))
+                if sv.tag() == crate::value::ValueTag::Usize =>
+            {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.usize_val;
+                }
+                true
+            }
+            (ScalarSoA::F16(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F16 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, 0);
+                    }
+                    v[idx] = sv.f16_val;
+                }
+                true
+            }
+            (ScalarSoA::F128(v), Value::Scalar(sv)) if sv.tag() == crate::value::ValueTag::F128 => {
+                unsafe {
+                    if idx >= v.len() {
+                        v.resize(idx + 1, F128([0; 16]));
+                    }
+                    v[idx] = F128(std::mem::transmute(sv.f128_val));
+                }
+                true
+            }
             _ => false, // type mismatch
         }
     }
@@ -2224,7 +2662,9 @@ impl ScalarSoA {
             ScalarSoA::Isize(v) => v.get(idx).map(|&x| Value::isize_val(x)),
             ScalarSoA::Usize(v) => v.get(idx).map(|&x| Value::usize_val(x)),
             ScalarSoA::Bool(v) => v.get(idx).map(|&x| Value::bool_val(x)),
-            ScalarSoA::Char(v) => v.get(idx).map(|&x| Value::char_val(char::from_u32(x).unwrap_or(' '))),
+            ScalarSoA::Char(v) => v
+                .get(idx)
+                .map(|&x| Value::char_val(char::from_u32(x).unwrap_or(' '))),
             ScalarSoA::F16(v) => v.get(idx).map(|&x| Value::f16(F16(x))),
             ScalarSoA::F32(v) => v.get(idx).map(|&x| Value::f32(x)),
             ScalarSoA::F64(v) => v.get(idx).map(|&x| Value::f64(x)),
@@ -2261,10 +2701,17 @@ impl ArrayValue {
     /// Sort the authoritative scalar column in place, including compact
     /// arrays whose boxed element vector is empty. Keep existing mirrors live.
     pub(crate) fn sort_scalars(&mut self) {
-        if self.len() < 2 { return; }
-        if self.scalar_soa.is_none() { self.optimize_soa(); }
+        if self.len() < 2 {
+            return;
+        }
+        if self.scalar_soa.is_none() {
+            self.optimize_soa();
+        }
         use ScalarSoA::*;
-        let column = self.scalar_soa.as_mut().expect("sort<T> requires a homogeneous scalar array");
+        let column = self
+            .scalar_soa
+            .as_mut()
+            .expect("sort<T> requires a homogeneous scalar array");
         match column {
             I8(v) => v.sort_unstable(),
             I16(v) => v.sort_unstable(),
@@ -2279,7 +2726,13 @@ impl ArrayValue {
             U128(v) => v.sort_unstable(),
             Usize(v) => v.sort_unstable(),
             Bool(v) => v.sort_unstable(),
-            F16(v) => v.sort_unstable_by_key(|&bits| if bits >> 15 != 0 { !bits } else { bits | 0x8000 }),
+            F16(v) => v.sort_unstable_by_key(|&bits| {
+                if bits >> 15 != 0 {
+                    !bits
+                } else {
+                    bits | 0x8000
+                }
+            }),
             F32(v) => v.sort_unstable_by(f32::total_cmp),
             F64(v) => v.sort_unstable_by(f64::total_cmp),
             F128(v) => v.sort_unstable(),
@@ -2317,12 +2770,22 @@ impl ArrayValue {
     }
 
     pub fn new(elements: Vec<Value>) -> Self {
-        let mut s = Self { elements, fixed_size: None, elem_is_ref: false, scalar_soa: None };
+        let mut s = Self {
+            elements,
+            fixed_size: None,
+            elem_is_ref: false,
+            scalar_soa: None,
+        };
         s.optimize_soa();
         s
     }
     pub fn new_fixed(elements: Vec<Value>, size: u64) -> Self {
-        let mut s = Self { elements, fixed_size: Some(size), elem_is_ref: false, scalar_soa: None };
+        let mut s = Self {
+            elements,
+            fixed_size: Some(size),
+            elem_is_ref: false,
+            scalar_soa: None,
+        };
         s.optimize_soa();
         s
     }
@@ -2351,7 +2814,9 @@ impl ArrayValue {
     /// same tag (same criteria as the former ValueArena::optimize_array_soa,
     /// moved here so EVERY construction site gets it automatically).
     pub fn optimize_soa(&mut self) {
-        if self.elements.is_empty() { return; }
+        if self.elements.is_empty() {
+            return;
+        }
         let tag = match self.elements[0].scalar_tag() {
             Some(t) => t,
             None => return,
@@ -2369,26 +2834,42 @@ impl ArrayValue {
             ValueTag::U32 => ScalarSoA::U32(self.elements.iter().map(|h| h.as_u32()).collect()),
             ValueTag::U64 => ScalarSoA::U64(self.elements.iter().map(|h| h.as_u64()).collect()),
             ValueTag::Bool => ScalarSoA::Bool(self.elements.iter().map(|h| h.as_bool()).collect()),
-            ValueTag::Char => ScalarSoA::Char(self.elements.iter().map(|h| h.as_char() as u32).collect()),
+            ValueTag::Char => {
+                ScalarSoA::Char(self.elements.iter().map(|h| h.as_char() as u32).collect())
+            }
             ValueTag::F32 => ScalarSoA::F32(self.elements.iter().map(|h| h.as_f32()).collect()),
             ValueTag::F64 => ScalarSoA::F64(self.elements.iter().map(|h| h.as_f64()).collect()),
             ValueTag::I128 => ScalarSoA::I128(self.elements.iter().map(|h| h.as_i128()).collect()),
             ValueTag::U128 => ScalarSoA::U128(self.elements.iter().map(|h| h.as_u128()).collect()),
-            ValueTag::Isize => ScalarSoA::Isize(self.elements.iter().map(|h| h.as_isize()).collect()),
-            ValueTag::Usize => ScalarSoA::Usize(self.elements.iter().map(|h| h.as_usize()).collect()),
+            ValueTag::Isize => {
+                ScalarSoA::Isize(self.elements.iter().map(|h| h.as_isize()).collect())
+            }
+            ValueTag::Usize => {
+                ScalarSoA::Usize(self.elements.iter().map(|h| h.as_usize()).collect())
+            }
             // F16/F128: read the union bit pattern directly (no f64
             // intermediate, no numeric accessor — as_u16 truncated f16 values
             // into denormal garbage and as_f128 dropped NaN payloads).
-            ValueTag::F16 => ScalarSoA::F16(self.elements.iter().map(|h| match h {
-                Value::Scalar(sv) if sv.tag() == ValueTag::F16 => unsafe { sv.f16_val },
-                _ => 0,
-            }).collect()),
-            ValueTag::F128 => ScalarSoA::F128(self.elements.iter().map(|h| match h {
-                Value::Scalar(sv) if sv.tag() == ValueTag::F128 => unsafe {
-                    crate::value::F128(std::mem::transmute::<_, [u8; 16]>(sv.f128_val))
-                },
-                _ => crate::value::F128([0u8; 16]),
-            }).collect()),
+            ValueTag::F16 => ScalarSoA::F16(
+                self.elements
+                    .iter()
+                    .map(|h| match h {
+                        Value::Scalar(sv) if sv.tag() == ValueTag::F16 => unsafe { sv.f16_val },
+                        _ => 0,
+                    })
+                    .collect(),
+            ),
+            ValueTag::F128 => ScalarSoA::F128(
+                self.elements
+                    .iter()
+                    .map(|h| match h {
+                        Value::Scalar(sv) if sv.tag() == ValueTag::F128 => unsafe {
+                            crate::value::F128(std::mem::transmute::<_, [u8; 16]>(sv.f128_val))
+                        },
+                        _ => crate::value::F128([0u8; 16]),
+                    })
+                    .collect(),
+            ),
             // scalar_tag() only yields the 18 scalar tags; Null/Void/Ref are
             // unreachable here but must be covered for exhaustiveness.
             ValueTag::Null | ValueTag::Void | ValueTag::Ref => return,
@@ -2408,7 +2889,7 @@ impl ArrayValue {
         if let Some((bytes, tag)) = self.scalar_soa_bytes() {
             return Some((bytes.to_vec(), tag));
         }
-                // AoS fallback (no SoA column). ORDER MATTERS:
+        // AoS fallback (no SoA column). ORDER MATTERS:
         // 1. Homogeneous column (e.g. an i64 slice copied out as elements, or a
         //    SoA column invalidated by a soft store) — serialize natively by
         //    that tag, matching scalar_marshal_tag and the paired Int slot's
@@ -2423,38 +2904,113 @@ impl ArrayValue {
         let tag = self.elements.first()?.scalar_tag()?;
         if self.elements.iter().all(|e| e.scalar_tag() == Some(tag)) {
             let bytes: Vec<u8> = match tag {
-            ValueTag::I8 => self.elements.iter().flat_map(|e| e.as_i8().to_ne_bytes()).collect(),
-            ValueTag::I16 => self.elements.iter().flat_map(|e| e.as_i16().to_ne_bytes()).collect(),
-            ValueTag::I32 => self.elements.iter().flat_map(|e| e.as_i32().to_ne_bytes()).collect(),
-            ValueTag::I64 => self.elements.iter().flat_map(|e| e.as_i64().to_ne_bytes()).collect(),
-            ValueTag::U8 => self.elements.iter().map(|e| e.as_u8()).collect(),
-            ValueTag::U16 => self.elements.iter().flat_map(|e| e.as_u16().to_ne_bytes()).collect(),
-            ValueTag::U32 => self.elements.iter().flat_map(|e| e.as_u32().to_ne_bytes()).collect(),
-            ValueTag::U64 => self.elements.iter().flat_map(|e| e.as_u64().to_ne_bytes()).collect(),
-            ValueTag::Isize => self.elements.iter().flat_map(|e| e.as_isize().to_ne_bytes()).collect(),
-            ValueTag::Usize => self.elements.iter().flat_map(|e| e.as_usize().to_ne_bytes()).collect(),
-            ValueTag::F32 => self.elements.iter().flat_map(|e| e.as_f32().to_ne_bytes()).collect(),
-            ValueTag::F64 => self.elements.iter().flat_map(|e| e.as_f64().to_ne_bytes()).collect(),
-            ValueTag::Bool => self.elements.iter().map(|e| e.as_bool() as u8).collect(),
-            ValueTag::Char => self.elements.iter().flat_map(|e| (e.as_char() as u32).to_ne_bytes()).collect(),
-            ValueTag::I128 => self.elements.iter().flat_map(|e| e.as_i128().to_ne_bytes()).collect(),
-            ValueTag::U128 => self.elements.iter().flat_map(|e| e.as_u128().to_ne_bytes()).collect(),
-            // f16/f128 read the union bit pattern directly (no f64 intermediate
-            // — NaN payloads must survive the round-trip), mirroring optimize_soa.
-            ValueTag::F16 => self.elements.iter().flat_map(|e| match e {
-                Value::Scalar(sv) if sv.tag() == ValueTag::F16 => unsafe { sv.f16_val }.to_ne_bytes(),
-                _ => 0u16.to_ne_bytes(),
-            }).collect(),
-            ValueTag::F128 => self.elements.iter().flat_map(|e| match e {
-                Value::Scalar(sv) if sv.tag() == ValueTag::F128 => unsafe { std::mem::transmute::<_, [u8; 16]>(sv.f128_val) },
-                _ => [0u8; 16],
-            }).collect(),
-            _ => return None,
-        };
+                ValueTag::I8 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_i8().to_ne_bytes())
+                    .collect(),
+                ValueTag::I16 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_i16().to_ne_bytes())
+                    .collect(),
+                ValueTag::I32 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_i32().to_ne_bytes())
+                    .collect(),
+                ValueTag::I64 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_i64().to_ne_bytes())
+                    .collect(),
+                ValueTag::U8 => self.elements.iter().map(|e| e.as_u8()).collect(),
+                ValueTag::U16 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_u16().to_ne_bytes())
+                    .collect(),
+                ValueTag::U32 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_u32().to_ne_bytes())
+                    .collect(),
+                ValueTag::U64 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_u64().to_ne_bytes())
+                    .collect(),
+                ValueTag::Isize => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_isize().to_ne_bytes())
+                    .collect(),
+                ValueTag::Usize => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_usize().to_ne_bytes())
+                    .collect(),
+                ValueTag::F32 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_f32().to_ne_bytes())
+                    .collect(),
+                ValueTag::F64 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_f64().to_ne_bytes())
+                    .collect(),
+                ValueTag::Bool => self.elements.iter().map(|e| e.as_bool() as u8).collect(),
+                ValueTag::Char => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| (e.as_char() as u32).to_ne_bytes())
+                    .collect(),
+                ValueTag::I128 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_i128().to_ne_bytes())
+                    .collect(),
+                ValueTag::U128 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| e.as_u128().to_ne_bytes())
+                    .collect(),
+                // f16/f128 read the union bit pattern directly (no f64 intermediate
+                // — NaN payloads must survive the round-trip), mirroring optimize_soa.
+                ValueTag::F16 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| match e {
+                        Value::Scalar(sv) if sv.tag() == ValueTag::F16 => {
+                            unsafe { sv.f16_val }.to_ne_bytes()
+                        }
+                        _ => 0u16.to_ne_bytes(),
+                    })
+                    .collect(),
+                ValueTag::F128 => self
+                    .elements
+                    .iter()
+                    .flat_map(|e| match e {
+                        Value::Scalar(sv) if sv.tag() == ValueTag::F128 => unsafe {
+                            std::mem::transmute::<_, [u8; 16]>(sv.f128_val)
+                        },
+                        _ => [0u8; 16],
+                    })
+                    .collect(),
+                _ => return None,
+            };
             return Some((bytes, tag));
         }
-        if self.elements.iter().all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag)) {
-            return Some((self.elements.iter().map(|e| e.as_u8()).collect(), ValueTag::U8));
+        if self
+            .elements
+            .iter()
+            .all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag))
+        {
+            return Some((
+                self.elements.iter().map(|e| e.as_u8()).collect(),
+                ValueTag::U8,
+            ));
         }
         None
     }
@@ -2503,7 +3059,11 @@ impl ArrayValue {
         if self.elements.iter().all(|e| e.scalar_tag() == Some(first)) {
             return Some(first);
         }
-        if self.elements.iter().all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag)) {
+        if self
+            .elements
+            .iter()
+            .all(|e| e.scalar_tag().is_some_and(is_int_scalar_tag))
+        {
             return Some(ValueTag::U8);
         }
         None
@@ -2545,27 +3105,119 @@ impl ArrayValue {
                 return;
             }
             match (soa, tag) {
-                (ScalarSoA::I8(v), ValueTag::I8) => { let m = n.min(v.len()); for i in 0..m { v[i] = i8::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::I16(v), ValueTag::I16) => { let m = n.min(v.len()); for i in 0..m { v[i] = i16::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::I32(v), ValueTag::I32) => { let m = n.min(v.len()); for i in 0..m { v[i] = i32::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::I64(v), ValueTag::I64) => { let m = n.min(v.len()); for i in 0..m { v[i] = i64::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::U8(v), ValueTag::U8) => { let m = n.min(v.len()); v[..m].copy_from_slice(&bytes[..m]); }
-                (ScalarSoA::U16(v), ValueTag::U16) => { let m = n.min(v.len()); for i in 0..m { v[i] = u16::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::U32(v), ValueTag::U32) => { let m = n.min(v.len()); for i in 0..m { v[i] = u32::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::U64(v), ValueTag::U64) => { let m = n.min(v.len()); for i in 0..m { v[i] = u64::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::Isize(v), ValueTag::Isize) => { let m = n.min(v.len()); for i in 0..m { v[i] = isize::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::Usize(v), ValueTag::Usize) => { let m = n.min(v.len()); for i in 0..m { v[i] = usize::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::F32(v), ValueTag::F32) => { let m = n.min(v.len()); for i in 0..m { v[i] = f32::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::F64(v), ValueTag::F64) => { let m = n.min(v.len()); for i in 0..m { v[i] = f64::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
-                (ScalarSoA::Bool(v), ValueTag::Bool) => { let m = n.min(v.len()); for i in 0..m { v[i] = bytes[i] != 0; } }
-                (ScalarSoA::Char(v), ValueTag::Char) => { let m = n.min(v.len()); for i in 0..m { v[i] = u32::from_ne_bytes(bytes[i*esize..(i+1)*esize].try_into().unwrap()); } }
+                (ScalarSoA::I8(v), ValueTag::I8) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = i8::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::I16(v), ValueTag::I16) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = i16::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::I32(v), ValueTag::I32) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = i32::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::I64(v), ValueTag::I64) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = i64::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::U8(v), ValueTag::U8) => {
+                    let m = n.min(v.len());
+                    v[..m].copy_from_slice(&bytes[..m]);
+                }
+                (ScalarSoA::U16(v), ValueTag::U16) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = u16::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::U32(v), ValueTag::U32) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = u32::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::U64(v), ValueTag::U64) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = u64::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::Isize(v), ValueTag::Isize) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = isize::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::Usize(v), ValueTag::Usize) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = usize::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::F32(v), ValueTag::F32) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = f32::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::F64(v), ValueTag::F64) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = f64::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
+                (ScalarSoA::Bool(v), ValueTag::Bool) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = bytes[i] != 0;
+                    }
+                }
+                (ScalarSoA::Char(v), ValueTag::Char) => {
+                    let m = n.min(v.len());
+                    for i in 0..m {
+                        v[i] = u32::from_ne_bytes(
+                            bytes[i * esize..(i + 1) * esize].try_into().unwrap(),
+                        );
+                    }
+                }
                 _ => {}
             }
             return;
         }
         let m = n.min(self.elements.len());
         for i in 0..m {
-            let b: &[u8] = &bytes[i*esize..(i+1)*esize];
+            let b: &[u8] = &bytes[i * esize..(i + 1) * esize];
             self.elements[i] = match tag {
                 ValueTag::I8 => Value::i8(i8::from_ne_bytes(b.try_into().unwrap())),
                 ValueTag::I16 => Value::i16(i16::from_ne_bytes(b.try_into().unwrap())),
@@ -2586,7 +3238,9 @@ impl ArrayValue {
                 },
                 ValueTag::I128 => Value::i128(i128::from_ne_bytes(b.try_into().unwrap())),
                 ValueTag::U128 => Value::u128(u128::from_ne_bytes(b.try_into().unwrap())),
-                ValueTag::F16 => Value::f16(crate::value::F16(u16::from_ne_bytes(b.try_into().unwrap()))),
+                ValueTag::F16 => {
+                    Value::f16(crate::value::F16(u16::from_ne_bytes(b.try_into().unwrap())))
+                }
                 ValueTag::F128 => Value::f128(crate::value::F128(b.try_into().unwrap())),
                 _ => return,
             };
@@ -2599,9 +3253,16 @@ impl ArrayValue {
 fn is_int_scalar_tag(tag: ValueTag) -> bool {
     matches!(
         tag,
-        ValueTag::I8 | ValueTag::I16 | ValueTag::I32 | ValueTag::I64
-            | ValueTag::U8 | ValueTag::U16 | ValueTag::U32 | ValueTag::U64
-            | ValueTag::Isize | ValueTag::Usize
+        ValueTag::I8
+            | ValueTag::I16
+            | ValueTag::I32
+            | ValueTag::I64
+            | ValueTag::U8
+            | ValueTag::U16
+            | ValueTag::U32
+            | ValueTag::U64
+            | ValueTag::Isize
+            | ValueTag::Usize
     )
 }
 
@@ -2749,7 +3410,8 @@ impl From<Vec<Option<Box<str>>>> for RecordFieldNames {
         let mut sorted = Vec::new();
         if names.len() >= 16 {
             sorted.extend(names.iter().enumerate().filter_map(|(i, name)| {
-                name.as_ref().map(|_| u32::try_from(i).expect("too many record fields"))
+                name.as_ref()
+                    .map(|_| u32::try_from(i).expect("too many record fields"))
             }));
             // Keep the first declared position for duplicate names.
             sorted.sort_unstable_by(|&a, &b| {
@@ -2776,9 +3438,12 @@ impl RecordFieldNames {
         if self.sorted.is_empty() {
             return self.names.iter().position(|n| n.as_deref() == Some(name));
         }
-        let index = self.sorted.binary_search_by(|&position| {
-            self.names[position as usize].as_deref().unwrap().cmp(name)
-        }).ok()?;
+        let index = self
+            .sorted
+            .binary_search_by(|&position| {
+                self.names[position as usize].as_deref().unwrap().cmp(name)
+            })
+            .ok()?;
         Some(self.sorted[index] as usize)
     }
 
@@ -2798,7 +3463,11 @@ impl RecordFieldNames {
             if entry.shape == shape
                 && entry.name == name_ptr
                 && entry.len == name.len()
-                && self.names.get(entry.index as usize).and_then(Option::as_deref) == Some(name)
+                && self
+                    .names
+                    .get(entry.index as usize)
+                    .and_then(Option::as_deref)
+                    == Some(name)
             {
                 return Some(entry.index as usize);
             }
@@ -2853,7 +3522,8 @@ pub const PACK_VALUE_SLOT: u8 = 0xFF;
 // string compares + an inheritance walk. Only hit at shape/materialize time
 // (compile + engine start); execution compares plain u32s.
 
-fn ctor_disc_interner() -> &'static std::sync::Mutex<rustc_hash::FxHashMap<(Box<str>, Box<str>), u32>> {
+fn ctor_disc_interner(
+) -> &'static std::sync::Mutex<rustc_hash::FxHashMap<(Box<str>, Box<str>), u32>> {
     static INNER: std::sync::OnceLock<
         std::sync::Mutex<rustc_hash::FxHashMap<(Box<str>, Box<str>), u32>>,
     > = std::sync::OnceLock::new();
@@ -2902,7 +3572,11 @@ impl RecordShape {
                 vslot += 1;
             }
         }
-        (packs, offsets, value_slots * std::mem::size_of::<Value>() as u32)
+        (
+            packs,
+            offsets,
+            value_slots * std::mem::size_of::<Value>() as u32,
+        )
     }
 
     /// Total tail bytes (packed region + value slots).
@@ -2911,7 +3585,10 @@ impl RecordShape {
         // Value slots occupy the final, contiguous region. Its first offset
         // already includes the packed scalars and their alignment padding.
         if self.value_region_bytes != 0 {
-            let first = self.field_packs.iter().position(|&t| t == PACK_VALUE_SLOT)
+            let first = self
+                .field_packs
+                .iter()
+                .position(|&t| t == PACK_VALUE_SLOT)
                 .expect("record value region has no Value slots");
             return self.pack_offsets[first] + self.value_region_bytes;
         }
@@ -2976,8 +3653,7 @@ thread_local! {
 }
 
 unsafe fn record_links(block: *mut RecordBlock) -> *mut RecordLinks {
-    (block as *mut u8)
-        .add(std::mem::size_of::<RecordBlock>() + (*block).tail_bytes as usize)
+    (block as *mut u8).add(std::mem::size_of::<RecordBlock>() + (*block).tail_bytes as usize)
         as *mut RecordLinks
 }
 
@@ -3000,10 +3676,8 @@ fn record_list_thread(ptr: *mut RecordBlock) {
     }
     if tail != 0 {
         unsafe {
-            (*rec_block_next_ptr(tail as *mut RecordBlock)).store(
-                ptr as usize,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            (*rec_block_next_ptr(tail as *mut RecordBlock))
+                .store(ptr as usize, std::sync::atomic::Ordering::Relaxed);
         }
     } else {
         REC_LIST_HEAD.set(ptr as usize);
@@ -3022,20 +3696,16 @@ fn record_list_unthread(ptr: *mut RecordBlock) {
     };
     if prev != 0 {
         unsafe {
-            (*rec_block_next_ptr(prev as *mut RecordBlock)).store(
-                next,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            (*rec_block_next_ptr(prev as *mut RecordBlock))
+                .store(next, std::sync::atomic::Ordering::Relaxed);
         }
     } else {
         REC_LIST_HEAD.set(next);
     }
     if next != 0 {
         unsafe {
-            (*rec_block_prev_ptr(next as *mut RecordBlock)).store(
-                prev,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            (*rec_block_prev_ptr(next as *mut RecordBlock))
+                .store(prev, std::sync::atomic::Ordering::Relaxed);
         }
     } else {
         REC_LIST_TAIL.set(prev);
@@ -3076,7 +3746,9 @@ impl RecordRef {
     /// # Safety
     /// `ptr` must point to a live RecordBlock allocated by `new`.
     unsafe fn from_raw_borrowed(ptr: *mut RecordBlock) -> RecordRef {
-        (*ptr).strong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (*ptr)
+            .strong
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         RecordRef(std::ptr::NonNull::new(ptr).unwrap())
     }
 
@@ -3104,8 +3776,8 @@ impl RecordRef {
             debug_assert!(i < b.field_count as usize);
             let shape = &b.shape;
             if i < shape.field_packs.len() {
-                let tail = (b as *const RecordBlock as *const u8)
-                    .add(std::mem::size_of::<RecordBlock>());
+                let tail =
+                    (b as *const RecordBlock as *const u8).add(std::mem::size_of::<RecordBlock>());
                 return pack_read(tail, shape.field_packs[i], shape.pack_offsets[i]);
             }
             Value::VOID
@@ -3139,12 +3811,13 @@ impl RecordRef {
         let mut guard = RecordInitGuard {
             block: ptr,
             layout,
-            values: unsafe { tail_base.add(tail - shape.value_region_bytes as usize) as *mut Value },
+            values: unsafe {
+                tail_base.add(tail - shape.value_region_bytes as usize) as *mut Value
+            },
             initialized_values: 0,
         };
         unsafe {
-            std::ptr::addr_of_mut!((*ptr).strong)
-                .write(std::sync::atomic::AtomicUsize::new(1));
+            std::ptr::addr_of_mut!((*ptr).strong).write(std::sync::atomic::AtomicUsize::new(1));
             std::ptr::addr_of_mut!((*ptr).field_count).write(n as u32);
             std::ptr::addr_of_mut!((*ptr).tail_bytes).write(tail as u32);
             for (&pack, &offset) in shape.field_packs.iter().zip(&shape.pack_offsets) {
@@ -3156,7 +3829,10 @@ impl RecordRef {
                     pack_write(tail_base, pack, offset, &field);
                 }
             }
-            assert!(it.next().is_none(), "record iterator yielded too many fields");
+            assert!(
+                it.next().is_none(),
+                "record iterator yielded too many fields"
+            );
             std::ptr::addr_of_mut!((*ptr).shape).write(shape);
         }
         std::mem::forget(guard);
@@ -3181,8 +3857,7 @@ impl RecordRef {
         if idx >= shape.field_packs.len() {
             return;
         }
-        let tail = (b as *const RecordBlock as *const u8)
-            .add(std::mem::size_of::<RecordBlock>());
+        let tail = (b as *const RecordBlock as *const u8).add(std::mem::size_of::<RecordBlock>());
         if shape.field_packs[idx] == PACK_VALUE_SLOT {
             let slot = tail.add(shape.pack_offsets[idx] as usize) as *mut Value;
             // Drop the OLD slot value before overwriting — ptr::write alone
@@ -3193,12 +3868,21 @@ impl RecordRef {
             std::ptr::drop_in_place(slot);
             std::ptr::write(slot, v);
         } else {
-            pack_write(tail as *mut u8, shape.field_packs[idx], shape.pack_offsets[idx], &v);
+            pack_write(
+                tail as *mut u8,
+                shape.field_packs[idx],
+                shape.pack_offsets[idx],
+                &v,
+            );
         }
     }
 
     fn layout_of_bytes(tail_bytes: usize, cyclable: bool) -> std::alloc::Layout {
-        let links_bytes = if cyclable { std::mem::size_of::<RecordLinks>() } else { 0 };
+        let links_bytes = if cyclable {
+            std::mem::size_of::<RecordLinks>()
+        } else {
+            0
+        };
         let size = std::mem::size_of::<RecordBlock>() + tail_bytes + links_bytes;
         std::alloc::Layout::from_size_align(size, std::mem::align_of::<RecordBlock>())
             .expect("record block layout overflow")
@@ -3225,7 +3909,8 @@ unsafe fn drop_value_slots(b: &mut RecordBlock) {
     let value_bytes = b.shape.value_region_bytes as usize;
     let start = std::mem::size_of::<RecordBlock>() + b.tail_bytes as usize - value_bytes;
     let values = (b as *mut RecordBlock as *mut u8).add(start) as *mut Value;
-    let slots = std::ptr::slice_from_raw_parts_mut(values, value_bytes / std::mem::size_of::<Value>());
+    let slots =
+        std::ptr::slice_from_raw_parts_mut(values, value_bytes / std::mem::size_of::<Value>());
     std::ptr::drop_in_place(slots);
 }
 
@@ -3238,15 +3923,24 @@ pub fn tag_byte_width(tag: u8) -> usize {
         t if t == ValueTag::Char as u8
             || t == ValueTag::I32 as u8
             || t == ValueTag::U32 as u8
-            || t == ValueTag::F32 as u8 => 4,
+            || t == ValueTag::F32 as u8 =>
+        {
+            4
+        }
         t if t == ValueTag::I64 as u8
             || t == ValueTag::U64 as u8
             || t == ValueTag::F64 as u8
             || t == ValueTag::Isize as u8
-            || t == ValueTag::Usize as u8 => 8,
+            || t == ValueTag::Usize as u8 =>
+        {
+            8
+        }
         t if t == ValueTag::I128 as u8
             || t == ValueTag::U128 as u8
-            || t == ValueTag::F128 as u8 => 16,
+            || t == ValueTag::F128 as u8 =>
+        {
+            16
+        }
         _ => 8, // PACK_VALUE_SLOT handled separately; unknown → slot-sized
     }
 }
@@ -3283,9 +3977,9 @@ unsafe fn pack_write(tail: *mut u8, pack: u8, offset: u32, v: &Value) {
                 || b == ValueTag::Isize as u8 =>
             {
                 let x = v.as_int_i128();
-                ScalarValue { i128_val: unsafe {
-                    std::mem::transmute::<[u8; 16], [u64; 2]>(x.to_ne_bytes())
-                } }
+                ScalarValue {
+                    i128_val: unsafe { std::mem::transmute::<[u8; 16], [u64; 2]>(x.to_ne_bytes()) },
+                }
             }
             b if b == ValueTag::U8 as u8
                 || b == ValueTag::U16 as u8
@@ -3295,43 +3989,41 @@ unsafe fn pack_write(tail: *mut u8, pack: u8, offset: u32, v: &Value) {
                 || b == ValueTag::Usize as u8 =>
             {
                 let x = v.as_u128();
-                ScalarValue { u128_val: unsafe {
-                    std::mem::transmute::<[u8; 16], [u64; 2]>(x.to_ne_bytes())
-                } }
+                ScalarValue {
+                    u128_val: unsafe { std::mem::transmute::<[u8; 16], [u64; 2]>(x.to_ne_bytes()) },
+                }
             }
             b if b == ValueTag::F16 as u8 => {
                 let f = crate::value::F16::from_f32(v.as_float_f64() as f32);
-                ScalarValue { f16_val: f.to_bits() }
+                ScalarValue {
+                    f16_val: f.to_bits(),
+                }
             }
-            b if b == ValueTag::F32 as u8 => {
-                ScalarValue { f32_val: v.as_float_f64() as f32 }
-            }
-            b if b == ValueTag::F64 as u8 => {
-                ScalarValue { f64_val: v.as_float_f64() }
-            }
+            b if b == ValueTag::F32 as u8 => ScalarValue {
+                f32_val: v.as_float_f64() as f32,
+            },
+            b if b == ValueTag::F64 as u8 => ScalarValue {
+                f64_val: v.as_float_f64(),
+            },
             b if b == ValueTag::F128 as u8 => {
                 let f = v.as_f128();
-                ScalarValue { f128_val: unsafe {
-                    std::mem::transmute::<[u8; 16], [u64; 2]>(f.0)
-                } }
+                ScalarValue {
+                    f128_val: unsafe { std::mem::transmute::<[u8; 16], [u64; 2]>(f.0) },
+                }
             }
-            b if b == ValueTag::Char as u8 => {
-                ScalarValue { char_val: v.as_char() as u32 }
-            }
-            b if b == ValueTag::Bool as u8 => {
-                ScalarValue { bool_val: v.as_bool() }
-            }
+            b if b == ValueTag::Char as u8 => ScalarValue {
+                char_val: v.as_char() as u32,
+            },
+            b if b == ValueTag::Bool as u8 => ScalarValue {
+                bool_val: v.as_bool(),
+            },
             _ => **sv,
         };
         &sv_storage
     };
     // ScalarValue is #[repr(C)] with every lane at offset 0 — copy the low
     // `w` bytes of the union (little-endian target).
-    std::ptr::copy_nonoverlapping(
-        (src as *const ScalarValue) as *const u8,
-        dst,
-        w,
-    );
+    std::ptr::copy_nonoverlapping((src as *const ScalarValue) as *const u8, dst, w);
 }
 
 /// Reads a field from the tail at its packed offset into an inline Value.
@@ -3350,15 +4042,18 @@ unsafe fn pack_read(tail: *const u8, pack: u8, offset: u32) -> Value {
         (&mut sv as *mut ScalarValue) as *mut u8,
         w,
     );
-    let tag: ValueTag = num_enum::TryFromPrimitive::try_from_primitive(pack)
-        .unwrap_or(ValueTag::I64);
+    let tag: ValueTag =
+        num_enum::TryFromPrimitive::try_from_primitive(pack).unwrap_or(ValueTag::I64);
     Value::scalar(sv, tag)
 }
 
 impl Clone for RecordRef {
     fn clone(&self) -> Self {
         unsafe {
-            self.0.as_ref().strong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0
+                .as_ref()
+                .strong
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         RecordRef(self.0)
     }
@@ -3366,7 +4061,13 @@ impl Clone for RecordRef {
 
 impl Drop for RecordRef {
     fn drop(&mut self) {
-        if unsafe { self.0.as_ref().strong.fetch_sub(1, std::sync::atomic::Ordering::Release) } == 1 {
+        if unsafe {
+            self.0
+                .as_ref()
+                .strong
+                .fetch_sub(1, std::sync::atomic::Ordering::Release)
+        } == 1
+        {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             // (乙①: unthread BEFORE freeing so the registry never holds a
             // dangling pointer.)
@@ -3441,11 +4142,6 @@ impl std::fmt::Debug for RecordRef {
     }
 }
 
-
-
-
-
-
 /// Cell: a mutable reference cell (runtime carrier of `&T` reference semantics).
 ///
 /// Holds a `Value` internally (self-contained value; scalar inline + heap object Arc sharing).
@@ -3466,20 +4162,26 @@ pub struct Cell {
 // the all-vars place model made per-iteration in hot loops.
 impl Clone for Cell {
     fn clone(&self) -> Self {
-        Self { inner: std::cell::UnsafeCell::new(self.get()) }
+        Self {
+            inner: std::cell::UnsafeCell::new(self.get()),
+        }
     }
 }
 
 impl Cell {
     pub fn new(val: Value) -> Self {
-        Self { inner: std::cell::UnsafeCell::new(val) }
+        Self {
+            inner: std::cell::UnsafeCell::new(val),
+        }
     }
     /// Returns a clone of the inner value.
     pub fn get(&self) -> Value {
         unsafe { (*self.inner.get()).clone() }
     }
     pub fn set(&self, val: Value) {
-        unsafe { *self.inner.get() = val; }
+        unsafe {
+            *self.inner.get() = val;
+        }
     }
 
     /// Returns a Weak reference to itself (used to break reference cycles).
@@ -3503,7 +4205,11 @@ pub struct Range {
 
 impl Range {
     pub fn new(start: i64, end: i64, inclusive: bool) -> Self {
-        Self { start, end, inclusive }
+        Self {
+            start,
+            end,
+            inclusive,
+        }
     }
     pub fn contains(&self, val: i64) -> bool {
         if self.inclusive {
@@ -3529,7 +4235,11 @@ impl Range {
         self.len() == 0
     }
     pub fn iter(&self) -> RangeIter {
-        RangeIter { current: self.start, end: self.end, inclusive: self.inclusive }
+        RangeIter {
+            current: self.start,
+            end: self.end,
+            inclusive: self.inclusive,
+        }
     }
 }
 
@@ -3629,7 +4339,10 @@ impl fmt::Debug for LazyValue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("LazyValue")
             .field("cached", &self.cached.lock().unwrap().is_some())
-            .field("forced", &self.forced.load(std::sync::atomic::Ordering::Relaxed))
+            .field(
+                "forced",
+                &self.forced.load(std::sync::atomic::Ordering::Relaxed),
+            )
             .field("has_data", &self.data.is_some())
             .finish()
     }
@@ -3715,7 +4428,9 @@ impl AsyncHandle {
     }
 
     pub(crate) fn add_waiter(&self) {
-        self.state.waiters.set(self.state.waiters.get().saturating_add(1));
+        self.state
+            .waiters
+            .set(self.state.waiters.get().saturating_add(1));
     }
 
     /// Returns true when the last waiter left a task with this policy.
@@ -3835,7 +4550,9 @@ impl Drop for OpaquePointer {
             if let Some(dtor) = self.destructor {
                 // SAFETY: caller of the constructor guaranteed ptr is a valid C handle and dtor
                 // is the matching cleanup function.
-                unsafe { dtor(self.ptr); }
+                unsafe {
+                    dtor(self.ptr);
+                }
             }
         }
         // Borrowed: do nothing — C side owns the memory.
@@ -3875,7 +4592,10 @@ impl std::fmt::Debug for LibShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LibShared")
             .field("path", &self.path)
-            .field("closed", &self.closed.load(std::sync::atomic::Ordering::SeqCst))
+            .field(
+                "closed",
+                &self.closed.load(std::sync::atomic::Ordering::SeqCst),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -3904,12 +4624,20 @@ pub enum HeapObj {
     /// Place reference (place model B-stage): handle to a mutable storage
     /// location. `&arr[i]` creates this; `*r` reads the element LIVE (SoA
     /// -aware) and `*r = v` stores in place (same semantics as `arr[i] = v`).
-    ArrayElemRef { arr: Value, idx: Value },
+    ArrayElemRef {
+        arr: Value,
+        idx: Value,
+    },
     /// Place reference: `&rec.field` / `&this.field`. Field is by name
     /// (records/ADTs store names); read/write mirror record_field_get/set.
-    RecordFieldRef { rec: Value, field: Box<str> },
+    RecordFieldRef {
+        rec: Value,
+        field: Box<str>,
+    },
     /// Place reference: `&global` — indexes `graph.global_var_storage`.
-    GlobalSlotRef { slot: u32 },
+    GlobalSlotRef {
+        slot: u32,
+    },
     Range(Range),
     Closure(Closure),
     Partial(PartialApplication),
@@ -3939,10 +4667,29 @@ pub type HeapRef = Arc<HeapObj>;
 /// Reference kind enum
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefKind {
-    Array, Cell, Range, Closure, Partial, Builtin,
-    TraitVal, LazyVal, ErrorVal, ThrowVal, ArrayElemRef, RecordFieldRef, GlobalSlotRef,
-    AtomicVal, AsyncVal, ChannelVal, SenderVal, ReceiverVal, CoroutineFrame, ThreadHandle,
-    OpaquePtr, LibVal, ForeignFnVal,
+    Array,
+    Cell,
+    Range,
+    Closure,
+    Partial,
+    Builtin,
+    TraitVal,
+    LazyVal,
+    ErrorVal,
+    ThrowVal,
+    ArrayElemRef,
+    RecordFieldRef,
+    GlobalSlotRef,
+    AtomicVal,
+    AsyncVal,
+    ChannelVal,
+    SenderVal,
+    ReceiverVal,
+    CoroutineFrame,
+    ThreadHandle,
+    OpaquePtr,
+    LibVal,
+    ForeignFnVal,
 }
 
 impl HeapObj {
@@ -3974,8 +4721,12 @@ impl HeapObj {
                 Some(Value::str_from_string(error.message.clone()))
             }
             HeapObj::ChannelVal(ch) => match name {
-                "sender" => Some(Value::ref_val(HeapObj::SenderVal(SenderValue { channel: ch.clone() }))),
-                "receiver" => Some(Value::ref_val(HeapObj::ReceiverVal(ReceiverValue { channel: ch.clone() }))),
+                "sender" => Some(Value::ref_val(HeapObj::SenderVal(SenderValue {
+                    channel: ch.clone(),
+                }))),
+                "receiver" => Some(Value::ref_val(HeapObj::ReceiverVal(ReceiverValue {
+                    channel: ch.clone(),
+                }))),
                 _ => None,
             },
             _ => None,
@@ -4131,10 +4882,19 @@ impl Hash for HeapObj {
                 (b.fn_ptr as usize).hash(state);
                 b.name.hash(state);
             }
-            HeapObj::Partial(_) | HeapObj::TraitVal(_) | HeapObj::LazyVal(_)
-            | HeapObj::AtomicVal(_) | HeapObj::AsyncVal(_) | HeapObj::ChannelVal(_)
-            | HeapObj::SenderVal(_) | HeapObj::ReceiverVal(_) | HeapObj::CoroutineFrame | HeapObj::ThreadHandle(_)
-            | HeapObj::OpaquePtr(_) | HeapObj::LibVal(_) | HeapObj::ForeignFnVal(_) => {}
+            HeapObj::Partial(_)
+            | HeapObj::TraitVal(_)
+            | HeapObj::LazyVal(_)
+            | HeapObj::AtomicVal(_)
+            | HeapObj::AsyncVal(_)
+            | HeapObj::ChannelVal(_)
+            | HeapObj::SenderVal(_)
+            | HeapObj::ReceiverVal(_)
+            | HeapObj::CoroutineFrame
+            | HeapObj::ThreadHandle(_)
+            | HeapObj::OpaquePtr(_)
+            | HeapObj::LibVal(_)
+            | HeapObj::ForeignFnVal(_) => {}
         }
     }
 }

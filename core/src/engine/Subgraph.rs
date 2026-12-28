@@ -1,13 +1,18 @@
 //! Subgraph invocation and return: switch_subgraph + start_subgraph + complete_and_wake_caller.
 
 use super::*;
-use crate::ir::Ir::*;
 use crate::ir::Ir::Frame;
+use crate::ir::Ir::*;
 use crate::value::Value;
 
 /// Tail-call graph jump: reuses the current frame to execute the target subgraph (zero pool
 /// allocation).
-pub fn switch_subgraph(frame: &mut Frame, graph: &DataFlowGraph, target_sg: SubGraphId, args: &[Value]) {
+pub fn switch_subgraph(
+    frame: &mut Frame,
+    graph: &DataFlowGraph,
+    target_sg: SubGraphId,
+    args: &[Value],
+) {
     let (node_start, node_end) = graph.subgraphs[target_sg.0 as usize].node_range;
     let node_count = (node_end.0 - node_start.0) as usize;
 
@@ -78,7 +83,6 @@ pub(super) fn finish_call_in_caller(
     let caller_offset = NodeId(caller_frame.node_offset);
     let call_graph_id = NodeId(call_node.0 + caller_offset.0);
     let consumer_count = graph.downstream_count(call_graph_id.0 as usize);
-
 
     caller_frame.set_value(call_node, return_value, consumer_count);
     // E7: the call node may be a same-frame branch's return relay target
@@ -180,9 +184,10 @@ impl<S: LockStrategy> Engine<S> {
         let same_function = parent_sg.function_id == child_sg.function_id
             && subgraph_id != parent_frame.subgraph_id
             && subgraph_id.0 != child_sg.function_id
-            && !closure_val.as_ref().and_then(Value::heap_obj)
+            && !closure_val
+                .as_ref()
+                .and_then(Value::heap_obj)
                 .is_some_and(crate::value::HeapObj::is_detached_closure);
-
 
         if same_function {
             // Same-function branch: value table is sized to the parent frame and parent-frame
@@ -213,7 +218,11 @@ impl<S: LockStrategy> Engine<S> {
             };
 
             super::Frame::copy_outer_ready_values(
-                &mut child, parent_frame, parent_node_count, branch_start.0, branch_end.0,
+                &mut child,
+                parent_frame,
+                parent_node_count,
+                branch_start.0,
+                branch_end.0,
             );
             // Seed before argument injection: notify_downstream queues the
             // nodes that become ready as their parameters arrive.
@@ -225,8 +234,8 @@ impl<S: LockStrategy> Engine<S> {
             // semantics), so the same_function call sees the latest outer-variable values (rather
             // than the snapshot taken at closure construction).
             let param_local_offset = branch_start.0.wrapping_sub(parent_start) as usize;
-            let actual_param_count = branch_param_count
-                .saturating_sub(child_sg.upvalue_count as usize);
+            let actual_param_count =
+                branch_param_count.saturating_sub(child_sg.upvalue_count as usize);
             // Actual arguments.
             for (i, arg) in args.iter().enumerate().take(actual_param_count) {
                 let lid = NodeId((param_local_offset + i) as u32);
@@ -236,7 +245,13 @@ impl<S: LockStrategy> Engine<S> {
                 child.set_value(lid, arg.clone(), cc);
                 // Do not push_ready: the parameter value is already set; notify_downstream
                 // propagates it downstream.
-                notify_downstream(&mut child, &self.graph, lid, global_id, NodeId(parent_start));
+                notify_downstream(
+                    &mut child,
+                    &self.graph,
+                    lid,
+                    global_id,
+                    NodeId(parent_start),
+                );
             }
             // Upvalue argument injection: read the latest value from the parent frame
             // (capture-by-reference semantics), so the same_function call sees the latest
@@ -244,7 +259,8 @@ impl<S: LockStrategy> Engine<S> {
             // Recursive-closure exception: the slot at self_upvalue_idx is injected with the
             // closure's own self reference, not a parent-frame value (the self slot in the parent
             // frame is a void_const placeholder).
-            let self_upvalue_idx = closure_val.as_ref()
+            let self_upvalue_idx = closure_val
+                .as_ref()
                 .and_then(|v| v.heap_obj())
                 .and_then(|h| match h {
                     crate::value::HeapObj::Closure(c) => Some(c.self_upvalue_idx),
@@ -252,22 +268,37 @@ impl<S: LockStrategy> Engine<S> {
                     _ => None,
                 })
                 .unwrap_or(-1);
-            for (i, &outer_node) in self.graph.sg_upvalue_outer_nodes(subgraph_id.0 as usize).iter().enumerate() {
+            for (i, &outer_node) in self
+                .graph
+                .sg_upvalue_outer_nodes(subgraph_id.0 as usize)
+                .iter()
+                .enumerate()
+            {
                 let arg_idx = actual_param_count + i;
-                if arg_idx >= branch_param_count { break; }
+                if arg_idx >= branch_param_count {
+                    break;
+                }
                 let lid = NodeId((param_local_offset + arg_idx) as u32);
                 let gid = branch_start.0 as usize + arg_idx;
                 let global_id = NodeId(gid as u32);
                 let cc = self.graph.downstream_count(gid);
                 let val = if self_upvalue_idx >= 0 && i == self_upvalue_idx as usize {
-                    closure_val.clone().unwrap_or_else(|| parent_frame.get_value_by_global(outer_node))
+                    closure_val
+                        .clone()
+                        .unwrap_or_else(|| parent_frame.get_value_by_global(outer_node))
                 } else {
                     parent_frame.get_value_by_global(outer_node)
                 };
                 child.set_value(lid, val, cc);
                 // Do not push_ready: the parameter value is already set; notify_downstream
                 // propagates it downstream.
-                notify_downstream(&mut child, &self.graph, lid, global_id, NodeId(parent_start));
+                notify_downstream(
+                    &mut child,
+                    &self.graph,
+                    lid,
+                    global_id,
+                    NodeId(parent_start),
+                );
             }
 
             child.caller = Some((caller_fid, call_node));
@@ -276,14 +307,12 @@ impl<S: LockStrategy> Engine<S> {
             // E5: fresh same_function branch frame — eligible for one linear run.
             child.linear_fresh = true;
 
-
             (child_fid, child)
         } else {
             // Cross-function call: original logic.
             let (node_start, node_end) = child_sg.node_range;
             let node_count = (node_end.0 - node_start.0) as usize;
             let offset = node_start.0 as usize;
-
 
             let mut child = self.acquire_frame(child_fid, subgraph_id, node_count);
             self.prepare_frame(&mut child);
@@ -296,7 +325,13 @@ impl<S: LockStrategy> Engine<S> {
                 child.set_value(local_id, arg.clone(), consumer_count);
                 // Do not push_ready: the parameter value is already set; notify_downstream
                 // propagates it downstream.
-                notify_downstream(&mut *child, &self.graph, local_id, global_id, NodeId(node_start.0));
+                notify_downstream(
+                    &mut *child,
+                    &self.graph,
+                    local_id,
+                    global_id,
+                    NodeId(node_start.0),
+                );
             }
 
             child.caller = Some((caller_fid, call_node));
@@ -320,9 +355,7 @@ impl<S: LockStrategy> Engine<S> {
                 break; // Not a LoopBody; enter the normal completion path.
             }
             let child_signal = child_frame.control_signal.clone();
-            let (loop_fid, _call_node) = child_frame
-                .caller
-                .expect("LoopBody frame missing caller");
+            let (loop_fid, _call_node) = child_frame.caller.expect("LoopBody frame missing caller");
             match child_signal {
                 ControlSignal::Break | ControlSignal::Return(_) => {
                     // break/return -> loop exits.
@@ -338,7 +371,9 @@ impl<S: LockStrategy> Engine<S> {
                             lf.state = FrameState::Ready;
                             lf.suspend_state = SuspendState::NotSuspended;
                             lf.suspend_event = None;
-                            self.frames.lock().insert(loop_fid, loop_frame.take().unwrap());
+                            self.frames
+                                .lock()
+                                .insert(loop_fid, loop_frame.take().unwrap());
                             self.release_frame(Box::new(child_frame));
                             queue.push(loop_fid);
                             return;
@@ -356,7 +391,8 @@ impl<S: LockStrategy> Engine<S> {
                             // Bug #78: loop_frame is being processed by another worker (concurrent
                             // race). Store the completion into pending_completions so process_frame
                             // propagates the control_signal when the loop_frame is re-inserted.
-                            let return_value = super::Schedule::extract_child_return(&child_frame, &self.graph);
+                            let return_value =
+                                super::Schedule::extract_child_return(&child_frame, &self.graph);
                             let call_node = child_frame
                                 .caller
                                 .map(|(_, cn)| cn)
@@ -388,7 +424,8 @@ impl<S: LockStrategy> Engine<S> {
                     // Bug #78: loop_frame is being processed by another worker (concurrent race).
                     // Continue is treated as None so the loop_frame resumes normal iteration when
                     // re-inserted (the loop condition gate re-evaluates and starts a new body).
-                    let return_value = super::Schedule::extract_child_return(&child_frame, &self.graph);
+                    let return_value =
+                        super::Schedule::extract_child_return(&child_frame, &self.graph);
                     let call_node = child_frame
                         .caller
                         .map(|(_, cn)| cn)
@@ -407,12 +444,16 @@ impl<S: LockStrategy> Engine<S> {
 
                     match loop_frame_opt {
                         Some(mut loop_frame) => {
-                            let loop_kind = self.graph.subgraphs[loop_frame.subgraph_id.0 as usize].loop_kind;
+                            let loop_kind =
+                                self.graph.subgraphs[loop_frame.subgraph_id.0 as usize].loop_kind;
                             if loop_kind == crate::ir::Ir::LoopKind::TailRec {
                                 // TailRec loop: body_sg completes with no signal = base case hit.
                                 // Extract body_sg's return value and convert it to a Return signal to exit
                                 // the loop.
-                                let return_value = super::Schedule::extract_child_return(&child_frame, &self.graph);
+                                let return_value = super::Schedule::extract_child_return(
+                                    &child_frame,
+                                    &self.graph,
+                                );
                                 loop_frame.cached_child_frame = None;
                                 loop_frame.control_signal = ControlSignal::Return(return_value);
                                 child_frame = *loop_frame;
@@ -436,7 +477,8 @@ impl<S: LockStrategy> Engine<S> {
                             // return value is written to the call_node; the next iteration's body_sg
                             // will re-evaluate the base case and emit a Return signal through the
                             // normal path.
-                            let return_value = super::Schedule::extract_child_return(&child_frame, &self.graph);
+                            let return_value =
+                                super::Schedule::extract_child_return(&child_frame, &self.graph);
                             let call_node = child_frame
                                 .caller
                                 .map(|(_, cn)| cn)
@@ -487,9 +529,7 @@ impl<S: LockStrategy> Engine<S> {
                 // never set -> the frame hangs.
                 let caller_offset = NodeId(caller_frame.node_offset);
                 let call_graph_id = NodeId(call_node.0 + caller_offset.0);
-                let consumer_count =
-                    self.graph.downstream_count(call_graph_id.0 as usize);
-
+                let consumer_count = self.graph.downstream_count(call_graph_id.0 as usize);
 
                 caller_frame.set_value(call_node, return_value, consumer_count);
                 if !caller_frame.branch_relays.is_empty() {
@@ -518,8 +558,8 @@ impl<S: LockStrategy> Engine<S> {
                 // - Loop frame's Break/Continue: already consumed by the loop; propagating would
                 //   cause the function to exit incorrectly.
                 let child_loop_kind = self.graph.subgraphs[child_sg_id.0 as usize].loop_kind;
-                let is_gate = self.graph.node(call_graph_id.0 as usize).kind
-                    == crate::ir::Ir::NodeKind::Gate;
+                let is_gate =
+                    self.graph.node(call_graph_id.0 as usize).kind == crate::ir::Ir::NodeKind::Gate;
                 // W4c capture gate: the branch's Return is the inlined
                 // function's value — extract as data (already done via
                 // extract_child_return) and never propagate the signal.

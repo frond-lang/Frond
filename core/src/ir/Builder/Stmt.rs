@@ -170,7 +170,6 @@ impl<'a> IrBuilder<'a> {
     /// Compile a statement, returning an effect node (to be sequentially linked into the block result node).
     /// Returns None for pure declarations (variable bindings); their value node is automatically reachable via variable references.
     pub(super) fn compile_stmt(&mut self, stmt_id: crate::ast::Ast::StmtId) -> Option<NodeId> {
-
         // Skip analyzer-flagged dead statements (unreachable code / dead declarations / dead stores); emit no IR nodes
         if self.is_dead_stmt(stmt_id) {
             return None;
@@ -318,10 +317,9 @@ impl<'a> IrBuilder<'a> {
                     // the LAST-scheduled write would win.
                     if let Some(cell_node) = self.lookup_cell_binding(name) {
                         let (input_count, inputs_offset) = match self.current_effect {
-                            Some(eff) => (
-                                3,
-                                self.graph.inputs_pool.push(&[cell_node, val_node, eff]),
-                            ),
+                            Some(eff) => {
+                                (3, self.graph.inputs_pool.push(&[cell_node, val_node, eff]))
+                            }
                             None => (2, self.graph.inputs_pool.push(&[cell_node, val_node])),
                         };
                         let write_node = self.graph.add_node(Node {
@@ -337,7 +335,9 @@ impl<'a> IrBuilder<'a> {
                     }
                     // Implicit-this field assignment: `field = value` inside a method body
                     // resolves to `this.field = value`.
-                    if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) = self.expr_implicit_this(*target).cloned() {
+                    if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) =
+                        self.expr_implicit_this(*target).cloned()
+                    {
                         let this_node = self
                             .lookup_var("this")
                             .expect("this binding must exist in method body");
@@ -366,7 +366,11 @@ impl<'a> IrBuilder<'a> {
                 }
                 None
             }
-            crate::ast::Ast::Stmt::FieldAssignment { object, field, value } => {
+            crate::ast::Ast::Stmt::FieldAssignment {
+                object,
+                field,
+                value,
+            } => {
                 let obj_node = self.compile_subexpr(*object);
                 let val_node = self.compile_subexpr(*value);
                 let inputs_offset = self.graph.inputs_pool.push(&[obj_node, val_node]);
@@ -413,7 +417,10 @@ impl<'a> IrBuilder<'a> {
                     // ordering only) — consecutive deref writes must not fire
                     // out of order.
                     let (w_count, w_off) = match self.current_effect {
-                        Some(eff) => (3, self.graph.inputs_pool.push(&[ref_node, result_node, eff])),
+                        Some(eff) => (
+                            3,
+                            self.graph.inputs_pool.push(&[ref_node, result_node, eff]),
+                        ),
                         None => (2, self.graph.inputs_pool.push(&[ref_node, result_node])),
                     };
                     let write_node = self.graph.add_node(Node {
@@ -474,7 +481,9 @@ impl<'a> IrBuilder<'a> {
                     }
                     // Implicit-this field compound assignment: `field op= value` inside a
                     // method body resolves to `this.field op= value`.
-                    if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) = self.expr_implicit_this(*target).cloned() {
+                    if let Some(crate::sema::Sema::ImplicitThisAccess::Field(field)) =
+                        self.expr_implicit_this(*target).cloned()
+                    {
                         let this_node = self
                             .lookup_var("this")
                             .expect("this binding must exist in method body");
@@ -720,8 +729,14 @@ impl<'a> IrBuilder<'a> {
                     // (including interpolated expressions and temporaries).
                     let (start, end) = self.graph.subgraphs[body_sg.0 as usize].node_range;
                     for node in &self.graph.nodes[start.0 as usize..end.0 as usize] {
-                        for &input in self.graph.inputs_pool.get(node.inputs_offset, node.input_count) {
-                            if (self.current_sg_start..start.0).contains(&input.0) && !inputs.contains(&input) {
+                        for &input in self
+                            .graph
+                            .inputs_pool
+                            .get(node.inputs_offset, node.input_count)
+                        {
+                            if (self.current_sg_start..start.0).contains(&input.0)
+                                && !inputs.contains(&input)
+                            {
                                 inputs.push(input);
                             }
                         }
@@ -798,7 +813,12 @@ impl<'a> IrBuilder<'a> {
             crate::ast::Ast::Stmt::LocalDecl { decl } => {
                 match decl.as_ref() {
                     crate::ast::Ast::Decl::FunDecl {
-                        name, params, body, is_async, extern_c_body, ..
+                        name,
+                        params,
+                        body,
+                        is_async,
+                        extern_c_body,
+                        ..
                     } => {
                         if extern_c_body.is_some() {
                             return None;
@@ -817,41 +837,56 @@ impl<'a> IrBuilder<'a> {
                             .resolve_type_key_in(self.current_module().name, name);
                         match def {
                             crate::ast::Ast::TypeDef::Record { fields } => {
-                                let field_names: Vec<String> = fields.iter().map(|f| f.name.to_string()).collect();
-                                self.bind_type_fields(name, TypeFieldInfo {
-                                    field_names,
-                                    type_name: canonical.clone(),
-                                    kind: RecordLitKind::Record,
-                                field_tags: Vec::new(),
-});
+                                let field_names: Vec<String> =
+                                    fields.iter().map(|f| f.name.to_string()).collect();
+                                self.bind_type_fields(
+                                    name,
+                                    TypeFieldInfo {
+                                        field_names,
+                                        type_name: canonical.clone(),
+                                        kind: RecordLitKind::Record,
+                                        field_tags: Vec::new(),
+                                    },
+                                );
                             }
                             crate::ast::Ast::TypeDef::Adt { constructors } => {
                                 // Register the type name + each constructor name (mapped to the type name)
-                                self.bind_type_fields(name, TypeFieldInfo {
-                                    field_names: Vec::new(),
-                                    type_name: canonical.clone(),
-                                    kind: RecordLitKind::Adt,
-                                field_tags: Vec::new(),
-});
-                                for ctor in constructors {
-                                    let field_names: Vec<String> = ctor.fields.iter()
-                                        .map(|f| f.name.unwrap_or("_").to_string())
-                                        .collect();
-                                    self.bind_type_fields(ctor.name, TypeFieldInfo {
-                                        field_names,
+                                self.bind_type_fields(
+                                    name,
+                                    TypeFieldInfo {
+                                        field_names: Vec::new(),
                                         type_name: canonical.clone(),
                                         kind: RecordLitKind::Adt,
-                                    field_tags: Vec::new(),
-});
+                                        field_tags: Vec::new(),
+                                    },
+                                );
+                                for ctor in constructors {
+                                    let field_names: Vec<String> = ctor
+                                        .fields
+                                        .iter()
+                                        .map(|f| f.name.unwrap_or("_").to_string())
+                                        .collect();
+                                    self.bind_type_fields(
+                                        ctor.name,
+                                        TypeFieldInfo {
+                                            field_names,
+                                            type_name: canonical.clone(),
+                                            kind: RecordLitKind::Adt,
+                                            field_tags: Vec::new(),
+                                        },
+                                    );
                                 }
                             }
                             crate::ast::Ast::TypeDef::Newtype { name: nt_name, .. } => {
-                                self.bind_type_fields(nt_name, TypeFieldInfo {
-                                    field_names: Vec::new(),
-                                    type_name: canonical.clone(),
-                                    kind: RecordLitKind::Newtype,
-                                field_tags: Vec::new(),
-});
+                                self.bind_type_fields(
+                                    nt_name,
+                                    TypeFieldInfo {
+                                        field_names: Vec::new(),
+                                        type_name: canonical.clone(),
+                                        kind: RecordLitKind::Newtype,
+                                        field_tags: Vec::new(),
+                                    },
+                                );
                             }
                             crate::ast::Ast::TypeDef::Alias { .. } => {}
                         }
@@ -864,5 +899,4 @@ impl<'a> IrBuilder<'a> {
             }
         }
     }
-
 }

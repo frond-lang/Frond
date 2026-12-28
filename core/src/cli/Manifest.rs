@@ -36,7 +36,7 @@ pub struct Package {
     pub entry: String,
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize)]
 pub struct Build {
     #[serde(default = "default_output_dir")]
     pub output_dir: String,
@@ -44,9 +44,26 @@ pub struct Build {
     pub opt_level: u8,
 }
 
-fn default_entry() -> String { DEFAULT_ENTRY.to_string() }
-fn default_output_dir() -> String { DEFAULT_OUTPUT_DIR.to_string() }
-fn default_opt_level() -> u8 { 2 }
+// Serde uses Build::default when the entire [build] section is absent.
+// Keep that case consistent with an empty section and with native loaddeps.
+impl Default for Build {
+    fn default() -> Self {
+        Self {
+            output_dir: default_output_dir(),
+            opt_level: default_opt_level(),
+        }
+    }
+}
+
+fn default_entry() -> String {
+    DEFAULT_ENTRY.to_string()
+}
+fn default_output_dir() -> String {
+    DEFAULT_OUTPUT_DIR.to_string()
+}
+fn default_opt_level() -> u8 {
+    2
+}
 
 /// Constructs an `OptLevel` from a CLI `u8` argument; out-of-range values are clamped to the valid range.
 pub fn opt_level_from(v: Option<u8>) -> crate::pass::Optimizer::OptLevel {
@@ -101,7 +118,10 @@ pub fn find_project_root() -> Option<String> {
 /// Exits with an error if no manifest is found (project-based).
 pub fn load_manifest() -> (String, Manifest) {
     let root = find_project_root().unwrap_or_else(|| {
-        eprintln!("error: not a Frond project (no {} found in current or parent directories)", MANIFEST_NAME);
+        eprintln!(
+            "error: not a Frond project (no {} found in current or parent directories)",
+            MANIFEST_NAME
+        );
         eprintln!("  hint: run `frond init` to scaffold a new project");
         process::exit(1);
     });
@@ -129,6 +149,27 @@ pub fn resolve_entry_path(file: Option<String>) -> String {
             } else {
                 format!("{}/{}", root, manifest.package.entry)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Manifest;
+
+    #[test]
+    fn missing_and_partial_build_sections_use_the_documented_defaults() {
+        for (section, directory, level) in [
+            ("", "out", 2),
+            ("[build]", "out", 2),
+            ("[build]\noutput_dir = 'dist'", "dist", 2),
+            ("[build]\nopt_level = 0", "out", 0),
+        ] {
+            let input = format!("[package]\nname = 'example'\n{section}\n");
+            let manifest: Manifest = toml::from_str(&input).unwrap();
+            assert_eq!(manifest.package.entry, "src/Main.frond");
+            assert_eq!(manifest.build.output_dir, directory);
+            assert_eq!(manifest.build.opt_level, level);
         }
     }
 }
