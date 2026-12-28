@@ -1744,19 +1744,28 @@ fun infer_expr_inner(ctx: ICtx, a: TypeArena, s: SemaRes, expr: i64, ast: AstAre
             apply_condition_facts(ctx, a, s, ast, cond, env, true)
             val then_ty = infer_expr(ctx, a, s, then_branch, ast, then_env, expected)
             flow_pop_scope(ctx)
-            match else_branch {
-                null => {
-                    val void_ty = make(a, TVoid)
-                    peer_type(a, [then_ty, void_ty])
-                }
+            val else_ty = match else_branch {
+                null => { make(a, TVoid) }
                 else_br => {
                     val else_env = Envs.child(s.env, env)
                     flow_push_scope(ctx)
                     apply_condition_facts(ctx, a, s, ast, cond, env, false)
-                    val else_ty = infer_expr(ctx, a, s, else_br, ast, else_env, expected)
+                    val ty = infer_expr(ctx, a, s, else_br, ast, else_env, expected)
                     flow_pop_scope(ctx)
-                    peer_type(a, [then_ty, else_ty])
+                    ty
                 },
+            }
+            // Infer both branches, but only the reachable one can make an
+            // if with a literal condition diverge. Retain other peer joins.
+            match ast.expr(cond).node {
+                BoolLit(value) => {
+                    val reached = if value { then_ty } else { else_ty }
+                    match Arena.get(a, resolve(a, reached)) {
+                        TNever => { reached }
+                        _ => { peer_type(a, [then_ty, else_ty]) }
+                    }
+                }
+                _ => { peer_type(a, [then_ty, else_ty]) }
             }
         },
         // ── Block expressions ──

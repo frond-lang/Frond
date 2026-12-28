@@ -19,6 +19,12 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
   awaited call now reports the failed lookup once without exhausting memory.
 - Preserve Unicode project paths and filenames when discovering `Root.toml`,
   loading sibling modules, resolving types and naming native outputs.
+- Use the documented `out` directory and O2 optimization defaults in the Rust
+  host when `Root.toml` omits the entire `[build]` section.
+- Preserve scalar tail calls at O0 and avoid runtime cancellation guards for
+  synchronous closures in programs that do not start concurrent tasks.
+- Recognize divergence through a literal conditional's reachable branch, and
+  keep unreachable-code warnings consistent with the Rust semantic oracle.
 - Make the six-platform default CI run native functional, negative, backend,
   memory/LXR, fixed-point, and distribution gates on the current self-hosted
   compiler. A temporary Rust-host artifact supplies the first compiler during

@@ -174,7 +174,13 @@ pub async fun lower_entry(a: TypeArena, s: SemaRes, entry: ModuleAst,
             Error(_) => {}
         }
     }
-    val optimization = "default<O" + options.opt + ">"
+    // A tail-recursive scalar function must also run with a bounded stack
+    // at O0. Promote parameter slots and expose tail returns before lowering.
+    val optimization = if options.opt == "0" {
+        "default<O0>,function(mem2reg,simplifycfg,tailcallelim)"
+    } else {
+        "default<O" + options.opt + ">"
+    }
     stage = backend_stage_start("optimize LLVM module at " + optimization)
     Llvm.run_passes(lib, module, optimization, tm)?
     backend_stage_finish("optimize LLVM module", stage)
@@ -254,7 +260,10 @@ fun has_concurrency(s: SemaRes, m: ModuleAst): bool {
                     j = j + 1
                 }
             }
-            LambdaE(_, _, _, _) | SelectE(_) | AtomicE(_) => { return true }
+            // A synchronous closure alone does not start a task. Adding a
+            // cancellation check after every call blocks tail recursion.
+            LambdaE(_, _, asynchronous, _) => { if asynchronous { return true } }
+            SelectE(_) | AtomicE(_) => { return true }
             _ => {}
         }
         i = i + 1

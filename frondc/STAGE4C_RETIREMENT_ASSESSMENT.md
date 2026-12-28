@@ -26,7 +26,11 @@ The following results apply only to the revisions named here.
 
 The Windows x64 source and package builds at `8a21f01` reached object SHA-256
 `d86b4f7772eb2e1b474c137d2411653b19610d0a2cd74d762eca804501c367e1`.
-The earlier six-platform run at `2bffdaf` predates the extracted-seed tests.
+At `3836485`, the Windows x64 source build, native-seed package build and
+Rust-host transition package all reached `d3a6de1e72547dd31b2090e5aa8c5a993f0a29f47c4b3400b3852923b557c748`.
+Both candidate revisions also passed the Unicode-project and archive checks.
+The earlier six-platform run at `2bffdaf` predates extracted-seed testing and
+the O0 tail-recursion gate.
 
 ## Candidate checks
 
