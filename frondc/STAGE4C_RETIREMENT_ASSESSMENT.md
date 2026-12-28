@@ -21,11 +21,15 @@ For the first compatible release, manually dispatch Release with `transition_hos
 
 The six-platform run at compiler commit `2bffdaf` and companion tests commit `c094532` passed the three-generation native fixed point, source self-check, startup, negative, backend, memory/LXR and functional gates. Every platform built and verified its native archive, link view and clean-room compile/link/run. Each target passed 107/107 functional projects with no skips. A clean Windows x64 checkout passed 56/56 Rust release tests. Generation 2 and 3 object files shared SHA-256 `f4e46b2aaa4cd853623bec1a52ee10115f86486de1f4b5af799d1c2caee8d7e9`.
 
-The [latest PR checks](https://github.com/frond-lang/Frond/pull/15/checks) also test the extracted distribution as a native seed. Each runner starts a fresh three-generation bootstrap with the extracted compiler, standard library and toolchain. This gate runs without a Rust host argument and includes the negative and startup checks. The published-seed rollout still requires a compatible release tag.
+The [latest PR checks](https://github.com/frond-lang/Frond/pull/15/checks) also test the extracted distribution as a native seed. Each runner starts a fresh three-generation bootstrap with the extracted compiler, standard library and toolchain. This gate runs without a Rust host argument and includes the negative and startup checks. The extracted compiler itself runs the complete functional suite using the package's own standard library. The published-seed rollout still requires a compatible release tag.
 
 The map stress gate keeps all 20,000 insert/get/remove cycles. Its O2 stress execution has a longer time limit on Windows and macOS. The 12,291-row `69_record_pages` O2 stress execution also gets a longer macOS limit after a hosted Intel run exceeded 300 seconds. All other fixture executions and compilation keep their original guards.
 
 The ABI generator normalizes embedded source line endings. Its regression gate regenerates the provider and bootstrap manifest from both LF and CRLF source trees and compares each output with the checked-in files. This covers the generation-one consistency failure reported by Linux CI for `f402c9c`.
+
+The compiler also embeds runtime and standard-library source text outside the ABI provider. Its bundle writer normalizes that text before hashing and storing it. The full native gate rebuilds the compiler object using the other checkout line ending and compares its SHA-256 with generation 3.
+
+The archive check inspects the packaged compiler, LLVM library, lld and linked smoke program. It enforces the Linux glibc and libstdc++ symbol limits, the macOS deployment target and the Windows PE architecture. Each Linux archive must also compile, link and run a program in a UBI 8.10 container with glibc 2.28. Minimum-version macOS and Windows systems still require separate execution tests.
 
 ## CI responsibilities
 

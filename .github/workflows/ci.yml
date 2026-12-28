@@ -181,3 +181,6 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then suffix='.exe'; fi
           python tests/scripts/native_selfhost.py "$PACKAGE/bin/fronc$suffix" \
             --std "$PACKAGE/std" --native-only --negative
+          echo "O2 functional suite using the extracted compiler and standard library"
+          python tests/scripts/native_functional.py "$PACKAGE/bin/fronc$suffix" \
+            --std "$PACKAGE/std"

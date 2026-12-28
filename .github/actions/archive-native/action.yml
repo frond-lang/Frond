@@ -45,7 +45,13 @@ runs:
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
         fi
         options=(--target "$TARGET" --checksum "$ARCHIVE.sha256")
+        if [[ "$RUNNER_OS" = Linux && -z "$EXTRACT_TO" ]]; then
+          EXTRACT_TO="$RUNNER_TEMP/frond-verified-package"
+        fi
         if [[ -n "$EXTRACT_TO" ]]; then
           options+=(--extract-to "$EXTRACT_TO")
         fi
         python Frond/.github/scripts/verify-native-archive.py "$ARCHIVE" "${options[@]}"
+        if [[ "$RUNNER_OS" = Linux ]]; then
+          bash Frond/.github/scripts/check-linux-baseline.sh "$EXTRACT_TO" "$TARGET"
+        fi

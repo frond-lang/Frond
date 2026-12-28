@@ -7,8 +7,9 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
 
 - Consolidate compiler-owned target primitives under the versioned `runtime/abi`
   source manifest and keep the ABI facade outside the public standard library.
-- Normalize embedded ABI source line endings so LF and CRLF checkouts generate
-  the same checked-in source provider and bootstrap manifest.
+- Normalize embedded ABI and target runtime sources so LF and CRLF checkouts
+  produce the same bootstrap manifest, source provider and compiler object
+  for a given target.
 - Fix native method lowering for explicit `this.field` access, signed integer
   literal range checks, nullable generic iterator elements, namespace-method
   arity diagnostics, and qualified type-name method-call diagnostics.
@@ -30,6 +31,9 @@ published on the [GitHub releases page](https://github.com/frond-lang/Frond/rele
 - Verify native release archives and their external SHA-256 sidecars before
   upload or bootstrap. After the ABI transition release, ordinary CI and
   releases can consume an explicitly selected compatible native seed.
+- Check the Linux symbol versions, macOS deployment targets and Windows PE
+  architectures of the packaged compiler, LLVM, lld and linked smoke program.
+  Exercise each Linux archive in a glibc 2.28 container without a host compiler.
 - Move Rust unit, negative, differential-oracle and current `.fndo` format
   maintenance out of the native release gates. Cross-version `.fndo`
   compatibility ended with `v0.3.0-beta` on 2026-12-25.

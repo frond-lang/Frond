@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -98,6 +99,45 @@ def required_link_view(target: str) -> tuple[str, ...]:
     raise SystemExit(f"unsupported release target: {target}")
 
 
+def check_image(path: Path, target: str) -> None:
+    """Check the deployment metadata of the actual package and smoke binaries."""
+    if target.endswith("-unknown-linux-gnu"):
+        info = subprocess.check_output(
+            ["readelf", "--version-info", "--wide", path],
+            env={**os.environ, "LC_ALL": "C"}, text=True,
+        )
+        limits = {"GLIBC": (2, 28), "GLIBCXX": (3, 4, 22), "CXXABI": (1, 3, 11)}
+        required = {}
+        for name, version in re.findall(r"Name: (GLIBC|GLIBCXX|CXXABI)_([0-9.]+)", info):
+            parts = tuple(map(int, version.split(".")))
+            if parts > limits[name]:
+                raise SystemExit(f"{path.name} exceeds the supported Linux baseline: {name}_{version}")
+            required[name] = max(parts, required.get(name, ()))
+        if "GLIBC" not in required:
+            raise SystemExit(f"missing glibc version information in {path.name}")
+        summary = ", ".join(f"{name}_{'.'.join(map(str, v))}" for name, v in sorted(required.items()))
+    elif target.endswith("-apple-darwin"):
+        info = subprocess.check_output(["otool", "-l", path], text=True)
+        versions = re.findall(r"^\s*minos\s+([0-9.]+)\s*$", info, re.MULTILINE)
+        if not versions or any(tuple(map(int, v.split("."))) > (11, 0, 0) for v in versions):
+            raise SystemExit(f"missing or unsupported macOS deployment target in {path.name}: {versions}")
+        arch = "arm64" if target.startswith("aarch64-") else "x86_64"
+        subprocess.run(["lipo", path, "-verify_arch", arch], check=True)
+        summary = f"macOS {arch} minos {', '.join(versions)}"
+    else:
+        # An x64 executable can run under emulation on Windows ARM64.
+        with path.open("rb") as image:
+            image.seek(0x3C)
+            image.seek(int.from_bytes(image.read(4), "little"))
+            signature = image.read(4)
+            machine = int.from_bytes(image.read(2), "little")
+        expected = 0xAA64 if target.startswith("aarch64-") else 0x8664
+        if signature != b"PE\0\0" or machine != expected:
+            raise SystemExit(f"wrong Windows architecture for {path.name}: {machine:#06x}")
+        summary = f"PE machine {machine:#06x}"
+    print(f"verified {path.name}: {summary}", flush=True)
+
+
 def verify_package(package: Path, target: str, *, source_root: Path) -> None:
     version = (package / "VERSION").read_text(encoding="utf8").splitlines()
     if f"target: {target}" not in version:
@@ -134,6 +174,13 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
                 raise SystemExit(f"{asset} is missing its matching {published}")
 
     compiler = package / "bin" / ("fronc.exe" if os.name == "nt" else "fronc")
+    toolchain = package / "assets/toolchain"
+    lld = toolchain / "bin" / ("lld.exe" if os.name == "nt" else "lld")
+    library = "llvm.dll" if os.name == "nt" else (
+        "llvm.dylib" if target.endswith("-darwin") else "llvm.so"
+    )
+    for binary in (compiler, lld, toolchain / "lib" / library):
+        check_image(binary, target)
     source_root.mkdir(parents=True)
     source = source_root / "Main.frond"
     source.write_text(
@@ -147,6 +194,7 @@ def verify_package(package: Path, target: str, *, source_root: Path) -> None:
     output = source_root / ("Main.exe" if os.name == "nt" else "Main")
     if not output.is_file() or output.stat().st_size == 0:
         raise SystemExit("clean-room archive smoke did not produce the program")
+    check_image(output, target)
     result = subprocess.run([output], cwd=source_root, env=env, check=True,
                             capture_output=True, timeout=60)
     if result.stdout != b"clean-room native package passed\n" or result.stderr:
